@@ -24,7 +24,7 @@ def main():
         provenance.hosted(c.git(ROOT, 'rev-parse', 'HEAD').decode().strip(), release=True)
         out = args.out.absolute()
         lock = ROOT / 'scripts/native-seed-lock.json'
-        if not lockchain.present(ROOT / 'scripts'):
+        if not lockchain.present(lock.parent):
             lock = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
         value = builder.load_lock(lock)
         seed = out / 'seed'
