@@ -61,6 +61,9 @@ def qualified(directory):
         files[file] = {'source_commit': commit, 'receipt_sha256': c.digest(c.canonical(receipt)),
                        'checks': rows, 'production_authorized': False}
     files['invocations.json'] = files['completed.json']['checks']
+    files['hosted-runner.json'] = {'receipt_sha256': c.digest(c.canonical(receipt)), 'execution': execution,
+                                 'image': {'ImageOS': 'fixture', 'ImageVersion': 'fixture', 'RUNNER_NAME': 'fixture',
+                                           'RUNNER_OS': 'Linux', 'RUNNER_ARCH': 'X64'}}
     for name, value in files.items():
         p = directory / name
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -150,6 +153,12 @@ def main():
         link=tmp/'link';link.symlink_to(ROOT)
         refuses('rehearsal rejects symlink destination',lambda:installer.rehearsal_destination(link/'scripts'))
         ok(installer.rehearsal_destination(tmp/'isolated') == tmp/'isolated','isolated temporary destination')
+        records=tmp/'production-records'
+        lockchain.initial(records, ROOT/'scripts/native-seed-candidate-v0.104.0.json', 'f'*64)
+        result=subprocess.run([sys.executable,str(ROOT/'scripts/advance-native-seed.py'),'promote','rehearsal-p3-1-1',
+                               '--scripts-dir',str(records)],capture_output=True)
+        ok(result.returncode != 0 and b'expected a release tag' in result.stderr,
+           'production promote refuses rehearsal before transport')
         # Real CLI rejection occurs before any network request or record mutation.
         for command,target in (('promote','rehearsal-p3-1-1'),('rollback','1'),('revoke','a'*64)):
             result=subprocess.run([sys.executable,str(ROOT/'scripts/advance-native-seed.py'),command,target,
@@ -178,6 +187,21 @@ def main():
         workflow=(ROOT/'.github/workflows/native-seed-qualify.yml').read_text()
         ok('native-seed-qualify.py run --lock' in workflow and 'native-seed-qualify.py verify --lock' in workflow,
            'workflow explicitly runs and independently verifies')
+        import yaml
+        definition = yaml.safe_load(workflow)
+        def check_pipefail(definition):
+            shell = definition.get('defaults', {}).get('run', {}).get('shell')
+            flags = ['--noprofile', '--norc', '-e', '-o', 'pipefail'] if shell == 'bash' else ['-e']
+            result = subprocess.run(['bash', *flags, '-c', 'exit 47 | tee /dev/null'], capture_output=True)
+            if result.returncode != 47:
+                raise ValueError('tee hid a failed qualification')
+        check_pipefail(definition)
+        ok(True, 'qualification pipelines preserve command failure')
+        mutated = copy.deepcopy(definition)
+        mutated.pop('defaults', None)
+        refuses('removed pipefail is detected', lambda: check_pipefail(mutated))
+        ok('apparmor_parser -r "$PROFILE"' in workflow and '--unshare-all' in workflow and
+           'tar --exclude=' in workflow, 'hosted sandbox setup and lossless failed evidence')
         ok('fail-fast: false' in workflow and workflow.count('if: always()')>=3 and 'retention-days: 90' in workflow,
            'workflow preserves failures and complete evidence')
     print('OK: '+str(passed)+' orchestration controls')

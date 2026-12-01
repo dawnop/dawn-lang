@@ -7,7 +7,7 @@ supplementary, content-addressed asset. Existing assets are compared only.
 """
 
 import argparse
-import io
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -51,8 +51,11 @@ def retain(tag, lock_path):
             c.require(run['status'] == 'completed' and run['conclusion'] == 'success' and
                       run['path'] in ('.github/workflows/native-seed-qualify.yml', '.github/workflows/release.yml'),
                       'qualification-origin', 'qualification artifact came from another or failed workflow')
-            raw = gh('api', f'repos/{repo}/actions/artifacts/{selected["id"]}/zip')
-            with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
+            transport = directory / 'transport.zip'
+            with transport.open('xb') as stream:
+                subprocess.run(['gh', 'api', f'repos/{repo}/actions/artifacts/{selected["id"]}/zip'],
+                               stdout=stream, check=True)
+            with zipfile.ZipFile(transport) as bundle:
                 c.require(bundle.namelist() == [asset], 'qualification-archive', 'unexpected artifact members')
                 with bundle.open(asset) as source, archive.open('xb') as destination:
                     import shutil
@@ -74,7 +77,9 @@ def retain(tag, lock_path):
         published = directory / 'published'
         published.mkdir()
         gh('release', 'download', tag, '--repo', repo, '--pattern', asset, '--dir', published)
-        c.require(c.digest(c.regular_bytes(published / asset)) == c.digest(c.regular_bytes(archive)),
+        with (published / asset).open('rb') as remote, archive.open('rb') as local:
+            same = hashlib.file_digest(remote, 'sha256').digest() == hashlib.file_digest(local, 'sha256').digest()
+        c.require(same,
                   'qualification-archive', 'published qualification bytes differ')
         print('retained ' + asset)
 

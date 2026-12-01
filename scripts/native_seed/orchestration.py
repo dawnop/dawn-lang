@@ -146,7 +146,7 @@ def verify_archive(path, expected):
             stream = package.extractfile(member)
             digest = hashlib.sha256()
             saved = bytearray() if name in ('archive-manifest.json', 'receipt.json', 'request.json',
-                                           'cold/seed-lock.json', 'completed.json', 'verified.json', 'invocations.json') else None
+                                           'cold/seed-lock.json', 'completed.json', 'verified.json', 'invocations.json', 'hosted-runner.json') else None
             while block := stream.read(1024 * 1024):
                 digest.update(block)
                 if saved is not None:
@@ -171,6 +171,12 @@ def verify_archive(path, expected):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(data)
         request = c.read_json(directory / 'request.json')
+        identity = c.read_json(directory / 'hosted-runner.json')
+        c.require(identity['receipt_sha256'] == expected and identity['execution'] == request['execution'],
+                  'qualification-archive', 'archived runner belongs to another qualification')
+        for key in ('ImageOS', 'ImageVersion', 'RUNNER_NAME', 'RUNNER_OS', 'RUNNER_ARCH'):
+            c.require(type(identity['image'].get(key)) is str and identity['image'][key],
+                      'qualification-image', 'archive lacks actual runner identity')
         for file, steps in (('completed.json', advance().RUN_STEPS), ('verified.json', advance().VERIFY_STEPS)):
             done = c.read_json(directory / file)
             c.require([r['name'] for r in done['checks']] == steps, 'qualification-archive', 'missing qualification step')

@@ -83,7 +83,15 @@ def main():
         elif args.command == 'prepare':
             prepare(args)
         elif args.command == 'certificate':
-            c.atomic_json(args.out, o.certificate(args.work, args.mode, args.group, args.root))
+            value = o.certificate(args.work, args.mode, args.group, args.root)
+            preparation = args.work / 'hosted-preparation'
+            preparation.mkdir()
+            for name in ('preparation.json', 'runner.log', 'apt.log', 'isolation-prepare.log', 'jvm-prepare.log'):
+                source = args.work.parent / name
+                if source.is_file():
+                    shutil.copyfile(source, preparation / name)
+            c.atomic_json(args.work / 'hosted-runner.json', value)
+            c.atomic_json(args.out, value)
         elif args.command == 'collect':
             execution = provenance.hosted(c.git(ROOT, 'rev-parse', 'HEAD').decode().strip())
             rows = [c.read_json(p) for p in sorted(args.work.rglob('arm.json'))]

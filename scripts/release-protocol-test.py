@@ -166,6 +166,31 @@ def main():
         nr.aggregate(good, tag, LOCK)
         ok(True, "the pristine package passes the aggregate check against the seed lock")
 
+        # Both environments consume the identical nine-asset schema. Only the
+        # transport tag differs; the compiler keeps its real source version.
+        from native_seed import environment
+        rehearsal_tag = 'rehearsal-p3-1-1'
+        rehearsal_assets = work / 'rehearsal-assets'
+        shutil.copytree(good, rehearsal_assets)
+        rehearsal_info = copy.deepcopy(info)
+        rehearsal_info['release']['tag'] = rehearsal_tag
+        proof = json.loads(read(rehearsal_assets, nr.PROOF))
+        proof['identities_sha256'] = nr.identity_digest(rehearsal_info)
+        (rehearsal_assets / nr.PROOF).write_bytes(nr.canonical(proof))
+        rehearsal_info['proof']['sha256'] = sha256(read(rehearsal_assets, nr.PROOF))
+        (rehearsal_assets / installer.METADATA).write_bytes(nr.canonical(rehearsal_info))
+        environment.select('rehearsal', work)
+        try:
+            nr.aggregate(rehearsal_assets, rehearsal_tag, LOCK)
+            ok(True, 'rehearsal uses the same nine assets and metadata commit')
+            with patch.object(installer, 'release_origin', return_value=info['release']['commit']):
+                target = installer.install(rehearsal_tag, work / 'rehearsal-install', rehearsal_assets, 'rehearsal')
+                ok(target.read_bytes() == read(good, nr.ASSET), 'rehearsal installer executes the actual verified ELF')
+        finally:
+            environment.select('prod')
+        refuses('production aggregate rejects rehearsal transport', 'release-metadata',
+                lambda: nr.aggregate(rehearsal_assets, rehearsal_tag, LOCK))
+
         # The workflow passes relative paths; the producer runs the binaries with
         # an empty PATH, so a relative name must not be looked up there.
         previous = os.getcwd()
