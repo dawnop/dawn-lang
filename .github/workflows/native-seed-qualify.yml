@@ -51,9 +51,9 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    # Provisional dispatch-only ceiling. Replace with 3x measured full-arm cost
-    # after the mechanism trial; this is not a push-total planning claim.
-    timeout-minutes: 180
+    # Dispatch-only: 3x 2497s worst full arm in run 46634367971, rounded up.
+    # Includes preparation, run, verify, compression and all evidence uploads.
+    timeout-minutes: 125
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       WORK: /tmp/native-seed-qualification-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}-${{ matrix.root }}
