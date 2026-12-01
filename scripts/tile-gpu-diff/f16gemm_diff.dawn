@@ -1,0 +1,177 @@
+# Independent F16 GEMM host consumer: typed buffers, entries and launches on
+# the real device. The integer lattice makes every F32 partial sum exact,
+# while A contains values BF16 cannot represent. A separate non-F16 sum
+# witnesses the accumulator type even if the MMA changes its reduction order.
+# General inputs are rounded before the independent F64 reference; the fixed
+# 0.001 bound is never inferred from device answers. Every output includes
+# sentinel rows and every input ends in poison, including the bias row.
+use std/io
+use std/gpu
+use std/gpu.{Axis, Free, Gpu, DeviceBuffer, Entry3, Entry4}
+use std/narrow
+use std/narrow.{F16, F32, BF16}
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+
+const SENT_ROWS: Int = 512
+const POISON: Int = 65536
+const GENERAL_TOL: Float = 0.001
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("f16gemm corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn shapes() -> List[(Int, Int, Int)] = [(256, 256, 256), (301, 256, 256), (256, 203, 256), (256, 256, 299), (301, 203, 299), (64, 64, 17)]
+fn matrix(rows: Int, cols: Int, f: fn(Int, Int) -> Float) -> List[Float] = list.map(range(0, rows * cols), x => f(x / cols, x % cols))
+fn a_exact(i: Int, k: Int) -> Float = to_float((i * 131 + k * 73 + (i * k) % 11 * 17) % 1023 - 511) / 256.0
+fn b_exact(k: Int, j: Int) -> Float = to_float((k * 13 + j * 7 + (k * j) % 13 * 3) % 15 - 7) / 16.0
+fn bias_of(j: Int) -> Float = to_float((j * 37) % 255 - 127) / 8192.0
+fn a_general(i: Int, k: Int) -> Float = narrow.round_f16(math.sin(to_float(i * 257 + k * 13 + 1)) * 1.5)
+fn b_general(k: Int, j: Int) -> Float = narrow.round_f16(math.cos(to_float(k * 131 + j * 7 + 3)) * 0.75)
+
+# This reference knows no factory plan or device accumulation order.
+fn reference(m: Int, n: Int, k: Int, a: List[Float], b: List[Float]) -> List[Float] =
+  list.map(range(0, m * n), x => list.fold(range(0, k), 0.0, (s, p) => s + a[x / n * k + p] * b[p * n + x % n]))
+
+fn upload(xs: List[Float]) -> Result[DeviceBuffer[F16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F16] = gpu.alloc(F16, len(xs) + POISON)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(POISON, INFINITY), x => narrow.f16(x)))?
+  Ok(b)
+}
+fn out_f32(m: Int, n: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, (m + SENT_ROWS) * n)?
+  gpu.copy_from_host(b, list.map(fill((m + SENT_ROWS) * n, -12345.0), x => narrow.f32(x)))?
+  Ok(b)
+}
+fn download(b: DeviceBuffer[F32]) -> Result[List[Float], ForeignError] !Gpu = {
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+}
+
+fn judge(name: String, m: Int, n: Int, got: List[Float], want_c: List[Float], sentinel: Float, tol: Float = 0.0) -> (Bool, String) = {
+  let want = want_c ++ fill(SENT_ROWS * n, sentinel)
+  require(len(got) == len(want), "${name} readback length")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  for i in range(0, len(want)) {
+    let finite = got[i] == got[i] && got[i] != INFINITY && got[i] != 0.0 - INFINITY
+    let err = math.abs(got[i] - want[i])
+    let bound = if i >= m * n { 0.0 } else { tol }
+    if not finite || err > bound {
+      bad = bad + 1
+      if i >= m * n { over = over + 1 }
+      if i < m * n && i % n == n - 1 { last = last + 1 }
+    }
+    if not finite { nonfinite = nonfinite + 1 }
+    if finite && i < m * n { worst = math.max(worst, err) }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=${tol}")
+}
+
+fn run_shape(arch: String, q: Int) -> Result[List[(Bool, String)], ForeignError] !Gpu = {
+  let (m, n, k) = shapes()[q]
+  let tm = if arch == "sm_100" { 256 } else if arch == "sm_90" { 128 } else { 64 }
+  let tn = if arch == "sm_100" || arch == "sm_90" { 128 } else { 64 }
+  let tk = if arch == "sm_100" { 128 } else if arch == "sm_90" { 64 } else { 32 }
+  let ai = gpu.arg_in([m, k], [tm, tk], [Axis(0), Free])
+  let bi = gpu.arg_in([k, n], [tk, tn], [Free, Axis(1)])
+  let co = gpu.arg_out([m, n], [tm, tn])
+  let plain: Entry3[F16, F16, F32] = gpu.entry3("f16gemm_${q}_identity", ai, bi, co, [])
+  let scaled: Entry4[F16, F16, F32, F32] = gpu.entry4("f16gemm_${q}_scale", ai, bi, gpu.arg_scalar(), co, [])
+  let fused: Entry4[F16, F16, F32, BF16] = gpu.entry4("f16gemm_${q}_bias", ai, bi,
+    gpu.arg_in([1, n], [1, tn], [Free, Axis(1)]), co, [])
+  let ae = matrix(m, k, a_exact)
+  let be = matrix(k, n, b_exact)
+  let acc = reference(m, n, k, ae, be)
+  let biases = list.map(range(0, n), bias_of)
+  let want = list.map(range(0, m * n), x => narrow.round_bf16(math.max(acc[x] + biases[x % n], 0.0)))
+  let early = list.map(range(0, m * n), x => narrow.round_bf16(math.max(narrow.round_bf16(acc[x]) + narrow.round_bf16(biases[x % n]), 0.0)))
+  let reversed = list.map(range(0, m * n), x => narrow.round_bf16(math.max(acc[x], 0.0) + biases[x % n]))
+  let count = (xs: List[Float]) => list.fold(range(0, m * n), 0, (s, i) => s + if xs[i] != want[i] { 1 } else { 0 })
+  require(count(early) > 0 && count(reversed) > 0, "shape ${q} epilogue separation")
+  require(list.any(ae, x => narrow.round_bf16(x) != x), "shape ${q} needs F16-only input values")
+  require(list.any(acc, x => narrow.round_f16(x) != x), "shape ${q} needs non-F16 sums")
+  require(list.any(range(0, m), i => narrow.round_bf16(math.max(acc[i * n + n - 1], 0.0)) != want[i * n + n - 1]), "shape ${q} last bias column")
+  let da = upload(ae)?
+  let db = upload(be)?
+  let o1 = out_f32(m, n)?
+  let o2 = out_f32(m, n)?
+  let dbias: DeviceBuffer[F32] = gpu.alloc(F32, n + POISON)?
+  gpu.copy_from_host(dbias, list.map(biases ++ fill(POISON, INFINITY), x => narrow.f32(x)))?
+  let o3: DeviceBuffer[BF16] = gpu.alloc(BF16, (m + SENT_ROWS) * n)?
+  gpu.copy_from_host(o3, list.map(fill((m + SENT_ROWS) * n, -1024.0), x => narrow.bf16(x)))?
+  gpu.launch_entry3(plain, gpu.buffer_arg(da), gpu.buffer_arg(db), gpu.buffer_arg(o1))?
+  gpu.launch_entry4(scaled, gpu.buffer_arg(da), gpu.buffer_arg(db), gpu.scalar_arg(narrow.f32(0.375)), gpu.buffer_arg(o2))?
+  gpu.launch_entry4(fused, gpu.buffer_arg(da), gpu.buffer_arg(db), gpu.buffer_arg(dbias), gpu.buffer_arg(o3))?
+  gpu.sync()?
+  let prefix = "f16gemm shape=${q} ${m}x${n}x${k}"
+  var lines = [judge("${prefix} identity", m, n, download(o1)?, acc, -12345.0),
+    judge("${prefix} scale", m, n, download(o2)?, list.map(acc, x => x * 0.375), -12345.0),
+    judge("${prefix} bias", m, n, list.map(gpu.copy_to_host(o3)?, x => narrow.to_f64(x)), want, -1024.0)]
+  let ag = matrix(m, k, a_general)
+  let bg = matrix(k, n, b_general)
+  let ga = upload(ag)?
+  let gb = upload(bg)?
+  let o4 = out_f32(m, n)?
+  gpu.launch_entry3(plain, gpu.buffer_arg(ga), gpu.buffer_arg(gb), gpu.buffer_arg(o4))?
+  gpu.sync()?
+  lines = lines ++ [judge("${prefix} general", m, n, download(o4)?, reference(m, n, k, ag, bg), -12345.0, GENERAL_TOL)]
+  # 2048 + 298/4 = 2122.5 cannot be held by an F16 result. This
+  # discriminator is independent of within-MMA summation order.
+  if q == 4 {
+    let pa = upload(matrix(m, k, (_i, p) => if p == 0 { 2048.0 } else { 0.25 }))?
+    let pb = upload(fill(k * n, 1.0))?
+    let po = out_f32(m, n)?
+    gpu.launch_entry3(plain, gpu.buffer_arg(pa), gpu.buffer_arg(pb), gpu.buffer_arg(po))?
+    gpu.sync()?
+    lines = lines ++ [judge("f16gemm accumulator", m, n, download(po)?, fill(m * n, 2122.5), -12345.0)]
+    gpu.free(pa)?
+    gpu.free(pb)?
+    gpu.free(po)?
+  }
+  gpu.free(da)?
+  gpu.free(db)?
+  gpu.free(dbias)?
+  gpu.free(o1)?
+  gpu.free(o2)?
+  gpu.free(o3)?
+  gpu.free(ga)?
+  gpu.free(gb)?
+  gpu.free(o4)?
+  Ok(lines)
+}
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  if len(ps) != 2 { panic("usage: f16gemm_diff <arch> <cubin-directory>") }
+  var kernels: Map[String, Bytes] = map.empty()
+  for q in range(0, len(shapes())) {
+    for suffix in ["identity", "scale", "bias"] {
+      let name = "f16gemm_${q}_${suffix}"
+      let bytes = match io.with_fs_real(() => io.read_bytes("${ps[1]}/${name}.cubin")) {
+        Ok(b) -> b
+        Err(e) -> panic("f16gemm read cubin: ${e}")
+      }
+      kernels = map.insert(kernels, name, bytes)
+    }
+  }
+  let result: Result[List[(Bool, String)], ForeignError] = gpu.with_gpu_real(kernels, () => {
+    var lines: List[(Bool, String)] = []
+    for q in range(0, len(shapes())) { lines = lines ++ run_shape(ps[0], q)? }
+    Ok(lines)
+  })
+  let lines = match result {
+    Ok(v) -> v
+    Err(e) -> panic("f16gemm device refused: ${e}")
+  }
+  var failures = 0
+  for (ok, line) in lines {
+    println("${if ok { "PASS" } else { "FAIL" }} ${line}")
+    if not ok { failures = failures + 1 }
+  }
+  println("tiers exact=19 tolerance=6")
+  println("tile-gpu-diff: ${if failures == 0 { "pass" } else { "fail" }}")
+  if failures != 0 { io.exit(1) }
+})

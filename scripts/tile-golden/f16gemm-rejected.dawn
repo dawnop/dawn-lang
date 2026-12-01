@@ -1,0 +1,13 @@
+# F16 inputs select F32 accumulation through the associated type. These
+# calls must fail in the checker, before recording or assembling any program.
+use std/narrow.{F16, F32, BF16}
+use std/int/i8.{I8}
+use tileir/dev.{Dev, Tile}
+use kernels.{Generic, gemm_record, mm_shape}
+
+fn keep_f16(acc: Tile[F16]) -> Tile[F16] !Dev = acc
+fn keep_f32(acc: Tile[F32]) -> Tile[F32] !Dev = acc
+
+pub fn wrong_dtype() -> Unit = { let _p = gemm_record("g", I8, F32, Generic, mm_shape(), keep_f32) }
+pub fn wrong_accumulator() -> Unit = { let _p = gemm_record("g", F16, F16, Generic, mm_shape(), keep_f16) }
+pub fn wrong_output() -> Unit = { let _p = gemm_record("g", F16, BF16, Generic, mm_shape(), keep_f32) }
