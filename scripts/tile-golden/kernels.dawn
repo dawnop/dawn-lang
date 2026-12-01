@@ -637,6 +637,16 @@ impl GemmElem[BF16] {
   fn gemm_mma(a: Tile[BF16], b: Tile[BF16], acc: Tile[F32]) -> Tile[F32] !Dev = mma(a, b, acc)
 }
 
+# F16 inputs share the accumulator contract and epilogues, not the old
+# F16-to-F16 matmul body. These plans remain unmeasured GEMM defaults.
+impl GemmElem[F16] {
+  type Acc = F32
+  fn gemm_acc(dt: Dtype[F16]) -> Dtype[F32] = F32
+  fn gemm_plan(dt: Dtype[F16], arch: Arch) -> MmPlan = gemm_plan(BF16, arch)
+  fn gemm_zero(dt: Dtype[F16], shape: List[Int]) -> Tile[F32] !Dev = full(shape, f32(0.0))
+  fn gemm_mma(a: Tile[F16], b: Tile[F16], acc: Tile[F32]) -> Tile[F32] !Dev = mma(a, b, acc)
+}
+
 # The K loop: the accumulator travels through it as its carried value, as in
 # `mm_body`, and leaves it unconverted for the epilogue.
 fn gemm_acc_loop[D: GemmElem](dt: Dtype[D], a: Param[D], b: Param[D], cfg: MmTiles, shape: MmShape) -> Tile[D.Acc] !Dev = {
@@ -658,7 +668,7 @@ fn mm_domain(arch: Arch, selected: MmPlan, shape: MmShape, at: Loc) -> Unit = {
 # A GEMM whose epilogue needs nothing but the accumulator. `out` is the C
 # buffer's format and the epilogue's result type.
 pub fn gemm_record[D: GemmElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: MmShape,
-    epilogue: fn(Tile[D.Acc]) -> Tile[O] !Dev, plan: Option[MmPlan] = None, at: Loc = caller()) -> TileProg = {
+  epilogue: fn(Tile[D.Acc]) -> Tile[O] !Dev, plan: Option[MmPlan] = None, at: Loc = caller()) -> TileProg = {
   let selected = match plan { Some(p) -> p
     None -> gemm_plan(dt, arch) }
   mm_domain(arch, selected, shape, at)
@@ -674,7 +684,7 @@ pub fn gemm_record[D: GemmElem, O](name: String, dt: Dtype[D], out: Dtype[O], ar
 # A GEMM whose epilogue reads one more operand: the third kernel parameter,
 # described by `extra` (a bias row's cells, or a launch-time `Scalar`).
 pub fn gemm_record_with[D: GemmElem, X, O](name: String, dt: Dtype[D], extra: Arg[X], out: Dtype[O], arch: Arch, shape: MmShape,
-    epilogue: fn(Tile[D.Acc], Param[X]) -> Tile[O] !Dev, plan: Option[MmPlan] = None, at: Loc = caller()) -> TileProg = {
+  epilogue: fn(Tile[D.Acc], Param[X]) -> Tile[O] !Dev, plan: Option[MmPlan] = None, at: Loc = caller()) -> TileProg = {
   let selected = match plan { Some(p) -> p
     None -> gemm_plan(dt, arch) }
   mm_domain(arch, selected, shape, at)
@@ -709,6 +719,20 @@ pub fn gemm_bf16_scale(name: String, arch: Arch, shape: MmShape) -> TileProg =
 
 pub fn gemm_bf16_bias_relu(name: String, arch: Arch, shape: MmShape) -> TileProg =
   gemm_record_with(name, BF16, gemm_bias_arg(shape, gemm_plan(BF16, arch).tiles.tn), BF16, arch, shape, gemm_bias_relu)
+
+pub fn gemm_f16(name: String, arch: Arch, shape: MmShape) -> TileProg = gemm_record(name, F16, F32, arch, shape, gemm_identity)
+
+pub fn gemm_f16_scale(name: String, arch: Arch, shape: MmShape) -> TileProg =
+  gemm_record_with(name, F16, Scalar(F32), F32, arch, shape, gemm_scale)
+
+pub fn gemm_f16_bias_relu(name: String, arch: Arch, shape: MmShape) -> TileProg =
+  gemm_record_with(name, F16, gemm_bias_arg(shape, gemm_plan(F16, arch).tiles.tn), BF16, arch, shape, gemm_bias_relu)
+
+# The independent F16 device corpus includes one tail at a time, all three
+# together, and less than one K tile on every supported plan.
+pub fn f16gemm_shapes() -> List[MmShape] = [mm_shape(),
+  MmShape { m = 301, n = 256, k = 256 }, MmShape { m = 256, n = 203, k = 256 },
+  MmShape { m = 256, n = 256, k = 299 }, mm_tail_shape(), MmShape { m = 64, n = 64, k = 17 }]
 
 # The batched GEMM: BMM_B independent 64x64 products in 32x32 tiles, the
 # batch on the grid's THIRD axis. leetgpu 30.
@@ -5920,6 +5944,20 @@ fn trace(name: String) -> TileProg = match name {
   "matmul_f16_sm100" -> mm_named("matmul_f16_sm100", Sm100, F16)
   "matmul_i8_sm90" -> mm_named("matmul_i8_sm90", Sm90, I8)
   "matmul_i8_sm100" -> mm_named("matmul_i8_sm100", Sm100, I8)
+  "gemm_f16" -> gemm_f16("gemm_f16", Generic, f16gemm_shapes()[0])
+  "gemm_f16_sm90" -> gemm_f16("gemm_f16_sm90", Sm90, f16gemm_shapes()[0])
+  "gemm_f16_sm100" -> gemm_f16("gemm_f16_sm100", Sm100, f16gemm_shapes()[0])
+  "gemm_scale_f16" -> gemm_f16_scale("gemm_scale_f16", Generic, f16gemm_shapes()[0])
+  "gemm_bias_relu_f16" -> gemm_f16_bias_relu("gemm_bias_relu_f16", Generic, f16gemm_shapes()[0])
+  "gemm_f16_tail" -> gemm_f16("gemm_f16_tail", Generic, f16gemm_shapes()[4])
+  "gemm_f16_tail_sm90" -> gemm_f16("gemm_f16_tail_sm90", Sm90, f16gemm_shapes()[4])
+  "gemm_f16_tail_sm100" -> gemm_f16("gemm_f16_tail_sm100", Sm100, f16gemm_shapes()[4])
+  "gemm_scale_f16_tail" -> gemm_f16_scale("gemm_scale_f16_tail", Generic, f16gemm_shapes()[4])
+  "gemm_bias_relu_f16_tail" -> gemm_f16_bias_relu("gemm_bias_relu_f16_tail", Generic, f16gemm_shapes()[4])
+  "gemm_f16_m_tail" -> gemm_f16("gemm_f16_m_tail", Generic, f16gemm_shapes()[1])
+  "gemm_f16_n_tail" -> gemm_f16("gemm_f16_n_tail", Generic, f16gemm_shapes()[2])
+  "gemm_f16_k_tail" -> gemm_f16("gemm_f16_k_tail", Generic, f16gemm_shapes()[3])
+  "gemm_f16_short_k" -> gemm_f16("gemm_f16_short_k", Generic, f16gemm_shapes()[5])
   "gemm_bf16" -> gemm_bf16("gemm_bf16", Generic, mm_shape())
   "gemm_bf16_sm90" -> gemm_bf16("gemm_bf16_sm90", Sm90, mm_shape())
   "gemm_bf16_sm100" -> gemm_bf16("gemm_bf16_sm100", Sm100, mm_shape())
@@ -7261,8 +7299,8 @@ fn flash_policy_check(name: String, p: TileProg, bf16: Bool) -> Unit = {
 # selected plan, under the names tile-gpu-diff's gemm family launches.
 fn gemm_records(arch: Arch, dir: String) -> Unit !io = {
   for p in [gemm_bf16("gemm_bf16", arch, mm_shape()),
-            gemm_bf16_scale("gemm_scale_bf16", arch, mm_shape()),
-            gemm_bf16_bias_relu("gemm_bias_relu_bf16", arch, mm_shape())] {
+    gemm_bf16_scale("gemm_scale_bf16", arch, mm_shape()),
+    gemm_bf16_bias_relu("gemm_bias_relu_bf16", arch, mm_shape())] {
     match with_fs_real(() => write_bytes("${dir}/${p.name}.tilebc", encode(p))) {
       Ok(_) -> ()
       Err(e) -> panic("gemm: cannot write ${p.name}: ${e}")
@@ -7905,7 +7943,24 @@ fn fatail_records(arch: Arch, dir: String) -> Unit !io = {
   }
 }
 
+# Record the actual per-architecture factory plans for the typed host runner.
+fn f16gemm_records(arch: Arch, dir: String) -> Unit !io = {
+  let shapes = f16gemm_shapes()
+  for i in range(0, len(shapes)) {
+    let shape = shapes[i]
+    for p in [gemm_f16("f16gemm_${i}_identity", arch, shape),
+      gemm_f16_scale("f16gemm_${i}_scale", arch, shape),
+      gemm_f16_bias_relu("f16gemm_${i}_bias", arch, shape)] {
+      match with_fs_real(() => write_bytes("${dir}/${p.name}.tilebc", encode(p))) {
+        Ok(_) -> ()
+        Err(e) -> panic("f16gemm: cannot write ${p.name}: ${e}")
+      }
+    }
+  }
+}
+
 pub fn main() -> Unit !io = match args() {
+  ["--f16gemm-record", arch, dir] -> f16gemm_records(arch_from_name(arch), dir)
   ["--fatail-record", arch, dir] -> fatail_records(arch_from_name(arch), dir)
   ["--mmtail-record", arch, dir] -> mmtail_records(arch_from_name(arch), dir)
   ["--inbounds-witness", promised, path] -> {

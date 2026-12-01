@@ -1,5 +1,9 @@
 # tileir changelog
 
+## 0.36.0
+
+- GEMM 工厂增加 F16 输入、F32 累加实例，复用 identity、scale 与 bias+ReLU→BF16；独立精确/容差语料覆盖尾块与真实宿主调用，保留旧 F16→F16 字节。
+
 ## 0.35.0
 
 - 库 FA 工厂接受非整除序列长度；K/V 尾列在 softmax 前掩成负无穷，Q 尾行由三维输出 view 屏蔽。bf16 尾块用例与负控覆盖双 head 边界，既有整除 golden 不变。
