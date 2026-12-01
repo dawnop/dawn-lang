@@ -70,6 +70,8 @@ comptime 字节常量设计：[comptime-bytes-design.md](comptime-bytes-design.m
 
 ## 当前架构与流程
 
+[v0.107.0 发布说明草稿](v0.107.0-release-notes.md)（proposed，尚未发布）。
+
 [JVM 差分输出与 perf-data 审查](jvm-perf-data-audit.md)。
 
 | 文档 | 生命周期 | 说明 |

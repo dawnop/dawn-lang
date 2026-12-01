@@ -3,6 +3,14 @@
 The standard library ships with the compiler release. Source package versions
 are recorded separately in their own changelogs.
 
+## 0.107.0 (release preparation)
+
+- **Breaking:** remove `std/provenance` and the provenance primitives together
+  with handler-arm `origin` clauses and observed twin compilation. Remove those
+  imports and clauses; compiler-generated call records continue through the
+  existing effect `calls` contract. There are no compatibility aliases. See
+  [the removal and migration record](../docs/observe-removal.md).
+
 ## Bitwise operator migration (2026-10-22)
 
 - Implement `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `Shl`, `Shr` and `Ushr` for all seven fixed-width integer types. Shift Amounts are `Int`; each associated effect is pure.

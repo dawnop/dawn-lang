@@ -282,11 +282,13 @@ P0 时 `scripts/bootstrap-guards/run.sh` 的守卫要求旧上传整行及顺序
 ### 4.1 前提
 
 S3/S4、全部 P4-pre 与 P3 机制修补收完后输入冻结（补裁四，详见 §13.7）。0.107.0 的版本准备须先进入冻结候选，
-不能在资格之后临时 bump。冻结覆盖 `selfhost/`、`compiler-plan/`、`std/`、`packages/`、统一 C recipe、runtime、
-启动器及观测接线；当前资格还绑定完整 Git tree 与 commit，控制记录、合并与原型删除也必须重核。
-资格 receipt 的 inputs 摘要绑定整树
-（K5 最终输入 3935 项，tree `5cddb9ee...`，inputs `f68940f4...`；这个值在冻结后会换新，旧包失效）。
-输入再变则 P3 顺延，不在移动输入上资格。
+不能在资格之后临时 bump。编译输入与控制记录按补裁五第 3 条及 §14 分层；当前 F0 清单见 §20。
+`selfhost/`、`compiler-plan/`、`std/`、`packages/`、runtime、scripts、workflows 与 bin 的保守清单
+（含 Markdown、模式与转换器）、配对种子、recipe 和实际工具链共同决定 compilation。
+精确排除的控制记录及 docs/根文档不改变 compilation；更换有效种子或配对内容仍会改变它。
+原始 commit/tree 和完整输入 receipt 单独保留来源身份，原资格须在原 checkout 独立 verify；
+合并或控制记录变化后重算 compilation 并独立核控制链，不改签旧 receipt。编译输入再变则重新资格，
+job/steps/准备形态再变则重新起窗。K5 的整树 inputs 属历史证据，不充作当前编译摘要。
 
 ### 4.2 重新资格
 
@@ -1248,3 +1250,154 @@ initial 后仍禁止正式 tag。本刀不新增自动发布开关。
 最终按较慢这轮的小样本 P99 规则给出 `ceil5(1.04 × 1.503 × 435)=680` 秒 planning claim；新增自测本机合计 0.56 秒、预留 5 秒。
 push-total 40335→41020 秒，只计本刀新增 685 job-s，实际整轮 D/W/Q/S 另见交付证据；
 P2 与 P3-0/1 已入账成本不重计。steps lock 随 workflow record，最终输入与 tile inputs 均复核。
+
+
+## 20. P3-3：v0.107.0 版本准备与 F0 清单（2026-12-01）
+
+### 20.1 时点与身份
+
+本节登记 N1a 已合入基点 `c56fef62cc8b16479d0870d02b2ea7746c590f97` 上的 F0 候选。
+两个版本文件、README 两语、std/tileir CHANGELOG 与发布说明均已准备；GPU 输入不再改动。
+只有本 PR 合入、精确 main 输入重核且 N1a/版本准备的全部 workflow completed、job success/skipped 后，
+协调者才确认 F0。本文不把尚未完成的 CI 写成通过，不授权 tag、默认切换或 F1 开窗。
+F1 另须 initial 的完整资格、独立 verify、真实 jar lock 合入及实际 main 形态复核。
+
+以下由当前 `native_seed.builder.source_files` 的 portable Git 物化、`inputs.compilation` 和
+新鲜 `toolchain.prepare('/usr/bin/clang-18')` 全量快照计算；不是 launcher 热缓存，也不是资格 receipt。
+候选 S 仍是 v0.104.0；本机编译身份仅作开发/冻结对账，资格与发布必须登记实际托管快照。
+原始 JSON、工具链完整清单与 32 项边界实测保存在 P3-3 仓外交付证据中；本节只是内容摘要索引。
+本节和发布说明位于 docs/，因此回填本节不形成递归编译输入。
+
+| 身份 | SHA-256 / 值 |
+|---|---|
+| compilation（本机实际快照） | `6550e0f2410d4681e51a6f71f8e81fe4686c6f54ef991e19b6f802d594e1eab7` |
+| portable compilation source | `4d39c8a887d86195275ba314ef754dc4aacc1379f329b0200295cacce57f1fff` |
+| 转换器 | `06442634c022d301c3d14eac3021a939208f8b8e404a11e741b8d839eadcbcbd` |
+| C recipe `scripts/cc-units.sh` | `f085bd32c31fbc6f1456fb249d43dcb7ef6fea40da04ed465274579d87abc982` |
+| 本机完整 toolchain identity | `52a2c9d4d4a721464d8714dfb0a0274bb5a763ab1968b7f45223b40a82fabeb6` |
+| 跨主机 recipe identity | `787ca4038c64b8d163689ec04bfe213c5e3be12118c85609ed8417333cfe976f` |
+| 编译清单文件数 | `3097` |
+| S ELF | `e1506ef0aee7978a00fa07a0c2eebe565a2a35fc788128590d6106baeaf0186f` |
+| S 配对 std | `d3a1b994ca6faa0a5a62181e538e29f157670a161cea3ad838048452e9592064` |
+| S 配对 runtime | `9410639f9fbc498c75282ed3d5b2d37f7bada379708e066f2a2a0360d40336ee` |
+| tile inputs | `969bf723414c` |
+| .github/workflows/gates.yml | `93c0b96c9c3e63a16b59bc8608fd5aeb0d2c32d62429eed78c7d7d641cdac415` |
+| .github/workflows/ci.yml | `e43da439a3404c257afd7a85067f99f937440ee1b7f5a22e1a89492a23f7eb59` |
+| .github/workflows/tile.yml | `e8a5576c711d2f1251a2bcc4fa42ca38986c49747401d15cf9e91b2cd6c578a5` |
+| .github/actions/dawn-toolchain/action.yml | `3004e8c517e326a3fe058739e9e6e40c9d8d7c9b6ae46b92eaf6e1ab8cdfb6e1` |
+| scripts/gates-external/steps.lock.json | `b01c5e5f5b021a48902800aa7bcb715dc978ad583df841cb22a25283fa3de4a4` |
+
+recipe 为 `ubuntu24-clang18.1.3-gcc13-static-v2`，clang 18.1.3 (`1ubuntu1`)、
+`x86_64-pc-linux-gnu`、GNU ld 2.42；flags 为 `--qualification --static --inline-rc`
+加 `--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/13`。recipe identity 还绑定 clang 字节、
+实际 GCC/crt/libc/libm 路径与逐件摘要，完整工具链另绑定头文件及所有执行文件/库的字节。
+
+用 P3-1 已保留的真实托管 chain receipt（source `4910f9ccf8c17888de2bdc59c4c0a6125883b1d9`，
+receipt SHA-256 `9dd6056c8cbc6ce2923d65906b38d025b9bf0ce6b9c63e85d2d8c97b22fd8317`）中的完整工具链，对当前同一份 portable 源清单重算，
+得到 compilation `0e92c80637627d318a6fee007e2bea33a46a2478faedf0bf964e5c744e7846eb`；其完整 toolchain identity 为
+`9e4992c16db1b1e93b2741e5fb7e7c6a1e7c00b2599f5546d697282af0dcf629`，跨主机 recipe identity 与本机**相同**。
+这是在历史真实工具链快照上的当前输入对账，绝非把历史 B 或资格改签成当前源。
+实际 F1 托管 image/toolchain 必须重新捕获；完整快照不同就登记新的 compilation 并在该身份上资格，
+不以 recipe 相同豁免。配方相同而实际 B 不同仍按补裁七停并回交。
+
+### 20.2 job/steps 与预算
+
+本次不改 workflow、steps lock、recipe、种子或预算。`steps_lock.py check` 实测为
+222 个 run steps、31 个 families；外部计划为 57 个 gate jobs。
+`plan` 是独立的无条件事件基线与证据读取入口，不在树级 steps lock 内，仍必须成功。
+Gate-Budget 的 `push-total` 上限和当前 3x claims 合计均为 **41020 job-s**，没有本刀新增成本。
+这是 planning 总量，不是本轮墙钟或实际执行账单。P2 与 P3-0/1/2 成本不重计。
+
+下表的 16 位摘要使用现有 `steps_lock.steps_digest`（该 job 的 run text 多重集）；
+命令全文与顺序仍以本节钉住的 gates.yml 和 steps.lock 字节为准。
+实际 Actions job/step 身份、selector/lock 语义、一次冷建策略及准备成本还须按 §19 实测，不能只凭表续窗。
+
+| gate job | run steps | run text 摘要 |
+|---|---:|---|
+| `native-diff-1` | 2 | `478b2f3f3ac486b5` |
+| `native-diff-2` | 3 | `ad0c029d8a971168` |
+| `tree-policy` | 15 | `fc19fc76631e816b` |
+| `syntax-mutants-3-1` | 2 | `a0588fac870aae46` |
+| `syntax-mutants-3-2` | 1 | `6cb7953bc42f1c84` |
+| `syntax-mutants-3-3` | 1 | `2a8cc7ccfcc9a219` |
+| `syntax-mutants-3-4` | 1 | `87f94a1c3cef65dd` |
+| `builtin-type-3-1` | 1 | `01cc54150b7c4288` |
+| `builtin-type-3-2` | 1 | `3bce78318a2fac06` |
+| `builtin-type-3-3` | 1 | `2d5f3b8d1b022fc6` |
+| `classfile-never-mutants` | 1 | `f26b37efd47b1607` |
+| `test-compiler-2` | 2 | `520cf3a1b7c31baf` |
+| `test-compiler` | 9 | `ddecefe9168dfbd6` |
+| `test-programs` | 8 | `89646aa9b30aeac1` |
+| `incremental-memo-1` | 4 | `d7505d4da07e2492` |
+| `incremental-memo-2` | 2 | `d37271d675bdca3a` |
+| `incremental-memo-3` | 1 | `cc25d896083faead` |
+| `incremental-memo-4` | 1 | `5a860ca46c3b2d39` |
+| `incremental-memo-5` | 2 | `79ecf97be052d877` |
+| `incremental-memo-6` | 2 | `336f88b68753ae77` |
+| `incremental-memo-7` | 1 | `d2f13caf91c36475` |
+| `incremental-memo-8` | 2 | `a12d070227f6aa63` |
+| `contracts-1` | 7 | `1cfd9a00d9700875` |
+| `contracts-2` | 5 | `929a2ff7a8fb259c` |
+| `contracts-3` | 9 | `21cddd16b5ff29d3` |
+| `contracts-4` | 4 | `59dce170d1533a03` |
+| `contracts-5` | 2 | `d5a904798a38b871` |
+| `contracts-6` | 11 | `7f1ae13d4844e749` |
+| `contracts-7` | 5 | `c85b8fb97e507c47` |
+| `contracts-8` | 5 | `90da323e594a274f` |
+| `native-seed-push` | 3 | `52a65dd94aaae027` |
+| `java-target-classpath` | 14 | `d101a0c9473c7483` |
+| `playground-1` | 3 | `cf8702fee70eae84` |
+| `playground-2` | 2 | `aa196d11ac755d29` |
+| `lsp-workspace` | 3 | `07a3d3195faa43d0` |
+| `lsp-references` | 3 | `a88eb4b87b0523a8` |
+| `lsp-workspace-2` | 5 | `5d2d92f56ccce36e` |
+| `lsp-references-2` | 3 | `0fe61b4991a94ae9` |
+| `wasm-target` | 9 | `f5a00b234cfc44d6` |
+| `checker-corpus` | 4 | `d0e6e405a531ba64` |
+| `checker-corpus-2` | 3 | `096832635c926d11` |
+| `java-narrowing` | 1 | `7008611aae46a6c0` |
+| `pipe-contract` | 1 | `2e6a2266688492e8` |
+| `java-member-dispatch` | 2 | `ebe88a361274cb77` |
+| `docs` | 6 | `84f99e41c24f8214` |
+| `site` | 8 | `868be24d06373358` |
+| `prev-diff-native` | 5 | `b687755042f6ac84` |
+| `prev-diff-native-2` | 3 | `efb88024e85d9d45` |
+| `native-selfhost-tests` | 4 | `7ab4416d73bdf7ba` |
+| `compiler-weight-contract` | 3 | `80a9cb1e2369de86` |
+| `list-elems-contract` | 1 | `f8274971badf067f` |
+| `dependency-heap-contract` | 1 | `9c1f70f2f463e550` |
+| `std-version` | 1 | `0b02c95482215cb7` |
+| `prev-diff` | 10 | `431db8f0e15a88b9` |
+| `export-surface` | 2 | `d66cf1d067f498c1` |
+| `mutant-shards-complete` | 9 | `a20c0e8495b52470` |
+| `play-c-matrix` | 2 | `3216626c1a5af1c9` |
+
+外层 workflow 的静态 job 集合同时登记（matrix 展开后的实际集合由 Actions 记录核对）：
+
+- `ci.yml`：`secrets`、`test`。
+- `tile.yml`：`dedupe`、`bootstrap`、`tile-golden-1`、`tile-golden-2`、`tile-golden-3`、`tile-golden-4`、`tile-golden-5`、`tile-golden-6`、`tile-golden-7`、`tile-golden-8`、`tile-golden-9`、`tile-golden-10`、`tile-golden-11`、`tile-golden-12`、`tile-golden-13`、`tile-golden-14`、`tile-golden-15`、`tile-golden-16`、`tile-golden-17`、`tile-golden-18`、`tile-golden-19`、`tile-golden-20`、`tile-shards-complete`。
+- `release.yml`：`verified`、`release-jar`、`native-chain`、`release`、`qualification-origin`、`qualification`。
+- `native-seed-qualify.yml`：`plan`、`qualify`、`collect`。
+
+### 20.3 冻结期变更的实测边界
+
+依补裁五第 3 条，直接调用当前 inputs 实现，在内存副本分别改字节、模式、删除或改变有效身份；
+不改仓内控制记录，不只按文件名猜测。32 项全部断言通过，既有 pre1 builder 负控亦单独重跑。
+
+| 变更 | 实测结果与资格处理 |
+|---|---|
+| `selfhost/`、`compiler-plan/`、`packages/`、`std/`、`runtime/`、`scripts/`、`.github/`、`bin/` 的保守编译清单 | 版本文件、std/package CHANGELOG、recipe、steps.lock、gates 和 bin 各改字节均改变 compilation；recipe 改可执行位、删除 version 也改变。新增未列入排除表的 scripts 控制描述同样改变。须重新资格。 |
+| 精确控制排除表 | `scripts/native-seed-lock.json`、`scripts/native-seed-revoked.txt`、`scripts/native-seed-candidate-v0.104.0.json`、`scripts/seed-release.txt`、`scripts/seed-checksums.txt`、`scripts/seed-std-checksums.txt` 及 `scripts/native-seed-history/` 逐项改字节不改变 compilation，删除 candidate 的清单项亦不改变。仍须独立通过 base/历史/撤销和来源校验；不等于允许删除真实记录。 |
+| 控制记录改变有效 S/std/runtime | 同一源清单下，更换内存 proposed 描述的 S ELF 身份或 std/runtime 配对摘要，compilation 均改变。控制文件被排除不代表换种子免资格。篡改历史 candidate 的 ELF 摘要会先被固定注册校验拒绝，也已保留该拒绝记录。 |
+| `docs/` 与根文档 | README 两语、CONTRIBUTING 两语、CLAUDE 和本设计/发布说明逐项改字节均不改变 compilation；仍须文档、翻译和实际摘要复核。旧 receipt 的 commit/tree 不改签，原资格仍回原 checkout 独立 verify。 |
+| 实际工具链与 recipe | 修改 CC 身份改变 compilation；完整快照与 recipe 分别核对。不得沿用热缓存或仅看 Git SHA。 |
+| `site/`、`playground/`、`editors/` 等其它前缀 | 当前编译过滤不含它们，但本刀不授权改执行/消费合同、准备策略或 GPU 输入；形态/成本变化按 §19 重起窗口。冻结期只接受不改变这些合同的指定文档修订。 |
+
+控制记录或 docs-only 合并后，重算编译身份、核来源差异与完整控制链；release 仍在当前 run 重建 A/B/C，
+并不把旧 chain artifact 直接换一个 source_commit 使用。qualification、source provenance 与观测窗口分别审计。
+GPU 冻结继续独立有效；不因 Markdown 排除或编译摘要相同而绕开设备输入账本。
+
+### 20.4 不做的
+
+本刀不生成真实 qualified lock、不跑 initial/final-inputs/B 的正式资格、不补正式配对或演练样本、不计七日窗口，
+不切默认、不推 tag、不发布或部署。F0 合入后的内容对账、F1 实际托管快照与首次真实 lock push 成本复核仍由后续刀完成。

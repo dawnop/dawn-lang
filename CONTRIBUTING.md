@@ -164,23 +164,33 @@ backend runs on code this compiler produced. It pins a release through
   long**: there is no reproducibility during that window.
 
 Releasing: change `VERSION` in `selfhost/src/version.dawn` **and `std/VERSION`**
-(the release stamp the `std` directory puts on itself, which is how the compiler
-recognizes "this std is not the one I shipped with"; see `driver/stdlib.load_std`.
-When the two disagree, the `std/ stamps itself with this toolchain's version`
-test in `driver/stdlib` goes red) → commit → `git push origin main` and wait for
-main CI → `git tag v0.9.0` → `git push origin refs/tags/v0.9.0`. Never
-`git push --tags`; it publishes unrelated tags along with it. `release.yml`
-starts by requiring that `ci` has already gone green on the tagged commit,
-which is what "wait for main CI" above buys: it asks the Actions API rather
-than re-running the 67-job suite that just ran on that same sha. It then checks
-the tag against the version and uploads `dawn-selfhost.jar` and the native
-assets to the Release. A tag pushed before main CI is green fails in seconds;
-re-run the release workflow once it is. Only once all four
-assets are published, run `./scripts/advance-seed.sh v0.9.0`. It validates the
-GitHub Release JAR and the std in the remote tag archive, then advances the three
-seed files in order (digest manifest, std manifest, pointer); hand-editing
-`seed-release.txt` alone is not allowed (the full protocol is in
-docs/bootstrap.md). `doc-check.py` also holds every place in the documentation
+together before freezing the final qualification inputs. The latter stamps the
+released std; `driver/stdlib.load_std` and its version test reject a mismatch.
+Run the pre-release LSP sample described in [docs/bootstrap.md](docs/bootstrap.md)
+before changing the version, and include its summary in the version commit.
+
+For v0.107.0, version preparation does not authorize a tag. Complete P3's final
+input qualification, three pairs, the proposed B's own seed qualification and
+independent verification, five rehearsals, and the observation window first.
+The cutover contract is [docs/native-seed-cutover-design.md](docs/native-seed-cutover-design.md),
+sections 13, 14 and 19. Then use the native seed tool's legal `set-chain native`
+transition, commit, and wait for successful full gates at the exact main commit.
+`release.yml` accepts that main CI result or verified signed full-suite evidence,
+checks tag = source version, and builds both native and JAR fixed points.
+Push only the intended tag ref, for example `git push origin refs/tags/v0.107.0`;
+never `git push --tags`.
+
+Verify all nine schema 2 assets from that tag, including the downloaded B and
+its paired std/runtime, before advancing a seed. Published assets cannot be
+overwritten. Native promotion uses `python3 scripts/advance-native-seed.py promote v0.107.0`
+and requires that B's seed-promotion qualification. JAR advancement
+separately uses `./scripts/advance-seed.sh v0.107.0`, which validates the Release
+JAR and tagged std, then advances the digest manifest, std manifest and pointer
+in order. Do not hand-edit seed records. Deploy from the tag after advancement,
+Playground before site, with explicit JAR selection as documented in
+[docs/bootstrap.md](docs/bootstrap.md).
+
+`doc-check.py` also holds every place in the documentation
 that claims "the current toolchain is N" against `version.dawn`, so the CI run
 after a `VERSION` change names the lines that did not keep up. The sentence in
 README was once 38 minor versions behind, and a human found it.
