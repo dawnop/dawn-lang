@@ -15,7 +15,7 @@ REAL_EXPECTED = {
     'aarch64-unknown-linux-gnu': ('Q3', 'seed-target'),
     'x86_64-unknown-linux-musl': ('Q3', 'seed-target'),
     'actual-elf-machine': ('Q3', 'seed-target'),
-    'wrong-cc-triple': ('Q3', 'toolchain-recipe'),
+    'wrong-cc-triple': ('Q3', 'toolchain-identity'),
     'actual-sysroot-content': ('Q3', 'toolchain-identity'),
     'real-seed-std-module': ('Q2', 'std-pairing'),
     'missing-real-runtime-header': ('Q6', 'runtime-pairing'),
@@ -110,7 +110,7 @@ def real_controls(repo, directory, destination):
     altered = c.read_json(tcfile)
     altered['compiler']['triple'] = 'aarch64-unknown-linux-gnu'
     with changed(tcfile, c.canonical(altered)):
-        reject('Q3', 'wrong-cc-triple', 'toolchain-recipe', lambda: toolchain.verify(tcdir))
+        reject('Q3', 'wrong-cc-triple', 'toolchain-identity', lambda: toolchain.verify(tcdir))
     header_path = tcdir / 'root/usr/include/stdio.h'
     with changed(header_path, header_path.read_bytes() + b'\n/* altered sysroot */\n'):
         reject('Q3', 'actual-sysroot-content', 'toolchain-identity', lambda: toolchain.verify(tcdir))
