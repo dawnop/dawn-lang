@@ -72,6 +72,80 @@ def qualified(directory):
     return c.digest(c.canonical(receipt))
 
 
+def permanent_archive_controls(tmp, archive, sha):
+    """Exercise the real attachment state machine against an in-memory service."""
+    import io
+    import json
+    import zipfile
+    from types import SimpleNamespace
+    spec = importlib.util.spec_from_file_location('qualification_asset', ROOT / 'scripts/native-seed-archive.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    records = tmp / 'archive-lock'
+    lockchain.initial(records, ROOT / 'scripts/native-seed-candidate-v0.104.0.json', sha)
+    name = 'native-seed-qualification-' + sha
+    asset = name + '.tar.gz'
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, 'w') as bundle:
+        bundle.writestr(asset, archive.read_bytes())
+    class Service:
+        def __init__(self):
+            self.exists = False
+            self.assets = {}
+            self.uploads = 0
+            self.expired = False
+            self.run = {'id': 123, 'head_sha': 'c'*40, 'status':'completed', 'conclusion':'success',
+                        'path':'.github/workflows/release.yml'}
+        def gh(self, *args):
+            if args[:2] == ('release', 'view'):
+                return json.dumps({'assets':[{'name':n} for n in self.assets]}).encode()
+            if args[:2] == ('release', 'create'):
+                self.exists = True
+                return b''
+            if args[:2] == ('release', 'upload'):
+                path = Path(args[3])
+                assert path.name not in self.assets
+                self.assets[path.name] = path.read_bytes()
+                self.uploads += 1
+                return b''
+            if args[:2] == ('release', 'download'):
+                directory = Path(args[args.index('--dir')+1])
+                (directory / asset).write_bytes(self.assets[asset])
+                return b''
+            if args[0] == 'api' and '--slurp' in args:
+                return json.dumps([{'artifacts':[{'id':1,'name':name,'expired':self.expired,
+                                                 'workflow_run':{'id':123}}]}]).encode()
+            if args[0] == 'api' and str(args[1]).endswith('/actions/runs/123'):
+                return json.dumps(self.run).encode()
+            raise AssertionError(args)
+        def command(self, argv, **kwargs):
+            if argv[1:3] == ['release', 'view']:
+                return SimpleNamespace(returncode=0 if self.exists else 1)
+            assert argv[1] == 'api' and argv[2].endswith('/artifacts/1/zip'), argv
+            kwargs['stdout'].write(packed.getvalue())
+            return SimpleNamespace(returncode=0)
+    def retain(service):
+        with patch.object(module, 'gh', service.gh), patch.object(module.subprocess, 'run', service.command):
+            module.retain('v0.107.0', records / lockchain.LOCK_NAME)
+    service = Service()
+    retain(service)
+    ok(service.uploads == 1 and asset in service.assets, 'complete qualification is permanently attached')
+    retain(service)
+    ok(service.uploads == 1, 'existing permanent qualification is verified without replacement')
+    service = Service()
+    service.expired = True
+    refuses('expired qualification artifact', lambda: retain(service))
+    for key, value in (('path','.github/workflows/nightly.yml'),('conclusion','failure'),('head_sha','f'*40)):
+        service = Service()
+        service.run[key] = value
+        refuses('wrong permanent archive origin '+key, lambda: retain(service))
+    service = Service()
+    service.exists = True
+    service.assets['dawn-toolchain.json'] = b'sealed'
+    refuses('sealed release without qualification', lambda: retain(service))
+    ok(service.uploads == 0, 'sealed missing qualification is not minted afterwards')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='native-orchestration-test-') as tmp:
         tmp = Path(tmp)
@@ -152,6 +226,7 @@ def main():
         o.archive(directory, archive)
         ok(o.verify_archive(archive, sha)['kind'] == 'complete-native-qualification', 'complete archive verifies')
         refuses('wrong archive receipt', lambda: o.verify_archive(archive, 'a'*64))
+        permanent_archive_controls(tmp, archive, sha)
         # Six independent executions, even though each full CLI itself has two cold roots.
         execution = test_support.hosted_record('c'*40)
         rows = []
