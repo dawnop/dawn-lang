@@ -420,7 +420,7 @@ name: gates
 # lowered, not left to stand.
 #
 # run-pole: 950s (the worst figure any job's budget line may claim)
-# push-total: 40320s (the most this file's `3x` claims may add up to)
+# push-total: 40330s (the most this file's `3x` claims may add up to)
 on:
   workflow_call:
     # Passed by ci.yml. Inside a called workflow the github context is the
@@ -504,8 +504,10 @@ jobs:
     # Restate the stale claim to worst plus the larger of a tenth and
     # one deviation, rounded up to 5s: 15s to 75s; timeout 3x.
     # Retain the separate 20s evidence read and 40s planning allowance.
-    # budget: 3x 75s worst observed plus one deviation (run 42792756231)
-    timeout-minutes: 5
+    # P3-0 event check measured 0.157s locally without a fetch. Reserve 5s;
+    # an exact predecessor fetch has its own 60s bound within this timeout.
+    # budget: 3x 80s planning value over the observed baseline plus the event base check
+    timeout-minutes: 6
     permissions:
       contents: read  # the checkout
       statuses: read  # the gates/maintainer status on the head commit
@@ -515,6 +517,13 @@ jobs:
       jobs: ${{ steps.plan.outputs.jobs }}
     steps:
       - uses: actions/checkout@v4
+      # Event integrity is checked before the evidence tier can skip tree gates.
+      # A missing or zero predecessor fails; force pushes fetch the exact old tip.
+      - name: native seed records only grow from the event base
+        env:
+          EVENT: ${{ inputs.event }}
+          BASE: ${{ inputs.base }}
+        run: python3 -B scripts/native-seed-base.py --event "$EVENT" --base "$BASE"
       # Exit 0 is the only acceptance. 1 is "no accepted status" and 2 is
       # "the API could not be read"; both, and a timeout, plan as before.
       - name: accept verified external evidence for the head commit
@@ -2863,7 +2872,9 @@ jobs:
     # and guard-sensitivity fixtures, rounded up with headroom.
     # P4-pre3 selection and deployment identity fixtures measured 4.0s locally;
     # reserve 10s without introducing another native cold bootstrap.
-    # budget: 3x 575s planning value over the baseline plus P2 and pre1/pre2/pre3 controls
+    # P3-0 event-base fixtures measured 3.76s locally; reserve 5s. P2's 8.5s
+    # is already included in pre1 above and is not charged again.
+    # budget: 3x 580s planning value over the baseline plus existing controls and P3-0 fixtures
     timeout-minutes: 29
     steps:
       - uses: actions/checkout@v4
@@ -2893,6 +2904,9 @@ jobs:
           python3 -B scripts/native-builder-test.py
           python3 -B scripts/native-launcher-test.py --selftest
           python3 -B scripts/seed-consumers-test.py
+
+      - name: native seed event base and evidence tier controls
+        run: python3 -B scripts/native-seed-base-test.py
 
       - name: pub-API snapshot input contracts
         run: |
