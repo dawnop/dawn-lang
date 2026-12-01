@@ -104,7 +104,7 @@ def gh_bytes(args):
 # Spelled from this file rather than as a join on the repository root, for
 # the reason check-gate-budgets.py's current_digests gives.
 HERE = pathlib.Path(__file__).resolve().parent
-GATES_EXTERNAL = HERE / "gates-external"
+GATES_EXTERNAL = (HERE / "gates-external/gatesplan.py").parent
 
 
 class StepsAt:
@@ -280,14 +280,21 @@ def read_pages(repo, endpoint, field, fetch=None):
     return fetch_pages(repo, endpoint, field, fetch or gh_json)
 
 
-def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None):
+def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None,
+            *, steps_at=None, archive_reader=None, log_jobs=None, event=None):
     """Read original runs, then every attempt's own detail and paged jobs."""
     from gate_observation_data import rebuild, classify, headers_from_archive
     until = until or datetime.now(timezone.utc)
+    # The API query spells a literal Z. Convert before formatting it, or an
+    # offset-bearing bound silently enumerates a different creation window.
+    since = since.astimezone(timezone.utc) if since is not None else None
+    until = until.astimezone(timezone.utc)
     query = "created=" + (since.strftime("%Y-%m-%dT%H:%M:%SZ") if since else "*")
     query += ".." + until.strftime("%Y-%m-%dT%H:%M:%SZ")
     if branch:
         query += f"&branch={branch}"
+    if event:
+        query += f"&event={event}"
     pages = read_pages(repo, f"actions/workflows/{workflow}/runs?{query}", "workflow_runs")
     listed = [run for page in pages for run in page["workflow_runs"]]
     listed.sort(key=lambda r: parse_time(r["created_at"]), reverse=True)
@@ -295,7 +302,7 @@ def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None):
     picked = listed if since else listed[:runs]
     if not picked and not allow_empty:
         raise SystemExit(f"no {workflow} runs matched the observation window")
-    steps_at = steps_reader(repo, workflow)
+    steps_at = steps_at or steps_reader(repo, workflow)
     raw = []
     image_reads = {"attempt_archives": 0, "job_fallbacks": 0}
     for original in picked:
@@ -311,7 +318,10 @@ def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None):
             fresh = {job["id"] for job in jobs if classify(
                 job, run, until.timestamp(), set())[0] in
                 ("success", "failure", "cancelled_executed")}
+            if log_jobs is not None and not log_jobs(jobs):
+                fresh = set()
             headers, archive_sha, archive_error = {}, None, None
+            extra = {}
             if fresh:
                 image_reads["attempt_archives"] += 1
                 try:
@@ -320,6 +330,8 @@ def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None):
                         f"repos/{repo}/{endpoint}/logs"])
                     headers = headers_from_archive(payload)
                     archive_sha = hashlib.sha256(payload).hexdigest()
+                    if archive_reader is not None:
+                        extra = archive_reader(payload, jobs)
                 except (SystemExit, zipfile.BadZipFile, ValueError) as error:
                     archive_error = str(error)
             for page in jobs_pages:
@@ -337,13 +349,18 @@ def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None):
                             f"repos/{repo}/actions/jobs/{job['id']}/logs"])[:16384]
                     except SystemExit:
                         logs[str(job["id"])] = ""
+            if extra.get("native_observation"):
+                steps = extra["native_observation"]["job_steps"]
+                expected = sorted(steps)
+                steps_error = None
             raw.append({"run": run, "jobs_pages": jobs_pages, "steps": steps,
                         "steps_error": steps_error, "expected_jobs": expected,
                         "input": run["head_sha"], "image_logs": logs,
                         "image_archive_sha256": archive_sha,
-                        "image_archive_error": archive_error})
+                        "image_archive_error": archive_error, **extra})
     report = {"schema": 2, "generated": datetime.now(timezone.utc).isoformat(),
               "repo": repo, "branch": branch, "workflow": workflow,
+              "event_filter": event,
               "since": since.isoformat() if since else None, "until": until.isoformat(),
               "raw_run_pages": pages, "selected_run_ids": [r["id"] for r in picked],
               "raw_attempts": raw, "runs": [r["id"] for r in picked],

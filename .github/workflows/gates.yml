@@ -420,7 +420,7 @@ name: gates
 # lowered, not left to stand.
 #
 # run-pole: 950s (the worst figure any job's budget line may claim)
-# push-total: 40335s (the most this file's `3x` claims may add up to)
+# push-total: 41020s (the most this file's `3x` claims may add up to)
 on:
   workflow_call:
     # Passed by ci.yml. Inside a called workflow the github context is the
@@ -2853,6 +2853,36 @@ jobs:
   # gates that resolve dependencies, read dawn.lock or drive the planner's
   # fetch, and they cost 68s in a job that had room for them.
 
+  # One native source bootstrap per push, independent of the JAR-only action.
+  # Explicit native selection keeps the same steps and cold preparation when
+  # set-chain changes the default. No lock means pending, never a green sample.
+  native-seed-push:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.all == 'true' || contains(fromJSON(needs.plan.outputs.jobs), 'native-seed-push') }}
+    runs-on: ubuntu-24.04
+    # Single S -> A -> B, seed/pair preparation and verification. The hosted
+    # calibration measured 435s (run 46660757826). The small-sample P99
+    # rule gives ceil5(1.04 * 1.503 * 435) = 680s, including preparation.
+    # budget: 3x 680s planning value for one cold native launch and evidence
+    timeout-minutes: 34
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: the pinned C compiler
+        run: ./scripts/pinned-cc.sh
+      - name: PyYAML for the native observation shape
+        run: python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --user pyyaml==6.0.3
+      - name: actual locked native launch and selector controls
+        run: python3 -B scripts/native-seed-push.py --out "$RUNNER_TEMP/native-push.json"
+      - name: retain the native observation
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-push-observation
+          path: ${{ runner.temp }}/native-push.json
+          if-no-files-found: error
+          retention-days: 90
+
   java-target-classpath:
     needs: [plan]
     if: ${{ needs.plan.outputs.all == 'true' || contains(fromJSON(needs.plan.outputs.jobs), 'java-target-classpath') }}
@@ -2875,7 +2905,8 @@ jobs:
     # P3-0 event-base fixtures measured 3.76s locally; reserve 5s. P2's 8.5s
     # is already included in pre1 above and is not charged again.
     # P3-1 orchestration and isolation controls measured 0.27s locally; reserve 5s.
-    # budget: 3x 585s planning value over the baseline plus existing controls and P3 fixtures
+    # P3-2 read-only ledger and pending/selector controls reserve another 5s.
+    # budget: 3x 590s planning value over the baseline plus existing controls and P3 fixtures
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -2908,6 +2939,11 @@ jobs:
 
       - name: native seed hosted orchestration and rehearsal controls
         run: python3 -B scripts/native-seed-orchestration-test.py
+
+      - name: native seed push observation and release reader controls
+        run: |
+          python3 -B scripts/native-seed-observations-test.py
+          python3 -B scripts/native-seed-push-test.py
 
       - name: native seed event base and evidence tier controls
         run: python3 -B scripts/native-seed-base-test.py

@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Prove the release reader refuses incomplete history before relying on green.
+
+Synthetic Actions responses test accounting, never seed qualification. Each
+control changes the input history, so cached verdicts cannot hide a failure.
+"""
+from copy import deepcopy
+import hashlib
+from datetime import datetime, timedelta, timezone
+import unittest
+import sys
+
+from gate_observation_test import fixture, job
+
+
+def history(days=7, count=10):
+    base = fixture([job(1, name='native-seed-push'), job(2, name='tree-policy'),
+                    job(3, name='java-target-classpath'), job(4, name='prev-diff-native'),
+                    job(5, name='prev-diff-native-2'), job(6, name='other')])
+    base.update(branch='main', repo='fixture/repo', since='2026-11-01T00:00:00Z',
+                until='2026-12-01T00:00:00Z')
+    base['raw_run_pages'][0]['workflow_runs'] = []
+    base_template = deepcopy(base['raw_attempts'][0])
+    base['raw_attempts'] = []
+    for index in range(count):
+        entry = deepcopy(base_template)
+        rid = index + 1
+        offset = timedelta(days=index * days // count)
+        def shifted(s):
+            return (datetime.fromisoformat(s) + offset).isoformat()
+        entry['run'].update(id=rid, head_sha='a' * 40, status='completed')
+        for key in ('created_at', 'run_started_at'):
+            entry['run'][key] = shifted(entry['run'][key])
+        entry['input'] = 'a' * 40
+        entry['image_archive_sha256'] = 'b' * 64
+        for row in entry['jobs_pages'][0]['jobs']:
+            old = str(row['id'])
+            row.update(id=rid * 10 + row['id'], run_id=rid)
+            entry['image_logs'][str(row['id'])] = entry['image_logs'].pop(old)
+            for key in ('created_at', 'started_at', 'completed_at'):
+                row[key] = shifted(row[key])
+            required = {
+                'native-seed-push': ['actual locked native launch and selector controls'],
+                'tree-policy': ['native seed light structure and fixture controls'],
+                'java-target-classpath': ['bootstrap guards (cache generation, seed verification)',
+                    'native seed transition and builder receipt controls',
+                    'native seed event base and evidence tier controls'],
+                'prev-diff-native': ['the native release artifact'],
+                'prev-diff-native-2': ['the native release artifact']}
+            template = deepcopy(row['steps'][-1])
+            row['steps'] = [row['steps'][0]] + [dict(template, name=name) for name in required.get(row['name'], ['Complete job'])]
+            for number, step in enumerate(row['steps'], 1):
+                step['number'] = number
+                for key in ('started_at', 'completed_at'):
+                    step[key] = shifted(step[key])
+        native = dict(schema=1, kind='native-push-observation', state='success',
+                      source_commit='a' * 40, run_id=str(rid), run_attempt='1',
+                      job_steps=entry['steps'], selector_sha256='c' * 64,
+                      compilation_sha256='d' * 64, compilation_source_sha256='d' * 64, seed_sha256='e' * 64,
+                      recipe_sha256='f' * 64, B_sha256='1' * 64,
+                      lock_sha256='2' * 64, lock_state='qualified', selection='default',
+                      controls=['invalid-selector-refused', 'native-jar-seed-conflict-refused'],
+                      image={'ImageOS': 'ubuntu24', 'ImageVersion': '20261101.360.1'},
+                      preparation={'cold_builds': 1, 'stages': ['A', 'B'],
+                                   'seed_fetch': 'locked-release', 'pair': 'git',
+                                   'cache': 'empty', 'budget_seconds': 700},
+                      preparation_seconds=350, calibration=False, eligible=True)
+        entry['native_observation'] = native
+        base['raw_run_pages'][0]['workflow_runs'].append(deepcopy(entry['run']))
+        base['raw_attempts'].append(entry)
+    base['raw_run_pages'][0]['total_count'] = count
+    return base
+
+
+class ReaderControls(unittest.TestCase):
+    def read(self, raw, **kwargs):
+        from native_seed.observation import readiness
+        kwargs.setdefault('pair_audit', {'complete': True, 'failures': [], 'unknown': []})
+        return readiness(raw, **kwargs)
+
+    def test_positive_and_utc_days(self):
+        got = self.read(history())
+        self.assertTrue(got['observation_ready'])
+        self.assertEqual((got['sample_days'], got['successful_main_pushes']), (7, 10))
+        self.assertEqual(got['native_attributed_failures'], 0)
+
+    def test_omitted_failure_is_rejected(self):
+        raw = history()
+        raw['raw_attempts'].pop()
+        with self.assertRaises(ValueError):
+            self.read(raw)
+
+    def test_filtered_run_list_is_rejected(self):
+        raw = history()
+        raw['selected_run_ids'] = [1]
+        with self.assertRaises(ValueError):
+            self.read(raw)
+
+    def test_rerun_cannot_create_tenth_push(self):
+        raw = history(count=9)
+        entry = deepcopy(raw['raw_attempts'][-1])
+        entry['run']['run_attempt'] = 2
+        entry['native_observation']['run_attempt'] = '2'
+        raw['raw_run_pages'][0]['workflow_runs'][-1]['run_attempt'] = 2
+        raw['raw_attempts'].append(entry)
+        got = self.read(raw)
+        self.assertEqual(got['successful_main_pushes'], 9)
+        self.assertFalse(got['observation_ready'])
+
+    def test_cancelled_is_never_green(self):
+        raw = history(count=9)
+        entry = raw['raw_attempts'][-1]
+        entry['run']['conclusion'] = 'cancelled'
+        entry['jobs_pages'][0]['jobs'][0]['conclusion'] = 'cancelled'
+        got = self.read(raw)
+        self.assertEqual(got['successful_main_pushes'], 8)
+        self.assertEqual(got['ledger'][-1]['classification'], 'cancelled')
+
+    def test_unknown_image_is_never_green(self):
+        raw = history()
+        raw['raw_attempts'][-1]['image_logs'] = {}
+        got = self.read(raw)
+        self.assertFalse(got['observation_ready'])
+        self.assertIsNone(got['native_attributed_failures'])
+
+    def test_shape_change_restarts_even_when_old_shape_returns(self):
+        raw = history()
+        raw['raw_attempts'][4]['native_observation']['selector_sha256'] = '2' * 64
+        got = self.read(raw)
+        self.assertLess(got['successful_main_pushes'], 10)
+        self.assertFalse(got['observation_ready'])
+        self.assertGreater(len(got['windows']), 1)
+
+    def test_each_shape_axis_restarts(self):
+        for axis in ('compilation_sha256', 'seed_sha256', 'job_steps', 'preparation'):
+            with self.subTest(axis=axis):
+                raw = history()
+                record = raw['raw_attempts'][-1]['native_observation']
+                if axis == 'job_steps':
+                    record[axis]['other'] = 'different-run-text'
+                    raw['raw_attempts'][-1]['steps'] = deepcopy(record[axis])
+                elif axis == 'preparation':
+                    record[axis]['cold_builds'] = 2
+                else:
+                    record[axis] = '2' * 64
+                self.assertFalse(self.read(raw)['observation_ready'])
+
+    def test_zero_push_days_do_not_fill_seven(self):
+        got = self.read(history(days=2))
+        self.assertEqual(got['sample_days'], 2)
+        self.assertFalse(got['at_least_7_sample_days'])
+
+    def test_unknown_failure_cannot_sign_zero(self):
+        raw = history()
+        entry = raw['raw_attempts'][-1]
+        entry['run']['conclusion'] = 'failure'
+        row = entry['jobs_pages'][0]['jobs'][-1]
+        row['conclusion'] = 'failure'
+        row['steps'][-1]['conclusion'] = 'failure'
+        got = self.read(raw)
+        self.assertIsNone(got['native_attributed_failures'])
+        self.assertEqual(got['ledger'][-1]['classification'], 'unknown')
+        self.assertFalse(got['observation_ready'])
+
+    def test_pending_lock_does_not_open_window(self):
+        raw = history()
+        for entry in raw['raw_attempts']:
+            entry['native_observation'].update(state='pending_initial', eligible=False)
+        got = self.read(raw)
+        self.assertEqual(got['successful_main_pushes'], 0)
+        self.assertIsNone(got['current_window_start'])
+
+    def test_native_failure_survives_shape_reset(self):
+        raw = history()
+        raw['raw_attempts'][0]['native_observation'].update(state='native_failure', eligible=False)
+        raw['raw_attempts'][-1]['native_observation']['selector_sha256'] = '2' * 64
+        got = self.read(raw)
+        self.assertTrue(got['requires_ruling'])
+        self.assertEqual(got['native_attributed_failures'], 1)
+
+    def test_same_recipe_different_B_requires_ruling(self):
+        raw = history()
+        raw['raw_attempts'][-1]['native_observation']['B_sha256'] = '2' * 64
+        self.assertTrue(self.read(raw)['requires_ruling'])
+
+    def test_failed_pair_requires_ruling(self):
+        self.assertTrue(self.read(history(), pair_audit={'complete': True, 'failures': [123],
+                                                        'unknown': []})['requires_ruling'])
+
+    def test_non_native_failure_is_retained_after_bound_review(self):
+        from native_seed.observation import digest
+        raw = history(count=11)
+        entry = raw['raw_attempts'][-1]
+        entry['run']['conclusion'] = 'failure'
+        row = entry['jobs_pages'][0]['jobs'][-1]
+        row['conclusion'] = 'failure'
+        step = row['steps'][-1]
+        step['conclusion'] = 'failure'
+        entry['failure_logs'] = {str(row['id']): 'GPU context CUresult 46 at the recorded step'}
+        snippet = entry['failure_logs'][str(row['id'])]
+        step_log_sha = hashlib.sha256(snippet.encode()).hexdigest()
+        entry['failure_step_logs'] = {str(row['id']): {str(step['number']): {'text': snippet, 'sha256': step_log_sha}}}
+        review = dict(run=11, attempt=1, job=row['id'], step=step['number'],
+                      classification='non_native_failure', reason='isolated GPU context failure',
+                      evidence='GPU context CUresult 46', step_sha256=digest(step), archive_sha256='b' * 64,
+                      step_log_sha256=step_log_sha)
+        got = self.read(raw, reviews=[review])
+        self.assertEqual(got['ledger'][-1]['classification'], 'non_native_failure')
+        self.assertEqual(got['native_attributed_failures'], 0)
+        self.assertEqual(got['successful_main_pushes'], 10)
+        review['step_log_sha256'] = 'f' * 64
+        with self.assertRaises(ValueError):
+            self.read(raw, reviews=[review])
+        review['step_log_sha256'] = step_log_sha
+        review['archive_sha256'] = 'f' * 64
+        with self.assertRaises(ValueError):
+            self.read(raw, reviews=[review])
+
+    def test_unknown_review_cannot_assert_zero(self):
+        with self.assertRaises(ValueError):
+            self.read(history(), reviews=[dict(run=1, attempt=1, job=11, step=2,
+                classification='unknown', reason='unknown', evidence='unknown')])
+
+    def test_unknown_qualification_audit_cannot_sign_zero(self):
+        got = self.read(history(), pair_audit={'complete': False, 'failures': [], 'unknown': ['unknown mode']})
+        self.assertIsNone(got['native_attributed_failures'])
+        self.assertFalse(got['observation_ready'])
+
+    def test_calibration_cannot_become_a_production_sample(self):
+        raw = history()
+        raw['raw_attempts'][-1]['native_observation']['calibration'] = True
+        self.assertFalse(self.read(raw)['observation_ready'])
+
+    def test_missing_job_or_steps_cannot_be_green(self):
+        raw = history()
+        entry = raw['raw_attempts'][-1]
+        entry['jobs_pages'][0]['jobs'].pop()
+        entry['jobs_pages'][0]['total_count'] -= 1
+        self.assertFalse(self.read(raw)['observation_ready'])
+
+    def test_actions_log_record_is_bound_and_deduplicated(self):
+        import importlib.util
+        import io
+        import json
+        from pathlib import Path
+        import zipfile
+        spec = importlib.util.spec_from_file_location('native_reader_cli', Path(__file__).resolve().parents[1] / 'scripts/native-seed-observations.py')
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        entry = history(count=1)['raw_attempts'][0]
+        marker = 'NATIVE_PUSH_OBSERVATION ' + json.dumps(entry['native_observation'])
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('all.txt', 'Complete job name: native-seed-push\n' + marker + '\n')
+            z.writestr('step.txt', marker + '\n')
+        got = cli.archive_records(archive.getvalue(), entry['jobs_pages'][0]['jobs'])
+        self.assertEqual(got['native_observation'], entry['native_observation'])
+        with zipfile.ZipFile(archive, 'a') as z:
+            mutant = deepcopy(entry['native_observation'])
+            mutant['run_attempt'] = '2'
+            z.writestr('wrong.txt', 'NATIVE_PUSH_OBSERVATION ' + json.dumps(mutant) + '\n')
+        with self.assertRaises(ValueError):
+            cli.archive_records(archive.getvalue(), [])
+        with self.assertRaises(ValueError):
+            cli.output_path(Path(__file__).resolve().parents[1] / 'forbidden-observation.json')
+
+    def test_skipped_native_guard_cannot_be_green(self):
+        raw = history()
+        entry = raw['raw_attempts'][-1]
+        entry['jobs_pages'][0]['jobs'][2]['steps'][-1]['conclusion'] = 'skipped'
+        self.assertFalse(self.read(raw)['observation_ready'])
+
+    def test_fixture_or_override_cannot_become_a_real_lock_sample(self):
+        for key, value in (('lock_state', 'candidate'), ('selection', 'override')):
+            with self.subTest(key=key):
+                raw = history()
+                raw['raw_attempts'][-1]['native_observation'][key] = value
+                self.assertFalse(self.read(raw)['observation_ready'])
+
+    def test_per_step_archive_retains_failed_step_evidence(self):
+        import importlib.util
+        import io
+        from pathlib import Path
+        import zipfile
+        spec = importlib.util.spec_from_file_location('native_reader_cli', Path(__file__).resolve().parents[1] / 'scripts/native-seed-observations.py')
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('other/1_setup.txt', 'Complete job name: other\n')
+            z.writestr('other/2_failure.txt', 'context probe CUresult 46\n')
+        got = cli.archive_records(archive.getvalue(), [{'id': 42, 'name': 'other', 'conclusion': 'failure',
+            'steps': [{'number': 2, 'name': 'context probe', 'conclusion': 'failure'}]}])
+        self.assertIn('context probe CUresult 46', got['failure_logs']['42'])
+        self.assertIn('context probe CUresult 46', got['failure_step_logs']['42']['2']['text'])
+
+    def test_cancelled_run_with_no_jobs_is_retained(self):
+        raw = history()
+        entry = raw['raw_attempts'][-1]
+        entry['run']['conclusion'] = 'cancelled'
+        entry['jobs_pages'] = [{'total_count': 0, 'jobs': []}]
+        entry.pop('native_observation')
+        got = self.read(raw)
+        self.assertEqual(got['ledger'][-1]['classification'], 'cancelled')
+        self.assertEqual(got['successful_main_pushes'], 9)
+        entry['run']['conclusion'] = 'failure'
+        got = self.read(raw)
+        self.assertEqual(got['ledger'][-1]['classification'], 'unknown')
+        self.assertIsNone(got['native_attributed_failures'])
+
+    def test_foreign_event_cannot_pollute_main_push_attribution(self):
+        raw = history()
+        raw['raw_attempts'][0]['run']['event'] = 'pull_request'
+        raw['raw_attempts'][0]['native_observation']['state'] = 'native_failure'
+        with self.assertRaises(ValueError):
+            self.read(raw)
+
+    def test_reader_output_cannot_modify_a_checkout(self):
+        import importlib.util
+        import os
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location('native_reader_cli', root / 'scripts/native-seed-observations.py')
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            alias = work / 'alias'
+            alias.symlink_to((root / 'scripts/native-seed-observations.py').parent, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                cli.output_path(alias / 'forbidden-observation.json')
+            source = work / 'checkout-marker'
+            source.mkdir(); (source / '.git').mkdir()
+            original = source / 'input'
+            original.write_text('preserve source bytes')
+            external = work / 'outside.json'
+            os.link(original, external)
+            cli.write_output(cli.output_path(external), {'done': True})
+            self.assertEqual(original.read_text(), 'preserve source bytes')
+            scripts = work / 'reader-copy'
+            scripts.mkdir()
+            for name in ('native-seed-observations.py', 'gate-observations.py', 'gate_observation_data.py', 'repo_env.py', 'repo.env'):
+                shutil.copy2((root / 'scripts/native-seed-observations.py').parent / name, scripts / name)
+            shutil.copytree(root / 'scripts/native_seed', scripts / 'native_seed', ignore=shutil.ignore_patterns('__pycache__'))
+            env = dict(os.environ)
+            env.pop('PYTHONDONTWRITEBYTECODE', None)
+            env.pop('PYTHONPYCACHEPREFIX', None)
+            result = subprocess.run([sys.executable, str(scripts / 'native-seed-observations.py'), '--help'],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(scripts.rglob('__pycache__')), [])
+
+    def test_offset_bounds_cannot_omit_actions_runs(self):
+        import importlib.util
+        from pathlib import Path
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location('native_reader_cli', Path(__file__).resolve().parents[1] / 'scripts/native-seed-observations.py')
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        queries = []
+        def fetch(args):
+            queries.append(args[-1])
+            return {'total_count': 0, 'workflow_runs': []}
+        since = cli.collector.parse_since('2026-11-01T08:00:00+08:00')
+        until = cli.collector.parse_since('2026-11-02T08:00:00+08:00')
+        with patch.object(cli.collector, 'gh_json', fetch):
+            raw = cli.collector.collect('fixture/repo', 'main', 'ci.yml', 0, since, True, until,
+                                        steps_at=cli.ActionsOnlySteps(), event='push')
+        self.assertIn('created=2026-11-01T00:00:00Z..2026-11-02T00:00:00Z', queries[0])
+        self.assertEqual(raw['since'], '2026-11-01T00:00:00+00:00')
+        legacy = history()
+        legacy['since'] = '2026-11-01T08:00:00+08:00'
+        with self.assertRaises(ValueError):
+            self.read(legacy)
+
+    def test_no_pair_audit_cannot_authorize_release(self):
+        got = self.read(history())
+        self.assertFalse(got['production_authorized'])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

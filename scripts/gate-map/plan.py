@@ -309,8 +309,8 @@ def wiring_problems(gates_text, ci_text):
                 f"`{own}`"
             )
     for needle in (
-        "event: ${{ github.event_name }}",
-        "base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}",
+        EVENT_INPUT,
+        BASE_INPUT,
         HEAD_INPUT,
     ):
         if needle not in ci_text:
@@ -330,6 +330,12 @@ def wiring_problems(gates_text, ci_text):
 # both files, and the head sha it reads about. Losing any of them does not
 # redden a run: the tier just stops happening, or (without the scopes) the
 # read fails and counts as no evidence. That is why it is held here.
+EVENT_INPUT = ("event: ${{ github.event_name == 'workflow_dispatch' && 'push' || github.event_name }}")
+BASE_INPUT = ("base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha "
+              "|| github.event.before || inputs.base }}")
+# A dispatch calibrates the full push shape, with an explicit predecessor.
+# The real Actions event stays dispatch and head remains PR-only, so neither
+# the observation reader nor the evidence tier can count it as a main push.
 HEAD_INPUT = ("head: ${{ github.event_name == 'pull_request' && "
               "github.event.pull_request.head.sha || '' }}")
 EVIDENCE_NEEDLES = (
@@ -720,7 +726,13 @@ def wiring_selftest():
          gates_text[:victim_at] + tail.replace(own, own.replace(victim, other), 1),
          ci_text),
         ("ci.yml not passing the event",
-         gates_text, ci_text.replace("event: ${{ github.event_name }}", "")),
+         gates_text, ci_text.replace(EVENT_INPUT, "")),
+        ("ci.yml not passing the exact event predecessor",
+         gates_text, ci_text.replace(BASE_INPUT, "")),
+        ("ci.yml replacing a main predecessor with HEAD",
+         gates_text, ci_text.replace(BASE_INPUT, "base: ${{ github.sha }}")),
+        ("ci.yml treating a push as a pull request",
+         gates_text, ci_text.replace(EVENT_INPUT, "event: pull_request")),
         ("the plan job moved below a gate",
          gates_text.replace("\n  plan:\n", "\n  plan-moved:\n", 1), ci_text),
         ("ci.yml not passing the head sha",

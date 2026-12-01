@@ -25,6 +25,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Explicit measurement of the full main job shape. This remains a dispatch
+  # event in Actions and is never a successful main push observation.
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Exact predecessor SHA for the push-shaped integrity check
+        type: string
+        required: true
+      native_calibration:
+        description: Measure the real historical candidate before initial only
+        type: boolean
+        default: false
 
 # One run per ref. A second push while the first is still going supersedes it:
 # the older run is testing a tree nobody will look at again, and on a 4-vCPU
@@ -64,9 +76,14 @@ jobs:
       # for the gate-total check below, so the two read the same commits.
       - name: no Claude attribution in commit messages
         id: range
+        env:
+          CALIBRATION_BASE: ${{ inputs.base }}
         run: |
           before='${{ github.event.before }}'
-          if [ "${{ github.event_name }}" = pull_request ]; then
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            [[ "$CALIBRATION_BASE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            range="$CALIBRATION_BASE..HEAD"
+          elif [ "${{ github.event_name }}" = pull_request ]; then
             range="origin/${{ github.base_ref }}...HEAD"
           elif [ "$before" = 0000000000000000000000000000000000000000 ]; then
             range="HEAD~1..HEAD"
@@ -129,6 +146,6 @@ jobs:
     uses: ./.github/workflows/gates.yml
     secrets: inherit
     with:
-      event: ${{ github.event_name }}
-      base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+      event: ${{ github.event_name == 'workflow_dispatch' && 'push' || github.event_name }}
+      base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before || inputs.base }}
       head: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
