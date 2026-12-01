@@ -1160,7 +1160,16 @@ origin tag 必须仍指向 metadata commit，晋级前后重查，正式与演�
 托管 artifact 以同一内容地址命名，留存 90 天，仅作中转。正式发布在九件 metadata 封存前，通过
 `native-seed-archive.py` 找到该完整 artifact，核成功 workflow、commit/run、完整归档清单、资格 receipt、
 独立 verify 与受测 S 后，附加并冷下载核对原字节。缺包、过期、摘要不符或已封存却缺包均拒绝发布；
-已有补充资产只校验，不覆盖。正式 tag 的长期保存依赖 Release 资产，不依赖 Actions 的 90 天时效。
+已有补充资产只校验，不覆盖。后续发版先按内容地址查找既有正式 Release 的完整包，
+即使 Actions artifact 已过期仍可核验并附加；只有尚未永久保存的包才从成功资格 run 的 90 天 artifact 中取。
+正式 tag 的长期保存依赖 Release 资产，不依赖 Actions 的 90 天时效。
+
+发布锁的 S 资格与被晋级 B 自身的资格分别保存。生产 promote 在核实际 B/compilation 后，先调用同一归档工具的
+`--qualification <摘要>` 模式，把 B 的 seed-promotion 完整包附在 B 的已发布 tag；核其 subject 等于该 tag 的
+公开 B、origin/metadata commit 及九件封存均有效，再复查 origin tag，最后写 lock。独立补充资产可在九件封存后
+新增，但已有补充资产绝不覆盖；这不改变九件 seal 的字节与清单。发布阶段若发现当前 S 包在封存时缺失仍拒绝，
+不能把后续 B 的另一份资格混作 S 的缺包修复。rehearsal promote 仅操作临时目录，不做永久资产写入。
+
 
 ### 18.4 预算与机制验收
 

@@ -16,59 +16,89 @@ import tempfile
 import zipfile
 from native_seed import contract as c, lockchain, orchestration as o
 import repo_env
+import native_release as nr
 
 
 def gh(*argv):
     return subprocess.check_output(['gh', *map(str, argv)])
 
 
-def retain(tag, lock_path):
-    lock = lockchain.release_lock(lock_path)
-    o.advance().nr.installer.release_tag(tag)
-    sha = lock['lineage']['qualification_sha256']
+def retain(tag, lock_path=None, qualification=None):
+    nr.installer.release_tag(tag)
+    if qualification is None:
+        lock = lockchain.release_lock(lock_path)
+        sha = lock['lineage']['qualification_sha256']
+        seed_sha = lock['seed']['sha256']
+    else:
+        # A promoted B is qualified before publication and locked afterwards.
+        # Its independent package is an extra asset, not a change to the seal.
+        c.sha(qualification, 'promoted seed qualification')
+        sha = qualification
+        raw = nr.installer.download(nr.installer.REPOSITORY + '/releases/download/' + tag + '/dawn-toolchain.json')
+        info = nr.installer.metadata_for(raw, tag)
+        nr.installer.release_origin(tag, 'prod', info['release']['commit'])
+        seed_sha = info['native']['sha256']
     name = 'native-seed-qualification-' + sha
     asset = name + '.tar.gz'
     repo = repo_env.github_repo()
     exists = subprocess.run(['gh', 'release', 'view', tag, '--repo', repo], capture_output=True)
     if exists.returncode != 0:
+        c.require(qualification is None, 'qualification-archive', 'promotion requires a published release')
         gh('release', 'create', tag, '--repo', repo, '--verify-tag', '--title', tag, '--generate-notes')
     release = json.loads(gh('release', 'view', tag, '--repo', repo, '--json', 'assets'))
     names = [a['name'] for a in release['assets']]
-    c.require('dawn-toolchain.json' not in names or asset in names, 'qualification-archive',
+    c.require(qualification is not None or 'dawn-toolchain.json' not in names or asset in names, 'qualification-archive',
               'sealed release lacks its permanent qualification; publish a new tag')
     c.require(names.count(asset) <= 1, 'qualification-archive', 'duplicate permanent qualification')
+    if qualification is not None:
+        c.require(all(names.count(n) == 1 for n in nr.UPLOAD_ORDER), 'qualification-archive',
+                  'a promoted seed needs a complete sealed nine-asset release')
     with tempfile.TemporaryDirectory(prefix='native-qualification-release-') as tmp:
         directory = Path(tmp)
         archive = directory / asset
+        run = None
         if asset in names:
             gh('release', 'download', tag, '--repo', repo, '--pattern', asset, '--dir', directory)
         else:
-            pages = gh('api', '--paginate', '--slurp', f'repos/{repo}/actions/artifacts?name={name}&per_page=100')
-            artifacts = [a for page in json.loads(pages) for a in page['artifacts'] if not a['expired'] and a['name'] == name]
-            c.require(artifacts, 'qualification-archive', 'complete qualification artifact unavailable; publication refused')
-            selected = max(artifacts, key=lambda a: a['id'])
-            run = json.loads(gh('api', f'repos/{repo}/actions/runs/{selected["workflow_run"]["id"]}'))
-            c.require(run['status'] == 'completed' and run['conclusion'] == 'success' and
-                      run['path'] in ('.github/workflows/native-seed-qualify.yml', '.github/workflows/release.yml'),
-                      'qualification-origin', 'qualification artifact came from another or failed workflow')
-            transport = directory / 'transport.zip'
-            with transport.open('xb') as stream:
-                subprocess.run(['gh', 'api', f'repos/{repo}/actions/artifacts/{selected["id"]}/zip'],
-                               stdout=stream, check=True)
-            with zipfile.ZipFile(transport) as bundle:
-                c.require(bundle.namelist() == [asset], 'qualification-archive', 'unexpected artifact members')
-                with bundle.open(asset) as source, archive.open('xb') as destination:
-                    import shutil
-                    shutil.copyfileobj(source, destination)
+            # The seed can outlive Actions retention. Search permanent release
+            # assets first, including the first schema 2 release for historical S.
+            releases = json.loads(gh('api', '--paginate', '--slurp', f'repos/{repo}/releases?per_page=100'))
+            prior = [r for page in releases for r in page if not r.get('draft') and not r.get('prerelease') and
+                     sum(a['name'] == asset for a in r.get('assets', [])) == 1]
+            if prior:
+                gh('release', 'download', prior[0]['tag_name'], '--repo', repo,
+                   '--pattern', asset, '--dir', directory)
+            else:
+                pages = gh('api', '--paginate', '--slurp', f'repos/{repo}/actions/artifacts?name={name}&per_page=100')
+                artifacts = [a for page in json.loads(pages) for a in page['artifacts'] if not a['expired'] and a['name'] == name]
+                c.require(artifacts, 'qualification-archive', 'complete qualification unavailable from releases or artifacts')
+                selected = max(artifacts, key=lambda a: a['id'])
+                run = json.loads(gh('api', f'repos/{repo}/actions/runs/{selected["workflow_run"]["id"]}'))
+                c.require(run['status'] == 'completed' and run['conclusion'] == 'success' and
+                          run['path'] in ('.github/workflows/native-seed-qualify.yml', '.github/workflows/release.yml'),
+                          'qualification-origin', 'qualification artifact came from another or failed workflow')
+                transport = directory / 'transport.zip'
+                with transport.open('xb') as stream:
+                    subprocess.run(['gh', 'api', f'repos/{repo}/actions/artifacts/{selected["id"]}/zip'],
+                                   stdout=stream, check=True)
+                with zipfile.ZipFile(transport) as bundle:
+                    c.require(bundle.namelist() == [asset], 'qualification-archive', 'unexpected artifact members')
+                    with bundle.open(asset) as source, archive.open('xb') as destination:
+                        import shutil
+                        shutil.copyfileobj(source, destination)
         manifest = o.verify_archive(archive, sha)
         # The immutable receipt is the content address. Its subject must be the
         # actual S named by the release lock, not merely a valid other package.
         import tarfile
         with tarfile.open(archive, 'r:gz') as package:
             receipt = json.load(package.extractfile('qualification/receipt.json'))
-            c.require(receipt['qualified_seed_sha256'] == lock['seed']['sha256'],
+            c.require(receipt['qualified_seed_sha256'] == seed_sha,
                       'qualification-archive', 'permanent qualification is for another seed')
-            if asset not in names:
+            request = json.load(package.extractfile('qualification/request.json'))
+            c.require(request['reason'] == 'seed-promotion' if qualification is not None else
+                      request['reason'] in ('initial-seed', 'seed-promotion'),
+                      'qualification-archive', 'wrong permanent qualification purpose')
+            if run is not None:
                 c.require(receipt['execution']['run_id'] == str(run['id']) and
                           receipt['source_commit'] == run['head_sha'], 'qualification-origin',
                           'artifact execution differs from the qualification receipt')
@@ -87,10 +117,12 @@ def retain(tag, lock_path):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--tag', required=True)
-    p.add_argument('--lock', type=Path, required=True)
+    subject = p.add_mutually_exclusive_group(required=True)
+    subject.add_argument('--lock', type=Path)
+    subject.add_argument('--qualification', help='qualification of this release B, before promotion')
     args = p.parse_args()
     try:
-        retain(args.tag, args.lock)
+        retain(args.tag, args.lock, args.qualification)
     except (c.Rejected, OSError, ValueError, subprocess.SubprocessError) as exc:
         print('REJECT ' + str(exc), file=sys.stderr)
         return 1
