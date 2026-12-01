@@ -22,6 +22,10 @@ on:
         type: string
         default: ''
 
+defaults:
+  run:
+    shell: bash
+
 permissions:
   contents: read
   actions: read
@@ -81,7 +85,15 @@ jobs:
         run: |
           echo "JAVA26=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
           sudo apt-get update > "$WORK/apt.log" 2>&1
-          sudo apt-get install -y bubblewrap strace >> "$WORK/apt.log" 2>&1
+          sudo apt-get install -y bubblewrap strace apparmor-profiles >> "$WORK/apt.log" 2>&1
+          PROFILE=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          test -f "$PROFILE"
+          sudo apparmor_parser -Q -T "$PROFILE" > "$WORK/isolation-prepare.log" 2>&1
+          sudo apparmor_parser -r "$PROFILE" >> "$WORK/isolation-prepare.log" 2>&1
+          sha256sum "$PROFILE" >> "$WORK/isolation-prepare.log"
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns >> "$WORK/isolation-prepare.log"
+          /usr/bin/bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
+            --ro-bind / / --proc /proc --dev /dev /usr/bin/true >> "$WORK/isolation-prepare.log" 2>&1
           mkdir -p "$WORK/cache/coursier" "$WORK/cache/seeds"
           JAVA_HOME="$(dirname "$(dirname "$JAVA21")")" \
             COURSIER_CACHE="$WORK/cache/coursier" DAWN_SEED_CACHE="$WORK/cache/seeds" \
@@ -153,17 +165,18 @@ jobs:
           date -u +%FT%TZ > "$WORK/finished"
           df -B1 "$RUNNER_TEMP" > "$WORK/disk-after.log"
           du -sb "$WORK" "$WORK/package" "$WORK"/*.tar.gz > "$WORK/sizes.log" 2>&1 || true
+      - name: pack full evidence without losing case or modes
+        if: always()
+        run: |
+          tar --exclude='./native-seed-qualification-*.tar.gz' -czf "$RUNNER_TEMP/qualification-evidence-$GROUP-$ROOT_NUMBER.tar.gz" -C "$WORK" .
       - name: retain full logs and failed evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: qualification-evidence-${{ matrix.group }}-${{ matrix.root }}
-          path: |
-            ${{ env.WORK }}
-            !${{ env.WORK }}/native-seed-qualification-*.tar.gz
-          include-hidden-files: true
+          path: ${{ runner.temp }}/qualification-evidence-${{ matrix.group }}-${{ matrix.root }}.tar.gz
           retention-days: 90
-          compression-level: 6
+          compression-level: 0
           if-no-files-found: error
 
   collect:
