@@ -15,7 +15,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from native_seed import contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support, toolchain
+from native_seed import builder, contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support, toolchain
 import native_release as nr
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +96,18 @@ def main():
         recipe_path_control()
         ok(True, 'captured helper path executes the actual depfile recipe')
         refuses('missing mkdir helper is detected', lambda: recipe_path_control('mkdir'))
+        candidate = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
+        ok(builder.load_lock(candidate, release=True, qualification_only=True, repo=ROOT)['state'] == 'candidate',
+           'nonpublishing release origin accepts the actual candidate at both reads')
+        refuses('production still refuses a candidate', lambda: builder.load_lock(candidate, release=True))
+        refuses('development cannot request release origin policy',
+                lambda: builder.load_lock(candidate, qualification_only=True, repo=ROOT))
+        other = tmp / 'wrong-candidate.json'
+        value = c.read_lock(candidate)
+        value['seed']['sha256'] = 'f'*64
+        other.write_bytes(c.canonical(value))
+        refuses('nonpublishing origin refuses a substituted candidate',
+                lambda: builder.load_lock(other, release=True, qualification_only=True, repo=ROOT))
         directory = tmp / 'qualification'
         sha = qualified(directory)
         reader = lambda: o.advance().qualification_receipt(directory, 'seed-promotion')

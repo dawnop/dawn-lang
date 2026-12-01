@@ -161,10 +161,10 @@ jobs:
   native-chain:
     needs: verified
     runs-on: ubuntu-24.04
-    # GCC 13 qualification with one C worker measured 448s in rehearsal.
-    # Add ten percent and round up to 5s before applying the 3x timeout.
-    # budget: 3x 495s planning value from the 448s native chain rehearsal
-    timeout-minutes: 25
+    # The nonpublishing origin measured 543s across A/B/C emission and CC.
+    # Reserve preparation and transfer headroom in a 700s tag-only claim.
+    # budget: 3x 700s planning value from the current hosted native chain
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -425,8 +425,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'origin'
     runs-on: ubuntu-24.04
     # Nonpublishing dispatch, outside push-total; same measured native chain.
-    # budget: 3x 495s planning value from the 448s native chain rehearsal
-    timeout-minutes: 25
+    # budget: 3x 700s planning value including preparation and evidence transfer
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
