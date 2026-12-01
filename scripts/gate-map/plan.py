@@ -310,7 +310,7 @@ def wiring_problems(gates_text, ci_text):
             )
     for needle in (
         "event: ${{ github.event_name }}",
-        "base: ${{ github.event.pull_request.base.sha }}",
+        "base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}",
         HEAD_INPUT,
     ):
         if needle not in ci_text:

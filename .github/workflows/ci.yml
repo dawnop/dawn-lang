@@ -101,6 +101,9 @@ jobs:
           python3 scripts/check-gate-budget-trailers.py --selftest
           python3 scripts/check-gate-budget-trailers.py --range '${{ steps.range.outputs.range }}'
 
+  # The event base also anchors the native seed integrity check before any
+  # evidence skip: exact PR base, or the old main tip even for multi-commit
+  # and force pushes. Missing or zero predecessors fail explicitly.
   # The event and base sha are what gates.yml's `plan` job decides from: a
   # pull request runs the gate jobs that can see its diff, anything else runs
   # them all (see gates.yml's header and scripts/gate-map/plan.py).
@@ -127,5 +130,5 @@ jobs:
     secrets: inherit
     with:
       event: ${{ github.event_name }}
-      base: ${{ github.event.pull_request.base.sha }}
+      base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
       head: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}

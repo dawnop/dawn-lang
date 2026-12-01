@@ -13,7 +13,8 @@ about the records.
             prints nothing and fails when the records are corrupt or revoked
   check     verify the records for a release: a qualified lock must exist
   check --base REV
-            as `check`, and also prove the records only grew since REV: the
+            prove the records only grew since REV (both ends absent before
+            initial is an explicit success, unlike release `check`): the
             lock at REV is still in the chain byte for byte and no revocation
             was dropped (an in-place edit of the newest lock is otherwise
             invisible, since nothing points at it yet)
@@ -63,20 +64,6 @@ def fetch(seed):
     except (OSError, ValueError) as exc:
         raise c.Rejected(f'seed-fetch: cannot download the locked seed: {exc}') from exc
     return data
-
-
-def base_file(revision, name):
-    """The record at a git revision, or None when that revision had none."""
-    known = subprocess.run(['git', '-C', str(HERE), 'rev-parse', '--verify', '--quiet', revision + '^{commit}'],
-                           capture_output=True)
-    c.require(known.returncode == 0, 'lock-base', f'unknown base revision {revision}')
-    out = subprocess.run(['git', '-C', str(HERE), 'show', f'{revision}:scripts/{name}'], capture_output=True)
-    if out.returncode == 0:
-        return out.stdout
-    exists = subprocess.run(['git', '-C', str(HERE), 'cat-file', '-e', f'{revision}:scripts/{name}'],
-                            capture_output=True)
-    c.require(exists.returncode != 0, 'lock-base', f'cannot read {name} at {revision}')
-    return None
 
 
 def main():
@@ -158,11 +145,14 @@ def main():
         elif args.command == 'default':
             print(lockchain.load(args.scripts_dir).lock['chain'])
         elif args.command == 'check':
-            loaded = lockchain.load(args.scripts_dir)
+            if args.base is not None:
+                from native_seed import basecheck
+                loaded = basecheck.check(args.scripts_dir or HERE, HERE.parent, args.base)
+                if loaded is None:
+                    return 0
+            else:
+                loaded = lockchain.load(args.scripts_dir)
             lock = loaded.lock
-            if args.base:
-                lockchain.check_base(loaded, base_file(args.base, lockchain.LOCK_NAME),
-                                     base_file(args.base, lockchain.REVOKED_NAME))
             print(f'OK native seed lock: sequence {lock["sequence"]}, {lock["seed"]["tag"]}, chain {lock["chain"]}')
         else:
             override = os.environ.get('DAWN_NATIVE_SEED')
