@@ -41,6 +41,11 @@ def main(package):
         prefix = root / "prefix with spaces"
         assets = dict(original)
         urls = []
+        api = "https://api.github.com/repos/" + installer.REPOSITORY.removeprefix("https://github.com/")
+        release_url = api + "/releases/tags/" + tag
+        reference_url = api + "/git/ref/tags/" + tag
+        release = {"tag_name": tag, "draft": False, "prerelease": False}
+        reference = {"object": {"type": "commit", "sha": info["release"]["commit"]}}
 
         class Response(io.BytesIO):
             def geturl(self):
@@ -50,6 +55,8 @@ def main(package):
             urls.append(url)
             if url == installer.REPOSITORY + "/releases/latest":
                 return Response(b"")
+            if url in (release_url, reference_url):
+                return Response(json.dumps(release if url == release_url else reference).encode())
             base = installer.REPOSITORY + "/releases/download/" + tag + "/"
             if not url.startswith(base):
                 raise AssertionError("mixed release URLs: " + url)
@@ -62,11 +69,12 @@ def main(package):
             installed = installer.install(tag, prefix)
             ok(installed.read_bytes() == original[installer.ASSET] and not installed.is_symlink(),
                "fixed tag installs the exact candidate as bin/dawn")
-            ok(len(urls) == 3 and all("/releases/latest" not in url for url in urls),
-               "fixed tag fetches only its metadata, native asset and checksum")
+            ok(len(urls) == 5 and urls.count(release_url) == urls.count(reference_url) == 1 and
+               all("/releases/latest" not in url for url in urls),
+               "fixed tag pins assets and checks its public release and origin commit")
             urls.clear()
             installer.install(prefix=prefix)
-            ok(len(urls) == 4 and urls.count(installer.REPOSITORY + "/releases/latest") == 1,
+            ok(len(urls) == 6 and urls.count(installer.REPOSITORY + "/releases/latest") == 1,
                "latest resolves once and pins every asset to that tag")
 
             def rejected(name, change=None, error="", install_args=None, mock=None):
@@ -98,6 +106,14 @@ def main(package):
                     target[parts[-1]] = value
                     data[installer.METADATA] = json.dumps(meta).encode()
                 return change
+
+            for key, value in (("prerelease", True), ("draft", True), ("tag_name", "v0.0.0")):
+                release[key] = value
+                rejected("release origin " + key, error="release environment mismatch")
+                release.update(tag_name=tag, draft=False, prerelease=False)
+            reference["object"]["sha"] = "0" * 40
+            rejected("origin commit mismatch", error="origin tag/metadata commit mismatch")
+            reference["object"]["sha"] = info["release"]["commit"]
 
             for key, value, error in (
                 ("schema", 1, "schema 2 is required"),
