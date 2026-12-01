@@ -217,6 +217,12 @@ def main():
         other.write_bytes(c.canonical(value))
         refuses('nonpublishing origin refuses a substituted candidate',
                 lambda: builder.load_lock(other, release=True, qualification_only=True, repo=ROOT))
+        partial = tmp / 'partial-controls'
+        (partial / 'scripts').mkdir(parents=True)
+        shutil.copyfile(candidate, partial / 'scripts' / candidate.name)
+        (partial / 'scripts' / lockchain.REVOKED_NAME).write_bytes(b'')
+        refuses('partial controls cannot fall back to the historical candidate',
+                lambda: builder.load_lock(candidate, release=True, qualification_only=True, repo=partial))
         directory = tmp / 'qualification'
         sha = qualified(directory)
         reader = lambda: o.advance().qualification_receipt(directory, 'seed-promotion')
