@@ -309,6 +309,17 @@ def main():
                                '--scripts-dir',str(records)],capture_output=True)
         ok(result.returncode != 0 and b'expected a release tag' in result.stderr,
            'production promote refuses rehearsal before transport')
+        revoked_records = tmp / 'rehearsal-revoked'
+        lockchain.initial(revoked_records, ROOT/'scripts/native-seed-candidate-v0.104.0.json', 'f'*64)
+        current = lockchain.load(revoked_records).lock
+        lockchain.revoke(revoked_records, current['seed']['sha256'], 'mechanism-control')
+        command = [sys.executable, str(ROOT/'scripts/native-seed.py'), 'cold-run', '--env', 'rehearsal',
+                   '--repo', str(ROOT), '--lock', str(revoked_records/lockchain.LOCK_NAME),
+                   '--receipt', str(tmp/'not-an-input'), '--source', str(ROOT), '--seed', str(tmp/'not-a-seed'),
+                   '--seed-tree', str(ROOT), '--toolchain', str(ROOT), '--out', str(tmp/'revoked-cold')]
+        result = subprocess.run(command, capture_output=True)
+        ok(result.returncode != 0 and b'seed-revoked:' in result.stderr,
+           'rehearsal cold entry verifies the complete active revocation chain first')
         # Real CLI rejection occurs before any network request or record mutation.
         for command,target in (('promote','rehearsal-p3-1-1'),('rollback','1'),('revoke','a'*64)):
             result=subprocess.run([sys.executable,str(ROOT/'scripts/advance-native-seed.py'),command,target,

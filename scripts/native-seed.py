@@ -147,6 +147,8 @@ def main():
         elif args.command in ('cold-run', 'verify-cold'):
             from native_seed import cold
             if args.command == 'cold-run':
+                from native_seed import builder
+                builder.load_lock(args.lock)
                 cold.run(args)
             else:
                 cold.verify(args.repo, args.out)
