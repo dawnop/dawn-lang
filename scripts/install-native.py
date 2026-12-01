@@ -46,6 +46,9 @@ def rehearsal_destination(path):
     resolved = path.resolve()
     require(path == resolved, "rehearsal destination must not traverse symlinks")
     roots = [Path("/tmp"), Path("/var/tmp")]
+    configured = Path(tempfile.gettempdir()).resolve()
+    if configured not in (Path('/'), Path.home().resolve()):
+        roots.append(configured)
     if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.environ.get("RUNNER_TEMP"):
         roots.append(Path(os.environ["RUNNER_TEMP"]).resolve())
     require(any(root in resolved.parents for root in roots), "rehearsal destination must be temporary")
