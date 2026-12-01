@@ -31,10 +31,42 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def release_tag(tag):
-    require(isinstance(tag, str) and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag),
-            "expected a release tag such as v0.104.0")
+def release_tag(tag, environment="prod"):
+    require(environment in ("prod", "rehearsal"), "unknown release environment")
+    pattern = r"v[0-9]+\.[0-9]+\.[0-9]+" if environment == "prod" else r"rehearsal-p3-[0-9]+(?:-[0-9]+)*"
+    require(isinstance(tag, str) and re.fullmatch(pattern, tag),
+            "expected a release tag for environment " + environment)
     return tag
+
+
+def rehearsal_destination(path):
+    """An explicit temporary destination, outside every source checkout."""
+    require(path is not None, "rehearsal requires an explicit temporary destination")
+    path = Path(path).absolute()
+    resolved = path.resolve()
+    require(path == resolved, "rehearsal destination must not traverse symlinks")
+    roots = [Path("/tmp"), Path("/var/tmp")]
+    if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.environ.get("RUNNER_TEMP"):
+        roots.append(Path(os.environ["RUNNER_TEMP"]).resolve())
+    require(any(root in resolved.parents for root in roots), "rehearsal destination must be temporary")
+    require(not any((parent / ".git").exists() for parent in (resolved, *resolved.parents)),
+            "rehearsal cannot write inside a source checkout")
+    return path
+
+
+def release_origin(tag, environment, commit=None):
+    """Check the same origin and exact tag commit in both environments."""
+    release_tag(tag, environment)
+    coordinate = REPOSITORY.removeprefix("https://github.com/")
+    info = parse_json(download("https://api.github.com/repos/" + coordinate + "/releases/tags/" + tag))
+    require(info.get("tag_name") == tag and info.get("draft") is False and
+            info.get("prerelease") is (environment == "rehearsal"), "release environment mismatch")
+    refs = subprocess.run(["git", "ls-remote", REPOSITORY + ".git", "refs/tags/" + tag,
+                           "refs/tags/" + tag + "^{}"], capture_output=True, check=True, timeout=60)
+    values = dict(line.split()[::-1] for line in refs.stdout.decode().splitlines())
+    actual = values.get("refs/tags/" + tag + "^{}", values.get("refs/tags/" + tag))
+    require(actual is not None and (commit is None or actual == commit), "origin tag/metadata commit mismatch")
+    return actual
 
 
 def download(url):
@@ -90,7 +122,7 @@ def version_key(version):
     return tuple(int(part) for part in version.split("."))
 
 
-def metadata_for(raw, tag):
+def metadata_for(raw, tag, environment="prod"):
     """Validate dawn-toolchain.json, schema 2. There is no schema 1 path."""
     info = parse_json(raw)
     shape(info, "schema release native builder bootstrap recipe proof jvm_reference", "metadata")
@@ -98,7 +130,9 @@ def metadata_for(raw, tag):
             "unsupported toolchain metadata schema: schema 2 is required")
     release = info["release"]
     shape(release, "tag version commit", "release")
-    require(release["tag"] == tag and release["version"] == tag[1:], "metadata tag/version mismatch")
+    release_tag(tag, environment)
+    require(release["tag"] == tag and is_version(release["version"]) and
+            (environment == "rehearsal" or release["version"] == tag[1:]), "metadata tag/version mismatch")
     require(type(release["commit"]) is str and re.fullmatch(r"[0-9a-f]{40}", release["commit"]),
             "metadata needs a full source commit")
     native = info["native"]
@@ -117,10 +151,14 @@ def metadata_for(raw, tag):
     shape(bootstrap, "seed std runtime parent_receipt_sha256", "bootstrap")
     seed = bootstrap["seed"]
     shape(seed, "kind tag commit asset sha256 size target version build_id", "bootstrap seed")
+    seed_version = re.fullmatch(r"dawnc ([0-9]+\.[0-9]+\.[0-9]+) \(native\)", seed["version"])
+    seed_tag = seed["tag"]
+    historical = type(seed_tag) is str and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", seed_tag)
+    if not historical:
+        release_tag(seed_tag, environment)
     require(seed["kind"] == "native-elf" and seed["asset"] == ASSET and seed["target"] == TARGET and
-            type(seed["tag"]) is str and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", seed["tag"]) and
-            seed["version"] == f"dawnc {seed['tag'][1:]} (native)" and
-            version_key(seed["tag"][1:]) <= version_key(release["version"]),
+            seed_version and (not historical or seed_version[1] == seed_tag[1:]) and
+            version_key(seed_version[1]) <= version_key(release["version"]),
             "invalid bootstrap seed identity")
     require(type(seed["commit"]) is str and re.fullmatch(r"[0-9a-f]{40}", seed["commit"]) and
             is_sha(seed["sha256"]) and type(seed["size"]) is int and seed["size"] > 0 and
@@ -179,18 +217,26 @@ def verify_payload(payload, checksum, info):
     verify_elf(payload)
 
 
-def install(tag=None, prefix=None, from_dir=None):
+def install(tag=None, prefix=None, from_dir=None, environment="prod"):
     require((platform.system(), platform.machine()) == ("Linux", "x86_64"),
             "unsupported platform: native installation requires Linux x86_64; "
             "select the explicit JVM toolchain for other platforms")
     require(not from_dir or tag, "--from-dir requires --tag")
-    tag = resolve_tag(tag)
+    if environment == "rehearsal":
+        rehearsal_destination(prefix)
+        tag = release_tag(tag, environment)
+    else:
+        tag = resolve_tag(tag)
     base = REPOSITORY + "/releases/download/" + tag
 
     def fetch(name):
         return (Path(from_dir) / name).read_bytes() if from_dir else download(base + "/" + name)
 
-    info = metadata_for(fetch(METADATA), tag)
+    info = metadata_for(fetch(METADATA), tag, environment)
+    # Offline production bundles are already held to the aggregate protocol by
+    # their caller. Rehearsal never treats a local directory as origin evidence.
+    if not from_dir or environment == "rehearsal":
+        release_origin(tag, environment, info["release"]["commit"])
     payload, checksum = fetch(ASSET), fetch(ASSET + ".sha256")
     verify_payload(payload, checksum, info)
     destination = Path(prefix or Path.home() / ".local").absolute() / "bin"
@@ -228,9 +274,10 @@ def main():
     parser.add_argument("--tag", help="fixed release tag; omitted resolves latest once")
     parser.add_argument("--prefix", help="install prefix (default: ~/.local)")
     parser.add_argument("--from-dir", help="use an already downloaded release set with --tag")
+    parser.add_argument("--env", choices=("prod", "rehearsal"), default="prod")
     args = parser.parse_args()
     try:
-        target = install(args.tag, args.prefix, args.from_dir)
+        target = install(args.tag, args.prefix, args.from_dir, args.env)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

@@ -420,7 +420,7 @@ name: gates
 # lowered, not left to stand.
 #
 # run-pole: 950s (the worst figure any job's budget line may claim)
-# push-total: 40330s (the most this file's `3x` claims may add up to)
+# push-total: 40335s (the most this file's `3x` claims may add up to)
 on:
   workflow_call:
     # Passed by ci.yml. Inside a called workflow the github context is the
@@ -2874,8 +2874,9 @@ jobs:
     # reserve 10s without introducing another native cold bootstrap.
     # P3-0 event-base fixtures measured 3.76s locally; reserve 5s. P2's 8.5s
     # is already included in pre1 above and is not charged again.
-    # budget: 3x 580s planning value over the baseline plus existing controls and P3-0 fixtures
-    timeout-minutes: 29
+    # P3-1 orchestration and isolation controls measured 0.27s locally; reserve 5s.
+    # budget: 3x 585s planning value over the baseline plus existing controls and P3 fixtures
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       # CC = the pinned clang (scripts/pinned-cc.sh; first noted at native-diff-1)
@@ -2904,6 +2905,9 @@ jobs:
           python3 -B scripts/native-builder-test.py
           python3 -B scripts/native-launcher-test.py --selftest
           python3 -B scripts/seed-consumers-test.py
+
+      - name: native seed hosted orchestration and rehearsal controls
+        run: python3 -B scripts/native-seed-orchestration-test.py
 
       - name: native seed event base and evidence tier controls
         run: python3 -B scripts/native-seed-base-test.py

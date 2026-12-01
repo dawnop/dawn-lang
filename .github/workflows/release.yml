@@ -32,6 +32,15 @@ name: release
 # single definition of the gate set, and a tag is still held to it; what stopped
 # is running it twice over one sha.
 on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [origin, qualify-trial, qualify-initial, qualify-pairs, qualify-promotion]
+        default: origin
+      origin_run:
+        type: string
+        default: ''
   push:
     tags: ['v*']
 
@@ -88,6 +97,7 @@ jobs:
   # server-side and a commit's statuses are one short list, and the script
   # reads every page `gh api --paginate` returns regardless.
   verified:
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     # budget: floor (seconds-scale job; a checkout and three Actions API queries, no toolchain)
     timeout-minutes: 10
@@ -377,6 +387,13 @@ jobs:
       # uploads each missing asset in a fixed order with the metadata last (it
       # is the seal), compares each present one, and stops at any difference:
       # a wrong release is fixed by a new tag, not by editing the old one.
+      - name: retain the lock qualification permanently
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -B scripts/native-seed-archive.py --tag "$GITHUB_REF_NAME" \
+            --lock scripts/native-seed-lock.json
+
       - name: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -403,3 +420,48 @@ jobs:
 
       - name: report the seed-advance command
         run: echo "::notice::./scripts/advance-seed.sh $GITHUB_REF_NAME"
+
+  qualification-origin:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'origin'
+    runs-on: ubuntu-24.04
+    # Nonpublishing dispatch, outside push-total; same measured native chain.
+    # budget: 3x 495s planning value from the 448s native chain rehearsal
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: the pinned C compiler
+        run: ./scripts/pinned-cc.sh
+      - name: build the actual qualification origin without publishing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/origin-evidence"
+          python3 -B scripts/native-seed-origin.py --out "$RUNNER_TEMP/origin-evidence" \
+            2>&1 | tee "$RUNNER_TEMP/origin.log"
+      - name: retain the release origin
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-origin
+          path: ${{ runner.temp }}/origin-evidence/export
+          retention-days: 90
+          if-no-files-found: error
+      - name: retain full origin logs including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-origin-evidence
+          path: |
+            ${{ runner.temp }}/origin-evidence
+            ${{ runner.temp }}/origin.log
+          retention-days: 90
+          include-hidden-files: true
+          if-no-files-found: error
+
+  qualification:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation != 'origin'
+    uses: ./.github/workflows/native-seed-qualify.yml
+    with:
+      mode: ${{ inputs.operation == 'qualify-pairs' && 'pairs' || inputs.operation == 'qualify-initial' && 'initial' || inputs.operation == 'qualify-promotion' && 'promotion' || 'mechanism' }}
+      origin_run: ${{ inputs.origin_run }}

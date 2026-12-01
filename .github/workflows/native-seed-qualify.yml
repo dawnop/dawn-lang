@@ -1,0 +1,195 @@
+name: native seed qualification
+
+# Full qualification is an explicit operation, outside the push gate budget.
+# Six fresh runners form three pairs; a mechanism trial has one pair and is
+# never reported as formal qualification. Failed arms retain all evidence.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [mechanism, initial, pairs, promotion]
+        default: mechanism
+      origin_run:
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        required: true
+      origin_run:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+        run: echo "matrix=$(python3 scripts/native-seed-orchestrate.py plan --mode "$MODE")" >> "$GITHUB_OUTPUT"
+
+  qualify:
+    needs: plan
+    name: qualify group ${{ matrix.group }} root ${{ matrix.root }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    # Provisional dispatch-only ceiling. Replace with 3x measured full-arm cost
+    # after the mechanism trial; this is not a push-total planning claim.
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      WORK: ${{ runner.temp }}/qualification-${{ matrix.group }}-${{ matrix.root }}
+      MODE: ${{ inputs.mode }}
+      ORIGIN_RUN: ${{ inputs.origin_run }}
+      GROUP: ${{ matrix.group }}
+      ROOT_NUMBER: ${{ matrix.root }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: record actual runner and available disk
+        run: |
+          mkdir -p "$WORK"
+          env | sort | grep -E '^(ImageOS|ImageVersion|RUNNER_(NAME|OS|ARCH))=' | tee "$WORK/runner.log"
+          df -B1 "$RUNNER_TEMP" | tee "$WORK/disk-before.log"
+          date -u +%FT%TZ > "$WORK/started"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: record JDK 21
+        run: echo "JAVA21=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '26'
+      - name: prepare isolation tools and offline JVM inputs
+        run: |
+          echo "JAVA26=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
+          sudo apt-get update > "$WORK/apt.log" 2>&1
+          sudo apt-get install -y bubblewrap strace >> "$WORK/apt.log" 2>&1
+          mkdir -p "$WORK/cache/coursier" "$WORK/cache/seeds"
+          JAVA_HOME="$(dirname "$(dirname "$JAVA21")")" \
+            COURSIER_CACHE="$WORK/cache/coursier" DAWN_SEED_CACHE="$WORK/cache/seeds" \
+            DAWN_SEED_CHAIN=jar ./bin/dawn --version 2>&1 | tee "$WORK/jvm-prepare.log"
+      - name: prepare actual seed pair and toolchain
+        run: |
+          python3 -B scripts/native-seed-orchestrate.py prepare --mode "$MODE" \
+            --group "$GROUP" --root "$ROOT_NUMBER" --origin-run "$ORIGIN_RUN" --work "$WORK" \
+            2>&1 | tee "$WORK/prepare.log"
+      - name: run full qualification
+        run: |
+          LOCK=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["lock"])')
+          SEED=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["seed"])')
+          case "$MODE" in
+            initial|mechanism) REASON=initial-seed ;;
+            pairs) REASON=final-inputs ;;
+            promotion) REASON=seed-promotion ;;
+            *) exit 1 ;;
+          esac
+          ORIGIN=()
+          if [ "$MODE" = promotion ]; then
+            ORIGIN=(--chain-receipt "$WORK/origin/chain-receipt.json" --origin-lock "$WORK/origin/native-seed-lock.json" --origin-builder "$WORK/origin/dawnc-stage-a")
+          fi
+          python3 -B scripts/native-seed-qualify.py run --lock "$LOCK" --commit "$GITHUB_SHA" \
+            --reason "$REASON" --seed "$SEED" --seed-tree "$WORK/seed-tree" \
+            --toolchain "$WORK/toolchain" --java21 "$JAVA21" --java26 "$JAVA26" \
+            --seed-cache "$WORK/cache/seeds" --out "$WORK/package" "${ORIGIN[@]}" \
+            2>&1 | tee "$WORK/run.log"
+      - name: independently verify full qualification
+        run: |
+          LOCK=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["lock"])')
+          ORIGIN=()
+          if [ "$MODE" = promotion ]; then
+            ORIGIN=(--chain-receipt "$WORK/origin/chain-receipt.json" --origin-lock "$WORK/origin/native-seed-lock.json" --origin-builder "$WORK/origin/dawnc-stage-a")
+          fi
+          python3 -B scripts/native-seed-qualify.py verify --lock "$LOCK" --commit "$GITHUB_SHA" \
+            --java21 "$JAVA21" --out "$WORK/package" "${ORIGIN[@]}" 2>&1 | tee "$WORK/verify.log"
+      - name: register the independently verified arm
+        id: receipt
+        run: |
+          mkdir -p "$WORK/result"
+          python3 -B scripts/native-seed-orchestrate.py certificate --mode "$MODE" \
+            --group "$GROUP" --root "$ROOT_NUMBER" --work "$WORK/package" --out "$WORK/result/arm.json"
+          SHA=$(sha256sum "$WORK/package/receipt.json" | cut -d' ' -f1)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          python3 -B scripts/native-seed-orchestrate.py archive --work "$WORK/package" \
+            --out "$WORK/native-seed-qualification-$SHA.tar.gz"
+          python3 -B scripts/native-seed-orchestrate.py verify-archive \
+            --work "$WORK/native-seed-qualification-$SHA.tar.gz" --receipt "$SHA"
+      - name: retain complete qualification package
+        if: steps.receipt.outputs.sha != '' && success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-seed-qualification-${{ steps.receipt.outputs.sha }}
+          path: ${{ env.WORK }}/native-seed-qualification-*.tar.gz
+          retention-days: 90
+          compression-level: 0
+          if-no-files-found: error
+      - name: retain verified arm certificate
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification-result-${{ matrix.group }}-${{ matrix.root }}
+          path: ${{ env.WORK }}/result
+          retention-days: 90
+          if-no-files-found: error
+      - name: measure disk and artifact sizes
+        if: always()
+        run: |
+          date -u +%FT%TZ > "$WORK/finished"
+          df -B1 "$RUNNER_TEMP" > "$WORK/disk-after.log"
+          du -sb "$WORK" "$WORK/package" "$WORK"/*.tar.gz > "$WORK/sizes.log" 2>&1 || true
+      - name: retain full logs and failed evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification-evidence-${{ matrix.group }}-${{ matrix.root }}
+          path: |
+            ${{ env.WORK }}
+            !${{ env.WORK }}/native-seed-qualification-*.tar.gz
+          include-hidden-files: true
+          retention-days: 90
+          compression-level: 6
+          if-no-files-found: error
+
+  collect:
+    needs: qualify
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qualification-result-*
+          path: qualification-results
+      - name: require every independent arm and compare pairs
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          python3 -B scripts/native-seed-orchestrate.py collect --mode "$MODE" \
+            --work qualification-results --out qualification-set.json
+      - name: retain the set and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification-set
+          path: |
+            qualification-set.json
+            qualification-results
+          retention-days: 90
+          if-no-files-found: error
