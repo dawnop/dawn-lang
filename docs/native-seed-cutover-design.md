@@ -1180,8 +1180,10 @@ origin tag 必须仍指向 metadata commit，晋级前后重查，正式与演�
 ### 18.4 预算与机制验收
 
 新增 dispatch 不在 main push 路径，完整资格与来源链成本不计入 push-total；所有准备、run、verify、
-压缩上传的墙钟、磁盘与 artifact 字节按首次机制试跑记录。资格 timeout 暂留 180 分钟，首次托管测量后
-按三倍实际完整任务成本收口，不把原 release 单 root 的 429 秒当作完整资格成本。
+压缩上传的墙钟、磁盘与 artifact 字节按首次机制试跑记录。单组 dispatch `46634367971` 的两臂完整任务
+为 1615/2497 秒，含准备、run、独立 verify、压缩和证据上传；按较慢一臂的三倍向上取整，timeout 为
+125 分钟。每臂 WORK 约 2.86 GB、完整资格目录约 1.76 GB、压缩资格包约 477 MB，artifact 留存 90 天。
+该轮只登记 mechanism、formal_pairs=0，不把原 release 单 root 的 429 秒当作完整资格成本。
 生产 release 的补充包传输另记 tag 成本。push 只增加编排/环境负控，实际增量与 Gate-Budget 随实现登记；
 P2 的 8.5 秒已在 pre1 计入，本刀不重复收费。steps_lock record 仍在每次 workflow 改动后执行。
 
