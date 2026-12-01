@@ -290,6 +290,11 @@ S3/S4、全部 P4-pre 与 P3 机制修补收完后输入冻结（补裁四，详
 合并或控制记录变化后重算 compilation 并独立核控制链，不改签旧 receipt。编译输入再变则重新资格，
 job/steps/准备形态再变则重新起窗。K5 的整树 inputs 属历史证据，不充作当前编译摘要。
 
+冻结前必须以真实形态预演控制记录出现前后的全部门禁。P3-4 的真实 initial 记录使历史 candidate
+来源被生产守卫正确拒绝，却暴露编排自测依赖「尚无 initial」的假设；修补该自测也会改变保守
+编译输入，旧资格不能改签。pre-initial 正向场景须使用隔离控制根，qualified 状态须覆盖历史
+candidate 被拒；另在不合并的验证分支放入真实 lock/history，执行完整门禁与 CI 普查，修补后再冻结。
+
 ### 4.2 重新资格
 
 在冻结 commit 上用 K5 入口 `scripts/native-seed-qualify.py run` 做两次：

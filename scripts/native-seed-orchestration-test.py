@@ -206,8 +206,16 @@ def main():
         else:
             raise AssertionError('wrong compiler target was accepted')
         candidate = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
-        ok(builder.load_lock(candidate, release=True, qualification_only=True, repo=ROOT)['state'] == 'candidate',
-           'nonpublishing release origin accepts the actual candidate at both reads')
+        # Exercise both builder reads against a private pre-initial repository.
+        # The checkout running this test may already have qualified records.
+        before = tmp / 'before-initial'
+        before_records = before / candidate.parent.name
+        before_records.mkdir(parents=True)
+        private_candidate = before_records / candidate.name
+        shutil.copyfile(candidate, private_candidate)
+        for read in ('initial', 'final'):
+            ok(builder.load_lock(private_candidate, release=True, qualification_only=True, repo=before) ==
+               c.read_lock(candidate), 'pre-initial origin accepts the historical candidate: ' + read)
         refuses('production still refuses a candidate', lambda: builder.load_lock(candidate, release=True))
         refuses('development cannot request release origin policy',
                 lambda: builder.load_lock(candidate, qualification_only=True, repo=ROOT))
@@ -216,7 +224,7 @@ def main():
         value['seed']['sha256'] = 'f'*64
         other.write_bytes(c.canonical(value))
         refuses('nonpublishing origin refuses a substituted candidate',
-                lambda: builder.load_lock(other, release=True, qualification_only=True, repo=ROOT))
+                lambda: builder.load_lock(other, release=True, qualification_only=True, repo=before))
         partial = tmp / 'partial-controls'
         partial_records = partial / candidate.parent.name
         partial_records.mkdir(parents=True)
@@ -224,6 +232,27 @@ def main():
         (partial_records / lockchain.REVOKED_NAME).write_bytes(b'')
         refuses('partial controls cannot fall back to the historical candidate',
                 lambda: builder.load_lock(candidate, release=True, qualification_only=True, repo=partial))
+        def qualified_origin(repo):
+            records = repo / candidate.parent.name
+            current = lockchain.load(records).lock
+            ok(builder.load_lock(records / lockchain.LOCK_NAME, release=True,
+                                 qualification_only=True, repo=repo) == current,
+               'nonpublishing origin accepts the active qualified lock')
+            for historical in (candidate, records / lockchain.HISTORY_NAME / '0.json'):
+                try:
+                    builder.load_lock(historical, release=True, qualification_only=True, repo=repo)
+                except c.Rejected as exc:
+                    ok(str(exc) == 'seed-lock: historical candidate origin is only available before initial control records',
+                       'qualified origin rejects historical candidate: ' + historical.name)
+                else:
+                    raise AssertionError('qualified origin accepted a historical candidate')
+        after = tmp / 'after-initial'
+        lockchain.initial(after / candidate.parent.name, candidate, 'f'*64)
+        shutil.copyfile(candidate, after / candidate.parent.name / candidate.name)
+        qualified_origin(after)
+        if lockchain.present(candidate.parent):
+            # Also cover the actual control bytes in a post-initial checkout.
+            qualified_origin(ROOT)
         controls = tmp / 'saved-control-source'
         lockchain.initial(controls, candidate, 'f'*64)
         saved = tmp / 'retained-inputs'
