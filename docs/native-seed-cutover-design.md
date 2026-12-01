@@ -11,7 +11,7 @@
 ### 1.1 P0 时的基线（历史快照）
 
 以下是 P0 的八件/schema 1 旧状态。P1 已实现九件/schema 2 与不可覆盖发布，P2 已实现 lock 消费；
-当前尚无真实 qualified lock，release 被机器冻结，源码启动器默认仍 jar，显式 native 两阶段缓存见 §15。
+P3-4 已生成首份真实 qualified lock，来源与 F1 候选证据见 §21；P3 生产放行尚未完成，源码启动器默认仍 jar，显式 native 两阶段缓存见 §15。
 
 - **发布合同是八件资产，schema 1**。`.github/workflows/release.yml` 的 publish 步把资产分成两张表：
   `INSTALL_ASSETS`（`dawn-selfhost.jar`、`dawn-selfhost.jar.sha256`、`dawnc-linux-x86_64`、
@@ -1406,3 +1406,63 @@ GPU 冻结继续独立有效；不因 Markdown 排除或编译摘要相同而绕
 
 本刀不生成真实 qualified lock、不跑 initial/final-inputs/B 的正式资格、不补正式配对或演练样本、不计七日窗口，
 不切默认、不推 tag、不发布或部署。F0 合入后的内容对账、F1 实际托管快照与首次真实 lock push 成本复核仍由后续刀完成。
+
+## 21. P3-4：F0′、新 initial 与 F1 候选证据（2026-12-01）
+
+P3-4a 合入实际 main `e75a1d91844683a502bb1e2fad6d56489ce95dd3` 后，
+[push CI 46752529269](https://github.com/dawnop/dawn-lang/actions/runs/46752529269) completed/success，
+59 个实际 job 全 success，600 个实际 steps 均 completed 且 success/skipped，逐 job 的步骤集合与原 F0 一致。
+相对 §20 原 F0，整树仅改变编排自测与本设计页；3097 个保守编译文件中，只有编排自测改变。
+源码清单由 `4d39c8a887d86195275ba314ef754dc4aacc1379f329b0200295cacce57f1fff` 变为下表的 F0′ 摘要。
+跨主机 recipe、有效 S/std/runtime、全部 workflow/steps.lock、57 个 gate job 的逐项 run-text 摘要、
+222 个 run steps、31 个 families、41020 job-s 预算及 tile inputs 均保持原值。
+该次主线 native 仍为 pending_initial、eligible=false、零冷建，不是 F1 样本。
+
+补裁十五要求重新资格：旧控制提交和旧 receipt 只留历史证据，未并入、未复用或改签。
+[新托管 initial 资格 46758535820](https://github.com/dawnop/dawn-lang/actions/runs/46758535820)
+在上述原始 main SHA 上只执行一次 initial-seed 完整 run 和独立 verify，attempt=1，三个 job 全 success。
+整轮墙钟 2023 秒，run 1594 秒、独立 verify 7 秒；
+13 项 run 检查与 2 项独立 verify 全 exit 0，Q1-Q10 齐全，内部双冷 root 的四份 B/C 身份一致。
+这是一次 initial 资格，formal_pairs=0；不替代最终三组或 B 自身的种子资格。
+
+| 身份 | 实际值 |
+|---|---|
+| 实际 image | `ubuntu24/20261122.23.1` |
+| 受测 S ELF | `e1506ef0aee7978a00fa07a0c2eebe565a2a35fc788128590d6106baeaf0186f` |
+| S 配对 std | `d3a1b994ca6faa0a5a62181e538e29f157670a161cea3ad838048452e9592064` |
+| S 配对 runtime | `9410639f9fbc498c75282ed3d5b2d37f7bada379708e066f2a2a0360d40336ee` |
+| F0′ portable source inventory | `b74815c4b91f6cdd67d83517afdb2e6c00078eb1bb1bc18a45cc98f1fa84428d` |
+| 本机 compilation | `5d0fb041bfb28a7ead357d0fb170368691712bcd4992bc026f8328834eebe38b` |
+| 实际托管 compilation | `6d893af6a12fd128f2a17d7788997ec2d25bdea4fe173de00f3bf9cf9d4b1456` |
+| 实际托管 compilation 工具链身份 | `b9e9bb3dbf59a8e2ffaf3a78710cc5cae73b3116de1481b8355d0ec7337e32d0` |
+| 完整工具链记录 | `d6890373808f4978231d82ab337fe502c16609444e3131bca44a577c87ad849e` |
+| 跨主机 recipe identity | `787ca4038c64b8d163689ec04bfe213c5e3be12118c85609ed8417333cfe976f` |
+| 新 initial 资格 receipt | `f1a207616adb73ea67f65a17918cc7edacb71e988aef61bd2595c7248bd154c4` |
+| 本轮 B | `c0c1984ed82595c7ba2a28e6604d57a12b107a1ff866aad3b893b9ae534174b0` |
+| 新 lock 原始字节 | `c4ccabf76c5eb236e6761b26695e0bae1f98d42c2cd4591b4d1e268e1fb33b3b` |
+| history/0 原始 candidate 字节 | `baaf9634852b7a92aef55906a582956efdfb2d71abb3d1c15dd9771bd9af4a5d` |
+| tile inputs | `969bf723414c` |
+
+实际 clang 18.1.3 (1ubuntu1)、GCC13 静态输入、GNU ld 2.42 及资格 flags 与 §20 的配方身份相同。
+保留托管快照上的 F0′ 对账值为 `acf0df87a4796e3df9a830295ba943b12705c8cbde71f08266ea7fe44c48f740`，
+与本轮实际 compilation 分开登记。新快照仅少了非配方头文件 usr/include/cifsidmap.h；image、recipe 与 B 不变。
+依补裁七保留两份完整原始快照，不归一化或跨主机强求相同摘要。本轮新资格覆盖实际快照；
+同一新快照上重算原 F0 为 `45e6e3f9aa042ab7a8a94752497b6a698417a07bf3ab1c975e4f4aa99549df63`，
+与本轮 F0′ 仍仅 source_sha256 因编排自测改变；晋级读者核当前编译输入与新 receipt 精确一致。
+资格包原始 source commit/tree 始终为 `e75a1d91844683a502bb1e2fad6d56489ce95dd3` / `5162c0fdae8755094111a9af8ccdfeac05d1e134`，
+没有改签成控制或文档提交的 SHA；控制层和 compilation 分别验证。
+完整资格 artifact 为 `native-seed-qualification-f1a207616adb73ea67f65a17918cc7edacb71e988aef61bd2595c7248bd154c4`；
+同轮另留 certificate、set、diagnostics 和全量 evidence，共五份，到期时间 `2027-03-01T22:19:49Z`。
+全部 ZIP 核 GitHub API digest 与 CRC；完整 tar 清单、原始模式、日志摘要、实际 job/runner 身份及生产晋级读者均已复验。
+90 天 artifact 只作中转，§18.3 的正式 Release 永久附包要求继续适用。
+
+全部验证成功后才调用 advance-native-seed.py initial，原子生成 sequence=1、state=qualified、chain=jar 的 lock/history。
+S/std/runtime、历史注册事实与 candidate 原字节保持原样，撤销集为空。
+使用当前 inputs 划分逐件比较编译文件的字节和可执行位，控制记录及本文档前后的本机、托管 compilation 均不变。
+
+**F1 定义与待核项：**本 PR 登记 F1 候选。合入后须在实际 main SHA 上执行
+`native-seed-chain.py check --base e75a1d91844683a502bb1e2fad6d56489ce95dd3`，
+复核完整控制链、同一实际工具链上的 compilation，以及 §19 的 job/steps、image、selector/lock 语义和准备形态，
+再登记真实锁定路径的一次 A/B 冷建、热查询不重建和准备成本，全部一致后才确认 F1。
+七日样本按 UTC 从首次合格的真实成功 main push 起计；本次 dispatch 和 pending 路径都不贡献样本。
+正式三组、B 自身资格、五项演练和七日收口仍由后续刀交付，P4 尚未放行。
