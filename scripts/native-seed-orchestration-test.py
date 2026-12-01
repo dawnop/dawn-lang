@@ -10,11 +10,12 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 from unittest.mock import patch
 
-from native_seed import contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support
+from native_seed import contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support, toolchain
 import native_release as nr
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +75,27 @@ def qualified(directory):
 def main():
     with tempfile.TemporaryDirectory(prefix='native-orchestration-test-') as tmp:
         tmp = Path(tmp)
+        def recipe_path_control(omit=None):
+            with tempfile.TemporaryDirectory(prefix='native-recipe-tools-') as private:
+                private = Path(private)
+                tools = private / 'bin'
+                tools.mkdir()
+                for name in toolchain.TOOLS:
+                    if name != omit:
+                        (tools / name).symlink_to(shutil.which(name))
+                units = private / 'units'
+                units.mkdir()
+                (units / 'main.c').write_text('int main(void) { return 0; }\n')
+                depfiles = private / 'deps'
+                result = subprocess.run(['/bin/bash', str(ROOT / 'scripts/cc-units.sh'), '--qualification',
+                        '--depfiles', str(depfiles), '--runtime', str(ROOT / 'runtime/c'),
+                        '-o', str(private / 'output'), str(units)], capture_output=True,
+                        env={'PATH': str(tools), 'CC': '/usr/bin/true', 'CC_JOBS': '1', 'TMPDIR': str(private)})
+                if result.returncode != 0 or not depfiles.is_dir():
+                    raise ValueError('captured tool path cannot execute the actual depfile recipe: ' + result.stderr.decode())
+        recipe_path_control()
+        ok(True, 'captured helper path executes the actual depfile recipe')
+        refuses('missing mkdir helper is detected', lambda: recipe_path_control('mkdir'))
         directory = tmp / 'qualification'
         sha = qualified(directory)
         reader = lambda: o.advance().qualification_receipt(directory, 'seed-promotion')

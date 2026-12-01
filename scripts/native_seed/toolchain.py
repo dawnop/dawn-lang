@@ -13,7 +13,7 @@ from native_seed.recipe import STAGE_OPTIONS, compiler_probe, qualification_flag
 
 RECIPE = 'ubuntu24-clang18.1.3-gcc13-static-v2'
 SCAFFOLD = ('src', 'seed', 'emitter', 'out', 'home', 'tmp', 'dev', 'proc', 'etc', 'run')
-TOOLS = ('bash', 'env', 'dirname', 'find', 'sort', 'mktemp', 'rm', 'wc', 'tr', 'cut', 'xargs')
+TOOLS = ('bash', 'env', 'dirname', 'find', 'sort', 'mktemp', 'mkdir', 'rm', 'wc', 'tr', 'cut', 'xargs')
 FORBIDDEN = re.compile(r'^(?:java(?:c)?|jre|jdk|libjvm\.so|ccache|sccache)(?:[.-].*)?$')
 
 GCC_DIRECTORY = '/usr/lib/gcc/x86_64-linux-gnu/13'
