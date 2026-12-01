@@ -97,7 +97,8 @@ def main():
         elif args.command == 'collect':
             execution = provenance.hosted(c.git(ROOT, 'rev-parse', 'HEAD').decode().strip())
             rows = [c.read_json(p) for p in sorted(args.work.rglob('arm.json'))]
-            c.atomic_json(args.out, o.pairs(rows, args.mode, execution))
+            registry = json.loads(gh('api', f'repos/{execution["repository"]}/actions/runs/{execution["run_id"]}/jobs?filter=latest&per_page=100'))
+            c.atomic_json(args.out, o.pairs(rows, args.mode, execution, registry['jobs']))
         elif args.command == 'archive':
             o.archive(args.work, args.out)
         else:
