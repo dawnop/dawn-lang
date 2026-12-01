@@ -31,8 +31,8 @@ def prepare(args):
     c.atomic_json(work / 'preparation.json', {'execution': execution, 'image': o.runner(),
                   'mode': args.mode, 'group': args.group, 'root': args.root, 'started': time.time(),
                   'disk_before': shutil.disk_usage(work)._asdict()})
-    lock = ROOT / 'scripts' / ('native-seed-candidate-v0.104.0.json' if args.mode in ('initial', 'mechanism')
-                              else 'native-seed-lock.json')
+    lock = ROOT / ('scripts/native-seed-candidate-v0.104.0.json' if args.mode in ('initial', 'mechanism')
+                   else 'scripts/native-seed-lock.json')
     if args.mode == 'promotion':
         c.require(args.origin_run and args.origin_run.isdigit(), 'qualification-origin', 'explicit origin run required')
         info = json.loads(gh('api', f'repos/{execution["repository"]}/actions/runs/{args.origin_run}'))

@@ -218,9 +218,10 @@ def main():
         refuses('nonpublishing origin refuses a substituted candidate',
                 lambda: builder.load_lock(other, release=True, qualification_only=True, repo=ROOT))
         partial = tmp / 'partial-controls'
-        (partial / 'scripts').mkdir(parents=True)
-        shutil.copyfile(candidate, partial / 'scripts' / candidate.name)
-        (partial / 'scripts' / lockchain.REVOKED_NAME).write_bytes(b'')
+        partial_records = partial / candidate.parent.name
+        partial_records.mkdir(parents=True)
+        shutil.copyfile(candidate, partial_records / candidate.name)
+        (partial_records / lockchain.REVOKED_NAME).write_bytes(b'')
         refuses('partial controls cannot fall back to the historical candidate',
                 lambda: builder.load_lock(candidate, release=True, qualification_only=True, repo=partial))
         controls = tmp / 'saved-control-source'
@@ -323,11 +324,11 @@ def main():
         installer=nr.installer
         refuses('production rejects rehearsal name',lambda:installer.release_tag('rehearsal-p3-1-1'))
         ok(installer.release_tag('rehearsal-p3-1-1','rehearsal'),'explicit rehearsal tag')
-        for path in (None, ROOT/'scripts', tmp/'checkout/scripts'):
+        for path in (None, candidate.parent, tmp/'checkout/records'):
             (tmp/'checkout/.git').mkdir(parents=True,exist_ok=True)
             refuses('rehearsal rejects missing or repository destination',lambda:installer.rehearsal_destination(path))
         link=tmp/'link';link.symlink_to(ROOT)
-        refuses('rehearsal rejects symlink destination',lambda:installer.rehearsal_destination(link/'scripts'))
+        refuses('rehearsal rejects symlink destination',lambda:installer.rehearsal_destination(link/'records'))
         ok(installer.rehearsal_destination(tmp/'isolated') == tmp/'isolated','isolated temporary destination')
         with patch.object(installer.tempfile, 'gettempdir', return_value='/native-seed-test-temporary'):
             ok(installer.rehearsal_destination('/native-seed-test-temporary/isolated') ==
@@ -355,7 +356,7 @@ def main():
         # Real CLI rejection occurs before any network request or record mutation.
         for command,target in (('promote','rehearsal-p3-1-1'),('rollback','1'),('revoke','a'*64)):
             result=subprocess.run([sys.executable,str(ROOT/'scripts/advance-native-seed.py'),command,target,
-                                   '--env','rehearsal','--scripts-dir',str(ROOT/'scripts')],capture_output=True)
+                                   '--env','rehearsal','--scripts-dir',str(candidate.parent)],capture_output=True)
             ok(result.returncode != 0 and b'rehearsal' in result.stderr,'CLI rejects repository write: '+command)
         import json
         origin_commit = 'd'*40
