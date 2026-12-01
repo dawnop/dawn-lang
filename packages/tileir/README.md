@@ -590,9 +590,8 @@ body 满足结合律、identity 正确，并在 reduce 中满足交换律。上�
 仍须对新的固定工具另做独立资格才能解除相应限制；不提供版本 fallback。
 详见[设计文档](../../docs/tile-backend-design.md) §6.0.1。
 
-The GEMM factory in `scripts/tile-golden/kernels.dawn` supports BF16 and F16
-inputs with an associated F32 accumulator. Its identity and launch-time scale
-epilogues produce F32; bias plus ReLU converts to BF16 after the F32 addition.
-The older F16 matmul retains F16 accumulation and output. The GEMM defaults
-are not performance measurements. F16 device tests use a separate exact
-corpus, a fixed 0.001 absolute tolerance corpus, and typed host launches.
+`scripts/tile-golden/kernels.dawn` 中的 GEMM 工厂支持 BF16 与 F16 输入，
+关联累加类型为 F32。identity 与启动标量 scale epilogue 输出 F32；bias+ReLU 在
+F32 加法后转为 BF16。旧 F16 matmul 保留 F16 累加与输出。GEMM 默认计划未经计时，
+不作性能声明。F16 设备验证使用独立精确语料、预先固定绝对容差 0.001 的一般语料，
+并通过类型化宿主入口实际启动。
