@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts/java-metadata'))
 from prepare import prepare
 from semantic import source_cases
+from doc_metadata_test import verify_oracle
 
 PACKAGES = ('fspath', 'inflate', 'json', 'sha2', 'sqlite', 'tea-core',
             'tea-dom', 'tea-term', 'tileinterp', 'tileir', 'tileref',
@@ -29,7 +30,17 @@ def cpu_command(command):
     return [sys.executable, str(ROOT / 'scripts/cpu-limit.py'), '30', '--', *command]
 
 
+def jvm_oracle(command):
+    # The allowance counts every thread. Host-sized JIT pools can spend it
+    # compiling in parallel before this short oracle produces any bytes.
+    env = dict(os.environ, DAWN_JVM_OPTS=(
+        '-Xss512m -Xmx2g -XX:+UseSerialGC -XX:ActiveProcessorCount=2'))
+    return subprocess.run(cpu_command(command), cwd=ROOT, env=env,
+                          capture_output=True)
+
+
 def check(binary, work):
+    verify_oracle(jvm_oracle, ROOT)
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     # Keep launcher rebuild messages outside the oracle's diagnostic channel.
@@ -75,9 +86,8 @@ def check(binary, work):
 
     def compare(label, target, args, code=0, fragment=None):
         result = native(label, args, code, fragment)
-        oracle = subprocess.run(cpu_command([
-            str(ROOT / 'bin/dawn'), 'doc', '--std', str(ROOT / 'std'), str(target)]),
-            cwd=ROOT, capture_output=True)
+        oracle = jvm_oracle([
+            str(ROOT / 'bin/dawn'), 'doc', '--std', str(ROOT / 'std'), str(target)])
         (work / (label + '.jvm.stdout')).write_bytes(oracle.stdout)
         (work / (label + '.jvm.stderr')).write_bytes(oracle.stderr)
         (work / (label + '.jvm.rc')).write_text(str(oracle.returncode) + '\n')
