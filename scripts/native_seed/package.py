@@ -4,10 +4,39 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from native_seed import cold, contract as c, inputs, provenance, qualification as q, rehearsal, toolchain
+from native_seed import builder, cold, contract as c, inputs, lockchain, provenance, qualification as q, rehearsal, toolchain
 
 REPLAY_SENTENCES = (b'OK: fixed point', b'OK: standalone closure',
                     b'OK: converges to the current compiler byte-for-byte', b'replay complete:')
+
+
+def retain_inputs(directory, lock_path, chain_receipt=None, origin_lock=None, origin_builder=None):
+    """Keep every non-system input needed to verify after transport expires."""
+    directory = Path(directory)
+    def snapshot(source, destination):
+        source = Path(source)
+        value = builder.load_lock(source)
+        destination.mkdir()
+        target = destination / lockchain.LOCK_NAME
+        target.write_bytes(c.regular_bytes(source))
+        if value['state'] == 'qualified':
+            shutil.copytree(source.parent / lockchain.HISTORY_NAME, destination / lockchain.HISTORY_NAME)
+            revoked = source.parent / lockchain.REVOKED_NAME
+            if revoked.exists() or revoked.is_symlink():
+                (destination / lockchain.REVOKED_NAME).write_bytes(c.regular_bytes(revoked))
+        c.require(builder.load_lock(target) == value, 'qualification-input', 'saved control snapshot differs')
+        return value
+    subject = snapshot(lock_path, directory / 'subject')
+    if subject['state'] == 'proposed':
+        c.require(all((chain_receipt, origin_lock, origin_builder)), 'qualification-origin',
+                  'a proposed seed must retain its complete builder origin')
+        origin = directory / 'origin'
+        snapshot(origin_lock, origin)
+        (origin / 'chain-receipt.json').write_bytes(c.regular_bytes(chain_receipt))
+        (origin / 'dawnc-stage-a').write_bytes(c.regular_bytes(origin_builder))
+        c.require(subject['registration']['evidence_sha256'] ==
+                  c.digest(c.canonical(c.read_json(origin / 'chain-receipt.json'))),
+                  'qualification-origin', 'saved builder origin differs from the proposal')
 
 
 def jvm_chain(repo, destination, java21, java26, seed_cache, commit):

@@ -1155,9 +1155,10 @@ origin tag 必须仍指向 metadata commit，晋级前后重查，正式与演�
 
 **九件/schema 2 合同不变。** 另以独立补充资产名
 `native-seed-qualification-<lock.lineage.qualification_sha256>.tar.gz` 附在正式 Release，
-不加入 INSTALL_ASSETS、REPORT_ASSETS 或九件 aggregate。包内保留完整资格目录、原始/独立验证日志、
+不加入 INSTALL_ASSETS、REPORT_ASSETS 或九件 aggregate。包内保留完整资格目录、实际 subject 的 lock/history/revoked 快照、proposed B 的 origin receipt/A/输入 lock 链、原始/独立验证日志、
 双 root traces/产物、源码、工具链、JVM/replay 与逐文件清单；共享 Git clone 先物化对象，不留外部 alternates。
-清单记录原始绝对目录，供在隔离环境按原路径重放；不能原地改路径后冒充 exact-checkout verify。
+独立 verify 仍回到原始 commit；可显式以包内 `subject/native-seed-lock.json` 和 `origin/` 三件来源参数复验，
+不依赖已过期的外部 origin artifact，也不把后来增长的控制链冒作原始输入。清单记录原始绝对目录，供在隔离环境按原路径重放；不能原地改路径后冒充 exact-checkout verify。
 九件聚合目录仍只包含固定九名，补充包单独下载；发布封存时通常为九件加 S 包，晋级 B 后再附 B 包，
 物理文件数可以是十或十一，但九件协议的清单、字段与封存字节不变。
 晋级消费者同时核对 completed、verified、invocations 及每份日志的实际摘要，篡改日志不可消费。

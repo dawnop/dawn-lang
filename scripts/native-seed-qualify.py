@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from native_seed import builder, cold, contract as c, provenance
+from native_seed import builder, cold, contract as c, package, provenance
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,6 +56,7 @@ def main():
                       args.java21, args.java26, args.seed_cache)), 'arguments',
                       'explicit reason, seed, paired tree, toolchain, JDKs and JVM seed cache required')
             cold.new_directory(out)
+            package.retain_inputs(out, lock, args.chain_receipt, args.origin_lock, args.origin_builder)
             commands = [
                 ('capture', seed_cli + ['capture', *common, '--commit', args.commit, '--lock', str(lock),
                                        '--out', str(out / 'capture')]),

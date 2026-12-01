@@ -15,7 +15,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from native_seed import builder, contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support, toolchain, qualification
+from native_seed import builder, contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support, toolchain, qualification, package as evidence_package
 import native_release as nr
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -223,6 +223,14 @@ def main():
         (partial / 'scripts' / lockchain.REVOKED_NAME).write_bytes(b'')
         refuses('partial controls cannot fall back to the historical candidate',
                 lambda: builder.load_lock(candidate, release=True, qualification_only=True, repo=partial))
+        controls = tmp / 'saved-control-source'
+        lockchain.initial(controls, candidate, 'f'*64)
+        saved = tmp / 'retained-inputs'
+        saved.mkdir()
+        evidence_package.retain_inputs(saved, controls / lockchain.LOCK_NAME)
+        lockchain.set_chain(controls, 'native', 'mechanism-control')
+        ok(lockchain.load(saved/'subject').lock['sequence'] == 1 and lockchain.load(controls).lock['sequence'] == 2,
+           'complete qualification retains the original control snapshot after later transitions')
         directory = tmp / 'qualification'
         sha = qualified(directory)
         reader = lambda: o.advance().qualification_receipt(directory, 'seed-promotion')
