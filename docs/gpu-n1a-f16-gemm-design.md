@@ -1,5 +1,7 @@
 # GPU N1a：F16 输入、F32 累加 GEMM
 
+> 状态：**current**。实现和三卡设备对账已完成，最终门禁与 CI 随 PR 验收。
+
 本刀复用 `GemmElem[D].Acc`，增加 F16→F32 实例，保留旧 F16→F16 matmul 的入口和字节。
 identity、启动标量 scale、bias+ReLU→BF16 共用既有 epilogue；不增加 F16 输出。
 计划沿用未计时的 BF16 GEMM 三档，不作性能声明。
