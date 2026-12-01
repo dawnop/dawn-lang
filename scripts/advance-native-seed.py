@@ -32,7 +32,7 @@ import urllib.request
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from native_seed import builder, contract as c, inputs, lockchain, provenance, toolchain  # noqa: E402
+from native_seed import builder, contract as c, environment, inputs, lockchain, provenance, toolchain  # noqa: E402
 import native_release as nr  # noqa: E402
 import repo_env  # noqa: E402
 
@@ -74,6 +74,13 @@ def qualification_receipt(directory, reason):
                   [row.get('name') for row in done.get('checks', [])] == steps and
                   all(row.get('exit_code') == 0 for row in done['checks']),
                   'lock-qualification', f'{name} is missing, incomplete or from another receipt')
+        for row in done['checks']:
+            suffix = '.independent.log' if name == 'verified.json' else '.log'
+            c.require(row.get('log_sha256') == c.digest(c.regular_bytes(directory / (row['name'] + suffix))),
+                      'lock-qualification', 'qualification log was changed: ' + row['name'])
+        if name == 'completed.json':
+            c.require(c.read_json(directory / 'invocations.json') == done['checks'],
+                      'lock-qualification', 'qualification invocation records differ')
     return c.digest(receipt_bytes), request['commit']
 
 
@@ -116,7 +123,7 @@ def evidence_from_assets(assets, tag, commit, lock_path, repo):
               'release metadata names another commit than the tag')
     payload = (Path(assets) / c.ASSET).read_bytes()
     native = info['native']
-    version = f'dawnc {tag[1:]} (native)'
+    version = f'dawnc {info["release"]["version"]} (native)'
     c.verify_elf(payload)
     c.require(native['sha256'] == c.digest(payload) and native['size'] == len(payload), 'seed-digest',
               'payload differs from its metadata')
@@ -151,10 +158,12 @@ def promote(args):
     lock_path = lockchain.paths(args.scripts_dir)[0]
     loaded = lockchain.load(args.scripts_dir)
     tag = args.target
+    environment.tag(tag)
     c.require(lockchain.version_key(tag) > max(lockchain.version_key(i[0]['seed']['tag']) for i in loaded.chain),
               'lock-version', 'a promotion needs a tag above every seed ever locked')
     c.require(args.qualification is not None, 'lock-qualification', 'promotion requires --qualification')
     commit, again = resolve_tag(args.repo, args.origin, tag)
+    nr.installer.release_origin(tag, environment.MODE.get(), commit)
     receipt, receipt_commit = qualification_receipt(args.qualification, 'seed-promotion')
     # Compilation identity is checked below; a control-only commit needs no new qualification.
     ref = f'refs/dawn-advance-native-seed/{tag}'
@@ -187,8 +196,13 @@ def main():
     parser.add_argument('--repo', type=Path, default=HERE.parent)
     parser.add_argument('--origin', default=os.environ.get('DAWN_SEED_ORIGIN', 'origin'))
     parser.add_argument('--assets', type=Path, help='nine already downloaded assets, for a local rehearsal')
+    parser.add_argument('--env', choices=('prod', 'rehearsal'), default='prod')
     args = parser.parse_args()
     try:
+        environment.select(args.env, args.scripts_dir)
+        if args.env == 'rehearsal':
+            c.require(args.command in ('promote', 'rollback', 'revoke'), 'rehearsal-command',
+                      'rehearsal only supports promote, rollback and revoke')
         if args.command == 'initial':
             c.require(args.target is None and args.qualification is not None, 'arguments',
                       'initial takes only --qualification')

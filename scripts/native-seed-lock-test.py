@@ -412,6 +412,17 @@ def qualification_suite(tmp):
             if value is not None:
                 (directory / file).parent.mkdir(parents=True, exist_ok=True)
                 (directory / file).write_bytes(c.canonical(value))
+        for file in ('completed.json', 'verified.json'):
+            if files[file] is None:
+                continue
+            for row in files[file]['checks']:
+                suffix = '.independent.log' if file == 'verified.json' else '.log'
+                data = b'controlled qualification transcript\n'
+                (directory / (row['name'] + suffix)).write_bytes(data)
+                row['log_sha256'] = c.digest(data)
+            (directory / file).write_bytes(c.canonical(files[file]))
+        if files['completed.json']:
+            (directory / 'invocations.json').write_bytes(c.canonical(files['completed.json']['checks']))
         (directory / 'receipt.json').write_bytes(receipt)
         return directory
 

@@ -131,7 +131,8 @@ def plan(binary, source):
     return c.digest(run.stdout)
 
 
-def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', release=False, live=False, development_cc=False):
+def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', release=False, live=False, development_cc=False,
+          qualification_only=False):
     repo, out, seed = Path(repo).absolute(), c.safe_destination(out), Path(seed).absolute()
     c.require(final_stage in ('B', 'C') and jobs == 1, 'stage-pairing', 'B or C and CC_JOBS=1 required')
     c.require(not out.exists(), 'destination', 'native builder requires a new output directory')
@@ -140,7 +141,12 @@ def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', re
         c.require(not any(name in os.environ for name in
                           ('DAWN_SEED', 'DAWN_NATIVE_SEED', 'DAWN_SEED_CHAIN', 'DAWN_NATIVE_SEED_LOCK')),
                   'seed-override', 'release forbids all seed overrides')
-    lock = load_lock(lock_path, release)
+    c.require(not qualification_only or release, 'execution-origin', 'qualification origin requires the release workflow')
+    lock = load_lock(lock_path, release and not qualification_only)
+    if qualification_only and lock['state'] != 'qualified':
+        candidate = Path(repo) / 'scripts/native-seed-candidate-v0.104.0.json'
+        c.require(c.regular_bytes(lock_path) == c.regular_bytes(candidate) and lock['state'] == 'candidate',
+                  'seed-lock', 'nonpublishing origin requires the actual historical candidate or qualified lock')
     lockchain.verify_seed_bytes(c.regular_bytes(seed), lock)
     commit = c.git(repo, 'rev-parse', 'HEAD').decode().strip()
     execution = provenance.hosted(commit, release=True) if release else provenance.development(commit)

@@ -325,8 +325,11 @@ event / original run / attempt / image / steps / source / seed / toolchain / rec
 
 ### 4.5 五项演练的判据
 
-全部在 P2 实现完成后，对**真实已发布的 tag**（v0.104.0 与 v0.106.0 的 native 产物，加 P4 之前的演练 tag）
-执行，不用原型本地目录代替：
+按补裁十四采用同仓双环境。生产入口默认 `--env prod`，拒绝所有演练名；
+`promote/install/rollback/revoke --env rehearsal` 只在临时目录操作，发布对象必须是
+`rehearsal-p3-*` prerelease。两环境共用 schema 2、九件聚合、origin tag 与 metadata commit 校验，
+不以旧 schema 1 或原型事务代替。演练 lock/history/revoked 不得写入任何源码检出。
+历史 v0.104.0 只作真实起始种子，真实 v0.106.0 JAR 安装只作升级保旧的起点。
 
 | 演练 | 通过判据 | 不通过的信号 |
 |---|---|---|
@@ -334,7 +337,7 @@ event / original run / attempt / image / steps / source / seed / toolchain / rec
 | 回滚 | 回滚到历史种子，生成回滚记录，之后以该种子完成一次冷链且产物与回滚前用同一历史种子编出的字节相同 | 回滚后产物不同或记录缺字段 |
 | 撤销再入选拒绝 | 撤销一个摘要后，晋级与回滚两个入口都拒绝它；当前种子被撤销时启动器失败关闭 | 任一入口放行，或启动器回退到别的种子 |
 | 无 Java 冷安装 | 干净容器（`PATH` 中无 `java`，无 JDK 目录），仅用九件资产里的 installer 安装，`--version` 与完整 build id 正确，并能在空目录里 `run` 一个 hello；过程审计 Java exec = 0、外网 syscall 只限下载 | 出现任何 Java exec，或 installer 需要 JAR |
-| 升级失败保旧 | 安装一个故意损坏的版本（错摘要、错版本串、错 build id、截断）均被拒绝，原 `bin/dawn` 的字节不变 | 旧字节被改动 |
+| 升级失败保旧 | 先安装真实 v0.106.0 JAR 链；再安装故意损坏的演练版本（错摘要、错版本串、错 build id、截断），均被拒绝，原 `bin/dawn` 与 JAR 字节不变 | 旧字节被改动 |
 
 K5 的 P 前 no-go 清单第 4 项（原型与模块 installer 不替代生产验收）由本表闭合。
 
@@ -1099,3 +1102,64 @@ P0 原型的所有调用/文档/门禁台账引用已迁至生产协议，并按
 源码启动器仍可要求 Python 3.11+；installer 的 Python 3.10 独立实测不改变源码依赖。
 P3 仍须最终输入资格、真实 qualified lock、拟晋级 B 自身资格/独立 verify、三组配对与七日/十次观测；
 本刀的夹具和双链对拍不代替这些条件。热启动 ≤0.1 秒是 P4 后的新债，不并入 pre3。
+
+## 18. P3-1 托管资格与同仓双环境（补裁十四，2026-12-01）
+
+`native-seed-qualify.yml` 提供 `workflow_dispatch` 与 `workflow_call`，不进入 push 路径。
+`release.yml` 的 dispatch 可在无正式版本、无真实 lock 时调用它：`qualify-trial` 对实际历史候选执行
+一组两个完整资格任务，仅验编排；`qualify-initial` 执行 initial-seed；`qualify-pairs` 执行三组六次
+完整 final-inputs；`qualify-promotion` 消费显式 `origin_run` 的真实 B。每个任务分别调用原入口 run 与
+独立 verify，每次完整资格仍含内部双冷 root，不能把内部 root 算成两次资格，更不能跨组复用。
+六个任务固定编号，不 fail-fast，最多同时运行两个；每个任务保留实际 ImageOS/ImageVersion、runner 名、
+完整工具链快照、配方、lock/编译输入、receipt、冷链和 B 身份。汇总要求所有编号齐全，runner、目录、
+receipt 与冷链不可复用，配对输入与 B 全部相同；单组 mechanism 永远登记 formal_pairs=0。
+失败、取消和下载事故保留，不自动重跑资格或把失败组排除后凑数。
+
+### 18.1 无正式发布的 B 来源
+
+`release.yml` dispatch 的 `origin` 操作调用同一 builder 做 S→A→B→C，验证 B==C 后保留 A、B、完整
+receipt 和实际输入 lock。若尚无真实 lock，只能使用仓库登记的真实 v0.104.0 candidate，不能使用
+contract-fixture 或 development generation；这是不发布资产的 qualification-chain，生产 chain/produce
+继续要求完整 qualified lock。执行身份仍由真实托管 release workflow 产生，不能手工设置 GITHUB 字段。
+promotion 调度必须显式指定成功的 release workflow run，核其 exact SHA 与 receipt run，再由
+`describe-seed` 完整校验来源。资格在该来源的原 checkout 上执行 run/verify；后续控制或文档提交只可
+由晋级消费者重新比较 compilation 与受测 ELF，不改签旧 receipt。发布时仍重核真正 tag 的来源、B 与配对。
+
+### 18.2 演练环境
+
+`advance-native-seed.py promote/rollback/revoke --env rehearsal --scripts-dir <临时目录>` 与
+`install-native.py --env rehearsal --tag rehearsal-p3-<数字序列> --prefix <临时目录>` 是显式入口。
+环境是进程内选择，子进程默认生产，不能用继承的环境变量改变校验。生产读者拒绝演练种子/tag；
+演练写入拒绝缺省路径、源码检出（含其它 worktree）、非临时路径及符号链接路径。
+演练锁沿用 schema 2、历史 hash chain 和撤销规则，历史真实种子可作为起点；新发布必须是同仓
+`rehearsal-p3-*` prerelease。release.version 与实际编译器版本一致，演练 tag 表示传输身份，不能
+假装正式 v 版本。九件 producer、aggregate、installer 共用全部字段与摘要校验，仅显式选择 tag 命名空间。
+origin tag 必须仍指向 metadata commit，晋级前后重查，正式与演练都核发布类型；不改 metadata commit
+来适配传输。新环境的冷链读取可显式给 `native-seed.py ... --env rehearsal`，写入仍限临时目录。
+
+五项演练按 §4.5 执行。升级保旧先下载并核验真实 v0.106.0 JAR 与受信校验表，安装真实 JAR 链启动器；
+保存 bin/dawn 与 JAR 原字节，再分别给 schema 2 演练包注入错摘要、版本串、build id 和截断，要求全部拒绝
+且旧文件逐字节不变。无 Java 安装另外从空目录开始，不能以该 JAR 起点代替。
+本刀只做机制试跑，不生成 initial lock，不推进默认，不计正式 3/3，也不开始七日观察。
+
+### 18.3 完整资格包永久保存
+
+**九件/schema 2 合同不变。** 另以独立补充资产名
+`native-seed-qualification-<lock.lineage.qualification_sha256>.tar.gz` 附在正式 Release，
+不加入 INSTALL_ASSETS、REPORT_ASSETS 或九件 aggregate。包内保留完整资格目录、原始/独立验证日志、
+双 root traces/产物、源码、工具链、JVM/replay 与逐文件清单；共享 Git clone 先物化对象，不留外部 alternates。
+清单记录原始绝对目录，供在隔离环境按原路径重放；不能原地改路径后冒充 exact-checkout verify。
+晋级消费者同时核对 completed、verified、invocations 及每份日志的实际摘要，篡改日志不可消费。
+
+托管 artifact 以同一内容地址命名，留存 90 天，仅作中转。正式发布在九件 metadata 封存前，通过
+`native-seed-archive.py` 找到该完整 artifact，核成功 workflow、commit/run、完整归档清单、资格 receipt、
+独立 verify 与受测 S 后，附加并冷下载核对原字节。缺包、过期、摘要不符或已封存却缺包均拒绝发布；
+已有补充资产只校验，不覆盖。正式 tag 的长期保存依赖 Release 资产，不依赖 Actions 的 90 天时效。
+
+### 18.4 预算与机制验收
+
+新增 dispatch 不在 main push 路径，完整资格与来源链成本不计入 push-total；所有准备、run、verify、
+压缩上传的墙钟、磁盘与 artifact 字节按首次机制试跑记录。资格 timeout 暂留 180 分钟，首次托管测量后
+按三倍实际完整任务成本收口，不把原 release 单 root 的 429 秒当作完整资格成本。
+生产 release 的补充包传输另记 tag 成本。push 只增加编排/环境负控，实际增量与 Gate-Budget 随实现登记；
+P2 的 8.5 秒已在 pre1 计入，本刀不重复收费。steps_lock record 仍在每次 workflow 改动后执行。

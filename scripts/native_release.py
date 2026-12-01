@@ -38,7 +38,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 import native_seed.contract as c  # noqa: E402
-from native_seed import builder, lockchain  # noqa: E402
+from native_seed import builder, environment, lockchain  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("install_native", HERE / "install-native.py")
 installer = importlib.util.module_from_spec(spec)
@@ -104,7 +104,7 @@ def aggregate(directory, tag, lock=None):
                   "release-assets", f"{name} is not a regular file")
     raw = (directory / installer.METADATA).read_bytes()
     try:
-        info = installer.metadata_for(raw, tag)
+        info = installer.metadata_for(raw, tag, environment.MODE.get())
     except (ValueError, KeyError, TypeError) as exc:
         raise c.Rejected(f"release-metadata: {exc}") from exc
     c.require(raw == canonical(info), "release-metadata", "metadata is not in canonical form")
@@ -190,13 +190,14 @@ def produce(args):
 
 def _produce(args, chain_receipt):
     version = source_version()
-    tag = "v" + version
+    tag = args.expect_tag if environment.MODE.get() == 'rehearsal' else "v" + version
+    environment.tag(tag)
     commit = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, capture_output=True,
                             text=True, check=True).stdout.strip()
     tree = subprocess.run(["git", "rev-parse", "--verify", "HEAD^{tree}"], cwd=ROOT, capture_output=True,
                           text=True, check=True).stdout.strip()
     c.oid(commit, "source commit")
-    if args.expect_tag:
+    if args.expect_tag and environment.MODE.get() == 'prod':
         c.require(args.expect_tag == tag, "release-version",
                   f"tag {args.expect_tag} does not name source version {version}")
     out = c.safe_destination(args.out)
@@ -254,7 +255,7 @@ def _produce(args, chain_receipt):
     (out / installer.METADATA).write_bytes(canonical(info))
     aggregate(out, tag, lock_path)
     with tempfile.TemporaryDirectory(prefix="native-release-install-") as prefix:
-        installed = installer.install(tag, prefix, str(out))
+        installed = installer.install(tag, prefix, str(out), environment.MODE.get())
         c.require(installed.read_bytes() == native_bytes, "release-install", "installer wrote different bytes")
     return out
 
@@ -263,20 +264,22 @@ def _produce(args, chain_receipt):
 
 def chain(args):
     receipt = builder.build(ROOT, args.lock, args.seed_elf, args.seed_tree, args.out,
-                            args.cc, args.jobs, final_stage='C', release=True)
+                            args.cc, args.jobs, final_stage='C', release=True,
+                            qualification_only=args.command == 'qualification-chain')
     print(sha256(canonical(receipt)))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("chain")
-    p.add_argument("--lock", required=True)
-    p.add_argument("--seed-elf", required=True)
-    p.add_argument("--seed-tree", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--jobs", type=int, choices=(1,), default=1)
-    p.add_argument("--cc", default="/usr/lib/llvm-18/bin/clang")
+    for command in ('chain', 'qualification-chain'):
+        p = sub.add_parser(command)
+        p.add_argument("--lock", required=True)
+        p.add_argument("--seed-elf", required=True)
+        p.add_argument("--seed-tree", required=True)
+        p.add_argument("--out", required=True)
+        p.add_argument("--jobs", type=int, choices=(1,), default=1)
+        p.add_argument("--cc", default="/usr/lib/llvm-18/bin/clang")
     p = sub.add_parser("verify-chain")
     p.add_argument('--current-run', action='store_true')
     for name in ('lock', 'chain-receipt', 'native', 'builder'):
@@ -293,13 +296,17 @@ def main():
     p.add_argument("--expect-tag")
     p.add_argument("--skip-smoke", action="store_true")
     p.add_argument("--out", required=True)
+    p.add_argument('--env', choices=('prod', 'rehearsal'), default='prod')
     p = sub.add_parser("aggregate")
     p.add_argument("directory")
     p.add_argument("tag")
     p.add_argument("--lock")
+    p.add_argument('--env', choices=('prod', 'rehearsal'), default='prod')
     args = parser.parse_args()
     try:
-        if args.command == "chain":
+        if getattr(args, 'env', 'prod') == 'rehearsal':
+            environment.select(args.env, getattr(args, 'out', None) or args.directory)
+        if args.command in ("chain", "qualification-chain"):
             chain(args)
         elif args.command == "verify-chain":
             builder.verify_receipt(args.chain_receipt, ROOT, lockchain.release_lock(args.lock),

@@ -547,12 +547,17 @@ PYORDER
   fi
   for line in \
     'cp "$RUNNER_TEMP/chain/chain-receipt.json" native-chain/chain-receipt.json' \
-    'retention-days: 90' \
     'python3 -B scripts/native_release.py verify-chain --current-run \'; do
     if ! tool17_require_line "$release_file" "$line" "release.yml must transfer and verify the full chain: $line"; then
       errors=1
     fi
   done
+  # Only this producer's native-chain retention is part of its handoff.
+  # Dispatch adds separate failure archives; none can stand in for this one.
+  if [ "$(sed -n '/^  native-chain:/,/^  release:/p' "$release_file" | grep -c 'retention-days: 90')" -ne 1 ]; then
+    echo "release.yml must retain the production native chain for 90 days" >&2
+    errors=1
+  fi
   if [ "$(tool17_count_line "$release_file" '--chain-receipt native-chain/chain-receipt.json \')" -ne 2 ]; then
     echo "release.yml must pass the full chain to the transfer verifier and producer" >&2
     errors=1

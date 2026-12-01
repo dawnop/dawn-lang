@@ -31,7 +31,7 @@ import re
 import stat
 import tempfile
 
-from native_seed import contract as c
+from native_seed import contract as c, environment
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 LOCK_NAME = 'native-seed-lock.json'
@@ -53,6 +53,9 @@ def paths(scripts_dir=None):
 
 
 def version_key(tag):
+    if environment.MODE.get() == 'rehearsal' and type(tag) is str and tag.startswith('rehearsal-'):
+        environment.tag(tag)
+        return (1000000000, *map(int, tag.removeprefix('rehearsal-p3-').split('-')))
     match = TAG.fullmatch(tag)
     c.require(match is not None, 'seed-identity', f'not a release tag: {tag!r}')
     return tuple(int(x) for x in match.groups())
@@ -78,8 +81,12 @@ def validate_seed(seed):
     c.fields(seed, SEED_FIELDS, 'seed')
     c.require(seed['kind'] == 'native-elf' and seed['asset'] == c.ASSET, 'seed-kind', 'expected the native ELF asset')
     c.require(seed['target'] == c.TARGET, 'seed-target', 'unsupported seed target')
-    c.require(type(seed['tag']) is str and TAG.fullmatch(seed['tag']) and
-              seed['version'] == f'dawnc {seed["tag"][1:]} (native)', 'seed-identity', 'seed tag/version mismatch')
+    rehearsal = environment.MODE.get() == 'rehearsal' and type(seed['tag']) is str and seed['tag'].startswith('rehearsal-')
+    if rehearsal:
+        environment.tag(seed['tag'])
+    c.require(type(seed['tag']) is str and (rehearsal or TAG.fullmatch(seed['tag'])) and
+              (re.fullmatch(r'dawnc [0-9]+\.[0-9]+\.[0-9]+ \(native\)', seed['version']) if rehearsal else
+               seed['version'] == f'dawnc {seed["tag"][1:]} (native)'), 'seed-identity', 'seed tag/version mismatch')
     c.oid(seed['commit'], 'seed commit')
     c.sha(seed['sha256'], 'seed')
     c.require(is_int(seed['size']) and seed['size'] > 0, 'schema', 'invalid seed size')

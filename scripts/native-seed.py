@@ -123,8 +123,13 @@ def main():
     check = sub.add_parser('verify-cold', help='independently recheck cold execution and outputs')
     check.add_argument('--repo', type=Path, required=True)
     check.add_argument('--out', type=Path, required=True)
+    for entry in sub.choices.values():
+        entry.add_argument('--env', choices=('prod', 'rehearsal'), default='prod')
     args = parser.parse_args()
     try:
+        if args.env == 'rehearsal':
+            from native_seed import environment
+            environment.select(args.env, getattr(args, 'out', None) or getattr(args, 'source', None))
         if args.command == 'register-v0.104.0':
             historical_registration(args.repo, args.assets, args.out)
             print('OK historical native candidate registered; qualification pending')

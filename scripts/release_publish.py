@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import native_release as nr  # noqa: E402
 import native_seed.contract as c  # noqa: E402
+from native_seed import environment  # noqa: E402
 
 ADOPTED = (nr.API, nr.API_DIFF)
 SEAL = nr.installer.METADATA
@@ -60,7 +61,8 @@ class Gh:
         return self.run("release", "view", tag, check=False).returncode == 0
 
     def create(self, tag):
-        self.run("release", "create", tag, "--title", tag, "--generate-notes")
+        self.run("release", "create", tag, "--title", tag, "--generate-notes",
+                 *(["--prerelease", "--verify-tag"] if environment.MODE.get() == "rehearsal" else []))
 
     def assets(self, tag):
         out = self.run("release", "view", tag, "--json", "assets", "--jq", ".assets[].name").stdout
@@ -158,8 +160,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--dir", required=True)
+    parser.add_argument('--env', choices=('prod', 'rehearsal'), default='prod')
     args = parser.parse_args()
     try:
+        environment.select(args.env, args.dir)
         publish(Gh(), args.tag, args.dir)
     except (c.Rejected, OSError, subprocess.SubprocessError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
