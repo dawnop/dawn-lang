@@ -567,7 +567,7 @@ P2 只做机制，不改默认链，也不创建真实的 `scripts/native-seed-l
 | C / stage3 | B 再编同份当前源码与 current std/runtime | B 再编同份当前源码 | release/资格要求 B==C；不在每次源码缓存失效时强制构建 |
 
 `release-native.sh` 的局部 candidate-a/b 是同份 C 的两次独立链接，与本表 A/B 角色无关。
-公开资产仍为 §2.2 的九件：B ELF 及 sidecar、JAR reference 及 sidecar、metadata、installer、三件 report；
+安装与报告核心合同仍为 §2.2 的九件（长期资格包以 §18.3 的独立资产附加）：B ELF 及 sidecar、JAR reference 及 sidecar、metadata、installer、三件 report；
 A/C、C 中间文件与完整 chain receipt 不新增为公开资产。installer 只验证取得的 B，不声称独立重证 S→A→B→C。
 
 三类 receipt 各有边界：
@@ -731,7 +731,7 @@ lock/history/revoked、候选及待晋级描述记录属于控制层，不参加
 
 完整 chain receipt 必须记录来源、编译输入、工具链和逐阶段 whole/info/units/ELF 身份，producer 读取完整记录，
 拒绝缺 stage、换 A/B/receipt、错配对与错 CC，不从组装 runner 重新猜 CC。receipt 的规范摘要进入公开 proof；
-内部 artifact 跨 job 传递并保留 90 天，公开资产仍九件。默认链仍 jar，启动器缓存见 §15。
+内部 artifact 跨 job 传递并保留 90 天，核心协议仍九件；完整资格包长期保存见 §18.3。默认链仍 jar，启动器缓存见 §15。
 
 pre1 的具体接口：
 
@@ -1141,7 +1141,8 @@ promotion 调度必须显式指定成功的 release workflow run，核其 exact 
 `rehearsal-p3-*` prerelease。release.version 与实际编译器版本一致，演练 tag 表示传输身份，不能
 假装正式 v 版本。九件 producer、aggregate、installer 共用全部字段与摘要校验，仅显式选择 tag 命名空间。
 origin tag 必须仍指向 metadata commit，晋级前后重查，正式与演练都核发布类型；不改 metadata commit
-来适配传输。新环境的冷链读取可显式给 `native-seed.py ... --env rehearsal`，写入仍限临时目录。
+来适配传输。新环境的冷链读取可显式给 `native-seed.py ... --env rehearsal`，写入仍限临时目录；
+公开 cold-run 入口先按完整历史与撤销链验证 qualified lock，再读取快照输入或执行种子。
 
 五项演练按 §4.5 执行。升级保旧先下载并核验真实 v0.106.0 JAR 与受信校验表，安装真实 JAR 链启动器；
 保存 bin/dawn 与 JAR 原字节，再分别给 schema 2 演练包注入错摘要、版本串、build id 和截断，要求全部拒绝
@@ -1155,6 +1156,8 @@ origin tag 必须仍指向 metadata commit，晋级前后重查，正式与演�
 不加入 INSTALL_ASSETS、REPORT_ASSETS 或九件 aggregate。包内保留完整资格目录、原始/独立验证日志、
 双 root traces/产物、源码、工具链、JVM/replay 与逐文件清单；共享 Git clone 先物化对象，不留外部 alternates。
 清单记录原始绝对目录，供在隔离环境按原路径重放；不能原地改路径后冒充 exact-checkout verify。
+九件聚合目录仍只包含固定九名，补充包单独下载；发布封存时通常为九件加 S 包，晋级 B 后再附 B 包，
+物理文件数可以是十或十一，但九件协议的清单、字段与封存字节不变。
 晋级消费者同时核对 completed、verified、invocations 及每份日志的实际摘要，篡改日志不可消费。
 
 托管 artifact 以同一内容地址命名，留存 90 天，仅作中转。正式发布在九件 metadata 封存前，通过
