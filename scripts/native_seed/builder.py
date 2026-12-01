@@ -31,6 +31,8 @@ def load_lock(path, release=False, *, qualification_only=False, repo=None):
     if value['state'] == 'qualified':
         c.require(lockchain.release_lock(path) == value, 'seed-lock', 'qualified lock differs')
     elif qualification_only:
+        c.require(not lockchain.present(Path(repo) / 'scripts'), 'seed-lock',
+                  'historical candidate origin is only available before initial control records')
         candidate = Path(repo) / 'scripts/native-seed-candidate-v0.104.0.json'
         c.require(c.regular_bytes(path) == c.regular_bytes(candidate) and value['state'] == 'candidate',
                   'seed-lock', 'nonpublishing origin requires the actual historical candidate or qualified lock')

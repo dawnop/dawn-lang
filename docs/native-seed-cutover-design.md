@@ -1124,7 +1124,7 @@ Ubuntu 24.04 的准备步骤加载发行版提供的 `bwrap-userns-restrict` 专
 ### 18.1 无正式发布的 B 来源
 
 `release.yml` dispatch 的 `origin` 操作调用同一 builder 做 S→A→B→C，验证 B==C 后保留 A、B、完整
-receipt 和实际输入 lock。若尚无真实 lock，只能使用仓库登记的真实 v0.104.0 candidate，不能使用
+receipt 和实际输入 lock。仅当 lock/history/revoked 三种控制记录均不存在时，才能使用仓库登记的真实 v0.104.0 candidate，不能使用
 contract-fixture 或 development generation；这是不发布资产的 qualification-chain，生产 chain/produce
 继续要求完整 qualified lock。执行身份仍由真实托管 release workflow 产生，不能手工设置 GITHUB 字段。
 promotion 调度必须显式指定成功的 release workflow run，核其 exact SHA 与 receipt run，再由

@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from native_seed import builder, contract as c, provenance
+from native_seed import builder, contract as c, lockchain, provenance
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,7 +24,7 @@ def main():
         provenance.hosted(c.git(ROOT, 'rev-parse', 'HEAD').decode().strip(), release=True)
         out = args.out.absolute()
         lock = ROOT / 'scripts/native-seed-lock.json'
-        if not lock.exists():
+        if not lockchain.present(ROOT / 'scripts'):
             lock = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
         value = builder.load_lock(lock)
         seed = out / 'seed'
