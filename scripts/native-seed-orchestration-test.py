@@ -165,12 +165,12 @@ def main():
                                    '--env','rehearsal','--scripts-dir',str(ROOT/'scripts')],capture_output=True)
             ok(result.returncode != 0 and b'rehearsal' in result.stderr,'CLI rejects repository write: '+command)
         import json
-        from types import SimpleNamespace
         origin_commit = 'd'*40
-        remote = SimpleNamespace(stdout=('d'*40+'\trefs/tags/rehearsal-p3-1-1\n').encode())
         release = {'tag_name':'rehearsal-p3-1-1','draft':False,'prerelease':True}
-        with patch.object(installer, 'download', return_value=json.dumps(release).encode()), \
-             patch.object(installer.subprocess, 'run', return_value=remote):
+        def origin_download(url):
+            return json.dumps({'object': {'type':'commit','sha':origin_commit}}
+                              if '/git/' in url else release).encode()
+        with patch.object(installer, 'download', side_effect=origin_download):
             ok(installer.release_origin('rehearsal-p3-1-1','rehearsal',origin_commit)==origin_commit,
                'rehearsal requires actual prerelease origin commit')
             refuses('wrong origin metadata commit', lambda:installer.release_origin('rehearsal-p3-1-1','rehearsal','e'*40))
