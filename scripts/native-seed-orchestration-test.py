@@ -15,7 +15,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from native_seed import builder, contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support, toolchain
+from native_seed import builder, contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support, toolchain, qualification
 import native_release as nr
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -196,6 +196,15 @@ def main():
         recipe_path_control()
         ok(True, 'captured helper path executes the actual depfile recipe')
         refuses('missing mkdir helper is detected', lambda: recipe_path_control('mkdir'))
+        wrong_target = test_support.compiler_record()
+        wrong_target['compiler']['triple'] = 'aarch64-unknown-linux-gnu'
+        try:
+            toolchain.verify_record(wrong_target)
+        except c.Rejected as exc:
+            expected = qualification.REAL_EXPECTED['wrong-cc-triple'][1]
+            ok(str(exc).startswith(expected + ':'), 'real wrong-target control owns the actual strict refusal')
+        else:
+            raise AssertionError('wrong compiler target was accepted')
         candidate = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
         ok(builder.load_lock(candidate, release=True, qualification_only=True, repo=ROOT)['state'] == 'candidate',
            'nonpublishing release origin accepts the actual candidate at both reads')
