@@ -303,6 +303,12 @@ def main():
         link=tmp/'link';link.symlink_to(ROOT)
         refuses('rehearsal rejects symlink destination',lambda:installer.rehearsal_destination(link/'scripts'))
         ok(installer.rehearsal_destination(tmp/'isolated') == tmp/'isolated','isolated temporary destination')
+        with patch.object(installer.tempfile, 'gettempdir', return_value='/native-seed-test-temporary'):
+            ok(installer.rehearsal_destination('/native-seed-test-temporary/isolated') ==
+               Path('/native-seed-test-temporary/isolated'), 'configured private temporary roots are supported')
+        with patch.object(installer.tempfile, 'gettempdir', return_value=str(Path.home())):
+            refuses('home cannot be declared a rehearsal temporary root',
+                    lambda: installer.rehearsal_destination(Path.home()/'.local'))
         records=tmp/'production-records'
         lockchain.initial(records, ROOT/'scripts/native-seed-candidate-v0.104.0.json', 'f'*64)
         result=subprocess.run([sys.executable,str(ROOT/'scripts/advance-native-seed.py'),'promote','rehearsal-p3-1-1',

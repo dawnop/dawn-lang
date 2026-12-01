@@ -1137,6 +1137,8 @@ promotion 调度必须显式指定成功的 release workflow run，核其 exact 
 `install-native.py --env rehearsal --tag rehearsal-p3-<数字序列> --prefix <临时目录>` 是显式入口。
 环境是进程内选择，子进程默认生产，不能用继承的环境变量改变校验。生产读者拒绝演练种子/tag；
 演练写入拒绝缺省路径、源码检出（含其它 worktree）、非临时路径及符号链接路径。
+临时位置包含系统临时目录、Python 实际配置的私有临时根及托管 runner 的临时目录；不能把 HOME 或根目录
+声明为私有临时根来写入安装前缀。
 演练锁沿用 schema 2、历史 hash chain 和撤销规则，历史真实种子可作为起点；新发布必须是同仓
 `rehearsal-p3-*` prerelease。release.version 与实际编译器版本一致，演练 tag 表示传输身份，不能
 假装正式 v 版本。九件 producer、aggregate、installer 共用全部字段与摘要校验，仅显式选择 tag 命名空间。
