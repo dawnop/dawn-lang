@@ -236,6 +236,15 @@ def main():
                     'production_authorized': False}))
 
         seal_fixture(package)
+        for file in ('completed.json', 'verified.json'):
+            done = c.read_json(evidence / file)
+            for row in done['checks']:
+                suffix = '.independent.log' if file == 'verified.json' else '.log'
+                data = b'controlled builder qualification log\n'
+                (evidence / (row['name'] + suffix)).write_bytes(data)
+                row['log_sha256'] = c.digest(data)
+            c.atomic_json(evidence / file, done)
+        c.atomic_json(evidence / 'invocations.json', c.read_json(evidence / 'completed.json')['checks'])
         adv.qualification_receipt(evidence, 'seed-promotion')
         check_subject = lambda: adv.verify_subject(evidence, ROOT, request['commit'],
                                    proposed['seed'], proposed['std'], proposed['runtime'])
