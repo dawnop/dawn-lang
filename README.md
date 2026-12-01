@@ -404,12 +404,16 @@ written.
 
 ## Status
 
-Current toolchain 0.106.0, M0–M8 implemented. <!-- doc-check: version --> The lines of
+Current toolchain 0.107.0, M0–M8 implemented. <!-- doc-check: version --> The lines of
 work since then — the C backend and native bootstrap, Perceus, trait v2, effect
 handlers, package management, and the
 [cuTile device backend](docs/tile-backend-design.md) — are recorded in their own
 design documents under `docs/`, and [docs/history.md](docs/history.md) lists them in
 order, one entry each.
+
+The [v0.107.0 release draft](docs/v0.107.0-release-notes.md) (Chinese) describes
+the migration. Version preparation retains the JAR default; the native default
+and publication still require P3 approval and the P4 cutover.
 
 ## Roadmap and contributing
 

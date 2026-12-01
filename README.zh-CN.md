@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of README.md @ 1f1b5e599416c0bc -->
+<!-- doc-check: translation-of README.md @ a1a1e5fc68862101 -->
 
 <p align="center">
   <a href="https://dawn-lang.dawnop.com">
@@ -330,9 +330,12 @@ GraalVM `native-image` 打包，`use java` 仍可用。安装后的 `dawn` 经 C
 
 ## 状态
 
-当前工具链 0.106.0，M0–M8 已实现。此后的主线（C 后端与 native 自举、Perceus、trait v2、
+当前工具链 0.107.0，M0–M8 已实现。此后的主线（C 后端与 native 自举、Perceus、trait v2、
 效果处理器、包管理，以及 [cuTile 设备后端](docs/tile-backend-design.md)）落地记录在
 `docs/` 各自的设计文档里，[docs/history.md](docs/history.md) 按时间把它们一条一条列出来。
+
+[v0.107.0 发布草稿](docs/v0.107.0-release-notes.md)（中文）说明迁移。
+版本准备保持 JAR 默认；native 默认与发布仍须 P3 放行，并由 P4 执行切换。
 
 ## 路线图与贡献
 

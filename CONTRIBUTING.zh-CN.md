@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of CONTRIBUTING.md @ fb624c2f49663fa7 -->
+<!-- doc-check: translation-of CONTRIBUTING.md @ 4e95944961ae3ff8 -->
 
 # 怎么在这个仓库里做事
 
@@ -123,19 +123,23 @@ run 步骤，那么每个少了步骤的家族都要写一行 `Gate-Retire(<家�
 - 两边一起改的过渡期，那边把 `.dawn-version` 写成 `main` 现编，但**别让它长期留在 main 上**——
   那期间可复现性是没有的。
 
-发布：改 `selfhost/src/version.dawn` 的 `VERSION` **和 `std/VERSION`**（std 目录自己盖的
-release 戳，编译器拿它认出「这个 std 不是我发布时那个」，见 `driver/stdlib.load_std`；
-两者不一致时 `driver/stdlib` 的 `std/ stamps itself with this toolchain's version`
-测试会红）→ 提交 → `git push origin main` 并等
-main CI 通过 → `git tag v0.9.0` → `git push origin refs/tags/v0.9.0`。禁止
-`git push --tags`，它会把无关 tag 一起发布。`release.yml` 开头先要求 `ci` 已经在这个
-tag 指向的 commit 上绿过，上面那句「等 main CI 通过」买的就是这个：它去问 Actions API，
-而不是把刚在同一个 sha 上跑完的 67 个 job 再跑一遍；随后校验 tag 与 version 一致、
-把 `dawn-selfhost.jar` 与 native 资产传上 Release。main CI 未绿就打的 tag 会在几秒内红，
-等它绿了重跑一次 release workflow 即可。四件资产发布完成后只运行
-`./scripts/advance-seed.sh v0.9.0`；它会校验 GitHub Release 的 JAR 与远端 tag archive
-的 std，并按摘要清单、std 清单、指针的顺序同步推进三份 seed 文件，不得只手改
-`seed-release.txt`（完整协议见 docs/bootstrap.md）。
+发布：在最终资格输入冻结前，同步修改 `selfhost/src/version.dawn` 的 `VERSION`
+**和 `std/VERSION`**。后者给发布 std 盖版本戳；`driver/stdlib.load_std` 及版本测试拒绝不匹配。
+改版本前先按 [docs/bootstrap.md](docs/bootstrap.md) 跑发版前 LSP 抽样，摘要放入版本提交。
+
+v0.107.0 的版本准备不授权打 tag。必须先完成 P3 最终输入资格、三组配对、拟晋级 B 自身的
+种子资格和独立 verify、五项演练及观测窗口。切换合同见
+[docs/native-seed-cutover-design.md](docs/native-seed-cutover-design.md) 第 13、14、19 节。
+之后通过 native seed 工具的合法 `set-chain native` 转换，提交并等精确 main commit 的全套门禁成功。
+`release.yml` 接受该 main CI 或验签通过的全套证据，核 tag 等于源码版本，并构建 native 与 JAR 固定点。
+只推目标 tag ref，例如 `git push origin refs/tags/v0.107.0`；禁止 `git push --tags`。
+
+推进种子前先核同 tag 的全部九件 schema 2 资产，包括冷下载的 B 及配对 std/runtime；已发布资产不可覆盖。
+native 通过 `python3 scripts/advance-native-seed.py promote v0.107.0` 晋级，需要该 B 的 seed-promotion 资格。
+JAR 另通过 `./scripts/advance-seed.sh v0.107.0` 推进，它核 Release JAR 与 tag 的 std，按摘要清单、
+std 清单、指针的顺序同步推进，不手改种子记录。推进后按 tag 部署，先 Playground 后站点，
+显式选择 JAR，命令见 [docs/bootstrap.md](docs/bootstrap.md)。
+
 `doc-check.py` 会把文档里声称「当前工具链是几」的那几处也一起校到 `version.dawn`，
 所以改完 `VERSION` 那一趟 CI 会点名剩下没跟上的行——README 那句曾经落后 38 个小版本，
 靠人读发现的。

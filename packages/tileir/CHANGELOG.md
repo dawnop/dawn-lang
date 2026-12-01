@@ -2,17 +2,29 @@
 
 ## 0.36.0
 
-- GEMM 工厂增加 F16 输入、F32 累加实例，复用 identity、scale 与 bias+ReLU→BF16；独立精确/容差语料覆盖尾块与真实宿主调用，保留旧 F16→F16 字节。
+- The typed GEMM factories in `scripts/tile-golden/kernels.dawn` add F16 inputs
+  with F32 accumulation, alongside BF16 inputs. They support identity,
+  launch-time scalar scaling, and bias plus ReLU followed by BF16 conversion,
+  including partial tiles. Existing F16-to-F16 matmul is preserved. See the
+  [F16 design](../../docs/gpu-n1a-f16-gemm-design.md) and
+  [BF16 factory design](../../docs/gpu-g14-1-gemm-design.md).
 
 ## 0.35.0
 
-- 库 FA 工厂接受非整除序列长度；K/V 尾列在 softmax 前掩成负无穷，Q 尾行由三维输出 view 屏蔽。bf16 尾块用例与负控覆盖双 head 边界，既有整除 golden 不变。
+- Library FlashAttention factories accept sequence lengths that are not tile
+  multiples. Partial K/V columns are masked to negative infinity before softmax,
+  and the three-dimensional output view masks partial Q rows. Matmul and GEMM
+  factories also support partial M/N/K tiles, including fused epilogues.
+  See the [tail migration](../../docs/gpu-g14-2-fa-tail-design.md) and
+  [matmul dimensions](../../docs/gpu-g14-2-mm-tail-design.md).
 
 ## 0.34.0
 
-- 删除 `origin` 模块（0.33.0 引入）及其旁证脚本 `scripts/tile-origin-mutants`。
-  该模块只消费 `std/provenance` 的观察快照，而观察本身正在整体移除，
-  调用记录改由 `Dev` 的 `calls` 子句承担。破坏性变更，不提供兼容层。
+- **Breaking:** remove the `origin` module introduced in 0.33.0. Its
+  `std/provenance` observation snapshots are removed with the observation
+  mechanism. Call records use the existing `Dev` effect's `calls` clauses.
+  Remove `tileir/origin` imports; there is no compatibility layer. See the
+  [removal record](../../docs/observe-removal.md).
 
 ## 0.33.0
 
