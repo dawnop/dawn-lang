@@ -279,21 +279,39 @@ def main():
                         lock_sha256='1'*64, seed_sha256='2'*64, recipe={'flags':'pinned'},
                         compilation_sha256='3'*64, toolchain_sha256='4'*64, B={'elf_sha256':'5'*64},
                         production_authorized=False))
-        ok(o.pairs(rows,'pairs',execution)['formal_pairs'] == 3, 'three groups require six full qualifications')
-        refuses('missing pair group', lambda:o.pairs(rows[:-2],'pairs',execution))
-        refuses('duplicate pair root', lambda:o.pairs(rows[:-1]+[rows[0]],'pairs',execution))
+        jobs = [{'id':i+1, 'runner_id':100+i, 'run_id':int(execution['run_id']),
+                 'run_attempt':int(execution['run_attempt']), 'head_sha':execution['commit'],
+                 'name':f'qualification / qualify group {row["group"]} root {row["root"]}',
+                 'status':'completed','conclusion':'success','runner_name':row['image']['RUNNER_NAME']}
+                for i,row in enumerate(rows)]
+        def check_pairs(selected, mode, origin, registry=jobs):
+            return o.pairs(selected, mode, origin, registry)
+        ok(check_pairs(rows,'pairs',execution)['formal_pairs'] == 3, 'three groups require six full qualifications')
+        refuses('missing pair group', lambda:check_pairs(rows[:-2],'pairs',execution))
+        refuses('duplicate pair root', lambda:check_pairs(rows[:-1]+[rows[0]],'pairs',execution))
         for field in ('receipt_sha256','cold_sha256','directory'):
             changed=copy.deepcopy(rows);changed[-1][field]=changed[0][field]
-            refuses('reused '+field,lambda:o.pairs(changed,'pairs',execution))
+            refuses('reused '+field,lambda:check_pairs(changed,'pairs',execution))
         changed=copy.deepcopy(rows);changed[-1]['image']['RUNNER_NAME']=changed[0]['image']['RUNNER_NAME']
-        refuses('reused runner',lambda:o.pairs(changed,'pairs',execution))
+        refuses('runner certificate differs from actual job',lambda:check_pairs(changed,'pairs',execution))
+        same_names = copy.deepcopy(jobs)
+        same_names[-1]['runner_name'] = same_names[0]['runner_name']
+        ok(check_pairs(changed,'pairs',execution,same_names)['formal_pairs'] == 3,
+           'duplicate display names do not replace distinct hosted job identities')
+        duplicate_job = copy.deepcopy(jobs)
+        duplicate_job[-1]['id'] = duplicate_job[0]['id']
+        refuses('reused actual job', lambda:check_pairs(rows,'pairs',execution,duplicate_job))
+        refuses('missing actual hosted job', lambda:check_pairs(rows,'pairs',execution,jobs[:-1]))
+        failed_job = copy.deepcopy(jobs)
+        failed_job[-1]['conclusion'] = 'failure'
+        refuses('failed actual hosted job', lambda:check_pairs(rows,'pairs',execution,failed_job))
         for field in ('lock_sha256','seed_sha256','recipe','compilation_sha256','toolchain_sha256','B','execution'):
             changed=copy.deepcopy(rows);changed[-1][field]={} if isinstance(changed[-1][field],dict) else 'f'*64
-            refuses('paired wrong '+field,lambda:o.pairs(changed,'pairs',execution))
+            refuses('paired wrong '+field,lambda:check_pairs(changed,'pairs',execution))
         trial=copy.deepcopy(rows[:2])
         for row in trial:row['mode']='mechanism'
-        ok(o.pairs(trial,'mechanism',execution)['formal_pairs']==0,'one-group trial is not formal qualification')
-        refuses('trial cannot supply formal pairs',lambda:o.pairs(trial,'pairs',execution))
+        ok(check_pairs(trial,'mechanism',execution)['formal_pairs']==0,'one-group trial is not formal qualification')
+        refuses('trial cannot supply formal pairs',lambda:check_pairs(trial,'pairs',execution))
         installer=nr.installer
         refuses('production rejects rehearsal name',lambda:installer.release_tag('rehearsal-p3-1-1'))
         ok(installer.release_tag('rehearsal-p3-1-1','rehearsal'),'explicit rehearsal tag')

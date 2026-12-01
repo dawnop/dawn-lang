@@ -65,22 +65,33 @@ def certificate(directory, mode, group, root):
             'B': one, 'production_authorized': False}
 
 
-def pairs(rows, mode, execution):
+def pairs(rows, mode, execution, jobs):
     expected = matrix(mode)['include']
     c.require(len(rows) == len(expected) and
               sorted((r['group'], r['root']) for r in rows) == [(r['group'], r['root']) for r in expected],
               'qualification-pair', 'missing, duplicate or extra group/root')
     c.require(len({r['receipt_sha256'] for r in rows}) == len(rows) and
               len({r['cold_sha256'] for r in rows}) == len(rows) and
-              len({r['directory'] for r in rows}) == len(rows) and
-              len({r['image']['RUNNER_NAME'] for r in rows}) == len(rows),
+              len({r['directory'] for r in rows}) == len(rows),
               'qualification-reuse', 'each arm requires a fresh runner and complete qualification')
     first = rows[0]
+    attested = []
     for row in rows:
         provenance.verify(row['execution'], execution['commit'], hosted=True)
         c.require(row['execution'] == execution and row['schema'] == 1 and
                   row['kind'] == 'hosted-qualification-arm' and row['mode'] == mode and
                   row['production_authorized'] is False, 'qualification-origin', 'another execution or mode')
+        suffix = f'qualify group {row["group"]} root {row["root"]}'
+        matched = [j for j in jobs if j['name'] == suffix or j['name'].endswith(' / ' + suffix)]
+        c.require(len(matched) == 1, 'qualification-origin', 'one actual hosted job is required for each slot')
+        job = matched[0]
+        c.require(str(job['run_id']) == execution['run_id'] and str(job['run_attempt']) == execution['run_attempt'] and
+                  job['head_sha'] == execution['commit'] and job['status'] == 'completed' and
+                  job['conclusion'] == 'success' and type(job['id']) is int and job['id'] > 0 and
+                  type(job['runner_id']) is int and job['runner_id'] > 0 and
+                  job['runner_name'] == row['image']['RUNNER_NAME'],
+                  'qualification-origin', 'the actual job, source, attempt or runner differs or failed')
+        attested.append(dict(row, job={k: job[k] for k in ('id', 'runner_id', 'name', 'runner_name')}))
         for key in ('ImageOS', 'ImageVersion', 'RUNNER_NAME', 'RUNNER_OS', 'RUNNER_ARCH'):
             c.require(type(row['image'].get(key)) is str and row['image'][key], 'qualification-image', 'missing image identity')
         c.require(row['image']['ImageOS'] == first['image']['ImageOS'] and
@@ -90,9 +101,11 @@ def pairs(rows, mode, execution):
             c.sha(row[key], key)
         for key in ('lock_sha256', 'seed_sha256', 'recipe', 'compilation_sha256', 'toolchain_sha256', 'B'):
             c.require(row[key] == first[key], 'qualification-pair', 'paired inputs or B differ: ' + key)
+    c.require(len({r['job']['id'] for r in attested}) == len(rows),
+              'qualification-reuse', 'each arm needs a distinct successful hosted job')
     return {'schema': 1, 'kind': 'hosted-qualification-set', 'mode': mode, 'execution': execution,
             'formal_pairs': 3 if mode == 'pairs' else 0, 'production_authorized': False,
-            'arms': sorted(rows, key=lambda r: (r['group'], r['root']))}
+            'arms': sorted(attested, key=lambda r: (r['group'], r['root']))}
 
 
 def archive(directory, target):
