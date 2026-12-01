@@ -61,11 +61,20 @@ def release_origin(tag, environment, commit=None):
     info = parse_json(download("https://api.github.com/repos/" + coordinate + "/releases/tags/" + tag))
     require(info.get("tag_name") == tag and info.get("draft") is False and
             info.get("prerelease") is (environment == "rehearsal"), "release environment mismatch")
-    refs = subprocess.run(["git", "ls-remote", REPOSITORY + ".git", "refs/tags/" + tag,
-                           "refs/tags/" + tag + "^{}"], capture_output=True, check=True, timeout=60)
-    values = dict(line.split()[::-1] for line in refs.stdout.decode().splitlines())
-    actual = values.get("refs/tags/" + tag + "^{}", values.get("refs/tags/" + tag))
-    require(actual is not None and (commit is None or actual == commit), "origin tag/metadata commit mismatch")
+    api = "https://api.github.com/repos/" + coordinate
+    reference = parse_json(download(api + "/git/ref/tags/" + tag))
+    obj = reference.get("object", {})
+    for _ in range(16):
+        require(type(obj.get("sha")) is str and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]),
+                "invalid origin tag object")
+        if obj.get("type") == "commit":
+            break
+        require(obj.get("type") == "tag", "origin tag does not point to a commit")
+        obj = parse_json(download(api + "/git/tags/" + obj["sha"])).get("object", {})
+    else:
+        raise ValueError("origin tag nesting exceeds the supported bound")
+    actual = obj["sha"]
+    require(commit is None or actual == commit, "origin tag/metadata commit mismatch")
     return actual
 
 
