@@ -22,12 +22,18 @@ RECEIPT_FIELDS = ('schema kind source_commit source_tree source_sha256 lock_sha2
                   'compilation compilation_sha256 toolchain recipe_identity execution stages plan_sha256 dependencies')
 
 
-def load_lock(path, release=False):
-    if release:
+def load_lock(path, release=False, *, qualification_only=False, repo=None):
+    c.require(not qualification_only or (release and repo is not None),
+              'execution-origin', 'qualification origin requires the release workflow and source repository')
+    if release and not qualification_only:
         return lockchain.release_lock(path)
     value = c.read_lock(path)
     if value['state'] == 'qualified':
         c.require(lockchain.release_lock(path) == value, 'seed-lock', 'qualified lock differs')
+    elif qualification_only:
+        candidate = Path(repo) / 'scripts/native-seed-candidate-v0.104.0.json'
+        c.require(c.regular_bytes(path) == c.regular_bytes(candidate) and value['state'] == 'candidate',
+                  'seed-lock', 'nonpublishing origin requires the actual historical candidate or qualified lock')
     return value
 
 
@@ -142,11 +148,7 @@ def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', re
                           ('DAWN_SEED', 'DAWN_NATIVE_SEED', 'DAWN_SEED_CHAIN', 'DAWN_NATIVE_SEED_LOCK')),
                   'seed-override', 'release forbids all seed overrides')
     c.require(not qualification_only or release, 'execution-origin', 'qualification origin requires the release workflow')
-    lock = load_lock(lock_path, release and not qualification_only)
-    if qualification_only and lock['state'] != 'qualified':
-        candidate = Path(repo) / 'scripts/native-seed-candidate-v0.104.0.json'
-        c.require(c.regular_bytes(lock_path) == c.regular_bytes(candidate) and lock['state'] == 'candidate',
-                  'seed-lock', 'nonpublishing origin requires the actual historical candidate or qualified lock')
+    lock = load_lock(lock_path, release, qualification_only=qualification_only, repo=repo)
     lockchain.verify_seed_bytes(c.regular_bytes(seed), lock)
     commit = c.git(repo, 'rev-parse', 'HEAD').decode().strip()
     execution = provenance.hosted(commit, release=True) if release else provenance.development(commit)
@@ -194,7 +196,7 @@ def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', re
     c.require(source_files(repo, commit, live) == (tree, files), 'source-inventory', 'source changed during build')
     c.verify_tree(source, c.inventory(files))
     c.verify_seed_tree(repo, lock, paired)
-    c.require(c.regular_bytes(seed) == private_seed.read_bytes() and load_lock(lock_path, release) == lock,
+    c.require(c.regular_bytes(seed) == private_seed.read_bytes() and load_lock(lock_path, release, qualification_only=qualification_only, repo=repo) == lock,
               'seed-lock', 'seed or control records changed during build')
     c.require(toolchain.prepare(cc, pinned=not development_cc) == tc,
               'cc-identity', 'actual compiler/linker/library closure changed during build')

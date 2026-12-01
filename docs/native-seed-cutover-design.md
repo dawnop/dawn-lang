@@ -1169,3 +1169,8 @@ origin tag 必须仍指向 metadata commit，晋级前后重查，正式与演�
 按三倍实际完整任务成本收口，不把原 release 单 root 的 429 秒当作完整资格成本。
 生产 release 的补充包传输另记 tag 成本。push 只增加编排/环境负控，实际增量与 Gate-Budget 随实现登记；
 P2 的 8.5 秒已在 pre1 计入，本刀不重复收费。steps_lock record 仍在每次 workflow 改动后执行。
+
+P3-1 的来源链试跑中三阶段 emit/CC 合计约 543 秒（逐阶段 179.1、180.6、182.0 秒），
+B==C 已通过，随后最终候选 lock 复验暴露了非发布读取策略未共用的缺口；修正为前后使用同一读者。
+当前来源链与生产 native-chain 统一预留 700 秒 planning claim、35 分钟 timeout，覆盖准备与证据传输；
+仅影响 tag/dispatch，不增加 push-total。正式完整链与资格的最终成功墙钟另以本刀报告登记。
