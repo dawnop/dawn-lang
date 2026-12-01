@@ -86,7 +86,9 @@ def main():
             value = o.certificate(args.work, args.mode, args.group, args.root)
             preparation = args.work / 'hosted-preparation'
             preparation.mkdir()
-            for name in ('preparation.json', 'runner.log', 'apt.log', 'isolation-prepare.log', 'jvm-prepare.log'):
+            names = ['preparation.json', 'runner.log', 'apt.log', 'isolation-prepare.log']
+            names += [p.name for p in sorted(args.work.parent.glob('jvm-prepare*.log'))]
+            for name in names:
                 source = args.work.parent / name
                 if source.is_file():
                     shutil.copyfile(source, preparation / name)

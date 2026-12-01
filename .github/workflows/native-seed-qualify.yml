@@ -95,9 +95,18 @@ jobs:
           /usr/bin/bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
             --ro-bind / / --proc /proc --dev /dev /usr/bin/true >> "$WORK/isolation-prepare.log" 2>&1
           mkdir -p "$WORK/cache/coursier" "$WORK/cache/seeds"
-          JAVA_HOME="$(dirname "$(dirname "$JAVA21")")" \
-            COURSIER_CACHE="$WORK/cache/coursier" DAWN_SEED_CACHE="$WORK/cache/seeds" \
-            DAWN_SEED_CHAIN=jar ./bin/dawn --version 2>&1 | tee "$WORK/jvm-prepare.log"
+          for ATTEMPT in 1 2 3; do
+            if JAVA_HOME="$(dirname "$(dirname "$JAVA21")")" \
+              COURSIER_CACHE="$WORK/cache/coursier" DAWN_SEED_CACHE="$WORK/cache/seeds" \
+              DAWN_SEED_CHAIN=jar ./bin/dawn --version 2>&1 | tee "$WORK/jvm-prepare-$ATTEMPT.log"; then
+              cp "$WORK/jvm-prepare-$ATTEMPT.log" "$WORK/jvm-prepare.log"
+              break
+            fi
+            cat "$WORK/jvm-prepare-$ATTEMPT.log" >> "$WORK/jvm-prepare-failures.log"
+            grep -qF 'HTTP response code: 429' "$WORK/jvm-prepare-$ATTEMPT.log"
+            test "$ATTEMPT" -lt 3
+            sleep 15
+          done
       - name: prepare actual seed pair and toolchain
         run: |
           python3 -B scripts/native-seed-orchestrate.py prepare --mode "$MODE" \
@@ -164,7 +173,26 @@ jobs:
         run: |
           date -u +%FT%TZ > "$WORK/finished"
           df -B1 "$RUNNER_TEMP" > "$WORK/disk-after.log"
-          du -sb "$WORK" "$WORK/package" "$WORK"/*.tar.gz > "$WORK/sizes.log" 2>&1 || true
+          {
+            du -sb "$WORK"
+            if [ -d "$WORK/package" ]; then du -sb "$WORK/package"; fi
+            for ARCHIVE in "$WORK"/*.tar.gz; do
+              if [ -f "$ARCHIVE" ]; then du -sb "$ARCHIVE"; fi
+            done
+          } > "$WORK/sizes.log"
+      - name: retain diagnostic and failure logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification-diagnostics-${{ matrix.group }}-${{ matrix.root }}
+          path: |
+            ${{ env.WORK }}/*.log
+            ${{ env.WORK }}/*.json
+            ${{ env.WORK }}/package/*.log
+            ${{ env.WORK }}/package/*.json
+            ${{ env.WORK }}/package/cold/**/stderr
+          retention-days: 90
+          if-no-files-found: error
       - name: pack full evidence without losing case or modes
         if: always()
         run: |

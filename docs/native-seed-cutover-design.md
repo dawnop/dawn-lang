@@ -1113,7 +1113,8 @@ P3 仍须最终输入资格、真实 qualified lock、拟晋级 B 自身资格/�
 六个任务固定编号，不 fail-fast，最多同时运行两个；每个任务保留实际 ImageOS/ImageVersion、runner 名、
 完整工具链快照、配方、lock/编译输入、receipt、冷链和 B 身份。汇总要求所有编号齐全，runner、目录、
 receipt 与冷链不可复用，配对输入与 B 全部相同；单组 mechanism 永远登记 formal_pairs=0。
-失败、取消和下载事故保留，不自动重跑资格或把失败组排除后凑数。
+失败、取消和下载事故保留，不自动重跑资格或把失败组排除后凑数。JVM 准备阶段的 Maven HTTP 429
+最多重试三次、间隔 15 秒，逐次保留日志；其它错误和完整资格失败不自动重试。
 Ubuntu 24.04 的准备步骤加载发行版提供的 `bwrap-userns-restrict` 专用 AppArmor profile，并登记其摘要及
 实际 userns 限制值；先验证原有 `--unshare-all --cap-drop ALL` 能启动，不能关闭全局 AppArmor 限制、
 共享网络或减弱 cold/audit 合同。失败证据先打 tar 保存大小写与 mode，再上传 artifact，避免工具链头文件
