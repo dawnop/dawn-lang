@@ -1191,3 +1191,60 @@ P3-1 的来源链试跑中三阶段 emit/CC 合计约 543 秒（逐阶段 179.1�
 B==C 已通过，随后最终候选 lock 复验暴露了非发布读取策略未共用的缺口；修正为前后使用同一读者。
 当前来源链与生产 native-chain 统一预留 700 秒 planning claim、35 分钟 timeout，覆盖准备与证据传输；
 仅影响 tag/dispatch，不增加 push-total。正式完整链与资格的最终成功墙钟另以本刀报告登记。
+
+## 19. P3-2 最终 push 路径与只读观测（2026-12-01）
+
+### 19.1 固定执行形态
+
+新增独立 `native-seed-push` job；不使用准备 JAR 的 composite action、不恢复 native generation 缓存。
+每次从当前真实 qualified lock 取 S，显式 native 调源码启动器，构建一次 S→A→B，再以热查询及实际
+`--version` 核当前 B；C 和完整资格仍在显式调度中。其它门的 JVM 选择不变。每轮记录 cold_builds=1、
+stages=[A,B]、取种子与配对策略、实际准备秒数和 generation/chain 摘要。set-chain 只改控制记录，
+同一个 job/steps/显式 native 调用和一次冷建不变；不按默认值新增另一份 JAR 或 B。
+
+真实 lock 之前，运行真实启动器并要求启动器的缺 lock 错误明确拒绝，输出 `pending_initial`、eligible=false；
+任意部分控制记录都严格失败。待定步骤可完成机制检查，但不能贡献最终成功次数或样本日。
+禁止把 fixture lock 放入该路径。非法 selector、native/JAR seed 冲突在真实启动器边界验证，原有
+双默认、撤销与污染夹具继续独立运行。
+
+托管校准由 ci 的显式 dispatch 执行全部 gates，事件检查用显式 predecessor 模拟 push 输入，实际
+GitHub event 仍为 dispatch，永不计为 main push。仅在三种控制记录全不存在时，显式校准可使用真实
+历史 candidate 与完整配对 override 实测一次冷启动；记录 calibration=true、eligible=false，
+不是正式 lock 的正向样本。该成本只支持机制预算；F1 后首次真实 lock push 仍须重新核成本。
+
+### 19.2 逐轮台账与窗口
+
+`native-seed-observations.py --since <F1 UTC> --until <截止 UTC> --out <仓外 JSON>` 只读 Actions API。
+它保留完整枚举、所有 attempt 和 jobs 原始分页，核对 total_count/唯一 ID；不按 conclusion 筛选。
+从原始日志取观测记录、image/version 与失败 step 的日志摘要，记录 D/W/Q/S。离线重算仍核原始清单；
+删掉失败、重复 attempt、截断分页或 inherited success 均不能制造样本。
+
+只有首次 attempt 中全部预期 job 实际成功、已知 image/steps、真实 lock native 正向路径通过的
+distinct original main push 才增加成功数。rerun 全部保留而不新增成功次数；日期取原始 push 的 UTC 日。
+七天为至少七个这样的样本日，且至少十次成功。零 push 日暂停、不清零、不计一天。
+取消单列、不计成功；其它失败保留。无法定位的失败或基础设施事故为 unknown，不能自动签非 native。
+外部人工归因必须逐失败 step 绑定 run/attempt/job/step、原日志摘要与说明；未知不能签零。`--reviews` 接收仓外 JSON 数组：从台账的 `failed_steps` 复制
+run/attempt/job/step、step_sha256、archive_sha256、step_log_sha256，再加 classification
+（native_failure 或 non_native_failure）、reason 和该失败 step 日志中的原文 evidence；缺独立 step 日志仍拒绝。
+窗口内 sm_90 context 故障也须逐 step 定位并留该轮失败，配对任一失败或 native 归因失败回交裁定。
+
+形态键包括 compilation、seed/配对树、预期 job/run-text 摘要与实际 steps 集合、selector/lock 语义、
+准备策略/实际冷建数及 image/version。image 改动保守重起，不混池；工具链包含在 compilation 中。
+实际秒数逐次保留，正常运行时间抖动不视作新增准备操作；准备次数/阶段/下载策略变化或超出登记预算
+均拒绝续窗。新形态从其第一次执行重起，即使后来恢复旧形态也不能拼接旧窗口；旧表永久保留。
+控制或 docs 变更只有上述键均不变才可续窗。相同 recipe 下 B 不同须停交容器方案。
+
+机器结果分别给出 ≥7 日、≥10 成功、native 归因失败零（有 unknown 时为 null）、当前窗口起点与
+阻塞原因。正式配对失败另从资格 workflow 和 release 调用的实际 jobs 检查，不把 mechanism 当正式三组。
+本读者只判断观测条件；P3 放行仍须三组、B 资格、独立 verify 和五项演练齐备，由协调者执行，
+initial 后仍禁止正式 tag。本刀不新增自动发布开关。
+
+### 19.3 不做的与预算证据
+
+不把旧 light fixture/JAR 发射产物称为真实 S 观测，不自动重试失败凑数，不用 nightly/PR/dispatch
+补 main push。读者不写 lock、Git ref、issue 或 status。负控先红覆盖失败遗漏、rerun、取消、未知 image、
+形态切换、零 push 日及未知归因。首轮托管校准的 native job 为 [307 秒](https://github.com/dawnop/dawn-lang/actions/runs/46653026304/job/142662681016)，
+其实际历史种子路径明确为 calibration，不计放行样本。随后完整形态的 native job 为 [435 秒](https://github.com/dawnop/dawn-lang/actions/runs/46660757826/job/142689652088)。
+最终按较慢这轮的小样本 P99 规则给出 `ceil5(1.04 × 1.503 × 435)=680` 秒 planning claim；新增自测本机合计 0.56 秒、预留 5 秒。
+push-total 40335→41020 秒，只计本刀新增 685 job-s，实际整轮 D/W/Q/S 另见交付证据；
+P2 与 P3-0/1 已入账成本不重计。steps lock 随 workflow record，最终输入与 tile inputs 均复核。
