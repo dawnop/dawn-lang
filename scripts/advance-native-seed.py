@@ -181,6 +181,9 @@ def promote(args):
     finally:
         subprocess.run(['git', '-C', str(args.repo), 'update-ref', '-d', ref], capture_output=True)
     verify_subject(args.qualification, args.repo, commit, seed, std, runtime)
+    if args.env == 'prod':
+        subprocess.run([sys.executable, '-B', str(HERE / 'native-seed-archive.py'),
+                        '--tag', tag, '--qualification', receipt], check=True)
     c.require(again() == commit, 'seed-tag', 'the tag moved while the promotion ran')
     lockchain.promote(args.scripts_dir, seed, std, runtime, receipt, registration)
     print(f'promoted {tag} as native seed lock {loaded.lock["sequence"] + 1}')
@@ -228,7 +231,7 @@ def main():
             c.require(args.reason, 'lock-reason', '--reason is required')
             lock = lockchain.set_chain(args.scripts_dir, args.target, args.reason)
             print(f'default chain is now {lock["chain"]} (lock {lock["sequence"]})')
-    except (c.Rejected, OSError, ValueError) as exc:
+    except (c.Rejected, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f'REJECT {exc}', file=sys.stderr)
         return 1
     return 0

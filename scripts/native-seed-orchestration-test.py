@@ -94,6 +94,7 @@ def permanent_archive_controls(tmp, archive, sha):
             self.assets = {}
             self.uploads = 0
             self.expired = False
+            self.permanent = {}
             self.run = {'id': 123, 'head_sha': 'c'*40, 'status':'completed', 'conclusion':'success',
                         'path':'.github/workflows/release.yml'}
         def gh(self, *args):
@@ -110,8 +111,11 @@ def permanent_archive_controls(tmp, archive, sha):
                 return b''
             if args[:2] == ('release', 'download'):
                 directory = Path(args[args.index('--dir')+1])
-                (directory / asset).write_bytes(self.assets[asset])
+                (directory / asset).write_bytes(self.permanent[args[2]] if args[2] in self.permanent else self.assets[asset])
                 return b''
+            if args[0] == 'api' and str(args[-1]).endswith('/releases?per_page=100'):
+                return json.dumps([[{'tag_name': tag, 'draft': False, 'prerelease': False,
+                                     'assets': [{'name': asset}]} for tag in self.permanent]]).encode()
             if args[0] == 'api' and '--slurp' in args:
                 return json.dumps([{'artifacts':[{'id':1,'name':name,'expired':self.expired,
                                                  'workflow_run':{'id':123}}]}]).encode()
@@ -144,6 +148,28 @@ def permanent_archive_controls(tmp, archive, sha):
     service.assets['dawn-toolchain.json'] = b'sealed'
     refuses('sealed release without qualification', lambda: retain(service))
     ok(service.uploads == 0, 'sealed missing qualification is not minted afterwards')
+    service = Service()
+    service.expired = True
+    service.run['conclusion'] = 'failure'
+    service.permanent['v0.106.0'] = archive.read_bytes()
+    retain(service)
+    ok(service.uploads == 1, 'permanent releases supply qualification after Actions expiry')
+    subject = c.read_lock(ROOT / 'scripts/native-seed-candidate-v0.104.0.json')
+    def retain_b(service, seed_sha):
+        with patch.object(module, 'gh', service.gh), patch.object(module.subprocess, 'run', service.command), \
+             patch.object(module.nr.installer, 'download', return_value=b'{}'), \
+             patch.object(module.nr.installer, 'metadata_for', return_value={
+                 'release': {'commit': 'c'*40}, 'native': {'sha256': seed_sha}}), \
+             patch.object(module.nr.installer, 'release_origin', return_value='c'*40):
+            module.retain('v0.107.0', qualification=sha)
+    service = Service()
+    service.exists = True
+    service.assets.update({name: b'sealed asset' for name in nr.UPLOAD_ORDER})
+    retain_b(service, subject['seed']['sha256'])
+    ok(service.uploads == 1, 'published B qualification is retained before its lock promotion')
+    retain_b(service, subject['seed']['sha256'])
+    ok(service.uploads == 1, 'B qualification attachment is immutable')
+    refuses('wrong published B qualification subject', lambda: retain_b(service, '0'*64))
 
 
 def main():
