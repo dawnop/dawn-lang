@@ -1707,5 +1707,7 @@ Before every offline root command, the entry point checks that its network
 namespace differs from the parent, its capability bounding set is empty and an
 external connection fails. A second outer user namespace is deliberately avoided:
 it prevented the original cold sandbox from starting in a mechanism trial.
-Local controls use an unprivileged network namespace and do not install tools or
-require elevated access in the gate environment.
+Push fixtures exercise that same network guard with denied and accidentally
+allowed connections, shared namespaces and retained capabilities. Real namespace
+and route checks run before every hosted command, without adding sandbox tools
+or elevated access to gate environments.

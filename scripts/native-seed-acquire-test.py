@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Controls for shared, verified inputs and networkless qualification roots."""
-import importlib.util
 import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -172,18 +170,29 @@ def main():
                 pass
         check('artifact verifies every member after outer digest', artifact_pin)
         def offline():
-            own = os.readlink('/proc/self/ns/net')
-            probe = subprocess.run(module().offline_command([sys.executable, '-c',
-                'import os; print(os.readlink("/proc/self/ns/net"))']), capture_output=True, text=True)
-            assert probe.returncode == 0 and probe.stdout.strip() != own, probe.stderr
-            argv = module().offline_command([sys.executable, '-c',
-                'import socket; socket.create_connection(("1.1.1.1",443),timeout=2)'])
-            result = subprocess.run(argv, capture_output=True)
-            assert result.returncode != 0, result.stdout
-            # A refusal to start the namespace is not proof of denied network.
-            good = subprocess.run(module().offline_command([sys.executable, '-c', 'print("offline-ready")']), capture_output=True)
-            assert good.returncode == 0 and b'offline-ready' in good.stdout, good.stderr
-        check('root external network request fails', offline)
+            # The hosted entry proves real namespace separation and denied
+            # routing before every command. Push fixtures exercise that same
+            # guard without requiring sandbox executables in a gate prefix.
+            with patch.dict(os.environ,{'NATIVE_PARENT_NETNS':'parent'}), \
+                 patch.object(module().os,'readlink',return_value='child') as namespace, \
+                 patch.object(Path,'read_text',return_value='CapBnd:\t0000000000000000\n') as status, \
+                 patch.object(module().socket,'socket') as socket:
+                connection = socket.return_value.__enter__.return_value
+                connection.connect_ex.return_value = 101
+                module().network_check()
+                def rejects(label):
+                    try:module().network_check()
+                    except fetch.IntegrityError:return
+                    raise AssertionError(label + ' accepted')
+                connection.connect_ex.return_value = 0
+                rejects('successful external connection')
+                connection.connect_ex.return_value = 101
+                namespace.return_value = 'parent'
+                rejects('unchanged namespace')
+                namespace.return_value = 'child'
+                status.return_value = 'CapBnd:\t0000000000000001\n'
+                rejects('retained capabilities')
+        check('root guard rejects allowed network, shared namespace and capabilities', offline)
         def hosted_namespace():
             with patch.dict(os.environ,{'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted'}):
                 argv = module().offline_command(['/bin/true'],hosted=True)
