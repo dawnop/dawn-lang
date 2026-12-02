@@ -12,7 +12,7 @@ REPLAY_SENTENCES = (b'OK: fixed point', b'OK: standalone closure',
 
 def retained_predecessor(directory):
     directory = Path(directory)
-    subject = builder.load_lock(directory / 'subject/native-seed-lock.json')
+    subject = c.read_lock(directory / 'cold/seed-lock.json')
     origin = directory / 'origin'
     previous = builder.load_lock(origin / 'native-seed-lock.json')
     receipt = c.read_json(origin / 'chain-receipt.json')
