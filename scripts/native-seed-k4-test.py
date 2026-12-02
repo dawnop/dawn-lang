@@ -9,13 +9,19 @@ import subprocess
 import sys
 import time
 
-from native_seed import cold, cold_audit, contract as c, qualification as q, rehearsal as t
+from native_seed import builder, cold, cold_audit, contract as c, qualification as q, rehearsal as t
 from native_seed import package
 
 
-def transactions(destination, first, second, evidence, rollback_check=None):
+def transactions(destination, first, second, evidence, rollback_check=None, previous=None):
     destination = cold.new_directory(destination)
     rows = []
+    qualified = c.digest(first)
+    fixed_point = first == second
+    if fixed_point:
+        c.require(type(previous) is bytes and c.digest(previous) != qualified,
+                  'transaction-predecessor', 'a fixed point needs its distinct retained active seed')
+        first = previous
     # Tags are simulated versions, intentionally distinct from the actual artifacts' version.
     for checkpoint in ('after-objects', 'before-commit', 'after-commit'):
         for fault in ('exception', 'SIGTERM', 'SIGKILL'):
@@ -57,6 +63,9 @@ def transactions(destination, first, second, evidence, rollback_check=None):
                         lambda: t.transition(directory, parent, 'advance', second, evidence, 'v1.1.0', 'stale retry')))
             c.require(current['sequence'] == 1, 'transaction-test', 'retry advanced twice')
             parent = c.digest(c.canonical(current))
+            rows.append(q.refused('active-revocation', 'transaction-revocation',
+                        lambda: t.transition(directory, parent, 'revoke', second, evidence,
+                                             'v1.1.0', 'active identities must not be revoked')))
             rows.append(q.refused('normal-version-regression', 'transaction-version',
                         lambda: t.transition(directory, parent, 'advance', first, evidence, 'v1.0.0', 'regression')))
             compat = dict(evidence, compatible_artifact_sha256=c.digest(first))
@@ -136,6 +145,26 @@ def fixtures(destination):
         rows.append(q.refused(name, 'schema' if name == 'schema' else 'seed-kind', lambda: c.validate_lock(lock)))
     transactions(destination / 'transactions', b'fixture seed one\n', b'fixture seed two\n',
                  {'source_commit': '1' * 40, 'kind': 'fixed-transaction-fixture'})
+    transactions(destination / 'fixed-point-transactions', b'fixture seed two\n', b'fixture seed two\n',
+                 {'source_commit': '1' * 40, 'kind': 'fixed-transaction-fixture'},
+                 previous=b'fixture seed one\n')
+    rows.append(q.refused('fixed-point-without-distinct-predecessor', 'transaction-predecessor',
+                lambda: transactions(destination / 'same-predecessor', b'fixture seed two\n',
+                    b'fixture seed two\n', {'source_commit': '1' * 40}, previous=b'fixture seed two\n')))
+    original_transition = t.transition
+
+    def removed_rollback(directory, parent, operation, data, proof, tag, reason, *args):
+        if operation == 'rollback' and reason == 'reviewed rollback with current-source compatibility':
+            return t.read(directory)
+        return original_transition(directory, parent, operation, data, proof, tag, reason, *args)
+
+    t.transition = removed_rollback
+    try:
+        rows.append(q.refused('removed-rollback-is-detected', 'transaction-active',
+                    lambda: transactions(destination / 'removed-rollback', b'fixture seed two\n',
+                        b'fixture seed two\n', {'source_commit': '1' * 40}, previous=b'fixture seed one\n')))
+    finally:
+        t.transition = original_transition
     c.atomic_json(destination / 'results.json', {'schema': 1, 'kind': 'native-verifier-fixtures', 'controls': rows})
 
 
@@ -174,10 +203,16 @@ def main():
                 lock = c.read_lock(args.cold / 'seed-lock.json')
                 first = c.verify_seed(args.cold / 'inputs/seed/dawnc', lock)
                 second = (args.cold / 'root-1/B/dawnc').read_bytes()
+                previous = None
+                rollback_lock = lock
+                if first == second:
+                    rollback_lock, previous = package.retained_predecessor(args.cold.parent)
+                restored_seed = previous if first == second else first
                 restored_checks = []
                 def rollback_check(data):
-                    c.require(data == first, 'transaction-test', 'restored bytes differ')
-                    c.require(c.probe_seed(data, lock['seed']['version']) == (lock['seed']['version'], lock['seed']['build_id']),
+                    c.require(data == restored_seed, 'transaction-test', 'restored bytes differ')
+                    c.require(c.probe_seed(data, rollback_lock['seed']['version']) ==
+                              (rollback_lock['seed']['version'], rollback_lock['seed']['build_id']),
                               'transaction-test', 'restored seed no longer answers its exact identity')
                     restored_checks.append(c.digest(data))
                 transactions(args.out, first, second,
@@ -185,10 +220,15 @@ def main():
                               'source_commit': value['source_commit'],
                               'cold_receipt_sha256': c.digest(c.canonical(value)),
                               'actual_seed': lock['seed'],
-                              'actual_B_sha256': c.digest(second)}, rollback_check)
+                              'actual_B_sha256': c.digest(second)}, rollback_check, previous=previous)
                 # Execute the retained bytes after rollback with the retained seed's paired std.
                 restored = args.out / 'restored-seed'
-                c.write_tree(restored, dict(c.scan(args.cold / 'inputs/seed'), dawnc=('100755', first)))
+                if previous is None:
+                    c.write_tree(restored, dict(c.scan(args.cold / 'inputs/seed'), dawnc=('100755', first)))
+                else:
+                    builder.prepare_pair(args.repo, rollback_lock, restored)
+                    (restored / 'dawnc').write_bytes(restored_seed)
+                    (restored / 'dawnc').chmod(0o755)
                 output = cold.new_directory(args.out / 'rollback-smoke')
                 (output / 'probe.dawn').write_text(cold.SMOKE)
                 from native_seed import toolchain

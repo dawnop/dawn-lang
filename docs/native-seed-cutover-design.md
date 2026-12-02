@@ -1711,3 +1711,27 @@ Push fixtures exercise that same network guard with denied and accidentally
 allowed connections, shared namespaces and retained capabilities. Real namespace
 and route checks run before every hosted command, without adding sandbox tools
 or elevated access to gate environments.
+
+## 26. Fixed-point qualification transactions (ruling 22)
+
+When the qualified input and the rebuilt B have different bytes, the transaction
+control keeps its original route: initialize the input, advance to B, roll back
+to the input, revoke B and refuse both selection and advancement of B.
+When the input is already B's fixed point, rollback must restore the distinct
+active seed that built the proposed B. Advancing and rolling back between two
+versions of the same artifact does not make that artifact safe to revoke.
+
+The qualification runner passes the already acquired active seed as an explicit
+previous-seed input. The package retains its exact bytes after checking them
+against the verified origin lock. The transaction control restores that seed
+with its pinned std/runtime, probes its exact version/build identity and tests
+compiler emission after rollback. Independent package verification checks the
+retained predecessor against the origin lock and replays every transaction
+lineage. Missing, mismatched or identical predecessors fail closed.
+
+Both byte relationships exercise all nine interruption cases. The controls
+require active revocation to fail and detect removal of rollback. The active
+revocation protection in rehearsal.py is unchanged. No new public fetch, dispatch
+lock input, product control record or compilation input is introduced. These
+qualification and fixture changes do not change the main push job/steps, steps
+lock, Gate-Budget, tile inputs or window shape.

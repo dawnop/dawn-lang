@@ -10,7 +10,21 @@ REPLAY_SENTENCES = (b'OK: fixed point', b'OK: standalone closure',
                     b'OK: converges to the current compiler byte-for-byte', b'replay complete:')
 
 
-def retain_inputs(directory, lock_path, chain_receipt=None, origin_lock=None, origin_builder=None):
+def retained_predecessor(directory):
+    directory = Path(directory)
+    subject = builder.load_lock(directory / 'subject/native-seed-lock.json')
+    origin = directory / 'origin'
+    previous = builder.load_lock(origin / 'native-seed-lock.json')
+    receipt = c.read_json(origin / 'chain-receipt.json')
+    c.require(subject['state'] == 'proposed' and
+              c.digest(c.canonical(receipt)) == subject['registration']['evidence_sha256'] and
+              receipt['lock_sha256'] == c.digest(c.canonical(previous)),
+              'package-lineage', 'rollback predecessor differs from the proposed seed origin')
+    return previous, c.verify_seed(origin / 'dawnc-previous', previous)
+
+
+def retain_inputs(directory, lock_path, chain_receipt=None, origin_lock=None, origin_builder=None,
+                  previous_seed=None):
     """Keep every non-system input needed to verify after transport expires."""
     directory = Path(directory)
     def snapshot(source, destination):
@@ -31,7 +45,9 @@ def retain_inputs(directory, lock_path, chain_receipt=None, origin_lock=None, or
         c.require(all((chain_receipt, origin_lock, origin_builder)), 'qualification-origin',
                   'a proposed seed must retain its complete builder origin')
         origin = directory / 'origin'
-        snapshot(origin_lock, origin)
+        previous = snapshot(origin_lock, origin)
+        if previous_seed is not None:
+            (origin / 'dawnc-previous').write_bytes(c.verify_seed(previous_seed, previous))
         (origin / 'chain-receipt.json').write_bytes(c.regular_bytes(chain_receipt))
         (origin / 'dawnc-stage-a').write_bytes(c.regular_bytes(origin_builder))
         c.require(subject['registration']['evidence_sha256'] ==
@@ -144,6 +160,12 @@ def inspect(repo, directory):
     transactions = c.read_json(directory / 'transactions/results.json')
     c.require(transactions['kind'] == 'native-transaction-controls' and transactions['simulated_versions'] is True and
               transactions['source_commit'] == chain['source_commit'], 'package-input', 'transaction source differs')
+    rollback_sha = c.read_lock(directory / 'cold/seed-lock.json')['seed']['sha256']
+    rebuilt_sha = chain['roots']['root-1']['stages']['B']['elf_sha256']
+    if rollback_sha == rebuilt_sha:
+        _, previous = retained_predecessor(directory)
+        rollback_sha = c.digest(previous)
+        c.require(rollback_sha != rebuilt_sha, 'package-lineage', 'fixed-point rollback identity is not distinct')
     lineages = {}
     for phase in ('after-objects', 'before-commit', 'after-commit'):
         for fault in ('exception', 'SIGTERM', 'SIGKILL'):
@@ -157,8 +179,8 @@ def inspect(repo, directory):
                       'package-lineage', 'transaction recovery/rollback/revocation record differs')
             evidence = c.read_json(store / 'objects' / state['events'][0]['evidence_sha256'])
             c.require(evidence['cold_receipt_sha256'] == c.digest(c.canonical(chain)) and
-                      record['active_sha256'] == c.read_lock(directory / 'cold/seed-lock.json')['seed']['sha256'] and
-                      record['revoked_sha256'] == chain['roots']['root-1']['stages']['B']['elf_sha256'],
+                      record['active_sha256'] == rollback_sha and
+                      record['revoked_sha256'] == rebuilt_sha,
                       'package-lineage', 'transaction artifacts differ from the real chain')
             lineages[name] = record['lineage_sha256']
     jvm = c.read_json(directory / 'jvm/summary.json')
