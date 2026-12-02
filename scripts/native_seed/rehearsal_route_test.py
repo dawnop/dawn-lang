@@ -93,7 +93,7 @@ def run():
             assert result.returncode != 0, command
         for value, mode in ((tag, 'prod'), ('v0.107.0', 'rehearsal')):
             try:
-                environment.installer().release_tag(value, mode)
+                environment.policy.release_tag(value, mode)
             except ValueError:
                 pass
             else:

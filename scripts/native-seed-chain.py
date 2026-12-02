@@ -42,7 +42,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import urllib.request
+import fetch_transport_core as transport
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -58,12 +58,17 @@ def fetch(seed):
         'https://github.com/' + repo_env.github_repo() + '/releases/download'
     c.require('\n' not in base, 'seed-fetch', 'release base URL must fit on one line')
     url = f'{base}/{seed["tag"]}/{c.ASSET}'
+    def validate(data):
+        c.require(len(data) == seed['size'] and c.digest(data) == seed['sha256'],
+                  'seed-digest', 'seed bytes differ from the lock; execution refused')
     try:
-        with urllib.request.urlopen(url, timeout=120) as response:
-            data = response.read(seed['size'] + 1)
+        return transport.consumer_acquire(url,
+            lambda: transport.url_bytes(url, timeout=120, limit=seed['size']+1), validate,
+            pin=dict(sha256=seed['sha256'], size=seed['size']))
+    except c.Rejected:
+        raise
     except (OSError, ValueError) as exc:
         raise c.Rejected(f'seed-fetch: cannot download the locked seed: {exc}') from exc
-    return data
 
 
 def main():

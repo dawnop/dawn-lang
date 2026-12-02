@@ -12,7 +12,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-import urllib.request
+import fetch_transport_core as transport
+from native_seed.policy import require, release_tag, rehearsal_destination
 
 REPOSITORY = "@REPOSITORY@"
 if REPOSITORY.startswith("@"):
@@ -26,74 +27,73 @@ METADATA = "dawn-toolchain.json"
 INSTALL_INPUTS = (ASSET, ASSET + ".sha256", METADATA)
 
 
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
+def download(url, *, expected=None, validate=None, pin=None):
+    if expected is not None:
+        require(is_sha(expected), "a SHA-256 pin is required")
+        def validate(data):
+            require(hashlib.sha256(data).hexdigest() == expected, "download SHA-256 mismatch: " + url)
+        pin = expected
+    require(callable(validate), "download requires a pin or protocol validator")
+    return transport.consumer_acquire(url, lambda: transport.url_bytes(url), validate, pin=pin)
 
 
-def release_tag(tag, environment="prod"):
-    require(environment in ("prod", "rehearsal"), "unknown release environment")
-    pattern = r"v[0-9]+\.[0-9]+\.[0-9]+" if environment == "prod" else r"rehearsal-p3-[0-9]+(?:-[0-9]+)*"
-    require(isinstance(tag, str) and re.fullmatch(pattern, tag),
-            "expected a release tag for environment " + environment)
-    return tag
-
-
-def rehearsal_destination(path):
-    """An explicit temporary destination, outside every source checkout."""
-    require(path is not None, "rehearsal requires an explicit temporary destination")
-    path = Path(path).absolute()
-    resolved = path.resolve()
-    require(path == resolved, "rehearsal destination must not traverse symlinks")
-    roots = [Path("/tmp"), Path("/var/tmp")]
-    configured = Path(tempfile.gettempdir()).resolve()
-    if configured not in (Path('/'), Path.home().resolve()):
-        roots.append(configured)
-    if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.environ.get("RUNNER_TEMP"):
-        roots.append(Path(os.environ["RUNNER_TEMP"]).resolve())
-    require(any(root in resolved.parents for root in roots), "rehearsal destination must be temporary")
-    require(not any((parent / ".git").exists() for parent in (resolved, *resolved.parents)),
-            "rehearsal cannot write inside a source checkout")
-    return path
+def protocol_json(url, validate, pin):
+    def checked(raw):
+        value = parse_json(raw)
+        require(type(value) is dict, "origin response must be an object")
+        validate(value)
+    raw = download(url, validate=checked, pin=pin)
+    # Caller-injected readers in protocol tests obey the same acceptance rule.
+    checked(raw)
+    return parse_json(raw)
 
 
 def release_origin(tag, environment, commit=None):
-    """Check the same origin and exact tag commit in both environments."""
+    """Check each actual origin response before accepting that transfer."""
     release_tag(tag, environment)
-    coordinate = REPOSITORY.removeprefix("https://github.com/")
-    info = parse_json(download("https://api.github.com/repos/" + coordinate + "/releases/tags/" + tag))
-    require(info.get("tag_name") == tag and info.get("draft") is False and
-            info.get("prerelease") is (environment == "rehearsal"), "release environment mismatch")
-    api = "https://api.github.com/repos/" + coordinate
-    reference = parse_json(download(api + "/git/ref/tags/" + tag))
-    obj = reference.get("object", {})
+    api = "https://api.github.com/repos/" + REPOSITORY.removeprefix("https://github.com/")
+    pin = dict(tag=tag, environment=environment, commit=commit)
+    def release(value):
+        require(value.get("tag_name") == tag and value.get("draft") is False and
+                value.get("prerelease") is (environment == "rehearsal"), "release environment mismatch")
+    protocol_json(api + "/releases/tags/" + tag, release, pin)
+    def object_check(value):
+        obj = value.get("object", {})
+        require(type(obj) is dict and type(obj.get("sha")) is str and
+                re.fullmatch(r"[0-9a-f]{40}", obj["sha"]), "invalid origin tag object")
+        require(obj.get("type") in ("tag", "commit"), "origin tag does not point to a commit")
+        if obj["type"] == "commit":
+            require(commit is None or obj["sha"] == commit, "origin tag/metadata commit mismatch")
+    def reference(value):
+        require(value.get("ref") == "refs/tags/" + tag, "origin ref identity differs")
+        object_check(value)
+    obj = protocol_json(api + "/git/ref/tags/" + tag, reference, pin)["object"]
     for _ in range(16):
-        require(type(obj.get("sha")) is str and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]),
-                "invalid origin tag object")
-        if obj.get("type") == "commit":
-            break
-        require(obj.get("type") == "tag", "origin tag does not point to a commit")
-        obj = parse_json(download(api + "/git/tags/" + obj["sha"])).get("object", {})
-    else:
-        raise ValueError("origin tag nesting exceeds the supported bound")
-    actual = obj["sha"]
-    require(commit is None or actual == commit, "origin tag/metadata commit mismatch")
-    return actual
+        if obj["type"] == "commit":
+            return obj["sha"]
+        sha = obj["sha"]
+        def annotated(value):
+            require(value.get("sha") == sha, "origin tag object digest differs")
+            object_check(value)
+        obj = protocol_json(api + "/git/tags/" + sha, annotated, dict(pin, object_sha=sha))["object"]
+    raise ValueError("origin tag nesting exceeds the supported bound")
 
 
-def download(url):
-    with urllib.request.urlopen(url, timeout=60) as response:
-        return response.read()
+# Existing producer adapters recognize the native shared reader and avoid
+# multiplying four transport attempts by another four-attempt wrapper.
+download.verified_transport = True
 
 
 def resolve_tag(tag):
     if tag:
         return release_tag(tag)
-    # Resolve latest once. Every subsequent request names this concrete tag.
-    with urllib.request.urlopen(REPOSITORY + "/releases/latest", timeout=60) as response:
-        url = response.geturl()
     prefix = REPOSITORY + "/releases/tag/"
-    require(url.startswith(prefix), "latest did not resolve to a release tag")
+    def validate(url):
+        require(url.startswith(prefix), "latest did not resolve to a release tag")
+        release_tag(url[len(prefix):])
+    url = transport.consumer_acquire(REPOSITORY + "/releases/latest",
+        lambda: transport.redirect_url(REPOSITORY + "/releases/latest"), validate,
+        pin=dict(repository=REPOSITORY, purpose="production release tag"))
     return release_tag(url[len(prefix):])
 
 
@@ -241,15 +241,22 @@ def install(tag=None, prefix=None, from_dir=None, environment="prod"):
         tag = resolve_tag(tag)
     base = REPOSITORY + "/releases/download/" + tag
 
-    def fetch(name):
-        return (Path(from_dir) / name).read_bytes() if from_dir else download(base + "/" + name)
+    def fetch(name, validate, pin):
+        if from_dir:
+            raw = (Path(from_dir) / name).read_bytes()
+            validate(raw)
+            return raw
+        return download(base + "/" + name, validate=validate, pin=pin)
 
-    info = metadata_for(fetch(METADATA), tag, environment)
-    # Offline production bundles are already held to the aggregate protocol by
-    # their caller. Rehearsal never treats a local directory as origin evidence.
+    info = metadata_for(fetch(METADATA, lambda raw: metadata_for(raw, tag, environment),
+                              dict(tag=tag, schema=2)), tag, environment)
+    # Rehearsal never treats local files as origin evidence.
     if not from_dir or environment == "rehearsal":
         release_origin(tag, environment, info["release"]["commit"])
-    payload, checksum = fetch(ASSET), fetch(ASSET + ".sha256")
+    def checksum_check(raw):
+        require(re.fullmatch(rb"[0-9a-f]{64}  " + ASSET.encode() + rb"\n", raw), "native checksum mismatch")
+    checksum = fetch(ASSET + ".sha256", checksum_check, dict(algorithm="sha256", name=ASSET))
+    payload = fetch(ASSET, lambda raw: verify_payload(raw, checksum, info), info["native"]["sha256"])
     verify_payload(payload, checksum, info)
     destination = Path(prefix or Path.home() / ".local").absolute() / "bin"
     destination.mkdir(parents=True, exist_ok=True)

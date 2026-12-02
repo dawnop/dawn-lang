@@ -36,7 +36,7 @@ def run(repo, files, lock):
 
     for name in ('scripts/native-seed-orchestration-test.py', '.github/workflows/release.yml',
                  'docs/native-seed-cutover-design.md', 'selfhost/README.md', 'std/CHANGELOG.md',
-                 'packages/web/test/main.dawn', 'bin/dawn'):
+                 'packages/web/test/main.dawn', 'bin/dawn', 'scripts/install-native.py'):
         changed = dict(files)
         mode, data = changed.get(name, ('100644', b''))
         changed[name] = (mode, data + b'\n')
@@ -121,11 +121,11 @@ def run(repo, files, lock):
     check('complete builder import graph', imported_closure)
     if hasattr(inputs, 'BUILDER_FILES'):
         # Removing a transitive module must make the independent discovery red.
-        for omitted in ('scripts/native_seed/stat_cache.py', 'scripts/install-native.py', 'scripts/gen-rtsrc.py'):
+        for omitted in ('scripts/native_seed/stat_cache.py', 'scripts/native_seed/policy.py', 'scripts/gen-rtsrc.py'):
             with patch.object(inputs, 'BUILDER_FILES', inputs.BUILDER_FILES - {omitted}):
                 try:
                     imported_closure()
-                except AssertionError:
+                except (AssertionError, c.Rejected):
                     print('OK compilation boundary detects omitted executable input ' + omitted)
                 else:
                     failures.append('omitted executable input escaped: ' + omitted)

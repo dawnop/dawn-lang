@@ -28,7 +28,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import urllib.request
+import native_consumer
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -107,13 +107,7 @@ def release_base():
 
 
 def download_assets(tag, destination):
-    destination.mkdir(parents=True)
-    for name in nr.UPLOAD_ORDER:
-        try:
-            with urllib.request.urlopen(f'{release_base()}/{tag}/{name}', timeout=300) as response:
-                (destination / name).write_bytes(response.read())
-        except OSError as exc:
-            raise c.Rejected(f'seed-fetch: cannot download {name}: {exc}') from exc
+    native_consumer.assets(tag, destination, release_base(), nr.installer, nr.UPLOAD_ORDER)
 
 
 def evidence_from_assets(assets, tag, commit, lock_path, repo):
@@ -143,14 +137,7 @@ def evidence_from_assets(assets, tag, commit, lock_path, repo):
 def resolve_tag(repo, origin, tag):
     """Fresh from the origin; the caller asks again afterwards, so a moved tag is caught."""
     def once():
-        out = subprocess.run(['git', '-C', str(repo), 'ls-remote', origin, f'refs/tags/{tag}',
-                              f'refs/tags/{tag}^{{}}'], capture_output=True, text=True)
-        c.require(out.returncode == 0, 'seed-tag', 'cannot read the tag from the origin')
-        refs = {line.split()[1]: line.split()[0] for line in out.stdout.splitlines()}
-        commit = refs.get(f'refs/tags/{tag}^{{}}', refs.get(f'refs/tags/{tag}'))
-        c.require(commit is not None, 'seed-tag', 'tag not found on the origin')
-        c.oid(commit, 'tag commit')
-        return commit
+        return native_consumer.tag_commit(repo, origin, tag)
     return once(), once
 
 
@@ -167,9 +154,7 @@ def promote(args):
     receipt, receipt_commit = qualification_receipt(args.qualification, 'seed-promotion')
     # Compilation identity is checked below; a control-only commit needs no new qualification.
     ref = f'refs/dawn-advance-native-seed/{tag}'
-    fetched = subprocess.run(['git', '-C', str(args.repo), 'fetch', '--no-tags', '--quiet', args.origin,
-                              f'+refs/tags/{tag}:{ref}'])
-    c.require(fetched.returncode == 0, 'seed-tag', 'cannot fetch the tag')
+    native_consumer.fetch_commit(args.repo, args.origin, commit, f'+refs/tags/{tag}:{ref}')
     try:
         ancestor = subprocess.run(['git', '-C', str(args.repo), 'merge-base', '--is-ancestor', commit, 'HEAD'])
         c.require(ancestor.returncode == 0, 'seed-tag', 'the tag is not an ancestor of HEAD')

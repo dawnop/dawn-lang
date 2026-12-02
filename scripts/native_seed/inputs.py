@@ -15,7 +15,7 @@ import posixpath
 import sys
 import tomllib
 
-from native_seed import contract as c
+from native_seed import contract as c, import_graph
 
 CONTROL_FILES = {'scripts/native-seed-lock.json', 'scripts/native-seed-revoked.txt',
                  'scripts/native-seed-candidate-v0.104.0.json', 'scripts/seed-release.txt',
@@ -23,13 +23,13 @@ CONTROL_FILES = {'scripts/native-seed-lock.json', 'scripts/native-seed-revoked.t
 CONTROL_PREFIXES = ('scripts/native-seed-history/',)
 # This is the transitive implementation of builder.build, not every CLI or gate
 # that imports it. The two generators are executed by verify_generated; the
-# installer is loaded by the common lock policy, and repo.env supplies its origin.
+# lock policy is independent of installer transport; repo.env supplies the origin.
 BUILDER_FILES = frozenset({
     'scripts/cc-units.sh', 'scripts/gen-stdsrc.py', 'scripts/gen-rtsrc.py',
-    'scripts/install-native.py', 'scripts/repo_env.py', 'scripts/repo.env',
+    'scripts/repo_env.py', 'scripts/repo.env',
     *('scripts/native_seed/' + name + '.py' for name in (
         'builder', 'contract', 'dependencies', 'environment', 'inputs', 'lockchain',
-        'memo', 'probes', 'provenance', 'recipe', 'stat_cache', 'toolchain')),
+        'memo', 'probes', 'provenance', 'recipe', 'stat_cache', 'toolchain', 'policy', 'import_graph')),
 })
 READS = ContextVar('native_builder_reads', default=None)
 BOUNDARIES = []
@@ -83,6 +83,8 @@ def compilation_files(files):
                 (p.startswith('runtime/c/') and p.endswith(('.c', '.h', '.cc')))}
     c.require(BUILDER_FILES <= selected.keys(), 'build-closure',
               'missing builder input: ' + ', '.join(sorted(BUILDER_FILES - selected.keys())))
+    errors = import_graph.audit(files, BUILDER_FILES)
+    c.require(not errors, 'build-closure', '; '.join(errors))
     return selected
 
 
