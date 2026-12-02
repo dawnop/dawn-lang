@@ -23,6 +23,7 @@ def main():
         parser.add_argument('--' + name, type=Path)
     for name in ('chain-receipt', 'origin-lock', 'origin-builder'):
         parser.add_argument('--' + name, type=Path)
+    parser.add_argument('--previous-seed', type=Path)
     args = parser.parse_args()
     try:
         c.oid(args.commit, 'qualification source')
@@ -56,7 +57,8 @@ def main():
                       args.java21, args.java26, args.seed_cache)), 'arguments',
                       'explicit reason, seed, paired tree, toolchain, JDKs and JVM seed cache required')
             cold.new_directory(out)
-            package.retain_inputs(out, lock, args.chain_receipt, args.origin_lock, args.origin_builder)
+            package.retain_inputs(out, lock, args.chain_receipt, args.origin_lock, args.origin_builder,
+                                  previous_seed=args.previous_seed)
             commands = [
                 ('capture', seed_cli + ['capture', *common, '--commit', args.commit, '--lock', str(lock),
                                        '--out', str(out / 'capture')]),

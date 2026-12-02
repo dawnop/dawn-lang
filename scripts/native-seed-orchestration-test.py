@@ -383,11 +383,37 @@ def fetch_origin_controls(tmp):
         ok(not network.called and broken.read_bytes() == b'wrong', 'bad cache retained, never replaced')
 
 
+def fixed_point_transactions(tmp):
+    spec = importlib.util.spec_from_file_location('transaction_controls', ROOT / 'scripts/native-seed-k4-test.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    destination = tmp / 'transaction-controls'
+    module.fixtures(destination)
+    for name in ('transactions', 'fixed-point-transactions'):
+        rows = c.read_json(destination / name / 'results.json')['controls']
+        states = [row for row in rows if 'interruption_exit' in row]
+        ok(len(states) == 9 and all(row['final_sequence'] == 3 and
+           row['active_sha256'] == c.digest(b'fixture seed one\n') and
+           row['revoked_sha256'] == c.digest(b'fixture seed two\n') for row in states),
+           name + ' rolls back before revoking and refusing reentry in all nine interruption cases')
+        ok(sum(row['name'] == 'active-revocation' and
+               row['actual'].startswith('transaction-revocation:') for row in rows) == 9,
+           name + ' refuses revocation of the active identity')
+    controls = c.read_json(destination / 'results.json')['controls']
+    ok(any(row['name'] == 'removed-rollback-is-detected' and
+           row['actual'].startswith('transaction-active:') for row in controls),
+       'removing rollback makes the fixed-point control fail')
+    ok(any(row['name'] == 'fixed-point-without-distinct-predecessor' and
+           row['actual'].startswith('transaction-predecessor:') for row in controls),
+       'the fixed-point control requires a distinct retained identity')
+
+
 def main():
     import runpy
     runpy.run_path(str(ROOT / 'scripts/native-seed-acquire-test.py'), run_name='__main__')
     with tempfile.TemporaryDirectory(prefix='native-orchestration-test-') as tmp:
         tmp = Path(tmp)
+        fixed_point_transactions(tmp)
         fetch_controls(tmp)
         fetch_origin_controls(tmp)
         preparation_route_controls(tmp)
