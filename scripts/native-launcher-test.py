@@ -285,6 +285,23 @@ int main(int n, char **v) {
         assert first['stamp'].startswith('native-v1:development:override:')
         assert get() == first and calls.read_text() == 'build\n', 'hot launch compiled'
         print('OK cold B and verified hot hit use one native generation')
+        original_tc = copy.deepcopy(tc)
+        for row in tc['inventory']:
+            if row['path'] in ('usr/bin/ld', 'usr/bin/ld.bfd'):
+                row['sha256'] = 'e' * 64
+                tc['executables']['/' + row['path']] = row['sha256']
+        tc['inventory_sha256'] = c.inventory_sha(tc['inventory'])
+        changed = get()
+        changed_chain = c.read_json(Path(changed['receipt']).with_name('chain-receipt.json'))
+        original_chain = c.read_json(directory / 'chain-receipt.json')
+        assert changed['stamp'] != first['stamp'], 'environment reused a stale development generation'
+        assert changed_chain['compilation_sha256'] == original_chain['compilation_sha256'], \
+            'non-recipe environment change invalidated compilation'
+        assert changed_chain['toolchain'] != original_chain['toolchain'], 'environment snapshot was normalized'
+        tc.clear()
+        tc.update(original_tc)
+        assert get() == first
+        print('OK environment snapshots select independent generations without changing compilation')
         default_lock = repo / 'scripts/native-seed-lock.json'
         default_lock.parent.mkdir()
         default_lock.write_bytes(c.canonical(lock))

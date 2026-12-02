@@ -74,6 +74,7 @@ def snapshot(repo, lock, frame, cc, development_cc, *, digest_cache=None, git_ca
              'execution': 'development', 'frame': frame, 'commit': commit, 'tree': tree,
              'source_sha256': c.inventory_sha(c.inventory(files)),
              'compilation_sha256': c.digest(c.canonical(compilation)),
+             'environment_sha256': inputs.toolchain_identity(tc),
              'development_cc': development_cc}
     return value, files, tc, compilation
 
