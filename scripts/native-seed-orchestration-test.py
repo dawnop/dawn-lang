@@ -406,6 +406,25 @@ def fixed_point_transactions(tmp):
     ok(any(row['name'] == 'fixed-point-without-distinct-predecessor' and
            row['actual'].startswith('transaction-predecessor:') for row in controls),
        'the fixed-point control requires a distinct retained identity')
+    origin = tmp / 'replaced-transaction-origin'
+    previous = c.read_lock(ROOT / 'scripts/native-seed-candidate-v0.104.0.json')
+    receipt = {'lock_sha256': c.digest(c.canonical(previous)), 'source_commit': 'c' * 40}
+    subject = dict(previous, state='proposed', registration={
+        'kind': 'proposed-seed', 'metadata': 'absent', 'evidence_sha256': c.digest(c.canonical(receipt))})
+    for name, value in (('cold/seed-lock.json', subject), ('origin/native-seed-lock.json', previous)):
+        (origin / name).parent.mkdir(parents=True, exist_ok=True)
+        c.atomic_json(origin / name, value)
+    # Replacing a second saved subject must not hide a changed origin receipt.
+    receipt['source_commit'] = '0' * 40
+    subject = dict(subject, registration=dict(subject['registration'],
+                   evidence_sha256=c.digest(c.canonical(receipt))))
+    (origin / 'subject').mkdir()
+    c.atomic_json(origin / 'subject/native-seed-lock.json', subject)
+    c.atomic_json(origin / 'origin/chain-receipt.json', receipt)
+    verdict = qualification.refused('retained-origin-substitution', 'package-lineage',
+                                   lambda: evidence_package.retained_predecessor(origin))
+    ok(verdict['actual'].startswith('package-lineage:'),
+       'the rollback predecessor is bound to the subject actually verified by cold')
 
 
 def main():
