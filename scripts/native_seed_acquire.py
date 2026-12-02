@@ -2,17 +2,97 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 
 import native_fetch as fetch
 from native_seed import builder, contract as c, lockchain
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def runner_mirrors(apt=Path('/etc/apt')):
+    """Read the configured Ubuntu mirrors without refreshing APT metadata."""
+    uris = []
+    files = [apt / 'sources.list', *sorted((apt / 'sources.list.d').glob('*.list')),
+             *sorted((apt / 'sources.list.d').glob('*.sources'))]
+    for path in files:
+        if not path.is_file():continue
+        text = path.read_text()
+        if path.suffix == '.sources':
+            for paragraph in re.split(r'\n\s*\n', text):
+                fields, previous = {}, None
+                for line in paragraph.splitlines():
+                    if line.startswith('#'):continue
+                    if line[:1].isspace() and previous:
+                        fields[previous] += ' ' + line.strip()
+                    elif ':' in line:
+                        previous, value = line.split(':',1)
+                        fields[previous] = value.strip()
+                if fields.get('Enabled','yes').lower() == 'no' or 'deb' not in fields.get('Types','').split():continue
+                if any(s == 'noble' or s.startswith('noble-') for s in fields.get('Suites','').split()):
+                    uris.extend(fields.get('URIs','').split())
+        else:
+            uris.extend(re.findall(r'^deb\s+(?:\[[^]]*\]\s+)?(\S+)\s+noble(?:-\S+)?(?:\s|$)',text,re.M))
+    mirrors = []
+    for uri in uris:
+        if uri.startswith('mirror+file:'):
+            path = Path(urllib.parse.urlsplit(uri).path).resolve()
+            fetch.require(path.is_relative_to(apt), 'APT mirror list must be local configuration')
+            values = [line.split()[0] for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith('#')]
+        else:values = [uri]
+        for value in values:
+            parsed = urllib.parse.urlsplit(value)
+            if parsed.scheme not in ('http','https') or not parsed.hostname:continue
+            fetch.require(not parsed.username and not parsed.password and not parsed.query and not parsed.fragment,
+                          'APT mirror URI must not contain credentials, query or fragment')
+            value = value.rstrip('/')
+            if value not in mirrors:mirrors.append(value)
+    return mirrors
+
+
+def package_sources(row, mirrors):
+    origin = 'https://archive.ubuntu.com/ubuntu/'
+    fetch.require(row['url'].startswith(origin + 'pool/'), 'unexpected isolation package path')
+    path = row['url'].removeprefix(origin)
+    fetch.require('..' not in Path(path).parts and re.fullmatch(r'\d{8}T\d{6}Z',row['snapshot_id']),
+                  'invalid isolation package snapshot')
+    urls = [mirror.rstrip('/') + '/' + path for mirror in mirrors]
+    urls += ['https://snapshot.ubuntu.com/ubuntu/' + row['snapshot_id'] + '/' + path, row['url']]
+    return list(dict.fromkeys(urls))
+
+
+def acquire_package(row, destination, *, mirrors=None):
+    """Reject bad bytes from one source, then try the next pinned source."""
+    destination = Path(destination)
+    if destination.exists() or destination.is_symlink():
+        return fetch.cached(row['url'], row['sha256'], destination)
+    urls = package_sources(row, runner_mirrors() if mirrors is None else mirrors)
+    for index, url in enumerate(urls, 1):
+        evidence = dict(name='package:' + row['name'], attempt=1, source_index=index,
+                        source_url=url, pin=row['sha256'], snapshot_id=row['snapshot_id'])
+        try:
+            data = fetch.bytes_url(url,row['sha256'])
+        except (OSError, fetch.IntegrityError) as exc:
+            fetch.record(dict(evidence,state='source-failed',error_type=type(exc).__name__,
+                              http_status=getattr(exc,'code',None),integrity_error=isinstance(exc,fetch.IntegrityError)))
+            continue
+        destination.parent.mkdir(parents=True,exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix='.package-',dir=destination.parent)
+        try:
+            with os.fdopen(fd,'wb') as stream:stream.write(data)
+            os.replace(temporary,destination)
+        finally:
+            if os.path.exists(temporary):os.unlink(temporary)
+        fetch.record(dict(evidence,state='source-selected',response_sha256=fetch.digest(data)))
+        return data
+    raise fetch.FetchError('all configured isolation package sources failed: ' + row['name'])
 
 
 def subject_path(mode):
@@ -102,7 +182,7 @@ def acquire(directory, mode):
     for row in pins['jdks']:
         fetch.cached(row['url'], row['sha256'], directory / 'jdk-downloads' / (row['sha256'] + '.tar.gz'))
     for row in pins['isolation_packages']:
-        fetch.cached(row['url'], row['sha256'], directory / 'packages' / (row['name'] + '.deb'))
+        acquire_package(row, directory / 'packages' / (row['name'] + '.deb'))
     fetch.prepare_jvm(directory / 'cache')
     fetch.seed(spec['subject'], directory / c.ASSET)
     commit = spec['subject']['seed']['commit']
