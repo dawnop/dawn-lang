@@ -188,6 +188,29 @@ def run(repo, files, lock):
             return not external.exists()
     check('allow external descriptor cleanup', descriptor_cleanup)
 
+    def generated_input_control():
+        changed = dict(files)
+        script = 'scripts/gen-stdsrc.py'
+        mode, data = changed[script]
+        changed[script] = (mode, data + b"\n(STD / 'undeclared.txt').read_bytes()\n")
+        changed['std/undeclared.txt'] = ('100644', b'undeclared generator input')
+        selected = inputs.compilation_files(changed)
+        class Prepared(RuntimeError):
+            pass
+        # Owned generator bytes isolate materialization from implementation
+        # equality; production still checks its actual code before executing it.
+        with patch.object(inputs, 'verify_implementation'), \
+             patch.object(toolchain, 'prepare', side_effect=Prepared):
+            try:
+                builder.build_captured(repo, None, None, None, None, None, 1, 'B', False, False,
+                                       False, False, lock, 'a' * 40, None, None, changed, selected)
+            except c.Rejected as exc:
+                return str(exc).startswith('generated-pairing:')
+            except Prepared:
+                return False
+        return False
+    check('reject actual undeclared generator read', generated_input_control)
+
     def builder_undeclared_read():
         with tempfile.TemporaryDirectory(prefix='builder-api-read-control-') as directory:
             root = Path(directory)
