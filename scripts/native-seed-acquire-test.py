@@ -140,6 +140,7 @@ def main():
             import yaml
             definition = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/native-seed-qualify.yml').read_text())
             jobs = definition['jobs']
+            assert all('${{ runner.' not in str(job.get('env',{})) for job in jobs.values())
             assert 'acquire' in jobs and 'acquire' in jobs['qualify']['needs']
             steps = jobs['acquire']['steps']
             assert sum(s.get('uses') == 'actions/cache/restore@v4' for s in steps) == 1
