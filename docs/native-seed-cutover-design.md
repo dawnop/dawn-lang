@@ -1697,3 +1697,15 @@ and the selected URL are recorded alongside ordinary attempt evidence. Exhaustin
 all sources fails qualification. Existing cache entries still fail immediately
 on corruption or absence; source fallback never repairs a poisoned cache. No
 root performs mirror discovery or any external transfer.
+
+
+Hosted root isolation creates only an outer network namespace, using the runner's
+existing sudo permission, and immediately drops to the original runner UID/GID
+with empty bounding, inheritable and ambient capability sets. It preserves the
+original cold sandbox's single user namespace and its independent strace audit.
+Before every offline root command, the entry point checks that its network
+namespace differs from the parent, its capability bounding set is empty and an
+external connection fails. A second outer user namespace is deliberately avoided:
+it prevented the original cold sandbox from starting in a mechanism trial.
+Local controls use an unprivileged network namespace and do not install tools or
+require elevated access in the gate environment.

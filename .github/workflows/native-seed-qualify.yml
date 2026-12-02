@@ -150,11 +150,11 @@ jobs:
             --ro-bind / / --proc /proc --dev /dev /usr/bin/true >> "$WORK/isolation-prepare.log" 2>&1
       - name: materialize pinned JVM and source inputs offline
         run: |
-          python3 -B scripts/native-seed-acquire.py offline -- python3 -B scripts/native-seed-acquire.py materialize \
+          python3 -B scripts/native-seed-acquire.py offline --hosted -- python3 -B scripts/native-seed-acquire.py materialize \
             --mode "$MODE" --directory "$RUNNER_TEMP/qualification-shared" --work "$WORK"
           echo "JAVA21=$RUNNER_TEMP/qualification-shared/inputs/jdk-21/bin/java" >> "$GITHUB_ENV"
           echo "JAVA26=$RUNNER_TEMP/qualification-shared/inputs/jdk-26/bin/java" >> "$GITHUB_ENV"
-          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
+          python3 -B scripts/native-seed-acquire.py offline --hosted -- bash -e -o pipefail <<'OFFLINE'
           JAVA_HOME="$RUNNER_TEMP/qualification-shared/inputs/jdk-21" COURSIER_CACHE="$WORK/cache/coursier" \
             DAWN_SEED_CACHE="$WORK/cache/seeds" DAWN_SEED_CHAIN=jar \
             ./bin/dawn --version 2>&1 | tee "$WORK/jvm-prepare.log"
@@ -162,14 +162,14 @@ jobs:
 
       - name: prepare actual seed pair and toolchain
         run: |
-          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
+          python3 -B scripts/native-seed-acquire.py offline --hosted -- bash -e -o pipefail <<'OFFLINE'
           python3 -B scripts/native-seed-orchestrate.py prepare --mode "$MODE" \
             --group "$GROUP" --root "$ROOT_NUMBER" --origin-run "$ORIGIN_RUN" --work "$WORK" --inputs "$RUNNER_TEMP/qualification-shared" \
             2>&1 | tee "$WORK/prepare.log"
           OFFLINE
       - name: run full qualification
         run: |
-          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
+          python3 -B scripts/native-seed-acquire.py offline --hosted -- bash -e -o pipefail <<'OFFLINE'
           LOCK=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["lock"])')
           SEED=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["seed"])')
           case "$MODE" in
@@ -190,7 +190,7 @@ jobs:
           OFFLINE
       - name: independently verify full qualification
         run: |
-          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
+          python3 -B scripts/native-seed-acquire.py offline --hosted -- bash -e -o pipefail <<'OFFLINE'
           LOCK=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["lock"])')
           ORIGIN=()
           if [ "$MODE" = promotion ]; then
@@ -202,7 +202,7 @@ jobs:
       - name: register the independently verified arm
         id: receipt
         run: |
-          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
+          python3 -B scripts/native-seed-acquire.py offline --hosted -- bash -e -o pipefail <<'OFFLINE'
           mkdir -p "$WORK/result"
           python3 -B scripts/native-seed-orchestrate.py certificate --mode "$MODE" \
             --group "$GROUP" --root "$ROOT_NUMBER" --work "$WORK/package" --out "$WORK/result/arm.json"
