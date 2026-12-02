@@ -113,6 +113,13 @@ def main():
                         except OSError:pass
                         else:raise AssertionError('offline origin accepted')
                         assert get.call_count==4,'nested wrappers multiplied retry bound'
+                import native_consumer
+                listing=json.dumps(dict(tag_name='v0.107.0',draft=False,prerelease=True,assets=[])).encode()
+                with patch.object(fetch.urllib.request,'urlopen',return_value=io.BytesIO(listing)) as get,patch.object(fetch.time,'sleep') as sleep:
+                    try:native_consumer.assets('v0.107.0',Path(tmp)/'bad-listing',installer.REPOSITORY,installer,[])
+                    except ValueError:pass
+                    else:raise AssertionError('asset pin listing changed release mode')
+                    assert get.call_count==1 and not sleep.called
     check('consumer retry bound integrity and Retry-After',transport)
     def git_acquisition():
         import native_consumer as consumer
