@@ -14,13 +14,13 @@ from native_seed import contract as c, environment, test_support
 
 ROOT = Path(__file__).resolve().parents[2]
 CONDITION = "github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'"
-# Exact job bytes from 6539ddc0e, kept as independent goldens so the guard also
-# runs in the shallow checkouts used by hosted gates. No history fetch is needed.
+# Exact production job bytes, refreshed for P3-5b's verified acquisition steps.
+# Independent goldens also run in shallow hosted checkouts without fetching history.
 PRODUCTION_JOBS = {
     'verified': '6232206575bd93e8d60bf8f7a6a70a08cbee77b0c826dd0056b7db2ab50c51af',
-    'release-jar': '320089db33366cd1f149fe9d3fd544bcd36f190a75f0bc608281e49a7f36bb31',
-    'native-chain': 'd519dd171ee924e54e7747366bbd6aff094aead384279748e7e0e250804c7654',
-    'release': 'a84f7718eaab1c66f675c9f5b0b952ee5ccd6509a23add6503b9ec554e0513e0',
+    'release-jar': 'bbe095bb7aee437191cc0d564b1861decd34e71d94ba6444006da4a3f40cdff9',
+    'native-chain': '80901be52356af011fbb085b852539ef03c76d9c978a12eef548f0648e7f3f86',
+    'release': '39eadbbfa38c4f97b159d4f9a7abb21c5b4639faed44b7da50bf00e15ed0aa24',
 }
 
 
