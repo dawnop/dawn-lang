@@ -15,7 +15,7 @@ import re
 import subprocess
 import tarfile
 
-from native_seed import contract as c, provenance, toolchain
+from native_seed import contract as c, provenance, registry, toolchain
 
 ROOT = Path(__file__).resolve().parents[2]
 MODES = ('initial', 'pairs', 'promotion', 'mechanism')
@@ -86,6 +86,7 @@ def pairs(rows, mode, execution, jobs):
         matched = [j for j in jobs if j['name'] == suffix or j['name'].endswith(' / ' + suffix)]
         c.require(len(matched) == 1, 'qualification-origin', 'one actual hosted job is required for each slot')
         job = matched[0]
+        registry.require_terminal(job)
         c.require(str(job['run_id']) == execution['run_id'] and str(job['run_attempt']) == execution['run_attempt'] and
                   job['head_sha'] == execution['commit'] and job['status'] == 'completed' and
                   job['conclusion'] == 'success' and type(job['id']) is int and job['id'] > 0 and

@@ -271,6 +271,9 @@ jobs:
           if-no-files-found: error
 
   collect:
+    # All modes, including release workflow calls, attest only predecessor jobs.
+    # API job completion alone can precede the final step list. The collector
+    # waits at most 300 seconds, including acquisition retries and backoff.
     needs: qualify
     if: always()
     runs-on: ubuntu-24.04
@@ -286,9 +289,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODE: ${{ inputs.mode }}
+          NATIVE_FETCH_LOG: fetch-attempts.jsonl
         run: |
           python3 -B scripts/native-seed-orchestrate.py collect --mode "$MODE" \
-            --work qualification-results --out qualification-set.json
+            --work qualification-results --out qualification-set.json --registry-log registry-polls.jsonl
       - name: retain the set and failure diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -296,6 +300,7 @@ jobs:
           name: qualification-set
           path: |
             qualification-set.json
+            registry-polls.jsonl
             fetch-attempts.jsonl
             qualification-results
           retention-days: 90
