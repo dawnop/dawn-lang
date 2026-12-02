@@ -34,7 +34,8 @@ def identity(record, jobs, observations):
     if (record.get('lock_state') != 'qualified' or record.get('selection') != 'default' or
             record.get('controls') != ['invalid-selector-refused', 'native-jar-seed-conflict-refused']):
         raise ValueError('a real qualified default lock and executed selector controls are required')
-    required = ('compilation_sha256', 'seed_sha256', 'selector_sha256', 'recipe_sha256', 'B_sha256')
+    required = ('compilation_sha256', 'seed_sha256', 'selector_sha256', 'recipe_sha256',
+                'lock_sha256', 'B_sha256')
     for key in required:
         value = record.get(key, '')
         if len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
@@ -51,11 +52,11 @@ def identity(record, jobs, observations):
             prepare['pair'] != 'git' or not 0 <= record['preparation_seconds'] <= prepare['budget_seconds']):
         raise ValueError('native preparation differs from the registered single cold build')
     return {'compilation': record['compilation_sha256'], 'seed': record['seed_sha256'],
+            'recipe': record['recipe_sha256'], 'lock': record['lock_sha256'],
             'job_steps': record['job_steps'], 'selector_lock': record['selector_sha256'],
             'preparation': prepare,
             'actual_steps': {job_name(j): [(s.get('number'), s['name']) for s in j.get('steps', [])]
-                             for j in jobs},
-            'images': {r['name']: r['image'] for r in observations}}
+                             for j in jobs}}
 
 
 def readiness(raw, *, reviews=None, pair_audit=None):

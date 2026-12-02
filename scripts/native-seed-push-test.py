@@ -23,6 +23,26 @@ spec.loader.exec_module(push)
 
 
 class PushControls(unittest.TestCase):
+    def test_artifact_retains_snapshot_with_a_compact_log_marker(self):
+        import contextlib
+        import io
+        import sys
+        snapshot = {'inventory': [{'path': 'fixture-header', 'sha256': 'a' * 64}]}
+        def observe(root, record, work):
+            record.update(toolchain=snapshot, toolchain_record_sha256=c.digest(c.canonical(snapshot)))
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / 'native-push.json'
+            stream = io.StringIO()
+            with patch.object(push, 'observe', observe), patch.object(push, 'expected_steps', return_value={}), \
+                 patch.object(sys, 'argv', ['native-seed-push.py', '--out', str(target)]), \
+                 contextlib.redirect_stdout(stream):
+                self.assertEqual(push.main(), 0)
+            saved = json.loads(target.read_text())
+            marker = json.loads(stream.getvalue().removeprefix(push.MARKER))
+            self.assertEqual(saved.pop('toolchain'), snapshot)
+            self.assertEqual(saved, marker)
+            self.assertEqual(marker['toolchain_record_sha256'], c.digest(c.canonical(snapshot)))
+
     def fixture(self, root):
         (root / 'selfhost/src').mkdir(parents=True)
         (root / 'selfhost/src/main.dawn').write_text('')
@@ -106,6 +126,7 @@ class PushControls(unittest.TestCase):
                     push.observe(root, record, root)
                 self.assertEqual(record['preparation']['cold_builds'], 1)
                 self.assertEqual(record['lock_chain'], default)
+                self.assertEqual(record['toolchain_record_sha256'], c.digest(c.canonical(record['toolchain'])))
                 schedules.append(calls)
                 shutil.rmtree(root / 'build')
             self.assertEqual(schedules[0], schedules[1])
