@@ -1782,3 +1782,19 @@ installer 反向导入政策，独立交付时由 producer 嵌入同一份政策
 此次有意重定 compilation；合并后重核 F0‴，重新执行最终输入、三组配对与 B 的全部资格，
 再执行五项演练。窗口从新定义合并后的首个有效 main push 起算，不迁移旧样本。
 本 PR 不做资格、演练或生产切换。
+
+### 28.1 闭包重定的实测清单
+
+| 操作 | 输入 | 原因 |
+|---|---|---|
+| 移除 | `scripts/install-native.py` | 消费者网络获取不属于构建政策 |
+| 新增 | `scripts/native_seed/policy.py` | 共享原 tag 与临时路径政策，构建和 installer 单向依赖它 |
+| 新增 | `scripts/native_seed/import_graph.py` | 在声明入口审实际导入图，拒绝网络和用户交互依赖 |
+| 修改 | `scripts/native_seed/environment.py` | 直接导入政策，不加载整个 installer |
+| 修改 | `scripts/native_seed/inputs.py` | 申明新闭包并执行导入守卫 |
+
+原 compilation `e81941b5547f5e39a155c812298af28901308fc41786972a46df517a3770779f`，新 compilation `9af6a7c0b8b629542aba2b4c52b85a7504aa79c68da6d4c8aeadf06a68915922`。
+实际 main TC 与新本机 TC 均得同值；recipe `787ca4038c64b8d163689ec04bfe213c5e3be12118c85609ed8417333cfe976f`、tile inputs `969bf723414c` 不变。
+闭包清单由 199 项变为 200 项。单独修改 installer、transport、消费适配器或单文件封包器均不改新摘要，
+修改纯政策则必须改摘要；注入 installer、网络模块或交互入口必须拒绝。旧资格仅保留历史事实，
+合并后按补裁二十五重做三项资格并重新开始七日窗口。
