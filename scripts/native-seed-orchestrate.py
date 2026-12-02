@@ -14,13 +14,11 @@ import subprocess
 import sys
 import time
 
+import native_fetch
+
 from native_seed import builder, contract as c, lockchain, orchestration as o, provenance
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def gh(*argv):
-    return subprocess.check_output(['gh', *map(str, argv)], cwd=ROOT)
 
 
 def prepare(args):
@@ -38,12 +36,13 @@ def prepare(args):
         lock = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
     if args.mode == 'promotion':
         c.require(args.origin_run and args.origin_run.isdigit(), 'qualification-origin', 'explicit origin run required')
-        info = json.loads(gh('api', f'repos/{execution["repository"]}/actions/runs/{args.origin_run}'))
+        info = native_fetch.api(f'repos/{execution["repository"]}/actions/runs/{args.origin_run}',
+            lambda v: c.require(v.get('head_sha') == commit, 'qualification-origin', 'origin source differs'), pin=commit)
         c.require(info['head_sha'] == commit and info['path'] == '.github/workflows/release.yml' and
                   info['status'] == 'completed' and info['conclusion'] == 'success',
                   'qualification-origin', 'origin run must be a successful release workflow at this commit')
         origin = work / 'origin'
-        gh('run', 'download', args.origin_run, '--name', 'native-origin', '--dir', origin)
+        native_fetch.artifact(args.origin_run, 'native-origin', origin, commit)
         record = c.read_json(origin / 'chain-receipt.json')
         c.require(record['execution']['run_id'] == args.origin_run, 'qualification-origin', 'origin run differs')
         for name in ('dawnc-stage-a', c.ASSET):
@@ -58,11 +57,11 @@ def prepare(args):
     else:
         subject = builder.load_lock(lock, release=lock == active)
         seed = work / c.ASSET
-        gh('release', 'download', subject['seed']['tag'], '--pattern', c.ASSET, '--dir', work)
+        native_fetch.seed(subject, seed)
         seed.chmod(0o755)
     subject = builder.load_lock(lock, release=lock == active)
     seed_commit = subject['seed']['commit']
-    subprocess.run(['git', 'fetch', '--no-tags', '--depth', '1', 'origin', seed_commit], cwd=ROOT, check=True)
+    native_fetch.git_commit(ROOT, seed_commit)
     builder.prepare_pair(ROOT, subject, work / 'seed-tree')
     from native_seed import toolchain
     toolchain.prepare('/usr/lib/llvm-18/bin/clang', work / 'toolchain')
@@ -89,7 +88,7 @@ def main():
             value = o.certificate(args.work, args.mode, args.group, args.root)
             preparation = args.work / 'hosted-preparation'
             preparation.mkdir()
-            names = ['preparation.json', 'runner.log', 'apt.log', 'isolation-prepare.log']
+            names = ['fetch-attempts.jsonl', 'preparation.json', 'runner.log', 'apt.log', 'isolation-prepare.log']
             names += [p.name for p in sorted(args.work.parent.glob('jvm-prepare*.log'))]
             for name in names:
                 source = args.work.parent / name
@@ -100,7 +99,8 @@ def main():
         elif args.command == 'collect':
             execution = provenance.hosted(c.git(ROOT, 'rev-parse', 'HEAD').decode().strip())
             rows = [c.read_json(p) for p in sorted(args.work.rglob('arm.json'))]
-            registry = json.loads(gh('api', f'repos/{execution["repository"]}/actions/runs/{execution["run_id"]}/jobs?filter=latest&per_page=100'))
+            registry = native_fetch.api(f'repos/{execution["repository"]}/actions/runs/{execution["run_id"]}/jobs?filter=latest&per_page=100',
+                lambda v: c.require(v.get('total_count') == len(v.get('jobs', [])) and all(j.get('head_sha') == execution['commit'] for j in v['jobs']), 'qualification-origin', 'job enumeration differs'), pin=execution['commit'])
             c.atomic_json(args.out, o.pairs(rows, args.mode, execution, registry['jobs']))
         elif args.command == 'archive':
             o.archive(args.work, args.out)

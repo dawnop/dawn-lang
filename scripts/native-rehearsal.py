@@ -13,6 +13,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import native_fetch
+
 from native_seed import contract as c, environment, provenance
 
 
@@ -32,23 +34,20 @@ def identity():
 
 def create_origin(tag, execution):
     endpoint = 'repos/' + execution['repository'] + '/git/refs'
-    found = subprocess.run(['gh', 'api', endpoint + '/tags/' + tag], capture_output=True)
-    if found.returncode == 0:
-        value = json.loads(found.stdout)
-        c.require(value.get('object', {}).get('type') == 'commit' and
+    try:
+        native_fetch.api('repos/' + execution['repository'] + '/git/ref/tags/' + tag,
+            lambda value: c.require(value.get('object', {}).get('type') == 'commit' and
                   value['object']['sha'] == execution['commit'],
-                  'rehearsal-origin', 'existing rehearsal tag points elsewhere')
-    else:
+                  'rehearsal-origin', 'existing rehearsal tag points elsewhere'), pin=execution['commit'])
+    except native_fetch.NotFound:
         subprocess.run(['gh', 'api', '--method', 'POST', endpoint,
                         '-f', 'ref=refs/tags/' + tag, '-f', 'sha=' + execution['commit']],
                        check=True, stdout=subprocess.DEVNULL)
-    release = subprocess.run(['gh', 'release', 'view', tag, '--json', 'isDraft,isPrerelease'],
-                             capture_output=True)
-    if release.returncode == 0:
-        value = json.loads(release.stdout)
-        c.require(value.get('isDraft') is False and value.get('isPrerelease') is True,
+    try:
+        value = native_fetch.release_info(tag)
+        c.require(value.get('draft') is False and value.get('prerelease') is True,
                   'rehearsal-origin', 'existing release is not a rehearsal prerelease')
-    else:
+    except native_fetch.NotFound:
         subprocess.run(['gh', 'release', 'create', tag, '--verify-tag', '--prerelease',
                         '--title', tag, '--notes', 'Temporary native seed rehearsal assets.'], check=True)
 

@@ -16,11 +16,22 @@ import tempfile
 import zipfile
 from native_seed import contract as c, lockchain, orchestration as o
 import repo_env
+import native_fetch
 import native_release as nr
 
 
 def gh(*argv):
-    return subprocess.check_output(['gh', *map(str, argv)])
+    args = list(map(str, argv))
+    if args[:2] == ['release', 'download']:
+        tag = args[2];name = args[args.index('--pattern')+1];dest = Path(args[args.index('--dir')+1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / name).write_bytes(native_fetch.release_asset(tag, name))
+        return b''
+    if args[:2] in (['release', 'upload'], ['release', 'create']):
+        return subprocess.check_output(['gh', *args])
+    return native_fetch.acquire('qualification-archive:' + ' '.join(args),
+        lambda: native_fetch.command(['gh', *args]),
+        lambda raw: native_fetch.json_value(raw), pin=dict(repository=repo_env.github_repo(), request=args))
 
 
 def retain(tag, lock_path=None, qualification=None):
@@ -34,15 +45,20 @@ def retain(tag, lock_path=None, qualification=None):
         # Its independent package is an extra asset, not a change to the seal.
         c.sha(qualification, 'promoted seed qualification')
         sha = qualification
-        raw = nr.installer.download(nr.installer.REPOSITORY + '/releases/download/' + tag + '/dawn-toolchain.json')
+        raw = native_fetch.release_asset(tag, 'dawn-toolchain.json')
         info = nr.installer.metadata_for(raw, tag)
-        nr.installer.release_origin(tag, 'prod', info['release']['commit'])
+        with native_fetch.origin_downloads(nr.installer, tag, 'prod', info['release']['commit']):
+            nr.installer.release_origin(tag, 'prod', info['release']['commit'])
         seed_sha = info['native']['sha256']
     name = 'native-seed-qualification-' + sha
     asset = name + '.tar.gz'
     repo = repo_env.github_repo()
-    exists = subprocess.run(['gh', 'release', 'view', tag, '--repo', repo], capture_output=True)
-    if exists.returncode != 0:
+    try:
+        native_fetch.release_info(tag, repo=repo)
+        exists = True
+    except native_fetch.NotFound:
+        exists = False
+    if not exists:
         c.require(qualification is None, 'qualification-archive', 'promotion requires a published release')
         gh('release', 'create', tag, '--repo', repo, '--verify-tag', '--title', tag, '--generate-notes')
     release = json.loads(gh('release', 'view', tag, '--repo', repo, '--json', 'assets'))
@@ -77,15 +93,7 @@ def retain(tag, lock_path=None, qualification=None):
                 c.require(run['status'] == 'completed' and run['conclusion'] == 'success' and
                           run['path'] in ('.github/workflows/native-seed-qualify.yml', '.github/workflows/release.yml'),
                           'qualification-origin', 'qualification artifact came from another or failed workflow')
-                transport = directory / 'transport.zip'
-                with transport.open('xb') as stream:
-                    subprocess.run(['gh', 'api', f'repos/{repo}/actions/artifacts/{selected["id"]}/zip'],
-                                   stdout=stream, check=True)
-                with zipfile.ZipFile(transport) as bundle:
-                    c.require(bundle.namelist() == [asset], 'qualification-archive', 'unexpected artifact members')
-                    with bundle.open(asset) as source, archive.open('xb') as destination:
-                        import shutil
-                        shutil.copyfileobj(source, destination)
+                native_fetch.artifact(str(run['id']), name, directory, run['head_sha'], expected_names=(asset,))
         manifest = o.verify_archive(archive, sha)
         # The immutable receipt is the content address. Its subject must be the
         # actual S named by the release lock, not merely a valid other package.

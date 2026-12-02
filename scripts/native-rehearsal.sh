@@ -4,8 +4,12 @@
 # dispatch command also checks its actual event before it can do any work.
 set -euo pipefail
 TAG=$(python3 -B scripts/native-rehearsal.py plan)
+export NATIVE_FETCH_LOG="${NATIVE_FETCH_LOG:-$RUNNER_TEMP/fetch-attempts.jsonl}"
 case ${1:?rehearsal command required} in
   jar)
+    export DAWN_SEED_CACHE="$RUNNER_TEMP/fetch-cache/seeds"
+    export COURSIER_CACHE="$RUNNER_TEMP/fetch-cache/coursier"
+    python3 -B scripts/native_fetch.py jvm --cache "$RUNNER_TEMP/fetch-cache"
     ./scripts/build-release-jar.sh -o dawn-selfhost.jar
     ;;
   native-check)
@@ -22,9 +26,7 @@ case ${1:?rehearsal command required} in
     SEED_TAG=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['seed']['tag'])" "$LOCK")
     SEED_COMMIT=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['seed']['commit'])" "$LOCK")
     mkdir -p "$RUNNER_TEMP/seed" "$RUNNER_TEMP/seed-tree"
-    gh release download "$SEED_TAG" --pattern dawnc-linux-x86_64 --dir "$RUNNER_TEMP/seed"
-    chmod 0755 "$RUNNER_TEMP/seed/dawnc-linux-x86_64"
-    git fetch --depth 1 origin "$SEED_COMMIT"
+    python3 -B scripts/native_fetch.py seed --out "$RUNNER_TEMP/seed/dawnc-linux-x86_64"
     rmdir "$RUNNER_TEMP/seed-tree"
     python3 -B scripts/native-seed-chain.py prepare-pair \
       --lock "$LOCK" --out "$RUNNER_TEMP/seed-tree"
@@ -88,17 +90,10 @@ case ${1:?rehearsal command required} in
       --dawn "$PWD/dawnc-linux-x86_64" \
       --java-signatures "packages/web-jvm=$RUNNER_TEMP/release-api-metadata/manifest.json" \
       -o dawn-pub-api.json
-    PREVIOUS=$(
-      gh release list --limit 30 --json tagName --jq '.[].tagName' \
-        | grep -vFx "$GITHUB_REF_NAME" | head -n 1 || true
-    )
-    if [ -n "$PREVIOUS" ] && gh release download "$PREVIOUS" \
-        --pattern dawn-pub-api.json --dir previous; then
-      echo "pub-API diff against $PREVIOUS"
-      python3 scripts/api-diff.py previous/dawn-pub-api.json \
-        dawn-pub-api.json -o dawn-pub-api-diff.md
+    python3 -B scripts/native_fetch.py previous-api --current "$TAG" --out previous
+    if [ -f previous/dawn-pub-api.json ]; then
+      python3 scripts/api-diff.py previous/dawn-pub-api.json dawn-pub-api.json -o dawn-pub-api-diff.md
     else
-      echo "no previous pub-API snapshot; reporting this surface alone"
       python3 scripts/api-diff.py dawn-pub-api.json -o dawn-pub-api-diff.md
     fi
     ;;

@@ -1573,3 +1573,56 @@ closure. Before/after measurements compare the complete selected inventory and c
 the same retained real recipe, then project both real P3-4/P3-5 observations. Historical receipts
 keep their original source commits and hashes. Those projections do not create new qualification,
 formal pairs, main push samples or permission to release.
+
+## 24. P3-5b: verified acquisition before qualification
+
+External acquisition starts after Actions has checked out the requested Git object.
+The runner's initial checkout and artifact upload service remain platform bootstrap;
+the checked-out entry points still verify the full source commit. All repository-owned
+reads in qualification, pairs and release production use `scripts/native_fetch.py`
+and the shared `scripts/gates-external/fetch_transport.py` transport.
+
+| Acquisition | Pin checked before consumption | Evidence |
+|---|---|---|
+| Bootstrap JAR | `seed-checksums.txt` SHA-256 | Each attempt and response digest |
+| Bootstrap std | `seed-std-checksums.txt` tree digest | Git transfer attempts and verified tree |
+| Offline Maven closure | Three JAR pins equal `selfhost/dawn.lock`; five POM pins in `native-fetch-inputs.json` | Per-object attempts; cache entries are rechecked |
+| Temurin JDK 21/26 | Reviewed archive URLs/SHA-256 in `native-fetch-inputs.json`, imported from vendor release metadata; installed major rechecked | Archive pin and installed Java digest |
+| Metadata producer JDK | Existing `java-metadata/jdk21.lock.json` archive and release-file SHA-256 | Archive attempts and installed Java digest |
+| Hosted isolation packages | Ubuntu signed Release and package SHA-256, checked by APT; internal retries disabled | Bounded attempts plus complete APT output |
+| Native S and its source pair | Qualified lock ELF SHA-256/size and exact Git commit; original std/runtime checks | Asset and Git attempts |
+| Origin run and Actions handoffs | Requested source commit, original workflow checks and immutable artifact ZIP SHA-256 | API and ZIP attempts |
+| Pair certificates and actual job registry | Original run/source identity, complete enumeration, existing pair comparison | Retrieval attempts and original independent certificates |
+| Origin release/ref/annotated tag | Requested tag, environment and exact metadata commit | Anonymous API attempts, response digest and pinned identity |
+| Previous pub-API report | Explicit prior release and its asset SHA-256 | Listing and download attempts; absence differs from transfer failure |
+| Published nine assets | Release asset SHA-256, followed by original aggregate and rebuilt-byte comparisons | Retrieval attempts and original immutable publisher checks |
+| Permanent qualification archive | Artifact/release SHA-256, exact receipt and complete archive inventory | Attempts plus original subject/origin verification |
+| Release CI evidence | Requested API path, complete parsed pages and original commit/status policy | Retrieval attempts; the evidence reader remains authoritative |
+
+Each transfer has at most four attempts. Only connection failures, timeouts and
+HTTP 403/408/429/500/502/503/504 can cause another transfer, after 1, 2 and 4 seconds.
+Git and APT use the same outer bound; deterministic command and authenticated
+content failures stop immediately. Successful responses undergo validation outside
+the retry handler. A wrong digest, source, tag, SDK identity or cache entry fails
+without another download. Corrupt cache entries are retained and rejected.
+
+Dynamic API JSON cannot have a fixed whole-response digest because counters and
+other fields change. Its expected identity projection is pinned before the request;
+the response digest is recorded, and the original protocol still checks the result.
+Payloads have explicit SHA-256 pins from reviewed files or authenticated provider
+metadata before their download begins. Coursier bookkeeping is derived locally
+from verified payloads; downloaded SHA-1 sidecars do not replace the SHA-256 pins.
+
+`NATIVE_FETCH_ATTEMPT` JSON lines record every attempt start and completion, its pin, outcome, response
+digest when available, wall time and any backoff. The same lines go to
+`NATIVE_FETCH_LOG`. Qualification keeps them in diagnostics, full failed evidence
+and the complete package's hosted preparation directory. Release jobs retain them
+separately from the exact nine-asset directory, including on failure.
+
+Acquisition retries never repeat a build, qualification, independent verification,
+pair, upload or control transition. The original failed pair remains evidence;
+P3-5b does not start new pairs. Compiler inputs, the standalone installer, source
+launcher, seed records and default chain remain unchanged. The existing successful
+final-input qualification remains valid when compilation identity is unchanged.
+The main push gate budget and its job/step set are unchanged; dispatch-only
+qualification and tag-only release steps retain their existing timeouts.

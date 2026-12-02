@@ -115,11 +115,14 @@ class ApiError(Exception):
 
 def gh_api(path):
     """GET one API path through `gh api --paginate`, as a list of pages."""
-    proc = subprocess.run(["gh", "api", "--paginate", path],
-                          capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise ApiError(f"gh api {path} failed ({proc.returncode}): {proc.stderr.strip()}")
-    return decode_pages(proc.stdout, path)
+    import fetch_transport
+    try:
+        raw = fetch_transport.acquire('release-evidence:' + path,
+            lambda: fetch_transport.command(['gh', 'api', '--paginate', path]),
+            lambda raw: decode_pages(raw.decode(), path), pin=dict(request=path))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ApiError(f'gh api {path} failed after bounded acquisition: {type(exc).__name__}') from exc
+    return decode_pages(raw.decode(), path)
 
 
 def decode_pages(text, path):
