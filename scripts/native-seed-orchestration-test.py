@@ -384,6 +384,8 @@ def fetch_origin_controls(tmp):
 
 
 def main():
+    import runpy
+    runpy.run_path(str(ROOT / 'scripts/native-seed-acquire-test.py'), run_name='__main__')
     with tempfile.TemporaryDirectory(prefix='native-orchestration-test-') as tmp:
         tmp = Path(tmp)
         fetch_controls(tmp)

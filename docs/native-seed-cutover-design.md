@@ -1600,7 +1600,11 @@ and the shared `scripts/gates-external/fetch_transport.py` transport.
 | Release CI evidence | Requested API path, complete parsed pages and original commit/status policy | Retrieval attempts; the evidence reader remains authoritative |
 
 Each transfer has at most four attempts. Only connection failures, timeouts and
-HTTP 403/408/429/500/502/503/504 can cause another transfer, after 1, 2 and 4 seconds.
+HTTP 403/408/429/500/502/503/504 can cause another transfer. Ordinary transport
+failures wait 1, 2 and 4 seconds. HTTP 429 honors Retry-After (seconds or HTTP
+date); without a usable header it waits 60, 120 and 240 seconds. The cumulative
+backoff budget is 900 seconds per acquisition. A longer server delay fails
+without retrying early. Every wait and original header are recorded.
 Git and APT use the same outer bound; deterministic command and authenticated
 content failures stop immediately. Successful responses undergo validation outside
 the retry handler. A wrong digest, source, tag, SDK identity or cache entry fails
@@ -1626,3 +1630,45 @@ launcher, seed records and default chain remain unchanged. The existing successf
 final-input qualification remains valid when compilation identity is unchanged.
 The main push gate budget and its job/step set are unchanged; dispatch-only
 qualification and tag-only release steps retain their existing timeouts.
+
+
+## 25. P3-5c: acquire once and distribute pinned bytes
+
+A qualification dispatch has exactly one acquire job, including calls through
+release qualification operations. It acquires the reviewed JDK archives, native
+seed, exact seed-pair Git objects, bootstrap JAR/std, Maven closure and isolation
+packages. Isolation package versions and SHA-256 values come from the official
+Ubuntu package index and are recorded in `native-fetch-inputs.json`. No root
+runs APT update or contacts a package repository. The runner image still supplies
+the C toolchain; each root snapshots and validates its actual recipe independently.
+
+The acquire job restores an exact actions/cache key derived from the canonical
+pinned input set, without prefix fallback. It verifies every original pin on a
+hit, including JDK and package archives, seed bytes, bootstrap std tree and Git
+commit/fsck. A corrupt or incomplete cache fails immediately; it is never repaired
+by downloading a replacement. Only verified inputs are saved. Producer-origin
+metadata and its provider-pinned artifact are acquired once for each promotion
+dispatch and are never taken from the cross-run cache.
+
+The dispatch artifact has a SHA-256 passed through the acquire job output. Roots
+check that digest before extraction, reject links, special files and duplicate or
+unsafe paths, and verify the complete member inventory and repository pins. The
+same checked bytes reach every root. Checkout, Actions artifact transfer and
+evidence upload are platform bootstrap. Repository-owned root preparation,
+SDK materialization, JVM/native builds, run and independent verify execute in
+network namespaces. Isolation package installation also has a private network
+namespace. A root has no public route, including when a launcher unexpectedly
+tries to fetch a missing input. Acquisition attempt logs remain in a separate
+90-day artifact; local validation attempts remain in each arm's complete evidence.
+
+Root independence means an independent build, independent verification and an
+independent runner for each arm. Input bytes are pinned by digest. Shared
+acquisition changes their transport, without weakening these independent
+executions or reusing any build or qualification result. A mechanism dispatch
+still counts as zero formal pairs. Earlier failed pairs remain evidence, and
+formal counting can restart only after this change is merged.
+
+This change does not modify the compilation closure, native recipe, seed control
+records, tile inputs, main push job/steps or the registered window shape. The
+acquire timeout is 45 minutes; every transfer retains the four-attempt limit and
+bounded backoff. Main push Gate-Budget and the steps lock remain unchanged.
