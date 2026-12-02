@@ -165,7 +165,7 @@ def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', re
 def build_captured(repo, lock_path, seed, seed_tree, out, cc, jobs, final_stage, release, live,
                    development_cc, qualification_only, lock, commit, execution, tree, files, selected):
     inputs.verify_implementation(files)
-    c.verify_generated(files)
+    c.verify_generated(selected)
     tc = toolchain.prepare(cc, pinned=not development_cc)
     toolchain.verify_record(tc, pinned=not development_cc)
     compilation = inputs.compilation(files, lock, tc)
