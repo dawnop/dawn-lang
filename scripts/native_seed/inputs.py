@@ -33,6 +33,25 @@ BUILDER_FILES = frozenset({
 })
 READS = ContextVar('native_builder_reads', default=None)
 BOUNDARIES = []
+OPEN_SOURCE = ContextVar('native_builder_open_source', default=None)
+SYSTEM_OPEN = os.open
+
+
+def descriptor_open(path, flags, mode=0o777, *, dir_fd=None):
+    # Python's open audit event omits dir_fd. Preserve openat semantics while
+    # giving the observer its actual path, including shutil's temporary cleanup.
+    if not BOUNDARIES or dir_fd is None or os.path.isabs(path):
+        return SYSTEM_OPEN(path, flags, mode, dir_fd=dir_fd)
+    name = os.fsdecode(path)
+    source = os.path.join(os.readlink(f'/proc/self/fd/{dir_fd}'), name)
+    token = OPEN_SOURCE.set((name, source))
+    try:
+        return SYSTEM_OPEN(path, flags, mode, dir_fd=dir_fd)
+    finally:
+        OPEN_SOURCE.reset(token)
+
+
+os.open = descriptor_open
 
 
 def project_roots(files):
@@ -85,7 +104,9 @@ def _read_event(event, args):
     name, mode, flags = args
     if flags & os.O_WRONLY:
         return
-    path = Path(os.path.abspath(os.fsdecode(name)))
+    source = OPEN_SOURCE.get()
+    name = os.fsdecode(name)
+    path = Path(os.path.abspath(source[1] if source is not None and source[0] == name else name))
     if path.suffix == '.pyc':
         try:
             path = Path(importlib.util.source_from_cache(str(path)))

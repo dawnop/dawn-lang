@@ -8,7 +8,10 @@ cannot notice. These are controls, never qualification evidence.
 import ast
 from concurrent.futures import ThreadPoolExecutor
 import copy
+from contextlib import chdir
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from unittest.mock import patch
@@ -151,6 +154,39 @@ def run(repo, files, lock):
                 return str(exc).startswith('build-closure:')
         return False
     check('reject actual undeclared worker read', undeclared_worker_read)
+
+    def descriptor_reads():
+        with tempfile.TemporaryDirectory(prefix='builder-descriptor-control-') as directory:
+            root = Path(directory)
+            repo, external = root / 'repo', root / 'external'
+            repo.mkdir()
+            external.mkdir()
+            (repo / 'undeclared.txt').write_bytes(b'actual descriptor input')
+            fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with chdir(external), inputs.read_boundary(repo, {}):
+                    try:
+                        opened = os.open('undeclared.txt', os.O_RDONLY, dir_fd=fd)
+                    except c.Rejected as exc:
+                        return str(exc).startswith('build-closure:')
+                    else:
+                        os.close(opened)
+            finally:
+                os.close(fd)
+        return False
+    check('reject actual undeclared descriptor read', descriptor_reads)
+
+    def descriptor_cleanup():
+        with tempfile.TemporaryDirectory(prefix='builder-cleanup-control-') as directory:
+            root = Path(directory)
+            repo, external = root / 'repo', root / 'external'
+            repo.mkdir()
+            (external / 'selfhost/src').mkdir(parents=True)
+            (external / 'selfhost/src/nmain.dawn').write_bytes(b'private generated fixture')
+            with chdir(repo), inputs.read_boundary(repo, {'selfhost/src/nmain.dawn'}):
+                shutil.rmtree(external)
+            return not external.exists()
+    check('allow external descriptor cleanup', descriptor_cleanup)
 
     def builder_undeclared_read():
         with tempfile.TemporaryDirectory(prefix='builder-api-read-control-') as directory:
