@@ -122,6 +122,16 @@ def permanent_archive_controls(tmp, archive, sha):
             if args[0] == 'api' and str(args[1]).endswith('/actions/runs/123'):
                 return json.dumps(self.run).encode()
             raise AssertionError(args)
+        def info(self, tag, **kwargs):
+            if not self.exists:
+                import native_fetch
+                raise native_fetch.NotFound('fixture missing release')
+            return {'tag_name':tag, 'assets':[{'name':n} for n in self.assets]}
+        def artifact(self, run, selected, directory, commit, **kwargs):
+            assert str(run) == '123' and selected == name and commit == self.run['head_sha']
+            (Path(directory)/asset).write_bytes(archive.read_bytes())
+        def release_asset(self, tag, selected, **kwargs):
+            return self.permanent[tag] if tag in self.permanent else self.assets[selected]
         def command(self, argv, **kwargs):
             if argv[1:3] == ['release', 'view']:
                 return SimpleNamespace(returncode=0 if self.exists else 1)
@@ -129,7 +139,10 @@ def permanent_archive_controls(tmp, archive, sha):
             kwargs['stdout'].write(packed.getvalue())
             return SimpleNamespace(returncode=0)
     def retain(service):
-        with patch.object(module, 'gh', service.gh), patch.object(module.subprocess, 'run', service.command):
+        with patch.object(module, 'gh', service.gh), patch.object(module.subprocess, 'run', service.command), \
+             patch.object(module.native_fetch, 'release_info', side_effect=service.info), \
+             patch.object(module.native_fetch, 'artifact', side_effect=service.artifact), \
+             patch.object(module.native_fetch, 'release_asset', side_effect=service.release_asset):
             module.retain('v0.107.0', records / lockchain.LOCK_NAME)
     service = Service()
     retain(service)
@@ -157,6 +170,9 @@ def permanent_archive_controls(tmp, archive, sha):
     subject = c.read_lock(ROOT / 'scripts/native-seed-candidate-v0.104.0.json')
     def retain_b(service, seed_sha):
         with patch.object(module, 'gh', service.gh), patch.object(module.subprocess, 'run', service.command), \
+             patch.object(module.native_fetch, 'release_info', side_effect=service.info), \
+             patch.object(module.native_fetch, 'artifact', side_effect=service.artifact), \
+             patch.object(module.native_fetch, 'release_asset', side_effect=service.release_asset), \
              patch.object(module.nr.installer, 'download', return_value=b'{}'), \
              patch.object(module.nr.installer, 'metadata_for', return_value={
                  'release': {'commit': 'c'*40}, 'native': {'sha256': seed_sha}}), \
@@ -201,10 +217,9 @@ def preparation_route_controls(tmp):
     def prepare(repo, mode, label):
         work = tmp / label
         args = SimpleNamespace(work=work, mode=mode, group=1, root=1, origin_run=str(external), lock=external)
-        def download(*argv):
-            assert argv[:2] == ('release', 'download')
-            (work / c.ASSET).write_bytes(b'fixture seed transport')
-        with patch.object(dispatch, 'ROOT', repo), patch.object(dispatch, 'gh', download), \
+        def download(subject, destination):
+            Path(destination).write_bytes(b'fixture seed transport')
+        with patch.object(dispatch, 'ROOT', repo), patch.object(dispatch.native_fetch, 'seed', download), patch.object(dispatch.native_fetch, 'git_commit'), \
              patch.object(provenance, 'hosted', return_value=test_support.hosted_record('c'*40)), \
              patch.object(o, 'runner', return_value={'ImageOS':'fixture'}), \
              patch.object(c, 'git', return_value=b'c'*40), patch.object(dispatch.subprocess, 'run'), \
@@ -270,9 +285,109 @@ def preparation_route_controls(tmp):
        'dispatch and reusable workflow expose no external lock input')
 
 
+def fetch_controls(tmp):
+    import urllib.error
+    import native_fetch as fetch
+    payload = b'pinned external input'
+    sha = c.digest(payload)
+    log = tmp / 'fetch-attempts.jsonl'
+    calls = []
+    def once(url, timeout):
+        calls.append(url)
+        if len(calls) == 1:
+            raise urllib.error.URLError('injected connection failure')
+        import io
+        return io.BytesIO(payload)
+    with patch.object(fetch.urllib.request, 'urlopen', side_effect=once), patch.object(fetch.time, 'sleep') as sleep:
+        ok(fetch.bytes_url('https://example.invalid/pinned', sha, log=log) == payload,
+           'one connection failure then verified success')
+        ok(len(calls) == 2 and sleep.call_args_list == [((1,), {})], 'two attempts and exponential backoff recorded')
+    import json
+    rows = [json.loads(s) for s in log.read_text().splitlines() if json.loads(s)['state'] != 'started']
+    ok([r['state'] for r in rows] == ['transport-error', 'success'] and
+       [r['attempt'] for r in rows] == [1, 2], 'attempt evidence includes the failed transfer')
+    log.unlink()
+    with patch.object(fetch.urllib.request, 'urlopen', side_effect=urllib.error.URLError('offline')) as get, patch.object(fetch.time, 'sleep') as sleep:
+        refuses('persistent connection failure is bounded', lambda: fetch.bytes_url('https://example.invalid/pinned', sha, log=log))
+        ok(get.call_count == 4 and [a.args[0] for a in sleep.call_args_list] == [1, 2, 4], 'four attempts and bounded exponential backoff')
+    log.unlink()
+    import io
+    with patch.object(fetch.urllib.request, 'urlopen', side_effect=lambda *a, **k: io.BytesIO(b'wrong')) as get, patch.object(fetch.time, 'sleep') as sleep:
+        refuses('digest mismatch fails immediately', lambda: fetch.bytes_url('https://example.invalid/pinned', sha, log=log))
+        ok(get.call_count == 1 and not sleep.called, 'digest mismatch never retries')
+    rows = [json.loads(s) for s in log.read_text().splitlines() if json.loads(s)['state'] != 'started']
+    ok(len(rows) == 1 and rows[0]['state'] == 'integrity-error', 'integrity failure retained in evidence')
+
+
+def fetch_origin_controls(tmp):
+    import json
+    import urllib.error
+    import native_fetch as fetch
+    tag, commit = 'rehearsal-p3-123-1', 'a'*40
+    release = json.dumps({'tag_name':tag, 'draft':False, 'prerelease':True}).encode()
+    reference = json.dumps({'ref':'refs/tags/'+tag,'object':{'type':'commit','sha':commit}}).encode()
+    original = nr.installer.download
+    calls = []
+    def transfer(url):
+        calls.append(url)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(url, 403, 'injected anonymous origin refusal', {}, None)
+        return release if '/releases/' in url else reference
+    log = tmp/'origin-fetch.jsonl'
+    with patch.object(nr.installer, 'download', side_effect=transfer) as download, \
+         patch.object(fetch.time, 'sleep') as sleep, patch.dict(os.environ, {'NATIVE_FETCH_LOG':str(log)}):
+        with fetch.origin_downloads(nr.installer, tag, 'rehearsal', commit):
+            ok(nr.installer.release_origin(tag, 'rehearsal', commit) == commit, 'real origin protocol survives one anonymous 403')
+        ok(nr.installer.download is download and len(calls) == 3 and sleep.call_count == 1,
+           'origin transfer adapter restores the original reader and records two attempts')
+    rows = [json.loads(line) for line in log.read_text().splitlines() if json.loads(line)['state'] != 'started']
+    ok(rows[0]['http_status'] == 403 and rows[0]['attempt'] == 1 and rows[1]['attempt'] == 2,
+       'origin 403 attempt evidence is explicit')
+    calls.clear()
+    wrong = json.dumps({'ref':'refs/tags/'+tag,'object':{'type':'commit','sha':'b'*40}}).encode()
+    def mismatch(url):
+        calls.append(url)
+        return release if '/releases/' in url else wrong
+    with patch.object(nr.installer, 'download', side_effect=mismatch), patch.object(fetch.time, 'sleep') as sleep:
+        with fetch.origin_downloads(nr.installer, tag, 'rehearsal', commit):
+            refuses('a successful response with another origin commit is never retried',
+                    lambda:nr.installer.release_origin(tag,'rehearsal',commit))
+        ok(len(calls) == 2 and not sleep.called, 'origin mismatch stops at its first ref response')
+    ok(nr.installer.download is original, 'origin scope leaves the standalone installer unchanged')
+    log.unlink()
+    annotation = 'c'*40
+    def annotated(url):
+        if '/releases/' in url:return release
+        if '/git/ref/' in url:return json.dumps({'ref':'refs/tags/'+tag,'object':{'type':'tag','sha':annotation}}).encode()
+        return json.dumps({'sha':annotation,'object':{'type':'commit','sha':commit}}).encode()
+    with patch.object(nr.installer, 'download', side_effect=annotated):
+        with fetch.origin_downloads(nr.installer, tag, 'rehearsal', commit):
+            ok(nr.installer.release_origin(tag,'rehearsal',commit) == commit, 'annotated origin follows the pinned tag object')
+    def wrong_annotation(url):
+        value = json.loads(annotated(url))
+        if '/git/tags/' in url:value['sha'] = 'd'*40
+        return json.dumps(value).encode()
+    with patch.object(nr.installer,'download',side_effect=wrong_annotation) as get, patch.object(fetch.time,'sleep') as sleep:
+        with fetch.origin_downloads(nr.installer,tag,'rehearsal',commit):
+            refuses('wrong annotated tag object digest is not retried',lambda:nr.installer.release_origin(tag,'rehearsal',commit))
+        ok(get.call_count == 3 and not sleep.called,'annotated tag mismatch stops on its first response')
+    result = type('Result', (), {'returncode':100, 'stdout':b'Hash Sum mismatch'})()
+    with patch.dict(os.environ, {'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted','NATIVE_FETCH_LOG':str(log)}), \
+         patch.object(fetch.subprocess, 'run', return_value=result) as apt, patch.object(fetch.time, 'sleep') as sleep:
+        refuses('APT checksum mismatch fails without retry', lambda:fetch.isolation_tools(tmp/'apt-fetch.log'))
+        ok(apt.call_count == 1 and not sleep.called, 'APT integrity failure has one attempt')
+    with patch.object(fetch.urllib.request, 'urlopen') as network:
+        broken = tmp/'bad-cache';broken.write_bytes(b'wrong')
+        refuses('a corrupt cached input is not silently downloaded again',
+                lambda:fetch.cached('https://example.invalid/pinned',c.digest(b'right'),broken))
+        ok(not network.called and broken.read_bytes() == b'wrong', 'bad cache retained, never replaced')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='native-orchestration-test-') as tmp:
         tmp = Path(tmp)
+        fetch_controls(tmp)
+        fetch_origin_controls(tmp)
         preparation_route_controls(tmp)
         def recipe_path_control(omit=None):
             with tempfile.TemporaryDirectory(prefix='native-recipe-tools-') as private:

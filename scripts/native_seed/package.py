@@ -46,6 +46,7 @@ def jvm_chain(repo, destination, java21, java26, seed_cache, commit):
     cache = cold.new_directory(destination / 'seed-cache')
     (cache / seed_tag).mkdir()
     shutil.copyfile(Path(seed_cache) / seed_tag / 'seed.jar', cache / seed_tag / 'seed.jar')
+    shutil.copytree(Path(seed_cache) / ('std-' + seed_tag), cache / ('std-' + seed_tag))
     coursier = destination / 'coursier'
     shutil.copytree(Path(seed_cache).parent / 'coursier', coursier)
     commands = []

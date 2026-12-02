@@ -48,6 +48,9 @@ on:
 # push stops burning a runner, and the same setting here would let a second tag
 # cancel a run that is part-way through publishing a release.
 
+env:
+  NATIVE_FETCH_LOG: /tmp/native-fetch-${{ github.run_id }}-${{ github.run_attempt }}.jsonl
+
 permissions:
   contents: write # create the release and upload the jar
   actions: read # the guard below reads ci.yml's and verify-external.yml's runs
@@ -131,16 +134,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: ${{ matrix.java-version }}
+      - name: acquire verified matrix JDK
+        env:
+          JAVA_FEATURE: ${{ matrix.java-version }}
+        run: python3 -B scripts/native_fetch.py jdk --feature "$JAVA_FEATURE" --out "$RUNNER_TEMP/native-jdk"
 
       # Seed consecration: every release jar is the next bootstrap seed, so
       # the tag itself must pass the self-hosting gates, which is what the
       # `verified` job above establishes on this exact sha. The canonical
       # builder owns the seed → A → B → C chain and atomically promotes the
       # verified B.
+      - name: acquire pinned JVM inputs
+        run: |
+          python3 -B scripts/native_fetch.py jvm --cache "$RUNNER_TEMP/fetch-cache"
+          echo "DAWN_SEED_CACHE=$RUNNER_TEMP/fetch-cache/seeds" >> "$GITHUB_ENV"
+          echo "COURSIER_CACHE=$RUNNER_TEMP/fetch-cache/coursier" >> "$GITHUB_ENV"
+
       - name: build the toolchain chain from the seed
         run: ./scripts/build-release-jar.sh -o dawn-selfhost.jar
 
@@ -158,6 +167,16 @@ jobs:
   # after it. The seed is the one the checked-out lock names, verified against
   # the lock before it is executed; nothing here trusts a download by name.
   # scripts/native_release.py says what is compared and why.
+      - name: retain external acquisition attempts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetch-release-jar-jdk-${{ matrix.java-version }}
+          path: ${{ env.NATIVE_FETCH_LOG }}
+          retention-days: 90
+          if-no-files-found: ignore
+
+
   native-chain:
     needs: verified
     runs-on: ubuntu-24.04
@@ -194,9 +213,7 @@ jobs:
           SEED_TAG=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['seed']['tag'])" "$LOCK")
           SEED_COMMIT=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['seed']['commit'])" "$LOCK")
           mkdir -p "$RUNNER_TEMP/seed" "$RUNNER_TEMP/seed-tree"
-          gh release download "$SEED_TAG" --pattern dawnc-linux-x86_64 --dir "$RUNNER_TEMP/seed"
-          chmod 0755 "$RUNNER_TEMP/seed/dawnc-linux-x86_64"
-          git fetch --depth 1 origin "$SEED_COMMIT"
+          python3 -B scripts/native_fetch.py seed --out "$RUNNER_TEMP/seed/dawnc-linux-x86_64"
           rmdir "$RUNNER_TEMP/seed-tree"
           python3 -B scripts/native-seed-chain.py prepare-pair \
             --lock "$LOCK" --out "$RUNNER_TEMP/seed-tree"
@@ -222,6 +239,16 @@ jobs:
           retention-days: 90
           compression-level: 0
 
+      - name: retain external acquisition attempts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetch-native-chain-native-chain
+          path: ${{ env.NATIVE_FETCH_LOG }}
+          retention-days: 90
+          if-no-files-found: ignore
+
+
   release:
     needs: [release-jar, native-chain]
     runs-on: ubuntu-24.04
@@ -230,23 +257,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: graalvm/setup-graalvm@v1
-        with:
-          java-version: '21'
-          distribution: 'graalvm-community'
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: acquire the locked metadata JDK
+        run: python3 -B scripts/native_fetch.py jdk --distribution graalvm --feature 21 --out "$RUNNER_TEMP/native-graalvm"
 
       - name: download the JDK 21 candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: release-jar-jdk-21
-          path: release-candidates/jdk-21
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name release-jar-jdk-21 --out release-candidates/jdk-21
 
       - name: download the JDK 26 candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: release-jar-jdk-26
-          path: release-candidates/jdk-26
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name release-jar-jdk-26 --out release-candidates/jdk-26
 
       # Neither native compilation nor release creation may see a jar until
       # the two independently fixed-pointed candidates compare byte for byte.
@@ -300,10 +322,9 @@ jobs:
       # The comparison B == C already happened there; the producer below holds
       # the published file to the identity that chain recorded.
       - name: download the native chain
-        uses: actions/download-artifact@v4
-        with:
-          name: native-chain
-          path: native-chain
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name native-chain --out native-chain
 
       - name: the native binary
         run: |
@@ -343,23 +364,13 @@ jobs:
             --dawn "$PWD/dawnc-linux-x86_64" \
             --java-signatures "packages/web-jvm=$RUNNER_TEMP/release-api-metadata/manifest.json" \
             -o dawn-pub-api.json
-          PREVIOUS=$(
-            gh release list --limit 30 --json tagName --jq '.[].tagName' \
-              | grep -vFx "$GITHUB_REF_NAME" | head -n 1 || true
-          )
-          if [ -n "$PREVIOUS" ] && gh release download "$PREVIOUS" \
-              --pattern dawn-pub-api.json --dir previous; then
-            echo "pub-API diff against $PREVIOUS"
-            python3 scripts/api-diff.py previous/dawn-pub-api.json \
-              dawn-pub-api.json -o dawn-pub-api-diff.md
+          python3 -B scripts/native_fetch.py previous-api --current "$GITHUB_REF_NAME" --out previous
+          if [ -f previous/dawn-pub-api.json ]; then
+            python3 scripts/api-diff.py previous/dawn-pub-api.json dawn-pub-api.json -o dawn-pub-api-diff.md
           else
-            echo "no previous pub-API snapshot; reporting this surface alone"
             python3 scripts/api-diff.py dawn-pub-api.json -o dawn-pub-api-diff.md
           fi
 
-      # Everything the release carries is produced in one place: the nine
-      # assets and their cross references (scripts/native_release.py), checked
-      # as a set before anything is uploaded.
       - name: assemble the nine release assets
         run: |
           python3 scripts/native_release.py produce \
@@ -421,6 +432,16 @@ jobs:
       - name: report the seed-advance command
         run: echo "::notice::./scripts/advance-seed.sh $GITHUB_REF_NAME"
 
+      - name: retain external acquisition attempts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetch-release-release
+          path: ${{ env.NATIVE_FETCH_LOG }}
+          retention-days: 90
+          if-no-files-found: ignore
+
+
   qualification-origin:
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'origin'
     runs-on: ubuntu-24.04
@@ -456,6 +477,7 @@ jobs:
           path: |
             ${{ runner.temp }}/origin-evidence
             ${{ runner.temp }}/origin.log
+            ${{ env.NATIVE_FETCH_LOG }}
           retention-days: 90
           include-hidden-files: true
           if-no-files-found: error
@@ -483,10 +505,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: ${{ matrix.jdk }}
+      - name: acquire verified matrix JDK
+        env:
+          JAVA_FEATURE: ${{ matrix.jdk }}
+        run: python3 -B scripts/native_fetch.py jdk --feature "$JAVA_FEATURE" --out "$RUNNER_TEMP/native-jdk"
 
       - name: build the toolchain chain from the seed
         run: bash scripts/native-rehearsal.sh jar
@@ -499,6 +521,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+
+      - name: retain external acquisition attempts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetch-rehearsal-jar-jdk-${{ matrix.jdk }}
+          path: ${{ env.NATIVE_FETCH_LOG }}
+          retention-days: 90
+          if-no-files-found: ignore
 
 
   rehearsal-native-chain:
@@ -533,6 +565,16 @@ jobs:
           compression-level: 0
 
 
+      - name: retain external acquisition attempts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetch-rehearsal-native-chain-rehearsal-native-chain
+          path: ${{ env.NATIVE_FETCH_LOG }}
+          retention-days: 90
+          if-no-files-found: ignore
+
+
   rehearsal:
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
     needs: [rehearsal-jar, rehearsal-native-chain]
@@ -548,23 +590,18 @@ jobs:
           TAG=$(python3 -B scripts/native-rehearsal.py plan)
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: graalvm/setup-graalvm@v1
-        with:
-          java-version: '21'
-          distribution: 'graalvm-community'
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: acquire the locked metadata JDK
+        run: python3 -B scripts/native_fetch.py jdk --distribution graalvm --feature 21 --out "$RUNNER_TEMP/native-graalvm"
 
       - name: download the JDK 21 candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: rehearsal-jar-jdk-21
-          path: release-candidates/jdk-21
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-jar-jdk-21 --out release-candidates/jdk-21
 
       - name: download the JDK 26 candidate
-        uses: actions/download-artifact@v4
-        with:
-          name: rehearsal-jar-jdk-26
-          path: release-candidates/jdk-26
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-jar-jdk-26 --out release-candidates/jdk-26
 
       - name: compare JDK candidates and select the release JAR
         run: bash scripts/native-rehearsal.sh select-jar
@@ -573,10 +610,9 @@ jobs:
         run: bash scripts/native-rehearsal.sh jar-identity
 
       - name: download the native chain
-        uses: actions/download-artifact@v4
-        with:
-          name: rehearsal-native-chain
-          path: native-chain
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-native-chain --out native-chain
 
       - name: the native binary
         run: bash scripts/native-rehearsal.sh native-verify
@@ -607,5 +643,6 @@ jobs:
           path: |
             native-chain
             ${{ runner.temp }}/rehearsal-assets
+            ${{ env.NATIVE_FETCH_LOG }}
           retention-days: 90
           if-no-files-found: error

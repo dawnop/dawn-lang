@@ -427,7 +427,7 @@ tool17_validate() {
   fi
   # shellcheck disable=SC2016 # literal GitHub expression in workflow source
   if ! tool17_require_line "$release_file" \
-      'java-version: ${{ matrix.java-version }}' \
+      'JAVA_FEATURE: ${{ matrix.java-version }}' \
       "release.yml must feed the JDK matrix into the canonical build job"; then
     errors=1
   fi
@@ -443,8 +443,8 @@ tool17_validate() {
   fi
   # shellcheck disable=SC2016 # literal workflow shell source
   for line in \
-    'name: release-jar-jdk-21' \
-    'name: release-jar-jdk-26' \
+    'run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name release-jar-jdk-21 --out release-candidates/jdk-21' \
+    'run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name release-jar-jdk-26 --out release-candidates/jdk-26' \
     'JDK21_JAR=release-candidates/jdk-21/dawn-selfhost.jar' \
     'JDK26_JAR=release-candidates/jdk-26/dawn-selfhost.jar' \
     'cmp "$JDK21_JAR" "$JDK26_JAR"' \
@@ -507,9 +507,11 @@ tool17_validate() {
   done
   if [ "$(grep -F -c 'self.run("release", "create"' "$publisher_file")" -ne 1 ] || \
       [ "$(grep -F -c 'self.run("release", "upload", tag, str(path))' "$publisher_file")" -ne 1 ] || \
-      [ "$(grep -F -o 'self.run("release", "' "$publisher_file" | wc -l)" -ne 5 ] || \
+      [ "$(grep -F -o 'self.run("release", "' "$publisher_file" | wc -l)" -ne 2 ] || \
+      [ "$(grep -F -c 'native_fetch.release_info(' "$publisher_file")" -ne 2 ] || \
+      [ "$(grep -F -c 'native_fetch.release_asset(' "$publisher_file")" -ne 1 ] || \
       [ "$(grep -F -c '.upload(' "$publisher_file")" -ne 1 ]; then
-    echo "release_publish.py must create once, upload once through a plain call, and make no other release call than view, download and those two" >&2
+    echo "release_publish.py must create once, upload once through a plain call, and use verified acquisition for reads" >&2
     errors=1
   fi
   # The metadata is the seal and goes last; that is a property of the order
@@ -554,7 +556,7 @@ PYORDER
   done
   # Only this producer's native-chain retention is part of its handoff.
   # Dispatch adds separate failure archives; none can stand in for this one.
-  if [ "$(sed -n '/^  native-chain:/,/^  release:/p' "$release_file" | grep -c 'retention-days: 90')" -ne 1 ]; then
+  if [ "$(sed -n '/^  native-chain:/,/^  release:/p' "$release_file" | sed -n '/name: retain the native chain/,/compression-level: 0/p' | grep -c 'retention-days: 90')" -ne 1 ]; then
     echo "release.yml must retain the production native chain for 90 days" >&2
     errors=1
   fi

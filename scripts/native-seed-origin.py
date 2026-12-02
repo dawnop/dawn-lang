@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import native_fetch
 from native_seed import builder, contract as c, lockchain, provenance
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,9 +30,8 @@ def main():
         value = builder.load_lock(lock)
         seed = out / 'seed'
         seed.mkdir(parents=True)
-        subprocess.run(['gh', 'release', 'download', value['seed']['tag'], '--pattern', c.ASSET,
-                        '--dir', str(seed)], cwd=ROOT, check=True)
-        subprocess.run(['git', 'fetch', '--no-tags', '--depth', '1', 'origin', value['seed']['commit']], cwd=ROOT, check=True)
+        native_fetch.seed(value, seed / c.ASSET)
+        native_fetch.git_commit(ROOT, value['seed']['commit'])
         binary = seed / c.ASSET
         binary.chmod(0o755)
         receipt = builder.build(ROOT, lock, binary, None, out / 'chain', '/usr/lib/llvm-18/bin/clang',

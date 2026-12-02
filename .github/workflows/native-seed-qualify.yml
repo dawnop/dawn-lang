@@ -61,6 +61,7 @@ jobs:
       ORIGIN_RUN: ${{ inputs.origin_run }}
       GROUP: ${{ matrix.group }}
       ROOT_NUMBER: ${{ matrix.root }}
+      NATIVE_FETCH_LOG: /tmp/native-seed-qualification-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}-${{ matrix.root }}/fetch-attempts.jsonl
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,21 +72,16 @@ jobs:
           env | sort | grep -E '^(ImageOS|ImageVersion|RUNNER_(NAME|OS|ARCH))=' | tee "$WORK/runner.log"
           df -B1 "$RUNNER_TEMP" | tee "$WORK/disk-before.log"
           date -u +%FT%TZ > "$WORK/started"
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
+      - name: acquire verified JDK 21
+        run: python3 -B scripts/native_fetch.py jdk --feature 21 --out "$RUNNER_TEMP/native-jdk-21"
       - name: record JDK 21
         run: echo "JAVA21=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '26'
+      - name: acquire verified JDK 26
+        run: python3 -B scripts/native_fetch.py jdk --feature 26 --out "$RUNNER_TEMP/native-jdk-26"
       - name: prepare isolation tools and offline JVM inputs
         run: |
           echo "JAVA26=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
-          sudo apt-get update > "$WORK/apt.log" 2>&1
-          sudo apt-get install -y bubblewrap strace apparmor-profiles >> "$WORK/apt.log" 2>&1
+          python3 -B scripts/native_fetch.py isolation-tools --apt-log "$WORK/apt.log"
           PROFILE=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           test -f "$PROFILE"
           sudo apparmor_parser -Q -T "$PROFILE" > "$WORK/isolation-prepare.log" 2>&1
@@ -95,18 +91,11 @@ jobs:
           /usr/bin/bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
             --ro-bind / / --proc /proc --dev /dev /usr/bin/true >> "$WORK/isolation-prepare.log" 2>&1
           mkdir -p "$WORK/cache/coursier" "$WORK/cache/seeds"
-          for ATTEMPT in 1 2 3; do
-            if JAVA_HOME="$(dirname "$(dirname "$JAVA21")")" \
-              COURSIER_CACHE="$WORK/cache/coursier" DAWN_SEED_CACHE="$WORK/cache/seeds" \
-              DAWN_SEED_CHAIN=jar ./bin/dawn --version 2>&1 | tee "$WORK/jvm-prepare-$ATTEMPT.log"; then
-              cp "$WORK/jvm-prepare-$ATTEMPT.log" "$WORK/jvm-prepare.log"
-              break
-            fi
-            cat "$WORK/jvm-prepare-$ATTEMPT.log" >> "$WORK/jvm-prepare-failures.log"
-            grep -qF 'HTTP response code: 429' "$WORK/jvm-prepare-$ATTEMPT.log"
-            test "$ATTEMPT" -lt 3
-            sleep 15
-          done
+          python3 -B scripts/native_fetch.py jvm --cache "$WORK/cache"
+          JAVA_HOME="$(dirname "$(dirname "$JAVA21")")" \
+            COURSIER_CACHE="$WORK/cache/coursier" DAWN_SEED_CACHE="$WORK/cache/seeds" \
+            DAWN_SEED_CHAIN=jar ./bin/dawn --version 2>&1 | tee "$WORK/jvm-prepare.log"
+
       - name: prepare actual seed pair and toolchain
         run: |
           python3 -B scripts/native-seed-orchestrate.py prepare --mode "$MODE" \
@@ -188,6 +177,7 @@ jobs:
           path: |
             ${{ env.WORK }}/*.log
             ${{ env.WORK }}/*.json
+            ${{ env.WORK }}/*.jsonl
             ${{ env.WORK }}/package/*.log
             ${{ env.WORK }}/package/*.json
             ${{ env.WORK }}/package/cold/**/stderr
@@ -214,10 +204,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: qualification-result-*
-          path: qualification-results
+      - name: download verified arm certificates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NATIVE_FETCH_LOG: fetch-attempts.jsonl
+        run: python3 -B scripts/native_fetch.py results --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --out qualification-results
       - name: require every independent arm and compare pairs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -232,6 +223,7 @@ jobs:
           name: qualification-set
           path: |
             qualification-set.json
+            fetch-attempts.jsonl
             qualification-results
           retention-days: 90
           if-no-files-found: error

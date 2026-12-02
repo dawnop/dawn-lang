@@ -39,6 +39,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import native_fetch
 import native_release as nr  # noqa: E402
 import native_seed.contract as c  # noqa: E402
 from native_seed import environment  # noqa: E402
@@ -58,20 +59,21 @@ class Gh:
         return subprocess.run(command, capture_output=True, text=False, check=check)
 
     def exists(self, tag):
-        return self.run("release", "view", tag, check=False).returncode == 0
+        try:
+            native_fetch.release_info(tag, repo=self.repo)
+            return True
+        except native_fetch.NotFound:
+            return False
 
     def create(self, tag):
         self.run("release", "create", tag, "--title", tag, "--generate-notes",
                  *(["--prerelease", "--verify-tag"] if environment.MODE.get() == "rehearsal" else []))
 
     def assets(self, tag):
-        out = self.run("release", "view", tag, "--json", "assets", "--jq", ".assets[].name").stdout
-        return out.decode().split()
+        return [a["name"] for a in native_fetch.release_info(tag, repo=self.repo)["assets"]]
 
     def download(self, tag, name):
-        with tempfile.TemporaryDirectory(prefix="release-download-") as work:
-            self.run("release", "download", tag, "--pattern", name, "--dir", work)
-            return (Path(work) / name).read_bytes()
+        return native_fetch.release_asset(tag, name, repo=self.repo)
 
     def upload(self, tag, path):
         self.run("release", "upload", tag, str(path))

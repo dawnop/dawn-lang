@@ -34,6 +34,8 @@ import subprocess
 import sys
 import tempfile
 
+import native_fetch
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
@@ -255,7 +257,8 @@ def _produce(args, chain_receipt):
     (out / installer.METADATA).write_bytes(canonical(info))
     aggregate(out, tag, lock_path)
     with tempfile.TemporaryDirectory(prefix="native-release-install-") as prefix:
-        installed = installer.install(tag, prefix, str(out), environment.MODE.get())
+        with native_fetch.origin_downloads(installer, tag, environment.MODE.get(), commit):
+            installed = installer.install(tag, prefix, str(out), environment.MODE.get())
         c.require(installed.read_bytes() == native_bytes, "release-install", "installer wrote different bytes")
     return out
 
