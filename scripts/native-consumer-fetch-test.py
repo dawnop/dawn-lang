@@ -46,6 +46,8 @@ def main():
         errors=import_graph.audit(files,inputs.BUILDER_FILES)
         assert not errors,errors
         for code in ('import urllib.request\n','from native_seed import network_fixture\n',
+                     "import subprocess\nsubprocess.run(['curl', 'https://example.invalid'])\n",
+                     "__import__('urllib.request')\n", "input('unexpected prompt')\n",
                      "import importlib.util\nimportlib.util.spec_from_file_location('bad', 'scripts/install-native.py')\n"):
             changed=dict(files);key='scripts/native_seed/policy.py'
             mode,raw=changed[key];changed[key]=(mode,raw+b'\n'+code.encode())
@@ -104,7 +106,34 @@ def main():
                         except ValueError:pass
                         else:raise AssertionError('wrong origin reference accepted')
                         assert get.call_count==2 and not sleep.called
+                import native_fetch
+                with native_fetch.origin_downloads(installer,'v0.107.0','prod','a'*40):
+                    with patch.object(fetch.urllib.request,'urlopen',side_effect=urllib.error.URLError('offline')) as get,patch.object(fetch.time,'sleep'):
+                        try:installer.release_origin('v0.107.0','prod','a'*40)
+                        except OSError:pass
+                        else:raise AssertionError('offline origin accepted')
+                        assert get.call_count==4,'nested wrappers multiplied retry bound'
     check('consumer retry bound integrity and Retry-After',transport)
+    def git_acquisition():
+        import native_consumer as consumer
+        fetch=consumer.transport
+        for persistent,wrong in ((False,False),(True,False),(False,True)):
+            calls=[]
+            def command(argv,**kwargs):
+                if argv[1:]==['remote']:return b'origin\n'
+                if argv[1:3]==['remote','get-url']:return b'https://example.invalid/repository\n'
+                if argv[1]=='ls-remote':
+                    calls.append(argv)
+                    if persistent or (len(calls)==1 and not wrong):raise fetch.FetchError('injected connection',True)
+                    return (('a'*40)+'\trefs/tags/'+('v0.0.0' if wrong else 'v0.107.0')+'\n').encode()
+                raise AssertionError(argv)
+            with patch.object(fetch,'command',side_effect=command),patch.object(fetch.time,'sleep') as sleep:
+                try:value=consumer.tag_commit(ROOT,'origin','v0.107.0')
+                except (OSError,ValueError):assert persistent or wrong
+                else:assert not persistent and not wrong and value=='a'*40
+                assert len(calls)==(4 if persistent else 1 if wrong else 2)
+                if wrong:assert not sleep.called
+    check('Git consumer retry and protocol controls',git_acquisition)
     def standalone():
         import native_installer_bundle
         with tempfile.TemporaryDirectory(prefix='consumer-bundle-controls-') as tmp:
