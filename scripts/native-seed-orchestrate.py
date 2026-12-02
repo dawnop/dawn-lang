@@ -16,7 +16,7 @@ import time
 
 import native_fetch
 
-from native_seed import builder, contract as c, lockchain, orchestration as o, provenance
+from native_seed import builder, contract as c, lockchain, orchestration as o, provenance, registry
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -89,6 +89,7 @@ def main():
     p.add_argument('--out', type=Path)
     p.add_argument('--receipt')
     p.add_argument('--inputs', type=Path)
+    p.add_argument('--registry-log', type=Path)
     args = p.parse_args()
     try:
         if args.command == 'plan':
@@ -111,9 +112,13 @@ def main():
         elif args.command == 'collect':
             execution = provenance.hosted(c.git(ROOT, 'rev-parse', 'HEAD').decode().strip())
             rows = [c.read_json(p) for p in sorted(args.work.rglob('arm.json'))]
-            registry = native_fetch.api(f'repos/{execution["repository"]}/actions/runs/{execution["run_id"]}/jobs?filter=latest&per_page=100',
-                lambda v: c.require(v.get('total_count') == len(v.get('jobs', [])) and all(j.get('head_sha') == execution['commit'] for j in v['jobs']), 'qualification-origin', 'job enumeration differs'), pin=execution['commit'])
-            c.atomic_json(args.out, o.pairs(rows, args.mode, execution, registry['jobs']))
+            def fetch_jobs():
+                value = native_fetch.api(f'repos/{execution["repository"]}/actions/runs/{execution["run_id"]}/jobs?filter=latest&per_page=100',
+                    lambda v: c.require(v.get('total_count') == len(v.get('jobs', [])) and all(j.get('head_sha') == execution['commit'] for j in v['jobs']), 'qualification-origin', 'job enumeration differs'), pin=execution['commit'])
+                return value['jobs']
+            names = [f'qualify group {r["group"]} root {r["root"]}' for r in o.matrix(args.mode)['include']]
+            jobs = registry.wait_for_jobs(names, fetch_jobs, args.registry_log or args.out.with_suffix('.registry.jsonl'))
+            c.atomic_json(args.out, o.pairs(rows, args.mode, execution, jobs))
         elif args.command == 'archive':
             o.archive(args.work, args.out)
         else:

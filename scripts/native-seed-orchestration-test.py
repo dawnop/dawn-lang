@@ -15,7 +15,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
-from native_seed import builder, contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, test_support, toolchain, qualification, package as evidence_package
+from native_seed import builder, contract as c, environment as e, inputs, lockchain, orchestration as o, provenance, registry, test_support, toolchain, qualification, package as evidence_package
 import native_release as nr
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +36,77 @@ def refuses(name, thunk):
         ok(True, name)
         return
     raise AssertionError(name + ' was accepted')
+
+
+def terminal_registry_controls(tmp):
+    import json
+    import yaml
+    job = {'id': 1, 'name': 'qualify group 1 root 1', 'status': 'completed', 'conclusion': 'success',
+           'steps': [{'number': 1, 'name': 'qualification', 'status': 'completed', 'conclusion': 'success'},
+                     {'number': 2, 'name': 'Complete job', 'status': 'completed', 'conclusion': 'success'}]}
+    registry.require_terminal(job)
+    ok(True, 'terminal job with Complete job is accepted')
+    variants = []
+    for field, value in [('status', 'in_progress'), ('conclusion', None)]:
+        changed = copy.deepcopy(job); changed[field] = value
+        variants.append((field, changed))
+    for field, value in [('status', 'pending'), ('status', 'in_progress'), ('conclusion', None), ('conclusion', '')]:
+        changed = copy.deepcopy(job); changed['steps'][0][field] = value
+        variants.append(('step ' + field + ' ' + str(value), changed))
+    changed = copy.deepcopy(job); changed['steps'].pop()
+    variants.append(('missing Complete job', changed))
+    for label, changed in variants:
+        refuses('nonterminal registry ' + label, lambda: registry.require_terminal(changed))
+
+    class Clock:
+        value = 0
+        waits = []
+        def now(self): return self.value
+        def sleep(self, seconds):
+            self.waits.append(seconds)
+            self.value += seconds
+
+    pending = copy.deepcopy(job); pending['steps'][0]['status'] = 'in_progress'
+    clock = Clock(); clock.waits = []
+    log = tmp / 'registry-polls.jsonl'
+    snapshots = iter([[pending], [job]])
+    with patch.object(registry.time, 'monotonic', clock.now), patch.object(registry.time, 'sleep', clock.sleep):
+        selected = registry.wait_for_jobs([job['name']], lambda: next(snapshots), log)
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    ok(selected == [job] and clock.waits == [5] and
+       [r['state'] for r in records] == ['started', 'pending', 'terminal'] and
+       records[1]['jobs'] == [pending] and records[2]['jobs'] == [job],
+       'collector waits for actual terminal response and retains both unmodified snapshots')
+    clock = Clock(); clock.waits = []
+    with patch.object(registry.time, 'monotonic', clock.now), patch.object(registry.time, 'sleep', clock.sleep), \
+         patch.object(registry, 'TIMEOUT_SECONDS', 12):
+        refuses('permanently pending registry times out',
+                lambda: registry.wait_for_jobs([job['name']], lambda: [pending], tmp / 'timeout.jsonl'))
+    timeout = [json.loads(line) for line in (tmp / 'timeout.jsonl').read_text().splitlines()]
+    ok(clock.value == 12 and clock.waits == [5, 5, 2] and timeout[-1]['state'] == 'timeout',
+       'registry polling has a recorded total wall time bound')
+    # A network request or transport Retry-After sleep also consumes the bound.
+    def blocked_fetch():
+        with registry.deadline(0.01):
+            registry.time.sleep(10)
+    refuses('registry deadline interrupts a blocked acquisition', blocked_fetch)
+
+    workflows = {p.name: yaml.safe_load(p.read_text()) for p in (ROOT / '.github/workflows').glob('*.yml')}
+    registry.check_workflows(workflows)
+    ok(True, 'initial pairs promotion and release calls use a separate successor collector')
+    dispatch = workflows['native-seed-qualify.yml'].get('on', workflows['native-seed-qualify.yml'].get(True))
+    for mode in o.MODES:
+        ok(mode in dispatch['workflow_dispatch']['inputs']['mode']['options'], 'collector covers ' + mode)
+    bad = copy.deepcopy(workflows)
+    jobs = bad['native-seed-qualify.yml']['jobs']
+    step = next(s for s in jobs['collect']['steps'] if 'native-seed-orchestrate.py collect' in s.get('run', ''))
+    jobs['collect']['steps'].remove(step)
+    jobs['qualify']['steps'].append(step)
+    refuses('collector inside its described job is structurally rejected', lambda: registry.check_workflows(bad))
+    bad = copy.deepcopy(workflows); bad['native-seed-qualify.yml']['jobs']['collect'].pop('needs')
+    refuses('collector without predecessor dependency is structurally rejected', lambda: registry.check_workflows(bad))
+    bad = copy.deepcopy(workflows); bad['release.yml']['jobs']['qualification']['uses'] = './other.yml'
+    refuses('release bypass of the checked collector is structurally rejected', lambda: registry.check_workflows(bad))
 
 
 def qualified(directory):
@@ -432,6 +503,7 @@ def main():
     runpy.run_path(str(ROOT / 'scripts/native-seed-acquire-test.py'), run_name='__main__')
     with tempfile.TemporaryDirectory(prefix='native-orchestration-test-') as tmp:
         tmp = Path(tmp)
+        terminal_registry_controls(tmp)
         fixed_point_transactions(tmp)
         fetch_controls(tmp)
         fetch_origin_controls(tmp)
@@ -615,12 +687,18 @@ def main():
         jobs = [{'id':i+1, 'runner_id':100+i, 'run_id':int(execution['run_id']),
                  'run_attempt':int(execution['run_attempt']), 'head_sha':execution['commit'],
                  'name':f'qualification / qualify group {row["group"]} root {row["root"]}',
-                 'steps':[{'number':1, 'name':'Set up job'}, {'number':2, 'name':'full qualification'}],
+                 'steps':[{'number':1, 'name':'Set up job', 'status':'completed', 'conclusion':'success'},
+                          {'number':2, 'name':'full qualification', 'status':'completed', 'conclusion':'success'},
+                          {'number':3, 'name':'Complete job', 'status':'completed', 'conclusion':'success'}],
                  'status':'completed','conclusion':'success','runner_name':row['image']['RUNNER_NAME']}
                 for i,row in enumerate(rows)]
         def check_pairs(selected, mode, origin, registry=jobs):
             return o.pairs(selected, mode, origin, registry)
         ok(check_pairs(rows,'pairs',execution)['formal_pairs'] == 3, 'three groups require six full qualifications')
+        for field, value in (('status', 'in_progress'), ('conclusion', None)):
+            stale = copy.deepcopy(jobs); stale[-1]['steps'][1][field] = value
+            refuses('pair reader rejects nonterminal step ' + field,
+                    lambda: check_pairs(rows, 'pairs', execution, stale))
         for axis in ('image', 'environment', 'both'):
             changed = copy.deepcopy(rows)
             if axis != 'environment': changed[-1]['image']['ImageVersion'] = '20261208.1'
@@ -636,7 +714,7 @@ def main():
         for mutate in ('changed', 'missing', 'duplicate'):
             different_steps = copy.deepcopy(jobs)
             steps = different_steps[-1]['steps']
-            if mutate == 'changed': steps[-1]['name'] = 'different qualification'
+            if mutate == 'changed': steps[1]['name'] = 'different qualification'
             elif mutate == 'missing': different_steps[-1].pop('steps')
             else: steps.append(copy.deepcopy(steps[-1]))
             refuses('paired actual steps ' + mutate,

@@ -1735,3 +1735,36 @@ revocation protection in rehearsal.py is unchanged. No new public fetch, dispatc
 lock input, product control record or compilation input is introduced. These
 qualification and fixture changes do not change the main push job/steps, steps
 lock, Gate-Budget, tile inputs or window shape.
+
+## 27. Terminal qualification registries (ruling 23)
+
+An arm certificate records the completed qualification and independent verify,
+but does not attest its own Actions job or steps. Only the separate `collect`
+job, with `needs: qualify`, collects that registry for initial, pairs, promotion
+and mechanism dispatches. Release qualification calls the same local reusable
+workflow. A structural control rejects a collector inside a described job,
+a missing predecessor dependency or a release call bypassing this workflow.
+
+The job-level completion flag alone is insufficient. In run 46949810656,
+successor job 143733839868 collected the registry in its fourth step after
+qualification job 143709184361 had finished. The jobs API reported that job as
+completed/success while returning an older 18-step list, with run/verify still
+nonterminal and no `Complete job`. The earlier pairs run 46888783295 happened
+to return complete terminal snapshots at the same collection point. Its success
+does not establish that a single API read always returns settled step evidence.
+
+The collector now polls until every described job is completed with a conclusion,
+every step is completed with a conclusion, and `Complete job` is present.
+The entire acquisition and polling operation has a 300-second wall time limit,
+including transfer retries and Retry-After waits, with five seconds between
+nonterminal responses. Timeout fails closed. Each poll retains the unmodified
+selected job snapshots, elapsed time and total limit in `registry-polls.jsonl`;
+external transfer attempts retain their existing independent transcript.
+Failure evidence is uploaded even if no qualification set can be emitted.
+
+The pair reader independently enforces the terminal rule. Once terminal, the
+original job/step records enter the set without normalization or omitted fields.
+An auditor still requires canonical equality between the saved set and a replay
+from actual arm certificates and final Actions jobs. The rejected historical
+set and receipt remain unchanged; this fix cannot authorize reconstructing them.
+Compilation, tile inputs and the main push job/steps and window shape are unchanged.
