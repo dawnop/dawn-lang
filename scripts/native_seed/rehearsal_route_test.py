@@ -1,6 +1,7 @@
 """Keep rehearsal dispatch separate from production tags and promotion readers."""
 
 import importlib.util
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,14 @@ from native_seed import contract as c, environment, test_support
 
 ROOT = Path(__file__).resolve().parents[2]
 CONDITION = "github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'"
+# Exact job bytes from 6539ddc0e, kept as independent goldens so the guard also
+# runs in the shallow checkouts used by hosted gates. No history fetch is needed.
+PRODUCTION_JOBS = {
+    'verified': '6232206575bd93e8d60bf8f7a6a70a08cbee77b0c826dd0056b7db2ab50c51af',
+    'release-jar': '320089db33366cd1f149fe9d3fd544bcd36f190a75f0bc608281e49a7f36bb31',
+    'native-chain': 'd519dd171ee924e54e7747366bbd6aff094aead384279748e7e0e250804c7654',
+    'release': 'a84f7718eaab1c66f675c9f5b0b952ee5ccd6509a23add6503b9ec554e0513e0',
+}
 
 
 def job(text, name):
@@ -37,15 +46,9 @@ def run():
     shell = (ROOT / 'scripts/native-rehearsal.sh').read_text()
     assert '--env rehearsal --expect-tag' in shell and 'release_publish.py --env rehearsal' in shell
     assert 'TAG=$(python3 -B scripts/native-rehearsal.py plan)' in shell
-    original = c.git(ROOT, 'show', '6539ddc0e:.github/workflows/release.yml').decode()
-    for name in ('verified', 'release-jar', 'native-chain', 'release'):
-        assert job(original, name) == job(text, name), 'production job changed: ' + name
-    try:
-        workflow_contract(original)
-    except (AssertionError, IndexError):
-        print('RED baseline: no hosted rehearsal producer route')
-    else:
-        raise AssertionError('baseline unexpectedly supplies rehearsal')
+    for name, digest in PRODUCTION_JOBS.items():
+        assert hashlib.sha256(job(text, name).encode()).hexdigest() == digest, \
+            'production job changed: ' + name
     for changed in (text.replace(CONDITION, "github.event_name == 'push'"),
                     text.replace('native-rehearsal.sh produce', 'native_release.py produce'),
                     text.replace(" && inputs.operation != 'rehearsal'", '')):
