@@ -1672,3 +1672,28 @@ This change does not modify the compilation closure, native recipe, seed control
 records, tile inputs, main push job/steps or the registered window shape. The
 acquire timeout is 45 minutes; every transfer retains the four-attempt limit and
 bounded backoff. Main push Gate-Budget and the steps lock remain unchanged.
+
+### 25.1 Ordered isolation package sources (ruling 21)
+
+Each isolation package records snapshot ID `20261201T000000Z` beside its existing
+version and SHA-256 in `native-fetch-inputs.json`. The three package URLs under
+`https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/` were downloaded and
+checked against both those pins and the package's embedded name/version before
+selecting the ID. The [Ubuntu snapshot documentation](https://ubuntu.com/server/docs/how-to/software/snapshot-service/)
+defines the timestamp and archive layout; live byte checks establish availability.
+
+Acquisition tries the runner's configured Ubuntu APT mirrors in their declared
+order, then that exact snapshot, then `archive.ubuntu.com`. It reads enabled
+Ubuntu entries from both APT source formats and resolves local mirror lists;
+it does not run APT update or install during acquisition. Duplicate URLs are
+tried once. Each source keeps the four-attempt transport limit and the same
+Retry-After/backoff policy. The acquire job's 45-minute timeout bounds the whole
+operation across sources.
+
+A source whose successful response has another SHA-256 fails immediately,
+without retrying that source or saving its bytes. For these package candidates
+only, the next source may supply the same pinned bytes. Every rejected source
+and the selected URL are recorded alongside ordinary attempt evidence. Exhausting
+all sources fails qualification. Existing cache entries still fail immediately
+on corruption or absence; source fallback never repairs a poisoned cache. No
+root performs mirror discovery or any external transfer.

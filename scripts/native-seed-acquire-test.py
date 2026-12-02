@@ -74,6 +74,54 @@ def main():
         def module():
             import native_seed_acquire
             return native_seed_acquire
+        def package_fallback(scenario):
+            row = dict(name='tool', version='1', url='https://archive.ubuntu.com/ubuntu/pool/main/t/tool/tool.deb',
+                       snapshot_id='20261201T000000Z', sha256=fetch.digest(payload))
+            destination = tmp / (scenario + '.deb')
+            log = tmp / (scenario + '.jsonl')
+            calls = []
+            def transfer(url, timeout):
+                calls.append(url)
+                if scenario == 'all-failed':
+                    raise urllib.error.URLError('injected connection failure')
+                if len(calls) == 1:
+                    if scenario == 'wrong-bytes':return io.BytesIO(b'wrong')
+                    raise urllib.error.HTTPError(url,404,'injected missing source',{},None)
+                return io.BytesIO(payload)
+            with patch.object(fetch.urllib.request,'urlopen',side_effect=transfer), patch.object(fetch.time,'sleep') as sleep, \
+                 patch.dict(os.environ,{'NATIVE_FETCH_LOG':str(log)}):
+                if scenario == 'all-failed':
+                    try:
+                        module().acquire_package(row,destination,mirrors=['https://first.invalid/ubuntu'])
+                        raise AssertionError('all sources failed but accepted')
+                    except fetch.FetchError:
+                        pass
+                    assert len(calls) == 12 and not destination.exists(), calls
+                    assert [c.args[0] for c in sleep.call_args_list] == [1,2,4]*3
+                else:
+                    assert module().acquire_package(row,destination,mirrors=['https://first.invalid/ubuntu']) == payload
+                    assert destination.read_bytes() == payload and len(calls) == 2
+                    assert calls[1].startswith('https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/')
+                    assert not sleep.called
+            evidence = [json.loads(s) for s in log.read_text().splitlines()]
+            selected = [r for r in evidence if r['state']=='source-selected']
+            if scenario != 'all-failed':assert len(selected)==1 and selected[0]['source_url']==calls[-1]
+            rejected = [r for r in evidence if r['state']=='source-failed']
+            assert len(rejected)==(3 if scenario=='all-failed' else 1)
+            if scenario=='wrong-bytes':assert rejected[0]['integrity_error'] is True
+        check('package first source fails then snapshot succeeds',lambda:package_fallback('first-failed'))
+        check('package wrong source bytes rejected before next source',lambda:package_fallback('wrong-bytes'))
+        check('package all sources fail within per-source bounds',lambda:package_fallback('all-failed'))
+        def mirror_configuration():
+            apt = tmp / 'apt'
+            (apt / 'sources.list.d').mkdir(parents=True)
+            (apt / 'apt-mirrors.txt').write_text('# priorities\nhttp://azure.invalid/ubuntu priority:1\nhttps://second.invalid/ubuntu\n')
+            (apt / 'sources.list.d/ubuntu.sources').write_text(
+                'Types: deb\nURIs: mirror+file:' + str(apt / 'apt-mirrors.txt') +
+                '\nSuites: noble noble-updates\n\nTypes: deb\nURIs: https://disabled.invalid/ubuntu\nSuites: noble\nEnabled: no\n')
+            (apt / 'sources.list.d/other.list').write_text('deb https://other.invalid/ubuntu jammy main\n')
+            assert module().runner_mirrors(apt) == ['http://azure.invalid/ubuntu','https://second.invalid/ubuntu']
+        check('runner Ubuntu mirror configuration preserves order',mirror_configuration)
         def poisoned(kind):
             directory = tmp / kind
             directory.mkdir()
