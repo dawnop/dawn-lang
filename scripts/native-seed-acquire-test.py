@@ -119,7 +119,7 @@ def main():
             (apt / 'sources.list.d/ubuntu.sources').write_text(
                 'Types: deb\nURIs: mirror+file:' + str(apt / 'apt-mirrors.txt') +
                 '\nSuites: noble noble-updates\n\nTypes: deb\nURIs: https://disabled.invalid/ubuntu\nSuites: noble\nEnabled: no\n')
-            (apt / 'sources.list.d/other.list').write_text('deb https://other.invalid/ubuntu jammy main\n')
+            (apt / 'sources.list.d/other.list').write_text('deb https://other.invalid/ubuntu jammy main\ndeb https://third.invalid/ubuntu/24.04/prod noble main\n')
             assert module().runner_mirrors(apt) == ['http://azure.invalid/ubuntu','https://second.invalid/ubuntu']
         check('runner Ubuntu mirror configuration preserves order',mirror_configuration)
         def poisoned(kind):
@@ -184,6 +184,13 @@ def main():
             good = subprocess.run(module().offline_command([sys.executable, '-c', 'print("offline-ready")']), capture_output=True)
             assert good.returncode == 0 and b'offline-ready' in good.stdout, good.stderr
         check('root external network request fails', offline)
+        def hosted_namespace():
+            with patch.dict(os.environ,{'GITHUB_ACTIONS':'true','RUNNER_ENVIRONMENT':'github-hosted'}):
+                argv = module().offline_command(['/bin/true'],hosted=True)
+                assert argv[:7] == ['sudo','-n','-E','unshare','--net','--','setpriv']
+                assert '--bounding-set=-all' in argv and '--unshare-user' not in argv
+                assert '--reuid='+str(os.getuid()) in argv and argv[-1]=='/bin/true'
+        check('hosted outer isolation leaves the cold user namespace independent',hosted_namespace)
         def dispatch_contract():
             import yaml
             definition = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/native-seed-qualify.yml').read_text())
@@ -198,7 +205,7 @@ def main():
                 if step.get('name') in ('materialize pinned JVM and source inputs offline',
                         'prepare actual seed pair and toolchain', 'run full qualification',
                         'independently verify full qualification', 'register the independently verified arm'):
-                    assert step['run'].lstrip().startswith('python3 -B scripts/native-seed-acquire.py offline --')
+                    assert step['run'].lstrip().startswith('python3 -B scripts/native-seed-acquire.py offline --hosted --')
         check('every qualification root uses shared inputs and offline execution', dispatch_contract)
     if failures:
         raise AssertionError(', '.join(failures))

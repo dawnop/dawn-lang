@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -50,6 +51,7 @@ def runner_mirrors(apt=Path('/etc/apt')):
         for value in values:
             parsed = urllib.parse.urlsplit(value)
             if parsed.scheme not in ('http','https') or not parsed.hostname:continue
+            if not parsed.path.rstrip('/').endswith('/ubuntu'):continue
             fetch.require(not parsed.username and not parsed.password and not parsed.query and not parsed.fragment,
                           'APT mirror URI must not contain credentials, query or fragment')
             value = value.rstrip('/')
@@ -267,17 +269,40 @@ def materialize(directory, work, mode):
         shutil.copyfile(directory / 'origin-run.json', work / 'origin-run.json')
 
 
-def offline_command(command):
-    # Separate network and user namespaces: children have no host route or
-    # capability with which to rejoin the runner's namespace. Nested cold
-    # namespaces and their independent strace audits remain unchanged.
+def offline_command(command, hosted=False):
+    if hosted:
+        fetch.require(os.environ.get('GITHUB_ACTIONS') == 'true' and
+                      os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted',
+                      'privileged network setup requires the hosted qualification runner')
+        # Create only a network namespace, then drop back to the runner UID
+        # with an empty capability bounding set. The original cold sandbox
+        # must remain free to create its own single user namespace.
+        return ['sudo', '-n', '-E', 'unshare', '--net', '--', 'setpriv',
+                '--reuid=' + str(os.getuid()), '--regid=' + str(os.getgid()),
+                '--init-groups', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all',
+                '--', '/usr/bin/env', 'PATH=' + os.environ['PATH'], 'HOME=' + os.environ['HOME'], *command]
     return ['/usr/bin/bwrap', '--unshare-net', '--die-with-parent', '--new-session',
             '--cap-drop', 'ALL', '--bind', '/', '/', '--proc', '/proc', '--dev', '/dev', *command]
 
 
+def network_check():
+    parent = os.environ['NATIVE_PARENT_NETNS']
+    current = os.readlink('/proc/self/ns/net')
+    fetch.require(parent != current, 'root did not enter a new network namespace')
+    status = Path('/proc/self/status').read_text()
+    fetch.require(re.search(r'^CapBnd:\s+0+$',status,re.M), 'root retained a capability bounding set')
+    with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as stream:
+        stream.settimeout(2)
+        result = stream.connect_ex(('1.1.1.1',443))
+    fetch.require(result != 0, 'external connection succeeded inside an offline root')
+    fetch.record(dict(name='root-network',attempt=1,state='offline-network-verified',
+                      pin='separate-network-namespace-and-no-capabilities',connect_errno=result))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=('key', 'acquire', 'pack', 'unpack', 'materialize', 'offline'))
+    p.add_argument('command', choices=('key', 'acquire', 'pack', 'unpack', 'materialize', 'offline', 'execute'))
+    p.add_argument('--hosted', action='store_true')
     p.add_argument('--mode', choices=('initial','mechanism','pairs','promotion'), default='mechanism')
     p.add_argument('--directory', type=Path)
     p.add_argument('--work', type=Path)
@@ -298,9 +323,14 @@ def main():
         unpack(args.archive, args.sha256, args.directory, args.mode)
     elif args.command == 'materialize':
         materialize(args.directory, args.work, args.mode)
+    elif args.command == 'execute':
+        network_check()
+        os.execvpe(command[0],command,os.environ)
     else:
         fetch.require(command, 'offline command required')
-        raise SystemExit(subprocess.run(offline_command(command)).returncode)
+        entry = [sys.executable, '-B', str(ROOT / 'scripts/native-seed-acquire.py'), 'execute', '--', *command]
+        env = dict(os.environ,NATIVE_PARENT_NETNS=os.readlink('/proc/self/ns/net'))
+        raise SystemExit(subprocess.run(offline_command(entry,hosted=args.hosted),env=env).returncode)
 
 
 if __name__ == '__main__':
