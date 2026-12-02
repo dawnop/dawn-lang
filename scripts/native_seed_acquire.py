@@ -1,0 +1,227 @@
+"""Acquire once, verify every input, and run qualification without a network."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+import native_fetch as fetch
+from native_seed import builder, contract as c, lockchain
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def subject_path(mode):
+    active = ROOT / 'scripts/native-seed-lock.json'
+    if mode in ('initial', 'mechanism') and not lockchain.present(active.parent):
+        return ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
+    return active
+
+
+def specification(mode):
+    path = subject_path(mode)
+    subject = builder.load_lock(path, release=path.name == lockchain.LOCK_NAME)
+    pins = c.read_json(ROOT / 'scripts/native-fetch-inputs.json')
+    # The source commit pins the seed pair's Git objects. The mutable dispatch
+    # checkout is platform bootstrap, not part of the reusable input cache.
+    return dict(schema=1, kind='native-shared-input-pins', subject=subject,
+                downloads=pins, bootstrap={name:(ROOT / 'scripts' / name).read_text() for name in
+                ('seed-release.txt', 'seed-checksums.txt', 'seed-std-checksums.txt')})
+
+
+def key(mode):
+    return c.digest(c.canonical(specification(mode)))
+
+
+def inventory(directory):
+    rows = []
+    for path in sorted(Path(directory).rglob('*')):
+        fetch.require(not path.is_symlink(), 'shared input contains a symlink')
+        if path.is_file():
+            rows.append(dict(path=path.relative_to(directory).as_posix(), size=path.stat().st_size,
+                             sha256=c.digest(path.read_bytes())))
+        else:
+            fetch.require(path.is_dir(), 'shared input contains a special file')
+    return rows
+
+
+def verify_inventory(directory, expected):
+    fetch.require(inventory(directory) == expected, 'shared input inventory or SHA-256 differs')
+
+
+def verify_cache(directory, mode):
+    """Never trust a cache's own inventory to authorize its bytes."""
+    directory = Path(directory)
+    spec = specification(mode)
+    inventory(directory)  # Reject links and special files before any reader.
+    fetch.require(c.read_json(directory / 'pins.json') == spec, 'cached pin set differs')
+    pins = spec['downloads']
+    # These functions validate every existing item against repository pins;
+    # a missing item is also fatal here, before the online acquisition helpers.
+    expected = ['source.bundle', 'pins.json', c.ASSET]
+    expected += ['jdk-downloads/' + r['sha256'] + '.tar.gz' for r in pins['jdks']]
+    expected += ['packages/' + r['name'] + '.deb' for r in pins['isolation_packages']]
+    tag = spec['bootstrap']['seed-release.txt'].strip()
+    expected += ['cache/seeds/' + tag + '/seed.jar', 'cache/seeds/std-' + tag]
+    expected += ['cache/coursier/' + r['url'].replace('https://', 'https/', 1) for r in pins['artifacts']]
+    for name in expected:
+        fetch.require((directory / name).exists() and not (directory / name).is_symlink(), 'incomplete input cache: ' + name)
+    for row in pins['jdks']:
+        fetch.cached(row['url'], row['sha256'], directory / 'jdk-downloads' / (row['sha256'] + '.tar.gz'))
+    for row in pins['isolation_packages']:
+        fetch.cached(row['url'], row['sha256'], directory / 'packages' / (row['name'] + '.deb'))
+    fetch.prepare_jvm(directory / 'cache')
+    fetch.seed(spec['subject'], directory / c.ASSET)
+    # Import locally in a disposable repository, never from the public remote.
+    with tempfile.TemporaryDirectory(prefix='native-input-git-') as temporary:
+        fetch.command(['git', 'init', '-q', temporary])
+        fetch.command(['git', '-C', temporary, 'fetch', '--no-tags', directory / 'source.bundle',
+                       'refs/native-inputs/pair:refs/native-inputs/pair'])
+        commit = spec['subject']['seed']['commit']
+        fetch.require(fetch.command(['git', '-C', temporary, 'rev-parse', 'refs/native-inputs/pair']).decode().strip() == commit,
+                      'cached source commit differs')
+        fetch.command(['git', '-C', temporary, 'fsck', '--no-reflogs', '--no-dangling', commit])
+        fetch.record(dict(name='cache:source.bundle', attempt=1, state='success', pin=commit,
+                          response_sha256=c.digest((directory / 'source.bundle').read_bytes())))
+    return spec
+
+
+def acquire(directory, mode):
+    directory = Path(directory)
+    if directory.exists():
+        verify_cache(directory, mode)
+        return
+    directory.mkdir(parents=True)
+    spec = specification(mode)
+    c.atomic_json(directory / 'pins.json', spec)
+    pins = spec['downloads']
+    for row in pins['jdks']:
+        fetch.cached(row['url'], row['sha256'], directory / 'jdk-downloads' / (row['sha256'] + '.tar.gz'))
+    for row in pins['isolation_packages']:
+        fetch.cached(row['url'], row['sha256'], directory / 'packages' / (row['name'] + '.deb'))
+    fetch.prepare_jvm(directory / 'cache')
+    fetch.seed(spec['subject'], directory / c.ASSET)
+    commit = spec['subject']['seed']['commit']
+    # The full Actions checkout normally contains the pinned ancestor. Avoid
+    # another public fetch and never turn that checkout into a shallow repo.
+    present = subprocess.run(['git', '-C', str(ROOT), 'cat-file', '-e', commit + '^{commit}'], capture_output=True)
+    if present.returncode:
+        fetch.acquire('git:' + commit,
+            lambda: fetch.command(['git', 'fetch', '--no-tags', 'origin', commit]),
+            lambda _: fetch.require(c.git(ROOT, 'rev-parse', commit + '^{commit}').decode().strip() == commit,
+                                    'fetched source commit differs'), pin=commit)
+    fetch.command(['git', 'fsck', '--no-reflogs', '--no-dangling', commit])
+    ref = 'refs/native-inputs/pair'
+    fetch.command(['git', 'update-ref', ref, commit])
+    try:
+        fetch.command(['git', 'bundle', 'create', directory / 'source.bundle', ref], timeout=300)
+    finally:
+        fetch.command(['git', 'update-ref', '-d', ref])
+    verify_cache(directory, mode)
+
+
+def pack(directory, mode, destination, origin_run):
+    verify_cache(directory, mode)
+    # Dynamic producer evidence belongs to this dispatch, never a stale cache.
+    with tempfile.TemporaryDirectory(prefix='native-input-dispatch-') as temporary:
+        stage = Path(temporary)
+        shutil.copytree(directory, stage / 'inputs')
+        if mode == 'promotion':
+            from native_seed import provenance
+            commit = c.git(ROOT, 'rev-parse', 'HEAD').decode().strip()
+            execution = provenance.hosted(commit)
+            fetch.require(origin_run and origin_run.isdigit(), 'explicit origin run required')
+            info = fetch.api(f'repos/{execution["repository"]}/actions/runs/{origin_run}',
+                lambda v: fetch.require(v.get('head_sha') == commit and v.get('path') == '.github/workflows/release.yml'
+                    and v.get('status') == 'completed' and v.get('conclusion') == 'success', 'origin run differs'), pin=commit)
+            fetch.artifact(origin_run, 'native-origin', stage / 'origin', commit)
+            c.atomic_json(stage / 'origin-run.json', info)
+        log = os.environ.get('NATIVE_FETCH_LOG')
+        if log:
+            shutil.copyfile(log, stage / 'acquire-attempts.jsonl')
+        rows = inventory(stage)
+        c.atomic_json(stage / 'manifest.json', rows)
+        with tarfile.open(destination, 'w:gz') as archive:
+            for path in sorted(stage.iterdir()):
+                archive.add(path, arcname=path.name)
+    return c.digest(Path(destination).read_bytes())
+
+
+def unpack(archive, expected, destination, mode):
+    fetch.require(c.digest(Path(archive).read_bytes()) == expected, 'input artifact digest differs')
+    destination = Path(destination)
+    fetch.require(not destination.exists(), 'new shared input destination required')
+    with tarfile.open(archive, 'r:gz') as bundle:
+        names = bundle.getnames()
+        fetch.require(len(names) == len(set(names)), 'duplicate input artifact member')
+        for member in bundle:
+            fetch.require((member.isfile() or member.isdir()) and not Path(member.name).is_absolute()
+                          and '..' not in Path(member.name).parts, 'unsafe input artifact member')
+        bundle.extractall(destination, filter='data')
+    rows = c.read_json(destination / 'manifest.json')
+    (destination / 'manifest.json').unlink()
+    verify_inventory(destination, rows)
+    verify_cache(destination / 'inputs', mode)
+    c.atomic_json(destination / 'manifest.json', rows)
+    c.atomic_json(destination / 'transport.json', dict(artifact_sha256=expected, pin_set_sha256=key(mode)))
+
+
+def materialize(directory, work, mode):
+    directory, work = Path(directory), Path(work)
+    verify_cache(directory / 'inputs', mode)
+    source = directory / 'inputs'
+    for name in ('manifest.json', 'transport.json', 'acquire-attempts.jsonl'):
+        shutil.copyfile(directory / name, work / ('input-' + name if name != 'acquire-attempts.jsonl' else name))
+    shutil.copytree(source / 'cache', work / 'cache')
+    shutil.copyfile(source / c.ASSET, work / c.ASSET)
+    fetch.command(['git', 'fetch', '--no-tags', source / 'source.bundle', 'refs/native-inputs/pair:refs/native-inputs/pair'])
+    # The SDK helper sees only a preverified local archive and cannot download.
+    for feature in ('21', '26'):
+        fetch.jdk(feature, 'temurin', source / ('jdk-' + feature))
+    if mode == 'promotion':
+        shutil.copytree(directory / 'origin', work / 'origin')
+        shutil.copyfile(directory / 'origin-run.json', work / 'origin-run.json')
+
+
+def offline_command(command):
+    # Separate network and user namespaces: children have no host route or
+    # capability with which to rejoin the runner's namespace. Nested cold
+    # namespaces and their independent strace audits remain unchanged.
+    return ['/usr/bin/bwrap', '--unshare-net', '--die-with-parent', '--new-session',
+            '--cap-drop', 'ALL', '--bind', '/', '/', '--proc', '/proc', '--dev', '/dev', *command]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('command', choices=('key', 'acquire', 'pack', 'unpack', 'materialize', 'offline'))
+    p.add_argument('--mode', choices=('initial','mechanism','pairs','promotion'), default='mechanism')
+    p.add_argument('--directory', type=Path)
+    p.add_argument('--work', type=Path)
+    p.add_argument('--archive', type=Path)
+    p.add_argument('--sha256')
+    p.add_argument('--origin-run', default='')
+    raw = sys.argv[1:]
+    split = raw.index('--') if '--' in raw else len(raw)
+    command = raw[split+1:]
+    args = p.parse_args(raw[:split])
+    if args.command == 'key':
+        print(key(args.mode))
+    elif args.command == 'acquire':
+        acquire(args.directory, args.mode)
+    elif args.command == 'pack':
+        print(pack(args.directory, args.mode, args.archive, args.origin_run))
+    elif args.command == 'unpack':
+        unpack(args.archive, args.sha256, args.directory, args.mode)
+    elif args.command == 'materialize':
+        materialize(args.directory, args.work, args.mode)
+    else:
+        fetch.require(command, 'offline command required')
+        raise SystemExit(subprocess.run(offline_command(command)).returncode)
+
+
+if __name__ == '__main__':
+    main()

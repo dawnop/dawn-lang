@@ -36,13 +36,15 @@ def prepare(args):
         lock = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
     if args.mode == 'promotion':
         c.require(args.origin_run and args.origin_run.isdigit(), 'qualification-origin', 'explicit origin run required')
-        info = native_fetch.api(f'repos/{execution["repository"]}/actions/runs/{args.origin_run}',
+        offline = getattr(args, 'inputs', None)
+        info = c.read_json(work / 'origin-run.json') if offline else native_fetch.api(f'repos/{execution["repository"]}/actions/runs/{args.origin_run}',
             lambda v: c.require(v.get('head_sha') == commit, 'qualification-origin', 'origin source differs'), pin=commit)
         c.require(info['head_sha'] == commit and info['path'] == '.github/workflows/release.yml' and
                   info['status'] == 'completed' and info['conclusion'] == 'success',
                   'qualification-origin', 'origin run must be a successful release workflow at this commit')
         origin = work / 'origin'
-        native_fetch.artifact(args.origin_run, 'native-origin', origin, commit)
+        if not offline:
+            native_fetch.artifact(args.origin_run, 'native-origin', origin, commit)
         record = c.read_json(origin / 'chain-receipt.json')
         c.require(record['execution']['run_id'] == args.origin_run, 'qualification-origin', 'origin run differs')
         for name in ('dawnc-stage-a', c.ASSET):
@@ -57,11 +59,19 @@ def prepare(args):
     else:
         subject = builder.load_lock(lock, release=lock == active)
         seed = work / c.ASSET
-        native_fetch.seed(subject, seed)
+        if getattr(args, 'inputs', None):
+            c.require(c.digest(c.regular_bytes(seed)) == subject['seed']['sha256'] and
+                      seed.stat().st_size == subject['seed']['size'], 'qualification-input', 'offline seed differs')
+        else:
+            native_fetch.seed(subject, seed)
         seed.chmod(0o755)
     subject = builder.load_lock(lock, release=lock == active)
     seed_commit = subject['seed']['commit']
-    native_fetch.git_commit(ROOT, seed_commit)
+    if getattr(args, 'inputs', None):
+        c.require(c.git(ROOT, 'rev-parse', seed_commit + '^{commit}').decode().strip() == seed_commit,
+                  'qualification-input', 'offline source commit differs')
+    else:
+        native_fetch.git_commit(ROOT, seed_commit)
     builder.prepare_pair(ROOT, subject, work / 'seed-tree')
     from native_seed import toolchain
     toolchain.prepare('/usr/lib/llvm-18/bin/clang', work / 'toolchain')
@@ -78,6 +88,7 @@ def main():
     p.add_argument('--work', type=Path)
     p.add_argument('--out', type=Path)
     p.add_argument('--receipt')
+    p.add_argument('--inputs', type=Path)
     args = p.parse_args()
     try:
         if args.command == 'plan':
@@ -88,7 +99,8 @@ def main():
             value = o.certificate(args.work, args.mode, args.group, args.root)
             preparation = args.work / 'hosted-preparation'
             preparation.mkdir()
-            names = ['fetch-attempts.jsonl', 'preparation.json', 'runner.log', 'apt.log', 'isolation-prepare.log']
+            names = ['fetch-attempts.jsonl', 'acquire-attempts.jsonl', 'input-manifest.json', 'input-transport.json',
+                     'preparation.json', 'runner.log', 'apt.log', 'isolation-prepare.log']
             names += [p.name for p in sorted(args.work.parent.glob('jvm-prepare*.log'))]
             for name in names:
                 source = args.work.parent / name

@@ -43,8 +43,61 @@ jobs:
           MODE: ${{ inputs.mode }}
         run: echo "matrix=$(python3 scripts/native-seed-orchestrate.py plan --mode "$MODE")" >> "$GITHUB_OUTPUT"
 
-  qualify:
+  acquire:
     needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MODE: ${{ inputs.mode }}
+      ORIGIN_RUN: ${{ inputs.origin_run }}
+      NATIVE_FETCH_LOG: ${{ runner.temp }}/acquire-attempts.jsonl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: compute the pinned input set
+        id: pins
+        run: echo "key=$(python3 -B scripts/native-seed-acquire.py key --mode "$MODE")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: ${{ runner.temp }}/shared-input-cache
+          key: native-inputs-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.key }}
+      - name: acquire once or verify every cached input
+        run: python3 -B scripts/native-seed-acquire.py acquire --mode "$MODE" --directory "$RUNNER_TEMP/shared-input-cache"
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/shared-input-cache
+          key: native-inputs-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.key }}
+      - name: pin the complete dispatch artifact
+        id: pack
+        run: |
+          SHA=$(python3 -B scripts/native-seed-acquire.py pack --mode "$MODE" \
+            --directory "$RUNNER_TEMP/shared-input-cache" --origin-run "$ORIGIN_RUN" \
+            --archive "$RUNNER_TEMP/native-seed-inputs.tar.gz")
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-seed-inputs
+          path: ${{ runner.temp }}/native-seed-inputs.tar.gz
+          retention-days: 90
+          compression-level: 0
+          if-no-files-found: error
+      - name: retain acquisition attempts including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-seed-acquisition
+          path: ${{ env.NATIVE_FETCH_LOG }}
+          retention-days: 90
+          if-no-files-found: error
+
+  qualify:
+    needs: [plan, acquire]
     name: qualify group ${{ matrix.group }} root ${{ matrix.root }}
     runs-on: ubuntu-24.04
     strategy:
@@ -55,7 +108,6 @@ jobs:
     # Includes preparation, run, verify, compression and all evidence uploads.
     timeout-minutes: 125
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       WORK: /tmp/native-seed-qualification-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}-${{ matrix.root }}
       MODE: ${{ inputs.mode }}
       ORIGIN_RUN: ${{ inputs.origin_run }}
@@ -72,37 +124,52 @@ jobs:
           env | sort | grep -E '^(ImageOS|ImageVersion|RUNNER_(NAME|OS|ARCH))=' | tee "$WORK/runner.log"
           df -B1 "$RUNNER_TEMP" | tee "$WORK/disk-before.log"
           date -u +%FT%TZ > "$WORK/started"
-      - name: acquire verified JDK 21
-        run: python3 -B scripts/native_fetch.py jdk --feature 21 --out "$RUNNER_TEMP/native-jdk-21"
-      - name: record JDK 21
-        run: echo "JAVA21=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
-      - name: acquire verified JDK 26
-        run: python3 -B scripts/native_fetch.py jdk --feature 26 --out "$RUNNER_TEMP/native-jdk-26"
-      - name: prepare isolation tools and offline JVM inputs
+      # Checkout, artifact transfer and evidence uploads are platform bootstrap.
+      # All repository-owned root work below consumes only verified local bytes.
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-seed-inputs
+          path: ${{ runner.temp }}/input-artifact
+      - name: verify the complete input artifact
+        env:
+          INPUT_SHA256: ${{ needs.acquire.outputs.sha256 }}
         run: |
-          echo "JAVA26=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
-          python3 -B scripts/native_fetch.py isolation-tools --apt-log "$WORK/apt.log"
+          python3 -B scripts/native-seed-acquire.py unpack --mode "$MODE" \
+            --archive "$RUNNER_TEMP/input-artifact/native-seed-inputs.tar.gz" \
+            --sha256 "$INPUT_SHA256" --directory "$RUNNER_TEMP/qualification-shared"
+      - name: install verified isolation tools without a network
+        run: |
+          sudo unshare --net -- dpkg --force-confold -i "$RUNNER_TEMP/qualification-shared/inputs/packages/"*.deb > "$WORK/apt.log" 2>&1
           PROFILE=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           test -f "$PROFILE"
-          sudo apparmor_parser -Q -T "$PROFILE" > "$WORK/isolation-prepare.log" 2>&1
-          sudo apparmor_parser -r "$PROFILE" >> "$WORK/isolation-prepare.log" 2>&1
+          sudo unshare --net -- apparmor_parser -Q -T "$PROFILE" > "$WORK/isolation-prepare.log" 2>&1
+          sudo unshare --net -- apparmor_parser -r "$PROFILE" >> "$WORK/isolation-prepare.log" 2>&1
           sha256sum "$PROFILE" >> "$WORK/isolation-prepare.log"
           cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns >> "$WORK/isolation-prepare.log"
           /usr/bin/bwrap --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
             --ro-bind / / --proc /proc --dev /dev /usr/bin/true >> "$WORK/isolation-prepare.log" 2>&1
-          mkdir -p "$WORK/cache/coursier" "$WORK/cache/seeds"
-          python3 -B scripts/native_fetch.py jvm --cache "$WORK/cache"
-          JAVA_HOME="$(dirname "$(dirname "$JAVA21")")" \
-            COURSIER_CACHE="$WORK/cache/coursier" DAWN_SEED_CACHE="$WORK/cache/seeds" \
-            DAWN_SEED_CHAIN=jar ./bin/dawn --version 2>&1 | tee "$WORK/jvm-prepare.log"
+      - name: materialize pinned JVM and source inputs offline
+        run: |
+          python3 -B scripts/native-seed-acquire.py offline -- python3 -B scripts/native-seed-acquire.py materialize \
+            --mode "$MODE" --directory "$RUNNER_TEMP/qualification-shared" --work "$WORK"
+          echo "JAVA21=$RUNNER_TEMP/qualification-shared/inputs/jdk-21/bin/java" >> "$GITHUB_ENV"
+          echo "JAVA26=$RUNNER_TEMP/qualification-shared/inputs/jdk-26/bin/java" >> "$GITHUB_ENV"
+          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
+          JAVA_HOME="$RUNNER_TEMP/qualification-shared/inputs/jdk-21" COURSIER_CACHE="$WORK/cache/coursier" \
+            DAWN_SEED_CACHE="$WORK/cache/seeds" DAWN_SEED_CHAIN=jar \
+            ./bin/dawn --version 2>&1 | tee "$WORK/jvm-prepare.log"
+          OFFLINE
 
       - name: prepare actual seed pair and toolchain
         run: |
+          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
           python3 -B scripts/native-seed-orchestrate.py prepare --mode "$MODE" \
-            --group "$GROUP" --root "$ROOT_NUMBER" --origin-run "$ORIGIN_RUN" --work "$WORK" \
+            --group "$GROUP" --root "$ROOT_NUMBER" --origin-run "$ORIGIN_RUN" --work "$WORK" --inputs "$RUNNER_TEMP/qualification-shared" \
             2>&1 | tee "$WORK/prepare.log"
+          OFFLINE
       - name: run full qualification
         run: |
+          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
           LOCK=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["lock"])')
           SEED=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["seed"])')
           case "$MODE" in
@@ -120,8 +187,10 @@ jobs:
             --toolchain "$WORK/toolchain" --java21 "$JAVA21" --java26 "$JAVA26" \
             --seed-cache "$WORK/cache/seeds" --out "$WORK/package" "${ORIGIN[@]}" \
             2>&1 | tee "$WORK/run.log"
+          OFFLINE
       - name: independently verify full qualification
         run: |
+          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
           LOCK=$(python3 -c 'import json,os; print(json.load(open(os.environ["WORK"]+"/subject-paths.json"))["lock"])')
           ORIGIN=()
           if [ "$MODE" = promotion ]; then
@@ -129,9 +198,11 @@ jobs:
           fi
           python3 -B scripts/native-seed-qualify.py verify --lock "$LOCK" --commit "$GITHUB_SHA" \
             --java21 "$JAVA21" --out "$WORK/package" "${ORIGIN[@]}" 2>&1 | tee "$WORK/verify.log"
+          OFFLINE
       - name: register the independently verified arm
         id: receipt
         run: |
+          python3 -B scripts/native-seed-acquire.py offline -- bash -e -o pipefail <<'OFFLINE'
           mkdir -p "$WORK/result"
           python3 -B scripts/native-seed-orchestrate.py certificate --mode "$MODE" \
             --group "$GROUP" --root "$ROOT_NUMBER" --work "$WORK/package" --out "$WORK/result/arm.json"
@@ -141,6 +212,7 @@ jobs:
             --out "$WORK/native-seed-qualification-$SHA.tar.gz"
           python3 -B scripts/native-seed-orchestrate.py verify-archive \
             --work "$WORK/native-seed-qualification-$SHA.tar.gz" --receipt "$SHA"
+          OFFLINE
       - name: retain complete qualification package
         if: steps.receipt.outputs.sha != '' && success()
         uses: actions/upload-artifact@v4

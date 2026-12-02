@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Controls for shared, verified inputs and networkless qualification roots."""
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import tarfile
+from unittest.mock import patch
+
+import native_fetch as fetch
+
+
+def main():
+    failures = []
+    def check(name, operation):
+        try:
+            operation()
+            print('PASS ' + name)
+        except Exception as exc:
+            failures.append(name)
+            print('FAIL ' + name + ': ' + str(exc))
+    with tempfile.TemporaryDirectory(prefix='native-acquire-test-') as temporary:
+        tmp = Path(temporary)
+        payload = b'pinned input'
+        def retry_after():
+            response = urllib.error.HTTPError('https://example.invalid', 429, 'limited', {'Retry-After':'73'}, None)
+            with patch.object(fetch.urllib.request, 'urlopen', side_effect=[response, io.BytesIO(payload)]), patch.object(fetch.time, 'sleep') as sleep:
+                assert fetch.bytes_url('https://example.invalid', fetch.digest(payload)) == payload
+                assert sleep.call_args_list == [((73,), {})], sleep.call_args_list
+        check('429 honors Retry-After', retry_after)
+        def retry_date():
+            import datetime
+            import email.utils
+            deadline = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=90)
+            response = urllib.error.HTTPError('https://example.invalid',429,'limited',
+                {'Retry-After':email.utils.format_datetime(deadline,usegmt=True)},None)
+            with patch.object(fetch.urllib.request,'urlopen',side_effect=[response,io.BytesIO(payload)]), patch.object(fetch.time,'sleep') as sleep:
+                fetch.bytes_url('https://example.invalid',fetch.digest(payload))
+                assert 88 <= sleep.call_args.args[0] <= 90
+        check('429 honors an HTTP-date Retry-After', retry_date)
+        def bounded_429():
+            response = urllib.error.HTTPError('https://example.invalid', 429, 'limited', {}, None)
+            with patch.object(fetch.urllib.request, 'urlopen', side_effect=response) as get, patch.object(fetch.time, 'sleep') as sleep:
+                try:
+                    fetch.bytes_url('https://example.invalid', fetch.digest(payload))
+                    raise AssertionError('persistent 429 accepted')
+                except urllib.error.HTTPError:
+                    pass
+                assert get.call_count == 4
+                assert [call.args[0] for call in sleep.call_args_list] == [60,120,240]
+            response.headers = {'Retry-After':'901'}
+            with patch.object(fetch.urllib.request, 'urlopen', side_effect=response) as get, patch.object(fetch.time, 'sleep') as sleep:
+                try:
+                    fetch.bytes_url('https://example.invalid', fetch.digest(payload))
+                    raise AssertionError('unbounded delay accepted')
+                except urllib.error.HTTPError:
+                    pass
+                assert get.call_count == 1 and not sleep.called
+        check('429 is minute-scale and bounded without retrying early', bounded_429)
+        def api_header():
+            result = type('Result', (), dict(returncode=1, stdout=b'HTTP/2.0 429 Too Many Requests\r\nRetry-After: 83\r\n\r\n{}', stderr=b'HTTP 429'))()
+            with patch.object(fetch.subprocess, 'run', return_value=result):
+                try:
+                    fetch.command(['gh','api','example'])
+                    raise AssertionError('429 accepted')
+                except fetch.FetchError as exc:
+                    assert exc.headers['Retry-After'] == '83' and exc.code == 429
+        check('origin API preserves Retry-After', api_header)
+        def module():
+            import native_seed_acquire
+            return native_seed_acquire
+        def poisoned(kind):
+            directory = tmp / kind
+            directory.mkdir()
+            (directory / 'item').write_bytes(b'wrong')
+            expected = [{'path':'item', 'sha256':fetch.digest(payload), 'size':len(payload)}]
+            try:
+                module().verify_inventory(directory, expected)
+            except fetch.IntegrityError:
+                return
+            raise AssertionError('tampered bytes accepted')
+        check('artifact digest mismatch fails', lambda:poisoned('artifact'))
+        check('cache digest mismatch fails', lambda:poisoned('cache'))
+        def cache_pin():
+            # Even rewriting a cache's own inventory cannot authorize another
+            # archive: the expected SDK pin comes from the checkout.
+            directory = tmp / 'pin-cache'
+            (directory / 'jdk-downloads').mkdir(parents=True)
+            spec = dict(subject={'seed':{'commit':'a'*40}}, bootstrap={'seed-release.txt':'v0.1.0'},
+                downloads=dict(jdks=[{'url':'https://example.invalid/jdk','sha256':fetch.digest(payload)}], isolation_packages=[], artifacts=[]))
+            (directory / 'pins.json').write_text(json.dumps(spec))
+            (directory / 'source.bundle').write_bytes(b'placeholder')
+            from native_seed import contract as c
+            (directory / c.ASSET).write_bytes(b'placeholder')
+            (directory / 'cache/seeds/v0.1.0').mkdir(parents=True)
+            (directory / 'cache/seeds/v0.1.0/seed.jar').write_bytes(b'placeholder')
+            (directory / 'cache/seeds/std-v0.1.0').mkdir()
+            (directory / 'jdk-downloads' / (fetch.digest(payload)+'.tar.gz')).write_bytes(b'wrong')
+            with patch.object(module(), 'specification', return_value=spec), patch.object(fetch.urllib.request, 'urlopen') as network:
+                try:
+                    module().verify_cache(directory, 'mechanism')
+                    raise AssertionError('cache pin mismatch accepted')
+                except fetch.IntegrityError:
+                    pass
+                assert not network.called
+        check('cache metadata cannot replace repository pins', cache_pin)
+        def artifact_pin():
+            source = tmp / 'artifact-source'
+            source.mkdir()
+            (source / 'item').write_bytes(b'wrong')
+            (source / 'manifest.json').write_text(json.dumps([{'path':'item','size':len(payload),'sha256':fetch.digest(payload)}]))
+            archive = tmp / 'inputs.tar.gz'
+            with tarfile.open(archive,'w:gz') as bundle:
+                for path in source.iterdir():bundle.add(path,arcname=path.name)
+            try:
+                module().unpack(archive, fetch.digest(archive.read_bytes()), tmp / 'unpacked', 'mechanism')
+                raise AssertionError('artifact member mismatch accepted')
+            except fetch.IntegrityError:
+                pass
+        check('artifact verifies every member after outer digest', artifact_pin)
+        def offline():
+            own = os.readlink('/proc/self/ns/net')
+            probe = subprocess.run(module().offline_command([sys.executable, '-c',
+                'import os; print(os.readlink("/proc/self/ns/net"))']), capture_output=True, text=True)
+            assert probe.returncode == 0 and probe.stdout.strip() != own, probe.stderr
+            argv = module().offline_command([sys.executable, '-c',
+                'import socket; socket.create_connection(("1.1.1.1",443),timeout=2)'])
+            result = subprocess.run(argv, capture_output=True)
+            assert result.returncode != 0, result.stdout
+            # A refusal to start the namespace is not proof of denied network.
+            good = subprocess.run(module().offline_command([sys.executable, '-c', 'print("offline-ready")']), capture_output=True)
+            assert good.returncode == 0 and b'offline-ready' in good.stdout, good.stderr
+        check('root external network request fails', offline)
+        def dispatch_contract():
+            import yaml
+            definition = yaml.safe_load((Path(__file__).resolve().parents[1] / '.github/workflows/native-seed-qualify.yml').read_text())
+            jobs = definition['jobs']
+            assert 'acquire' in jobs and 'acquire' in jobs['qualify']['needs']
+            steps = jobs['acquire']['steps']
+            assert sum(s.get('uses') == 'actions/cache/restore@v4' for s in steps) == 1
+            assert sum(s.get('uses') == 'actions/cache/save@v4' for s in steps) == 1
+            assert not any('restore-keys' in s.get('with',{}) for s in steps)
+            for step in jobs['qualify']['steps']:
+                if step.get('name') in ('materialize pinned JVM and source inputs offline',
+                        'prepare actual seed pair and toolchain', 'run full qualification',
+                        'independently verify full qualification', 'register the independently verified arm'):
+                    assert step['run'].lstrip().startswith('python3 -B scripts/native-seed-acquire.py offline --')
+        check('every qualification root uses shared inputs and offline execution', dispatch_contract)
+    if failures:
+        raise AssertionError(', '.join(failures))
+    print('OK: shared acquisition controls')
+
+
+if __name__ == '__main__':
+    main()
