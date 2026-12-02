@@ -1523,8 +1523,12 @@ The active lock identifies S, its paired std/runtime and its historical qualific
 That receipt hash is not the compilation hash of the current compiler. Sequence 1 and its history
 remain unchanged. New `initial-seed` qualifications use the active lock through `--lock`, run an
 independent verify and retain a separate package; they do not call the control writer's `initial`.
-The dispatch preparation helper's historical-candidate initial route is a pre-initial route;
-post-initial qualification must explicitly select the active lock.
+The initial and mechanism preparation routes select the active lock whenever any lock, history
+or revocation record exists. The strict reader rejects partial, invalid or revoked control state;
+only complete absence selects the historical candidate. Selection follows repository state,
+with no caller-supplied lock path in the dispatch CLI or workflow inputs. Mechanism remains a
+single nonformal pair. Qualification retains new evidence without calling the initial writer,
+which continues to reject any attempt to initialize an existing qualified chain.
 
 | Reader or gate | Treatment of historical qualification and current compilation |
 |---|---|

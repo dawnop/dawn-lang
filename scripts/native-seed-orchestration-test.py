@@ -172,9 +172,108 @@ def permanent_archive_controls(tmp, archive, sha):
     refuses('wrong published B qualification subject', lambda: retain_b(service, '0'*64))
 
 
+def preparation_route_controls(tmp):
+    """Exercise real dispatch preparation with isolated control bytes and tool stubs."""
+    from types import SimpleNamespace
+    import yaml
+    spec = importlib.util.spec_from_file_location('qualification_dispatch', ROOT / 'scripts/native-seed-orchestrate.py')
+    dispatch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dispatch)
+    candidate = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
+    before, after = tmp / 'dispatch-before', tmp / 'dispatch-after'
+    for repo in (before, after):
+        (repo / candidate.parent.name).mkdir(parents=True)
+        shutil.copyfile(candidate, repo / candidate.parent.name / candidate.name)
+    records = after / candidate.parent.name
+    if lockchain.present(candidate.parent):
+        for source in lockchain.paths(candidate.parent):
+            target = records / source.name
+            if source.is_dir():
+                shutil.copytree(source, target)
+            elif source.exists():
+                shutil.copyfile(source, target)
+    else:
+        lockchain.initial(records, candidate, 'f'*64)
+    active = lockchain.load(records)
+    external = tmp / 'external-lock.json'
+    shutil.copyfile(candidate, external)
+
+    def prepare(repo, mode, label):
+        work = tmp / label
+        args = SimpleNamespace(work=work, mode=mode, group=1, root=1, origin_run=str(external), lock=external)
+        def download(*argv):
+            assert argv[:2] == ('release', 'download')
+            (work / c.ASSET).write_bytes(b'fixture seed transport')
+        with patch.object(dispatch, 'ROOT', repo), patch.object(dispatch, 'gh', download), \
+             patch.object(provenance, 'hosted', return_value=test_support.hosted_record('c'*40)), \
+             patch.object(o, 'runner', return_value={'ImageOS':'fixture'}), \
+             patch.object(c, 'git', return_value=b'c'*40), patch.object(dispatch.subprocess, 'run'), \
+             patch.object(toolchain, 'prepare'), patch.object(builder, 'prepare_pair') as pair, \
+             patch.dict(os.environ, {'DAWN_NATIVE_SEED_LOCK':str(external)}):
+            dispatch.prepare(args)
+        paths = c.read_json(work / 'subject-paths.json')
+        selected = Path(paths['lock'])
+        subject = builder.load_lock(selected)
+        ok(pair.call_args.args[1] == subject, 'prepared pair uses the selected subject: ' + label)
+        return selected, c.digest(c.canonical(subject))
+
+    for mode in ('initial', 'mechanism'):
+        selected, digest = prepare(before, mode, mode + '-before')
+        ok(selected == before / candidate.parent.name / candidate.name and digest == c.digest(c.canonical(c.read_lock(candidate))),
+           mode + ' without control records binds the historical candidate')
+        selected, digest = prepare(after, mode, mode + '-after')
+        ok(selected == records / lockchain.LOCK_NAME and digest == c.digest(active.raw),
+           mode + ' with control records binds the active qualified lock ' + digest)
+        ok(selected != external, mode + ' ignores external paths and seed override environment')
+        for name in (lockchain.LOCK_NAME, lockchain.HISTORY_NAME, lockchain.REVOKED_NAME):
+            partial = tmp / (mode + '-partial-' + name)
+            private = partial / candidate.parent.name
+            private.mkdir(parents=True)
+            shutil.copyfile(candidate, private / candidate.name)
+            if name == lockchain.HISTORY_NAME:
+                (private / name).mkdir()
+            else:
+                (private / name).write_bytes(active.raw if name == lockchain.LOCK_NAME else b'')
+            refuses(mode + ' refuses partial controls: ' + name,
+                    lambda: prepare(partial, mode, partial.name + '-work'))
+        for damage in ('corrupt', 'candidate-in-active-slot', 'external-symlink'):
+            damaged = tmp / (mode + '-' + damage)
+            shutil.copytree(records, damaged / candidate.parent.name)
+            lock_path = damaged / candidate.parent.name / lockchain.LOCK_NAME
+            if damage == 'corrupt':
+                lock_path.write_bytes(b'{}')
+            elif damage == 'candidate-in-active-slot':
+                lock_path.write_bytes(c.canonical(c.read_lock(candidate)))
+            else:
+                outside = tmp / (mode + '-external-active.json')
+                outside.write_bytes(active.raw)
+                lock_path.unlink()
+                lock_path.symlink_to(outside)
+            refuses(mode + ' refuses ' + damage + ' active lock',
+                    lambda: prepare(damaged, mode, damaged.name + '-work'))
+    saved = {p.relative_to(records).as_posix():p.read_bytes() for p in records.rglob('*') if p.is_file()}
+    try:
+        lockchain.initial(records, candidate, 'a'*64)
+    except c.Rejected as exc:
+        ok(str(exc).startswith('lock-transition:'), 'production initial writer still refuses an existing qualified chain')
+    else:
+        raise AssertionError('production initial writer accepted an existing chain')
+    ok(saved == {p.relative_to(records).as_posix():p.read_bytes() for p in records.rglob('*') if p.is_file()},
+       'qualification preparation and refused initial leave control bytes unchanged')
+    result = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/native-seed-orchestrate.py'),
+                             'plan', '--mode', 'initial', '--lock', str(external)], capture_output=True)
+    ok(result.returncode == 2 and b'unrecognized arguments: --lock' in result.stderr,
+       'dispatch CLI refuses an arbitrary external lock argument')
+    definition = yaml.safe_load((ROOT / '.github/workflows/native-seed-qualify.yml').read_text())
+    triggers = definition.get('on', definition.get(True))
+    ok(all(set(triggers[event]['inputs']) == {'mode', 'origin_run'} for event in ('workflow_dispatch', 'workflow_call')),
+       'dispatch and reusable workflow expose no external lock input')
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='native-orchestration-test-') as tmp:
         tmp = Path(tmp)
+        preparation_route_controls(tmp)
         def recipe_path_control(omit=None):
             with tempfile.TemporaryDirectory(prefix='native-recipe-tools-') as private:
                 private = Path(private)
