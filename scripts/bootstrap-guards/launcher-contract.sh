@@ -914,7 +914,7 @@ chain_root() {
   local name=$1 launcher=${2:-$repo/bin/dawn}
   local target
   target=$(make_root "$name" "$launcher")
-  cp "$repo/scripts/native-seed-chain.py" "$repo/scripts/repo_env.py" "$repo/scripts/repo.env" "$target/scripts/"
+  cp "$repo/scripts/native-seed-chain.py" "$repo/scripts/fetch_transport_core.py" "$repo/scripts/repo_env.py" "$repo/scripts/repo.env" "$target/scripts/"
   cp -R "$repo/scripts/native_seed" "$target/scripts/native_seed"
   cp "$repo/scripts/native-seed-candidate-v0.104.0.json" "$target/scripts/"
   printf '%s\n' "$target"

@@ -34,6 +34,22 @@ def audit(files, roots):
                     errors.append('builder imports network module: '+name+' -> '+module)
                 target='scripts/'+module.replace('.','/')+'.py'
                 if target in files:pending.append(target)
+            if isinstance(node,ast.Call):
+                call=ast.unparse(node.func)
+                if call in ('input','getpass.getpass'):
+                    errors.append('builder imports user interaction: '+name)
+                if node.args and isinstance(node.args[0],(ast.List,ast.Tuple)):
+                    words=[n.value for n in node.args[0].elts if isinstance(n,ast.Constant) and isinstance(n.value,str)]
+                    if words and (PurePosixPath(words[0]).name in ('curl','wget') or
+                                  (PurePosixPath(words[0]).name=='git' and set(words)&{'fetch','clone','ls-remote','pull','push'})):
+                        errors.append('builder contains external acquisition: '+name)
+                if call in ('__import__','importlib.import_module') and node.args and isinstance(node.args[0],ast.Constant):
+                    module=node.args[0].value
+                    if isinstance(module,str):
+                        if any(module==n or module.startswith(n+'.') for n in NETWORK):
+                            errors.append('builder dynamically imports network module: '+name+' -> '+module)
+                        target='scripts/'+module.replace('.','/')+'.py'
+                        if target in files:pending.append(target)
             if isinstance(node,ast.Constant) and isinstance(node.value,str):
                 for target in (node.value,'scripts/'+node.value,str(PurePosixPath(name).parent/node.value)):
                     if target in files and target.endswith('.py'):pending.append(target)
