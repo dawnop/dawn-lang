@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from native_seed import builder, contract as c, orchestration as o, provenance
+from native_seed import builder, contract as c, lockchain, orchestration as o, provenance
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,8 +31,11 @@ def prepare(args):
     c.atomic_json(work / 'preparation.json', {'execution': execution, 'image': o.runner(),
                   'mode': args.mode, 'group': args.group, 'root': args.root, 'started': time.time(),
                   'disk_before': shutil.disk_usage(work)._asdict()})
-    lock = ROOT / ('scripts/native-seed-candidate-v0.104.0.json' if args.mode in ('initial', 'mechanism')
-                   else 'scripts/native-seed-lock.json')
+    active = ROOT / 'scripts/native-seed-lock.json'
+    lock = active
+    # Partial control state must also pass the strict active-lock reader.
+    if args.mode in ('initial', 'mechanism') and not lockchain.present(lock.parent):
+        lock = ROOT / 'scripts/native-seed-candidate-v0.104.0.json'
     if args.mode == 'promotion':
         c.require(args.origin_run and args.origin_run.isdigit(), 'qualification-origin', 'explicit origin run required')
         info = json.loads(gh('api', f'repos/{execution["repository"]}/actions/runs/{args.origin_run}'))
@@ -53,11 +56,11 @@ def prepare(args):
         lock = work / 'subject.json'
         seed = origin / c.ASSET
     else:
-        subject = builder.load_lock(lock)
+        subject = builder.load_lock(lock, release=lock == active)
         seed = work / c.ASSET
         gh('release', 'download', subject['seed']['tag'], '--pattern', c.ASSET, '--dir', work)
         seed.chmod(0o755)
-    subject = builder.load_lock(lock)
+    subject = builder.load_lock(lock, release=lock == active)
     seed_commit = subject['seed']['commit']
     subprocess.run(['git', 'fetch', '--no-tags', '--depth', '1', 'origin', seed_commit], cwd=ROOT, check=True)
     builder.prepare_pair(ROOT, subject, work / 'seed-tree')
