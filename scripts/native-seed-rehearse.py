@@ -17,6 +17,7 @@ import tempfile
 
 from native_seed import contract as c, environment
 import native_release as nr
+import native_consumer
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,18 +29,24 @@ def upgrade_controls(tag, assets, prefix):
     info = nr.aggregate(assets, tag)
     installer.release_origin(tag, 'rehearsal', info['release']['commit'])
     old_commit = installer.release_origin('v0.106.0', 'prod')
-    subprocess.run(['git', '-C', str(ROOT), 'fetch', '--no-tags', 'origin', old_commit], check=True)
+    native_consumer.fetch_commit(ROOT, 'origin', old_commit)
     prefix = installer.rehearsal_destination(prefix)
     c.require(not prefix.exists(), 'rehearsal-install', 'upgrade starting directory must be new')
     (prefix / 'bin').mkdir(parents=True)
     (prefix / 'build').mkdir()
     jar_name = nr.JAR
     base = installer.REPOSITORY + '/releases/download/v0.106.0/'
-    jar = installer.download(base + jar_name)
-    checksum = installer.download(base + jar_name + '.sha256')
     pins = [line.split()[0] for line in (ROOT / 'scripts/seed-checksums.txt').read_text().splitlines()
             if len(line.split()) == 2 and line.split()[1] == 'v0.106.0']
-    c.require(pins == [c.digest(jar)] and checksum == f'{c.digest(jar)}  {jar_name}\n'.encode(),
+    c.require(len(pins) == 1, 'rehearsal-install', 'real v0.106.0 JAR differs from its trusted pin')
+    def jar_check(raw):
+        c.require(c.digest(raw) == pins[0], 'rehearsal-install', 'real v0.106.0 JAR differs from its trusted pin')
+    jar = installer.download(base + jar_name, validate=jar_check, pin=pins[0])
+    wanted = f'{pins[0]}  {jar_name}\n'.encode()
+    def checksum_check(raw):
+        c.require(raw == wanted, 'rehearsal-install', 'real v0.106.0 JAR differs from its trusted pin')
+    checksum = installer.download(base + jar_name + '.sha256', validate=checksum_check, pin=c.digest(wanted))
+    c.require(pins == [c.digest(jar)] and checksum == wanted,
               'rehearsal-install', 'real v0.106.0 JAR differs from its trusted pin')
     launcher = c.git(ROOT, 'show', old_commit + ':bin/dawn')
     old_bin = prefix / 'bin/dawn'

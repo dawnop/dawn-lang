@@ -28,7 +28,7 @@ def identity():
     c.require(event.get('inputs', {}).get('operation') == 'rehearsal',
               'rehearsal-route', 'explicit rehearsal operation required')
     tag = 'rehearsal-p3-' + execution['run_id'] + '-' + execution['run_attempt']
-    environment.installer().release_tag(tag, 'rehearsal')
+    environment.policy.release_tag(tag, 'rehearsal')
     return tag, execution
 
 

@@ -6,11 +6,10 @@ only, so it is the least-executed code in the repository. As a module the same
 code runs in gates (through release-native.sh's contract package), in tests and
 in the release workflow.
 
-Why the identity rules are not written twice: install-native.py is the single
-file a consumer downloads, so it cannot import anything from this repository.
-It therefore owns the metadata and payload rules (`metadata_for`, `verify_payload`),
-and this module loads that file and reuses them. A rule exists once, in the
-file that must stand alone.
+Why the identity rules are not written twice: source consumers load the
+installer, which imports pure policy and shared transport. The producer embeds
+those exact module sources in the single installer asset for checkout-free use.
+Metadata and payload rules remain in the installer and are reused here.
 
 Subcommands:
 
@@ -222,10 +221,10 @@ def _produce(args, chain_receipt):
     (out / JAR).write_bytes(jdk21)
     for name in (ASSET, JAR):
         (out / (name + ".sha256")).write_text(f"{sha256((out / name).read_bytes())}  {name}\n")
-    source = (ROOT / "scripts/install-native.py").read_text()
-    sys.path.insert(0, str(HERE))
-    import repo_env  # noqa: E402
-    (out / INSTALLER).write_text(source.replace("@REPOSITORY@", "https://github.com/" + repo_env.github_repo()))
+    import repo_env
+    import native_installer_bundle
+    (out / INSTALLER).write_text(native_installer_bundle.source(
+        ROOT, "https://github.com/" + repo_env.github_repo()))
     shutil.copyfile(args.pub_api, out / API)
     shutil.copyfile(args.pub_api_diff, out / API_DIFF)
     cold = sha256(canonical(chain_receipt))

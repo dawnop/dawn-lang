@@ -45,7 +45,7 @@ def main(package):
         release_url = api + "/releases/tags/" + tag
         reference_url = api + "/git/ref/tags/" + tag
         release = {"tag_name": tag, "draft": False, "prerelease": False}
-        reference = {"object": {"type": "commit", "sha": info["release"]["commit"]}}
+        reference = {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": info["release"]["commit"]}}
 
         class Response(io.BytesIO):
             def geturl(self):
@@ -65,7 +65,7 @@ def main(package):
                 raise OSError("missing release asset")
             return Response(assets[name])
 
-        with patch.object(installer.urllib.request, "urlopen", request):
+        with patch.object(installer.transport.urllib.request, "urlopen", request):
             installed = installer.install(tag, prefix)
             ok(installed.read_bytes() == original[installer.ASSET] and not installed.is_symlink(),
                "fixed tag installs the exact candidate as bin/dawn")
@@ -169,7 +169,7 @@ def main(package):
             for missing in installer.INSTALL_INPUTS:
                 rejected("missing " + missing, lambda data, name=missing: data.pop(name), "missing release asset")
             rejected("network error", error="offline", mock=patch.object(
-                installer.urllib.request, "urlopen", side_effect=OSError("offline")))
+                installer.transport.urllib.request, "urlopen", side_effect=OSError("offline")))
             for system, machine in (("Darwin", "arm64"), ("Linux", "aarch64"), ("Windows", "AMD64")):
                 with patch.object(installer.platform, "system", return_value=system), \
                      patch.object(installer.platform, "machine", return_value=machine):

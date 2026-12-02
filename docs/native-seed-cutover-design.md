@@ -1768,3 +1768,17 @@ An auditor still requires canonical equality between the saved set and a replay
 from actual arm certificates and final Actions jobs. The rejected historical
 set and receipt remain unchanged; this fix cannot authorize reconstructing them.
 Compilation, tile inputs and the main push job/steps and window shape are unchanged.
+
+## 28. P3-5f：消费获取与构建政策分离（补裁二十四、二十五）
+
+构建只依赖 `native_seed/policy.py` 的 tag 与临时路径政策，不得经政策导入 installer。
+冻结前必须审核闭包内模块的完整导入图；含网络获取或用户交互的模块不得进入构建闭包。
+installer 反向导入政策，独立交付时由 producer 嵌入同一份政策与共享 transport 源码，仍为单文件，
+不增加第十件资产。消费端的 latest、origin、资产、Git、升级与锁定 seed 获取均按统一的四次上限、
+退避与 Retry-After 规则，成功响应先通过 pin 或协议字段校验，校验失败不重试。
+消费端尝试日志由 `NATIVE_FETCH_LOG` 指定；未指定时保存为系统临时目录下的进程日志，正常安装输出不变。
+
+结构守卫检查闭包导入图与消费端直接网络调用，并通过注入遗漏、网络模块和直连调用验证能拒绝。
+此次有意重定 compilation；合并后重核 F0‴，重新执行最终输入、三组配对与 B 的全部资格，
+再执行五项演练。窗口从新定义合并后的首个有效 main push 起算，不迁移旧样本。
+本 PR 不做资格、演练或生产切换。

@@ -399,7 +399,7 @@ def fetch_origin_controls(tmp):
     reference = json.dumps({'ref':'refs/tags/'+tag,'object':{'type':'commit','sha':commit}}).encode()
     original = nr.installer.download
     calls = []
-    def transfer(url):
+    def transfer(url, **kwargs):
         calls.append(url)
         if len(calls) == 1:
             raise urllib.error.HTTPError(url, 403, 'injected anonymous origin refusal', {}, None)
@@ -416,7 +416,7 @@ def fetch_origin_controls(tmp):
        'origin 403 attempt evidence is explicit')
     calls.clear()
     wrong = json.dumps({'ref':'refs/tags/'+tag,'object':{'type':'commit','sha':'b'*40}}).encode()
-    def mismatch(url):
+    def mismatch(url, **kwargs):
         calls.append(url)
         return release if '/releases/' in url else wrong
     with patch.object(nr.installer, 'download', side_effect=mismatch), patch.object(fetch.time, 'sleep') as sleep:
@@ -427,14 +427,14 @@ def fetch_origin_controls(tmp):
     ok(nr.installer.download is original, 'origin scope leaves the standalone installer unchanged')
     log.unlink()
     annotation = 'c'*40
-    def annotated(url):
+    def annotated(url, **kwargs):
         if '/releases/' in url:return release
         if '/git/ref/' in url:return json.dumps({'ref':'refs/tags/'+tag,'object':{'type':'tag','sha':annotation}}).encode()
         return json.dumps({'sha':annotation,'object':{'type':'commit','sha':commit}}).encode()
     with patch.object(nr.installer, 'download', side_effect=annotated):
         with fetch.origin_downloads(nr.installer, tag, 'rehearsal', commit):
             ok(nr.installer.release_origin(tag,'rehearsal',commit) == commit, 'annotated origin follows the pinned tag object')
-    def wrong_annotation(url):
+    def wrong_annotation(url, **kwargs):
         value = json.loads(annotated(url))
         if '/git/tags/' in url:value['sha'] = 'd'*40
         return json.dumps(value).encode()
@@ -784,8 +784,8 @@ def main():
         import json
         origin_commit = 'd'*40
         release = {'tag_name':'rehearsal-p3-1-1','draft':False,'prerelease':True}
-        def origin_download(url):
-            return json.dumps({'object': {'type':'commit','sha':origin_commit}}
+        def origin_download(url, **kwargs):
+            return json.dumps({'ref':'refs/tags/rehearsal-p3-1-1','object': {'type':'commit','sha':origin_commit}}
                               if '/git/' in url else release).encode()
         with patch.object(installer, 'download', side_effect=origin_download):
             ok(installer.release_origin('rehearsal-p3-1-1','rehearsal',origin_commit)==origin_commit,
@@ -821,6 +821,7 @@ def main():
            'tar --exclude=' in workflow, 'hosted sandbox setup and lossless failed evidence')
         ok('fail-fast: false' in workflow and workflow.count('if: always()')>=3 and 'retention-days: 90' in workflow,
            'workflow preserves failures and complete evidence')
+    subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-consumer-fetch-test.py')], check=True)
     print('OK: '+str(passed)+' orchestration controls')
 
 

@@ -29,9 +29,45 @@ def gh(*argv):
         return b''
     if args[:2] in (['release', 'upload'], ['release', 'create']):
         return subprocess.check_output(['gh', *args])
+    def validate(raw):
+        value = native_fetch.json_value(raw)
+        if args[:2] == ['release', 'view']:
+            c.require(type(value) is dict and type(value.get('assets')) is list,
+                      'qualification-archive', 'invalid release asset response')
+            names = [a['name'] for a in value['assets']]
+            c.require(len(names) == len(set(names)), 'qualification-archive', 'duplicate release assets')
+        elif args[0] == 'api':
+            endpoint = args[-1]
+            if '/actions/runs/' in endpoint:
+                c.require(type(value) is dict and value.get('status') == 'completed' and
+                          value.get('conclusion') == 'success' and value.get('path') in
+                          ('.github/workflows/native-seed-qualify.yml', '.github/workflows/release.yml'),
+                          'qualification-origin', 'qualification came from another or failed workflow')
+                c.oid(value['head_sha'], 'qualification source')
+                c.require(str(value.get('id')) == endpoint.rsplit('/', 1)[-1],
+                          'qualification-origin', 'qualification run identity differs')
+            else:
+                c.require(type(value) is list, 'qualification-archive', 'invalid paged response')
+                if '/actions/artifacts?' in endpoint:
+                    c.require(all(type(page) is dict and type(page.get('artifacts')) is list for page in value),
+                              'qualification-archive', 'invalid artifact listing')
+                    for page in value:
+                        for row in page['artifacts']:
+                            c.require(type(row.get('id')) is int and type(row.get('name')) is str and
+                                      type(row.get('expired')) is bool, 'qualification-archive', 'invalid artifact identity')
+                else:
+                    c.require('/releases?' in endpoint and all(type(page) is list for page in value),
+                              'qualification-archive', 'unexpected archive endpoint')
+                    for page in value:
+                        for row in page:
+                            c.require(type(row.get('tag_name')) is str and type(row.get('draft')) is bool and
+                                      type(row.get('prerelease')) is bool and type(row.get('assets')) is list,
+                                      'qualification-archive', 'invalid release identity')
+        else:
+            raise c.Rejected('qualification-archive: unexpected read command')
     return native_fetch.acquire('qualification-archive:' + ' '.join(args),
         lambda: native_fetch.command(['gh', *args]),
-        lambda raw: native_fetch.json_value(raw), pin=dict(repository=repo_env.github_repo(), request=args))
+        validate, pin=dict(repository=repo_env.github_repo(), request=args))
 
 
 def retain(tag, lock_path=None, qualification=None):
