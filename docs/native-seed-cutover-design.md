@@ -1489,6 +1489,8 @@ P3-4 与 P3-5 的真实托管 observation 已证明：image 改变时 recipe 与
 compilation 的新版本只绑定该闭包清单（含模式、缺失 lock 状态）、portable transform、
 种子与配对内容身份，以及 `toolchain.recipe_identity` 的规范摘要。完整 toolchain record、
 环境库存和来源 commit/tree 继续各自记录、验证，不归一化，也不作为 compilation 的环境项。
+开发 generation 的缓存身份另记 `environment_sha256`，实际环境变化可选择新 generation，
+但不改变 compilation；否则同一摘要会命中旧环境目录并在完整 receipt 复验时拒绝。
 配方相同但 B 不同仍按补裁七停线，转容器钉工具链；摘要相同不豁免产物逐字节比较。
 
 ### 22.2 非发布 dispatch
