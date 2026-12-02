@@ -132,7 +132,8 @@ class ReaderControls(unittest.TestCase):
         self.assertGreater(len(got['windows']), 1)
 
     def test_each_shape_axis_restarts(self):
-        for axis in ('compilation_sha256', 'seed_sha256', 'job_steps', 'preparation'):
+        for axis in ('compilation_sha256', 'seed_sha256', 'recipe_sha256', 'lock_sha256',
+                     'job_steps', 'preparation'):
             with self.subTest(axis=axis):
                 raw = history()
                 record = raw['raw_attempts'][-1]['native_observation']
@@ -142,8 +143,55 @@ class ReaderControls(unittest.TestCase):
                 elif axis == 'preparation':
                     record[axis]['cold_builds'] = 2
                 else:
-                    record[axis] = '2' * 64
+                    record[axis] = '9' * 64
                 self.assertFalse(self.read(raw)['observation_ready'])
+
+    def test_image_and_environment_changes_preserve_window_and_job_evidence(self):
+        for axis in ('image', 'environment', 'both'):
+            with self.subTest(axis=axis):
+                raw = history()
+                entry = raw['raw_attempts'][-1]
+                if axis != 'environment':
+                    entry['native_observation']['image']['ImageVersion'] = '20261129.29.1'
+                    for key, log in entry['image_logs'].items():
+                        entry['image_logs'][key] = log.replace('20261101.360.1', '20261129.29.1')
+                if axis != 'image':
+                    entry['native_observation']['toolchain_sha256'] = '9' * 64
+                got = self.read(raw)
+                self.assertTrue(got['observation_ready'])
+                self.assertEqual(len(got['windows']), 1)
+                self.assertEqual(got['successful_main_pushes'], 10)
+                retained = got['ledger'][-1]
+                if axis != 'image':
+                    self.assertEqual(retained['native']['toolchain_sha256'], '9' * 64)
+                if axis != 'environment':
+                    self.assertTrue(all(row['image']['version'] == '20261129.29.1' for row in retained['jobs']))
+                self.assertNotIn('images', retained['shape'])
+
+    def test_recipe_and_lock_changes_start_new_segments_even_on_return(self):
+        for axis in ('recipe_sha256', 'lock_sha256'):
+            with self.subTest(axis=axis):
+                raw = history()
+                raw['raw_attempts'][4]['native_observation'][axis] = '9' * 64
+                got = self.read(raw)
+                self.assertEqual(len(got['windows']), 3)
+                self.assertEqual(got['successful_main_pushes'], 5)
+                self.assertFalse(got['observation_ready'])
+
+    def test_missing_recipe_or_lock_cannot_continue_window(self):
+        for axis in ('recipe_sha256', 'lock_sha256'):
+            with self.subTest(axis=axis):
+                raw = history()
+                del raw['raw_attempts'][-1]['native_observation'][axis]
+                self.assertFalse(self.read(raw)['observation_ready'])
+
+    def test_actual_step_set_change_restarts_window(self):
+        raw = history()
+        step = raw['raw_attempts'][-1]['jobs_pages'][0]['jobs'][-1]['steps'][-1]
+        step['name'] = 'changed actual step'
+        got = self.read(raw)
+        self.assertEqual(len(got['windows']), 2)
+        self.assertEqual(got['successful_main_pushes'], 1)
 
     def test_zero_push_days_do_not_fill_seven(self):
         got = self.read(history(days=2))

@@ -150,7 +150,9 @@ def observe(root, record, work):
                   recipe_sha256=c.digest(c.canonical(chain['recipe_identity'])),
                   B_sha256=generation['elf_sha256'], preparation_seconds=seconds,
                   generation_sha256=c.digest(c.canonical(generation)),
-                  toolchain_sha256=inputs.toolchain_identity(chain['toolchain']))
+                  toolchain_sha256=inputs.toolchain_identity(chain['toolchain']),
+                  toolchain_record_sha256=c.digest(c.canonical(chain['toolchain'])),
+                  toolchain=chain['toolchain'])
 
 
 def main():
@@ -181,7 +183,11 @@ def main():
         status = 1
     record['wall_seconds'] = time.monotonic() - begin
     c.atomic_json(args.out, record)
-    print(MARKER + json.dumps(record, sort_keys=True, separators=(',', ':')), flush=True)
+    # The existing per-job artifact keeps the full snapshot. A multi-megabyte
+    # inventory cannot fit safely on one Actions log line; retain its exact
+    # digest in the compact marker used by the observation reader instead.
+    marker = {key: value for key, value in record.items() if key != 'toolchain'}
+    print(MARKER + json.dumps(marker, sort_keys=True, separators=(',', ':')), flush=True)
     return status
 
 

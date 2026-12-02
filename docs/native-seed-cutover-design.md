@@ -302,7 +302,8 @@ candidate 被拒；另在不合并的验证分支放入真实 lock/history，执
 
 在冻结 commit 上用 K5 入口 `scripts/native-seed-qualify.py run` 做两次：
 
-1. reason `initial-seed`：把 v0.104.0 候选转为已资格 lock（§3.1）；
+1. reason `initial-seed`: qualify S again under the current compilation definition. After sequence 1,
+   select the active lock with `--lock` and retain a new receipt without writing control records (§23.1);
 2. reason `seed-promotion`：对 P4 将要晋级的那份 B（即由 v0.104.0 种子编出的冻结 commit 的 B）。
 
 P3 先实现 `--lock` 并核对 receipt 的 `seed_lock_sha256` 与实际被资格种子 lock；不能继续写死候选。
@@ -314,7 +315,9 @@ initial 的种子资格、final-inputs 的最终树资格、B 的 seed-promotion
 ### 4.3 三组配对与归因口径
 
 「配对」沿用补裁六的定义：**同一最终冻结输入上**的两次完整重链，按
-event / original run / attempt / image / steps / source / seed / toolchain / recipe / cold 身份分组，
+event / original run / attempt / compilation / recipe / job-steps / lock 身份分组，
+Image and complete environment snapshots remain per-job evidence. Different images or non-recipe environment bytes
+do not split comparable pairs; recipe, compilation, lock, actual steps and B must agree.
 失败、取消、截尾、事故单列保留，不以 job 名拼旧样本，不把 Q 算进 D。
 门槛 (a) 要求 **3/3 成功**。任何一组失败，P4 停（裁决推翻判据），不以「再跑一次凑够三组」绕过：
 失败组保留为数据，且重新开始计数需要裁决。
@@ -1240,7 +1243,8 @@ run/attempt/job/step、step_sha256、archive_sha256、step_log_sha256，再加 c
 窗口内 sm_90 context 故障也须逐 step 定位并留该轮失败，配对任一失败或 native 归因失败回交裁定。
 
 形态键包括 compilation、seed/配对树、预期 job/run-text 摘要与实际 steps 集合、selector/lock 语义、
-准备策略/实际冷建数及 image/version。image 改动保守重起，不混池；工具链包含在 compilation 中。
+准备策略/实际冷建数、recipe identity 与当前 lock 字节摘要。Image/version 与完整环境快照按 job 留档，
+不参与形态比较；compilation schema 2 只绑定配方身份，不绑定完整环境。仅 image 变化不重起，recipe 变化重起。
 实际秒数逐次保留，正常运行时间抖动不视作新增准备操作；准备次数/阶段/下载策略变化或超出登记预算
 均拒绝续窗。新形态从其第一次执行重起，即使后来恢复旧形态也不能拼接旧窗口；旧表永久保留。
 控制或 docs 变更只有上述键均不变才可续窗。相同 recipe 下 B 不同须停交容器方案。
@@ -1504,6 +1508,64 @@ producer 继续核当前 run 与完整 chain receipt。只创建指向当前 dis
 
 ### 22.3 控制记录迁移待裁
 
-当前 sequence 1 的资格摘要属于旧 compilation 定义。P3-4b 只核查协议、列出迁移选项，
-不重写 lock/history/revoked，不把旧资格重新签成新摘要。`check --base` 仍须验证旧控制记录
-原字节保留；若新定义使该检查失败，停止回报。重新冻结与控制记录处置须先获得协调者裁定。
+The sequence 1 qualification belongs to the previous compilation definition. P3-4b retained it
+and investigated possible transitions. Ruling 17 resolves that question: preserve sequence 1,
+record new qualifications as separate assets, and append sequence 2 only when a new released B
+passes normal promotion. No revoke, repeated initial or requalification transition is introduced.
+`check --base` still requires the original control bytes. See §23 for the reader audit.
+
+
+## 23. P3-4c: window identity and comparable pairs (ruling 17)
+
+### 23.1 Historical S qualification and current compilation
+
+The active lock identifies S, its paired std/runtime and its historical qualification receipt.
+That receipt hash is not the compilation hash of the current compiler. Sequence 1 and its history
+remain unchanged. New `initial-seed` qualifications use the active lock through `--lock`, run an
+independent verify and retain a separate package; they do not call the control writer's `initial`.
+The dispatch preparation helper's historical-candidate initial route is a pre-initial route;
+post-initial qualification must explicitly select the active lock.
+
+| Reader or gate | Treatment of historical qualification and current compilation |
+|---|---|
+| `native-seed-push.py`, native push job | Load and verify the active S lock, then record compilation from the new S -> A -> B receipt. Never equate it with the historical qualification hash. |
+| `native_seed.launcher`, shared builder | Verify S, its pair, control history and revocations; compute schema 2 from current sources and recipe. Verify a generation against its own complete environment and receipt. |
+| `native_seed.observation`, release readiness CLI | Require a real default qualified lock; group current observations by current compilation, recipe, job/steps and lock bytes. Historical qualification is not promoted to current evidence. |
+| `native-seed-chain.py check --base`, `basecheck`, `lockchain` | Validate canonical records, append-only ancestry and unchanged historical bytes. No comparison with current compilation. |
+| `advance-native-seed.py` promotion prerequisites | Read fresh independent qualification for the proposed new subject. `verify_subject` compares that subject's compilation with its own source and recipe; old S qualification is only the parent lineage edge. |
+| Release producer, installer and qualification archive readers | Bind the historical qualification reference to the exact S lock; separately verify current chain/proof or the named archived package. A historical package is not a new qualification. |
+
+The compatibility controls exercise the actual qualified lock with the launcher snapshot and
+promotion subject reader. Self-consistent evidence using the old compilation schema or naming
+another S still fails the current promotion check. Full native push gates exercise the real
+locked launch; fixture qualifications in reader controls are never authorization to publish.
+
+### 23.2 Window shape and pair comparison
+
+`observation.identity` binds schema 2 compilation, seed/pair content, portable recipe identity,
+current lock byte digest, expected job/run-text hashes, actual job/step sets, selector semantics
+and the registered preparation strategy/budget. Recipe and lock digests are mandatory.
+Images remain validated against Actions logs and retained per job, along with the environment
+digest. An image-only or non-recipe environment change keeps the window; recipe, lock, compilation
+or step changes start a new segment. Returning to a previous shape cannot join old segments.
+Unknown image, cancellation, reruns, attribution and same-recipe B drift retain their strict rules.
+
+`orchestration.pairs` requires every registered group/root, a distinct successful Actions job,
+independent receipt/cold evidence, equal compilation, seed, recipe, lock and B, and the same
+actual numbered steps. Its set identity records compilation, recipe digest, lock and job/steps.
+Every arm retains its own image and full environment digest, and its complete qualification
+archive retains the original toolchain inventory. Image and non-recipe environment differences
+are allowed; recipe differences and same-recipe B differences are refused.
+
+The native push JSON artifact now also keeps the complete toolchain record for its own job,
+with `toolchain_record_sha256` binding its canonical bytes. The log marker omits the large
+inventory to avoid Actions line truncation and retains its digest; it otherwise matches the
+artifact. Existing job commands, artifact path, default chain and preparation count are unchanged.
+Historical P3-5 evidence contains only an environment digest. Its missing full inventory cannot
+be reconstructed from another image's record.
+
+These orchestration and reader files are outside `inputs.BUILDER_FILES` and the schema 2 build
+closure. Before/after measurements compare the complete selected inventory and compilation on
+the same retained real recipe, then project both real P3-4/P3-5 observations. Historical receipts
+keep their original source commits and hashes. Those projections do not create new qualification,
+formal pairs, main push samples or permission to release.

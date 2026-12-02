@@ -76,6 +76,7 @@ def pairs(rows, mode, execution, jobs):
               'qualification-reuse', 'each arm requires a fresh runner and complete qualification')
     first = rows[0]
     attested = []
+    actual_steps = None
     for row in rows:
         provenance.verify(row['execution'], execution['commit'], hosted=True)
         c.require(row['execution'] == execution and row['schema'] == 1 and
@@ -91,20 +92,32 @@ def pairs(rows, mode, execution, jobs):
                   type(job['runner_id']) is int and job['runner_id'] > 0 and
                   job['runner_name'] == row['image']['RUNNER_NAME'],
                   'qualification-origin', 'the actual job, source, attempt or runner differs or failed')
-        attested.append(dict(row, job={k: job[k] for k in ('id', 'runner_id', 'name', 'runner_name')}))
+        steps = job.get('steps')
+        c.require(type(steps) is list and steps and all(
+                  type(s) is dict and type(s.get('number')) is int and s['number'] > 0 and
+                  type(s.get('name')) is str and s['name'] for s in steps) and
+                  len({s['number'] for s in steps}) == len(steps),
+                  'qualification-pair', 'missing or duplicate actual hosted steps')
+        layout = sorted((s['number'], s['name']) for s in steps)
+        if actual_steps is None:
+            actual_steps = layout
+        c.require(layout == actual_steps, 'qualification-pair', 'paired actual steps differ')
+        attested.append(dict(row, job={k: job[k] for k in ('id', 'runner_id', 'name', 'runner_name', 'steps')}))
         for key in ('ImageOS', 'ImageVersion', 'RUNNER_NAME', 'RUNNER_OS', 'RUNNER_ARCH'):
             c.require(type(row['image'].get(key)) is str and row['image'][key], 'qualification-image', 'missing image identity')
-        c.require(row['image']['ImageOS'] == first['image']['ImageOS'] and
-                  row['image']['ImageVersion'] == first['image']['ImageVersion'],
-                  'qualification-image', 'runner image drift requires a new registered set')
+        c.require(row['image']['RUNNER_OS'] == 'Linux' and row['image']['RUNNER_ARCH'] == 'X64',
+                  'qualification-image', 'Linux X64 runner required')
         for key in ('receipt_sha256', 'cold_sha256', 'lock_sha256', 'seed_sha256', 'compilation_sha256', 'toolchain_sha256'):
             c.sha(row[key], key)
-        for key in ('lock_sha256', 'seed_sha256', 'recipe', 'compilation_sha256', 'toolchain_sha256', 'B'):
+        for key in ('lock_sha256', 'seed_sha256', 'recipe', 'compilation_sha256', 'B'):
             c.require(row[key] == first[key], 'qualification-pair', 'paired inputs or B differ: ' + key)
     c.require(len({r['job']['id'] for r in attested}) == len(rows),
               'qualification-reuse', 'each arm needs a distinct successful hosted job')
     return {'schema': 1, 'kind': 'hosted-qualification-set', 'mode': mode, 'execution': execution,
             'formal_pairs': 3 if mode == 'pairs' else 0, 'production_authorized': False,
+            'identity': {'compilation': first['compilation_sha256'],
+                         'recipe': c.digest(c.canonical(first['recipe'])), 'lock': first['lock_sha256'],
+                         'job_steps': {r['job']['name']: actual_steps for r in attested}},
             'arms': sorted(attested, key=lambda r: (r['group'], r['root']))}
 
 

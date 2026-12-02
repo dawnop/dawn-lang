@@ -253,6 +253,40 @@ def main():
         if lockchain.present(candidate.parent):
             # Also cover the actual control bytes in a post-initial checkout.
             qualified_origin(ROOT)
+            # The active lock attests S and its historical qualification. New
+            # evidence must describe the current build, without rewriting S.
+            from native_seed import launcher
+            active = lockchain.load(candidate.parent).lock
+            commit = c.git(ROOT, 'rev-parse', 'HEAD').decode().strip()
+            tc = test_support.compiler_record()
+            with patch.object(toolchain, 'prepare', return_value=tc):
+                launch, files, _, comp = launcher.snapshot(ROOT, active, {'selection':'default'},
+                                                         '/fixture/clang', False)
+            ok(comp['schema'] == 2 and comp['seed'] == inputs.seed_identity(active) and
+               launch['compilation_sha256'] == inputs.compilation_sha(files, active, tc),
+               'historical qualified S launches with the current compilation definition')
+            subject = tmp / 'current-subject'
+            (subject / 'cold/toolchain').mkdir(parents=True)
+            c.atomic_json(subject / 'cold/seed-lock.json', active)
+            c.atomic_json(subject / 'cold/toolchain/toolchain.json', tc)
+            # verify_subject uses committed sources, whereas launcher includes
+            # local edits. Neither treats the old qualification hash as input.
+            _, committed = builder.source_files(ROOT, commit)
+            current_comp = inputs.compilation(committed, active, tc)
+            fresh = {'compilation': current_comp, 'compilation_sha256': c.digest(c.canonical(current_comp)),
+                     'qualified_seed_sha256': active['seed']['sha256']}
+            c.atomic_json(subject / 'receipt.json', fresh)
+            verify = lambda: o.advance().verify_subject(subject, ROOT, commit, active['seed'],
+                                                        active['std'], active['runtime'])
+            verify()
+            ok(True, 'promotion subject reader compares new evidence with its subject, not old S qualification')
+            wrong = copy.deepcopy(fresh)
+            wrong['compilation']['schema'] = 1
+            wrong['compilation_sha256'] = c.digest(c.canonical(wrong['compilation']))
+            (subject / 'receipt.json').write_bytes(c.canonical(wrong))
+            refuses('old compilation cannot qualify a current promotion subject', verify)
+            (subject / 'receipt.json').write_bytes(c.canonical(dict(fresh, qualified_seed_sha256='0'*64)))
+            refuses('new qualification cannot name another S', verify)
         controls = tmp / 'saved-control-source'
         lockchain.initial(controls, candidate, 'f'*64)
         saved = tmp / 'retained-inputs'
@@ -320,11 +354,32 @@ def main():
         jobs = [{'id':i+1, 'runner_id':100+i, 'run_id':int(execution['run_id']),
                  'run_attempt':int(execution['run_attempt']), 'head_sha':execution['commit'],
                  'name':f'qualification / qualify group {row["group"]} root {row["root"]}',
+                 'steps':[{'number':1, 'name':'Set up job'}, {'number':2, 'name':'full qualification'}],
                  'status':'completed','conclusion':'success','runner_name':row['image']['RUNNER_NAME']}
                 for i,row in enumerate(rows)]
         def check_pairs(selected, mode, origin, registry=jobs):
             return o.pairs(selected, mode, origin, registry)
         ok(check_pairs(rows,'pairs',execution)['formal_pairs'] == 3, 'three groups require six full qualifications')
+        for axis in ('image', 'environment', 'both'):
+            changed = copy.deepcopy(rows)
+            if axis != 'environment': changed[-1]['image']['ImageVersion'] = '20261208.1'
+            if axis != 'image': changed[-1]['toolchain_sha256'] = 'f' * 64
+            mixed = check_pairs(changed, 'pairs', execution)
+            ok(mixed['formal_pairs'] == 3 and mixed['arms'][-1]['image'] == changed[-1]['image'] and
+               mixed['arms'][-1]['toolchain_sha256'] == changed[-1]['toolchain_sha256'] and
+               mixed['arms'][-1]['job']['steps'] == jobs[-1]['steps'] and
+               mixed['identity'] == check_pairs(rows, 'pairs', execution)['identity'],
+               'same recipe across ' + axis + ' changes compares with original job evidence')
+        changed[-1]['recipe'] = {'flags':'different'}
+        refuses('different recipes across images', lambda:check_pairs(changed,'pairs',execution))
+        for mutate in ('changed', 'missing', 'duplicate'):
+            different_steps = copy.deepcopy(jobs)
+            steps = different_steps[-1]['steps']
+            if mutate == 'changed': steps[-1]['name'] = 'different qualification'
+            elif mutate == 'missing': different_steps[-1].pop('steps')
+            else: steps.append(copy.deepcopy(steps[-1]))
+            refuses('paired actual steps ' + mutate,
+                    lambda:check_pairs(rows,'pairs',execution,different_steps))
         refuses('missing pair group', lambda:check_pairs(rows[:-2],'pairs',execution))
         refuses('duplicate pair root', lambda:check_pairs(rows[:-1]+[rows[0]],'pairs',execution))
         for field in ('receipt_sha256','cold_sha256','directory'):
@@ -343,7 +398,7 @@ def main():
         failed_job = copy.deepcopy(jobs)
         failed_job[-1]['conclusion'] = 'failure'
         refuses('failed actual hosted job', lambda:check_pairs(rows,'pairs',execution,failed_job))
-        for field in ('lock_sha256','seed_sha256','recipe','compilation_sha256','toolchain_sha256','B','execution'):
+        for field in ('lock_sha256','seed_sha256','recipe','compilation_sha256','B','execution'):
             changed=copy.deepcopy(rows);changed[-1][field]={} if isinstance(changed[-1][field],dict) else 'f'*64
             refuses('paired wrong '+field,lambda:check_pairs(changed,'pairs',execution))
         trial=copy.deepcopy(rows[:2])
