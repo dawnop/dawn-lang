@@ -283,15 +283,18 @@ P0 时 `scripts/bootstrap-guards/run.sh` 的守卫要求旧上传整行及顺序
 
 S3/S4、全部 P4-pre 与 P3 机制修补收完后输入冻结（补裁四，详见 §13.7）。0.107.0 的版本准备须先进入冻结候选，
 不能在资格之后临时 bump。编译输入与控制记录按补裁五第 3 条及 §14 分层；当前 F0 清单见 §20。
-`selfhost/`、`compiler-plan/`、`std/`、`packages/`、runtime、scripts、workflows 与 bin 的保守清单
-（含 Markdown、模式与转换器）、配对种子、recipe 和实际工具链共同决定 compilation。
-精确排除的控制记录及 docs/根文档不改变 compilation；更换有效种子或配对内容仍会改变它。
+P3-4b 按补裁七、十六把 compilation 收窄为构建闭包与配方身份，详细边界见 §22。
+源码按物化项目及本地依赖的 `src/`、manifest/lock 声明，另含 std、runtime/c、embed；
+执行代码用显式清单界定，由实际读取边界和模块依赖负控守护完整性。
+门禁测试、workflow、文档和工具链环境快照不进摘要；快照仍逐 receipt 原样记录。
+clang 字节、版本/target、解析的 GCC/crt/libc 路径与摘要、recipe/flags、ld 版本串进入配方身份。
+控制记录不改变 compilation；更换有效种子或配对内容仍会改变它。
 原始 commit/tree 和完整输入 receipt 单独保留来源身份，原资格须在原 checkout 独立 verify；
 合并或控制记录变化后重算 compilation 并独立核控制链，不改签旧 receipt。编译输入再变则重新资格，
 job/steps/准备形态再变则重新起窗。K5 的整树 inputs 属历史证据，不充作当前编译摘要。
 
 冻结前必须以真实形态预演控制记录出现前后的全部门禁。P3-4 的真实 initial 记录使历史 candidate
-来源被生产守卫正确拒绝，却暴露编排自测依赖「尚无 initial」的假设；修补该自测也会改变保守
+来源被生产守卫正确拒绝，却暴露编排自测依赖「尚无 initial」的假设；当时修补该自测也会改变保守
 编译输入，旧资格不能改签。pre-initial 正向场景须使用隔离控制根，qualified 状态须覆盖历史
 candidate 被拒；另在不合并的验证分支放入真实 lock/history，执行完整门禁与 CI 普查，修补后再冻结。
 
@@ -731,7 +734,7 @@ pre1 定稿 builder 与 qualification 接口，pre2 定稿缓存与查询接口�
 
 共用 builder 负责 portable capture、seed commit 的 std/runtime 物化与 S→A→B，release 在同一原语上追加 C。
 入口固定 `selfhost/src/nmain.dawn`；保留 Planner 的本地依赖，不另写 Dawn 依赖解析器，也不复制 C flags。
-编译输入摘要使用物化源码的内容清单、配对树、转换器、`cc-units.sh` 与实际 CC/链接器/libc 闭包；
+编译输入摘要使用物化源码的内容清单、配对内容、转换器、builder 执行清单与配方身份（P3-4b 收窄，见 §22）；
 lock/history/revoked、候选及待晋级描述记录属于控制层，不参加该摘要。Git commit/tree 另记为来源证据。
 资格 receipt 同时绑定这个摘要、实际输入 lock 的摘要与受测种子 ELF 摘要；正式晋级重新核对 seed/std/runtime，
 不要求未来含资格摘要的正式 lock 与待晋级输入 lock 同摘要。
@@ -758,10 +761,10 @@ pre1 的具体接口：
 - `native-seed-qualify.py run|verify --lock <实际输入>` 不再钉死历史候选。proposed ELF 还须带上述三件来源参数，
   本地开发 generation 不能资格。package 同时携带 `compilation`、`compilation_sha256`、`qualified_seed_sha256`，
   并保留实际 `seed_lock_sha256` 作为控制审计。晋级消费者核对受测 ELF、配对内容与当前编译输入，
-  控制记录变更不触发重资格，源码/配对/recipe/工具链变化均拒绝复用。
+  控制记录变更不触发重资格，构建闭包/配对/配方身份变化均拒绝复用。
 
-编译源清单采用物化 Git 树中源码项目、std/runtime、scripts、workflows、bin 的保守上界，
-包含原型与构建脚本，因此删除原型仍改变编译输入；docs 与根文档不属于编译输入。
+pre1 当时采用源码项目、std/runtime、scripts、workflows、bin 的保守上界；
+P3-4b 已用 §22 的显式构建闭包取代，门禁脚本、workflow、docs 和根文档不进 compilation。
 排除 `scripts/native-seed-lock.json`、`native-seed-history/`、`native-seed-revoked.txt`、历史 candidate 与 JAR seed 三文件；
 额外待晋级描述写在仓外，不引入新的递归记录。原始 commit/tree 与完整输入 receipt 仍保存，
 控制层和编译层的验证各自保留，不能把“摘要不变”解释为绕过撤销或来源验证。
@@ -782,7 +785,8 @@ pre1 的具体接口：
 补裁七将工具链身份分为两层。`recipe_identity` 绑定 clang 字节、版本与 target，driver 实际选中的
 GCC/crt/libc 路径与各自摘要，`cc-units.sh` 摘要、阶段选项与资格 flags，以及 GNU ld 版本字符串；
 这些字段跨主机必须相同。`toolchain` 则如实保留每次运行的完整字节快照（包括 ld/binutils 库、
-头文件集合），不归一化，也不要求跨主机同摘要；编译输入摘要仍绑定这份实际快照。
+头文件集合），不归一化，也不要求跨主机同摘要。P3-4b 修正了旧实现仍绑定快照的问题：
+compilation schema 2 的 `toolchain_sha256` 只绑定上述配方身份；完整快照仍保留独立摘要。
 跨主机等价另以验证过的 B ELF 摘要相同判定；配方相同而 B 不同必须停止，回交容器钉工具链方案。
 
 每份 chain receipt 另记 `execution`。源码 builder 的全部本机 generation 都是 `development` stamp，
@@ -1466,3 +1470,38 @@ S/std/runtime、历史注册事实与 candidate 原字节保持原样，撤销�
 再登记真实锁定路径的一次 A/B 冷建、热查询不重建和准备成本，全部一致后才确认 F1。
 七日样本按 UTC 从首次合格的真实成功 main push 起计；本次 dispatch 和 pending 路径都不贡献样本。
 正式三组、B 自身资格、五项演练和七日收口仍由后续刀交付，P4 尚未放行。
+
+## 22. P3-4b：构建闭包与托管演练封包（补裁十六）
+
+### 22.1 补裁五第 3 条的实现边界
+
+旧 §14 的保守目录清单曾把门禁脚本、workflow 与整份工具链环境摘要纳入 compilation。
+P3-4 与 P3-5 的真实托管 observation 已证明：image 改变时 recipe 与 B 相同，旧摘要仍改变；
+因此该实现说明由本节取代，历史 receipt 保留原定义，不能改签。
+
+`native_seed.inputs` 声明物化项目源码和 builder 执行代码；项目依赖从 portable manifest
+的本地 deps 遍历，不另写 Dawn 模块解析器。项目 src 全体参与编译器的源码清单与 build id，
+其中的 inline test 仍是源码；独立门禁脚本及项目外的 test/docs 不属于构建闭包。
+`builder.build` 是 S→A→B 的共用执行接口，调用它的启动器、CLI、workflow 是编排层。
+物化树只提供声明的输入；Python 执行模块与仓内实际读取须落在清单内，控制记录作为单独的
+操作授权项读取，不进 compilation。新增构建读取或导入而漏列必须失败。
+
+compilation 的新版本只绑定该闭包清单（含模式、缺失 lock 状态）、portable transform、
+种子与配对内容身份，以及 `toolchain.recipe_identity` 的规范摘要。完整 toolchain record、
+环境库存和来源 commit/tree 继续各自记录、验证，不归一化，也不作为 compilation 的环境项。
+配方相同但 B 不同仍按补裁七停线，转容器钉工具链；摘要相同不豁免产物逐字节比较。
+
+### 22.2 非发布 dispatch
+
+`release.yml` 增加独立 `operation=rehearsal` 路线，在托管 release workflow 内执行唯一
+release JAR 配方、native S→A→B→C 与 producer `--env rehearsal`。双 JDK 候选须一致；
+producer 继续核当前 run 与完整 chain receipt。只创建指向当前 dispatch SHA 的
+`rehearsal-p3-*` tag 和 prerelease，不调用正式 release job 或长期资格归档。
+生产 release job、verified 及正式 tag/version 守卫保持原规则，生产 promote/advance
+拒绝演练名；演练入口也拒绝正式 tag。该路线只是封包运输，不能计作正式三组资格或七日样本。
+
+### 22.3 控制记录迁移待裁
+
+当前 sequence 1 的资格摘要属于旧 compilation 定义。P3-4b 只核查协议、列出迁移选项，
+不重写 lock/history/revoked，不把旧资格重新签成新摘要。`check --base` 仍须验证旧控制记录
+原字节保留；若新定义使该检查失败，停止回报。重新冻结与控制记录处置须先获得协调者裁定。

@@ -136,7 +136,7 @@ def main():
         changed['toolchain']['inventory_sha256'] = c.inventory_sha(changed['toolchain']['inventory'])
         changed['compilation'] = inputs.compilation(files, lock, changed['toolchain'])
         changed['compilation_sha256'] = c.digest(c.canonical(changed['compilation']))
-        assert changed['compilation_sha256'] != receipt['compilation_sha256']
+        assert changed['compilation_sha256'] == receipt['compilation_sha256']
         assert changed['recipe_identity'] == toolchain.recipe_identity(changed['toolchain'], changed['compilation']['recipe_sha256'])
         path.write_bytes(c.canonical(changed))
         builder.verify_receipt(path, ROOT, lock, b, a, hosted=True)
@@ -178,6 +178,10 @@ def main():
         assert '/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a' in diagnostic_paths
         assert 'CANARY' not in diagnostics.getvalue() and 'private-value' not in diagnostics.getvalue()
         print('OK toolchain rejection prints only actual resolved paths')
+        from native_seed.inputs_test import run as check_boundary
+        check_boundary(ROOT, files, lock)
+        from native_seed.rehearsal_route_test import run as check_rehearsal_route
+        check_rehearsal_route()
         baseline = inputs.compilation_sha(files, lock, tc)
         changed = dict(files)
         for name in inputs.CONTROL_FILES | {'scripts/native-seed-history/0.json'}:
