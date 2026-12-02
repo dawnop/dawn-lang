@@ -176,6 +176,9 @@ def caches(work):
              ('selfhost/src/nmain.dawn', 'std/str.dawn', 'runtime/c/dawn_rt.c',
               'scripts/cc-units.sh', 'compiler-plan/src/source.dawn',
               'selfhost/src/embed/stdsrc.dawn')}
+    files.update({name: ('100644', (ROOT / name).read_bytes()) for name in inputs.BUILDER_FILES})
+    files['selfhost/dawn.toml'] = ('100644', b'schema = 1\nname = "selfhost"\n[deps]\ncompiler_plan = "../compiler-plan"\n')
+    files['compiler-plan/dawn.toml'] = ('100644', b'schema = 1\nname = "compiler_plan"\n')
     c.write_tree(source, files, readonly=False)
     c.write_tree(pair, {p: v for p, v in files.items() if p.startswith(('std/', 'runtime/'))}, readonly=False)
     program = work / 'fixture.c'
@@ -233,7 +236,7 @@ int main(int n, char **v) {
             raise c.Rejected('fixture-build: failed after partial output')
         time.sleep(0.05)
         current = capture()[1]
-        c.write_tree(out / 'source', current)
+        c.write_tree(out / 'source', inputs.compilation_files(current))
         c.write_tree(out / 'seed', c.scan(pair))
         shutil.copyfile(seed, out / 'seed-elf')
         compilation = inputs.compilation(current, lock, tc)
@@ -301,7 +304,7 @@ int main(int n, char **v) {
         for name in files:
             target = source / name
             before = target.read_bytes()
-            target.write_bytes(before + b'dirty\n')
+            target.write_bytes(before + (b'\n# dirty\n' if name.endswith('.toml') else b'dirty\n'))
             changed = get()
             assert changed['stamp'] != first['stamp'], 'dirty input failed to invalidate: ' + name
             target.write_bytes(before)

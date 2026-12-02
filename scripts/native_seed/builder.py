@@ -155,13 +155,23 @@ def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', re
     commit = c.git(repo, 'rev-parse', 'HEAD').decode().strip()
     execution = provenance.hosted(commit, release=True) if release else provenance.development(commit)
     tree, files = source_files(repo, commit, live)
+    selected = inputs.compilation_files(files)
+    pair_paths = () if seed_tree is None else (Path(seed_tree) / 'std', Path(seed_tree) / 'runtime/c')
+    with inputs.read_boundary(repo, selected, allowed=(out, seed, *pair_paths)):
+        return build_captured(repo, lock_path, seed, seed_tree, out, cc, jobs, final_stage, release, live,
+                              development_cc, qualification_only, lock, commit, execution, tree, files, selected)
+
+
+def build_captured(repo, lock_path, seed, seed_tree, out, cc, jobs, final_stage, release, live,
+                   development_cc, qualification_only, lock, commit, execution, tree, files, selected):
+    inputs.verify_implementation(files)
     c.verify_generated(files)
     tc = toolchain.prepare(cc, pinned=not development_cc)
     toolchain.verify_record(tc, pinned=not development_cc)
     compilation = inputs.compilation(files, lock, tc)
     out.mkdir(parents=True)
     source = out / 'source'
-    c.write_tree(source, files)
+    c.write_tree(source, selected)
     paired = out / 'seed'
     if seed_tree is None:
         prepare_pair(repo, lock, paired)
@@ -195,13 +205,15 @@ def build(repo, lock_path, seed, seed_tree, out, cc, jobs=1, final_stage='B', re
             c.require(stages['B']['output'] == output and stages['B']['build_id'] == build_id,
                       'fixpoint', 'B/C differ; retain outputs and stop')
     # Recheck the caller, snapshot and actual host compiler closure after all work.
-    c.require(source_files(repo, commit, live) == (tree, files), 'source-inventory', 'source changed during build')
-    c.verify_tree(source, c.inventory(files))
+    with inputs.inventory_reads():
+        c.require(source_files(repo, commit, live) == (tree, files), 'source-inventory', 'source changed during build')
+    c.verify_tree(source, c.inventory(selected))
     c.verify_seed_tree(repo, lock, paired)
     c.require(c.regular_bytes(seed) == private_seed.read_bytes() and load_lock(lock_path, release, qualification_only=qualification_only, repo=repo) == lock,
               'seed-lock', 'seed or control records changed during build')
     c.require(toolchain.prepare(cc, pinned=not development_cc) == tc,
               'cc-identity', 'actual compiler/linker/library closure changed during build')
+    inputs.verify_implementation(files)
     receipt = {'schema': 1, 'kind': 'native-builder-chain', 'source_commit': commit, 'source_tree': tree,
                'source_sha256': c.inventory_sha(c.inventory(files)), 'lock_sha256': c.digest(c.canonical(lock)),
                'compilation': compilation, 'compilation_sha256': c.digest(c.canonical(compilation)),

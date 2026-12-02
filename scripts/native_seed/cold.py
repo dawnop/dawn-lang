@@ -5,7 +5,7 @@ import shutil
 import subprocess
 
 from native_seed import contract as c
-from native_seed import cold_audit, toolchain, recipe
+from native_seed import cold_audit, inputs, toolchain, recipe
 
 POLICY = 'native-cold-linux-x86_64-v1'
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C',
@@ -128,6 +128,7 @@ def check_link(audit, stage, units, compiler):
 def execute_root(directory, tcdir, tc, source, seed):
     directory = new_directory(directory)
     steps, stages, plans = [], {}, []
+    source_files = c.scan(source)
     for stage, previous in (('A', None), ('B', 'A'), ('C', 'B')):
         output = new_directory(directory / stage)
         emitter = directory / previous / 'dawnc' if previous else None
@@ -136,6 +137,8 @@ def execute_root(directory, tcdir, tc, source, seed):
             steps.append(run_step(directory, stage + '-' + suffix, tcdir, tc, source,
                                   seed, emitter, output, command))
         stages[stage] = emission_identity(output)
+        for step in steps[-2:]:
+            inputs.verify_source_reads(step['audit'], source_files)
         check_link(steps[-1]['audit'], stage, stages[stage]['units'], tc['compiler']['executable'])
         # The old seed needs no new query. Every current compiler uses the one producer.
         command = ['/emitter/dawnc', '__source-inputs', '--base', '/src', '/src/selfhost']
@@ -232,6 +235,7 @@ def verify(repo, directory, value=None):
     c.require(value['source_commit'] == receipt['source']['commit'] and
               value['source_tree'] == receipt['source']['tree'] and
               set(value['roots']) == {'root-1', 'root-2'}, 'cold-identity', 'source or roots differ')
+    source_files = c.scan(source)
     for name, root in value['roots'].items():
         c.fields(root, 'stages steps plan_sha256 smoke_elf_sha256', 'cold root')
         base = directory / name
@@ -282,6 +286,8 @@ def verify(repo, directory, value=None):
             audit = cold_audit.audit(base / step_name, command, request['allowed_executables'],
                                      ('/usr', '/lib', '/lib64', '/etc', '/src', '/seed',
                                       '/emitter', '/out', '/tmp', '/home', '/dev', '/proc'), sandbox)
+            if selected_source is not None:
+                inputs.verify_source_reads(audit, source_files)
             c.require(audit == step['audit'], 'audit-identity', 'execution audit differs')
             if step_name.endswith('-link'):
                 check_link(audit, step_name[0], outputs[step_name[0]]['units'], tc['compiler']['executable'])

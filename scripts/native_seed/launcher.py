@@ -105,7 +105,7 @@ def verify(directory, expected, files, tc, repo, lock, marker=None, *, digest_ca
                                          'toolchain': tc, 'source_sha256': expected['source_sha256'],
                                          'compilation': compilation if compilation is not None else inputs.compilation(files, lock, tc)},
                                receipt_data=(chain_raw, chain_value))
-        c.verify_tree(directory / 'source', c.inventory(files), digest_cache=digest_cache)
+        c.verify_tree(directory / 'source', c.inventory(inputs.compilation_files(files)), digest_cache=digest_cache)
         c.verify_seed_tree(repo, lock, directory / 'seed', git_cache=git_cache, digest_cache=digest_cache)
         lockchain.verify_seed_bytes(c.regular_bytes(directory / 'seed-elf'), lock, probe_cache=probe_cache)
         for stage in ('A', 'B'):
