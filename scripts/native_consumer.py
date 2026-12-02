@@ -49,7 +49,8 @@ def assets(tag, destination, base, installer, names):
     # the aggregate protocol before promotion. No response is accepted unpinned.
     api='https://api.github.com/repos/'+installer.REPOSITORY.removeprefix('https://github.com/')
     def validate(value):
-        transport.require(value.get('tag_name')==tag and value.get('draft') is False,'release identity differs')
+        transport.require(value.get('tag_name')==tag and value.get('draft') is False and
+                          value.get('prerelease') is tag.startswith('rehearsal-p3-'),'release identity differs')
         rows=value.get('assets',[])
         transport.require(len({r['name'] for r in rows})==len(rows),'duplicate release asset')
         for name in names:
