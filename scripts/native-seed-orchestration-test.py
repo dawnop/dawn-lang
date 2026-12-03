@@ -372,7 +372,7 @@ def fetch_controls(tmp):
     with patch.object(fetch.urllib.request, 'urlopen', side_effect=once), patch.object(fetch.time, 'sleep') as sleep:
         ok(fetch.bytes_url('https://example.invalid/pinned', sha, log=log) == payload,
            'one connection failure then verified success')
-        ok(len(calls) == 2 and sleep.call_args_list == [((1,), {})], 'two attempts and exponential backoff recorded')
+        ok(len(calls) == 2 and len(sleep.call_args_list) == 1 and 0 <= sleep.call_args.args[0] <= 2, 'two attempts and exponential backoff recorded')
     import json
     rows = [json.loads(s) for s in log.read_text().splitlines() if json.loads(s)['state'] != 'started']
     ok([r['state'] for r in rows] == ['transport-error', 'success'] and
@@ -380,7 +380,7 @@ def fetch_controls(tmp):
     log.unlink()
     with patch.object(fetch.urllib.request, 'urlopen', side_effect=urllib.error.URLError('offline')) as get, patch.object(fetch.time, 'sleep') as sleep:
         refuses('persistent connection failure is bounded', lambda: fetch.bytes_url('https://example.invalid/pinned', sha, log=log))
-        ok(get.call_count == 4 and [a.args[0] for a in sleep.call_args_list] == [1, 2, 4], 'four attempts and bounded exponential backoff')
+        ok(get.call_count == 4 and len(sleep.call_args_list)==3 and all(0<=a.args[0]<=limit for a,limit in zip(sleep.call_args_list,[2,4,8])), 'four attempts and bounded exponential backoff')
     log.unlink()
     import io
     with patch.object(fetch.urllib.request, 'urlopen', side_effect=lambda *a, **k: io.BytesIO(b'wrong')) as get, patch.object(fetch.time, 'sleep') as sleep:
@@ -402,18 +402,18 @@ def fetch_origin_controls(tmp):
     def transfer(url, **kwargs):
         calls.append(url)
         if len(calls) == 1:
-            raise urllib.error.HTTPError(url, 403, 'injected anonymous origin refusal', {}, None)
+            raise urllib.error.HTTPError(url, 503, 'injected anonymous origin refusal', {}, None)
         return release if '/releases/' in url else reference
     log = tmp/'origin-fetch.jsonl'
     with patch.object(nr.installer, 'download', side_effect=transfer) as download, \
          patch.object(fetch.time, 'sleep') as sleep, patch.dict(os.environ, {'NATIVE_FETCH_LOG':str(log)}):
         with fetch.origin_downloads(nr.installer, tag, 'rehearsal', commit):
-            ok(nr.installer.release_origin(tag, 'rehearsal', commit) == commit, 'real origin protocol survives one anonymous 403')
+            ok(nr.installer.release_origin(tag, 'rehearsal', commit) == commit, 'real origin protocol survives one anonymous 503')
         ok(nr.installer.download is download and len(calls) == 3 and sleep.call_count == 1,
            'origin transfer adapter restores the original reader and records two attempts')
     rows = [json.loads(line) for line in log.read_text().splitlines() if json.loads(line)['state'] != 'started']
-    ok(rows[0]['http_status'] == 403 and rows[0]['attempt'] == 1 and rows[1]['attempt'] == 2,
-       'origin 403 attempt evidence is explicit')
+    ok(rows[0]['http_status'] == 503 and rows[0]['attempt'] == 1 and rows[1]['attempt'] == 2,
+       'origin 503 attempt evidence is explicit')
     calls.clear()
     wrong = json.dumps({'ref':'refs/tags/'+tag,'object':{'type':'commit','sha':'b'*40}}).encode()
     def mismatch(url, **kwargs):
@@ -823,6 +823,8 @@ def main():
            'workflow preserves failures and complete evidence')
     subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-consumer-fetch-test.py')], check=True)
     subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-rehearsal-root-test.py')], check=True)
+    subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-fetch-jitter-test.py')], check=True)
+    subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-rehearsal-consumer-test.py')], check=True)
     print('OK: '+str(passed)+' orchestration controls')
 
 

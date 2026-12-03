@@ -41,6 +41,10 @@ on:
       origin_run:
         type: string
         default: ''
+      rehearsal_qualification_run:
+        description: 'Successful B qualification run used only by rehearsal consumers'
+        type: string
+        default: '47037345782'
   push:
     tags: ['v*']
 
@@ -643,6 +647,358 @@ jobs:
           path: |
             native-chain
             ${{ runner.temp }}/rehearsal-assets
+            ${{ env.NATIVE_FETCH_LOG }}
+          retention-days: 90
+          if-no-files-found: error
+
+
+  rehearsal-inputs:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
+    needs: [rehearsal]
+    runs-on: ubuntu-24.04
+    # budget: 3x 180s initial archive verification estimate.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: verify the complete B qualification and acquire the rollback seed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          QUALIFICATION_RUN: ${{ inputs.rehearsal_qualification_run }}
+        run: python3 -B scripts/native-rehearsal-consumer.py inputs --work "$RUNNER_TEMP/rehearsal-inputs" --qualification-run "$QUALIFICATION_RUN"
+      - name: distribute verified consumer admission inputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-consumer-inputs
+          path: ${{ runner.temp }}/rehearsal-inputs/inputs
+          retention-days: 90
+          if-no-files-found: error
+      - name: retain acquisition and archive verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-inputs-evidence
+          path: ${{ env.NATIVE_FETCH_LOG }}
+          retention-days: 90
+          if-no-files-found: ignore
+
+
+  rehearsal-promotion:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
+    name: rehearsal consumer promotion
+    needs: [rehearsal-inputs]
+    runs-on: ubuntu-24.04
+    # budget: 3x 900s initial consumer estimate.
+    timeout-minutes: 55
+    env:
+      WORK: ${{ runner.temp }}/consumer-promotion
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the pinned C compiler
+        run: ./scripts/pinned-cc.sh
+      - name: install verified isolation tools and validate the namespace
+        run: python3 -B scripts/native-rehearsal-consumer.py tools --work "$WORK"
+      - name: obtain pinned consumer admission inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-consumer-inputs --out "$WORK/shared"
+      - name: exercise the real promotion protocol once
+        run: python3 -B scripts/native-rehearsal-consumer.py promotion --work "$WORK" --inputs "$WORK/shared"
+      - name: retain the consumer result
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-result-promotion
+          path: ${{ env.WORK }}/result.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: pass the temporary controls to the successor
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-state-promotion
+          path: ${{ env.WORK }}/state
+          retention-days: 90
+          if-no-files-found: error
+      - name: archive consumer traces and protocol files without losing modes
+        if: always()
+        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-promotion.tar.gz" -C "$WORK" .
+      - name: retain complete consumer evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-evidence-promotion
+          path: |
+            ${{ runner.temp }}/rehearsal-promotion.tar.gz
+            ${{ env.NATIVE_FETCH_LOG }}
+            ${{ runner.temp }}/rehearsal-root/rehearsal-root.json
+            ${{ runner.temp }}/rehearsal-root/*.log
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 1
+
+
+  rehearsal-rollback:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
+    name: rehearsal consumer rollback
+    needs: [rehearsal-promotion]
+    runs-on: ubuntu-24.04
+    # budget: 3x 900s initial consumer estimate.
+    timeout-minutes: 55
+    env:
+      WORK: ${{ runner.temp }}/consumer-rollback
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the pinned C compiler
+        run: ./scripts/pinned-cc.sh
+      - name: install verified isolation tools and validate the namespace
+        run: python3 -B scripts/native-rehearsal-consumer.py tools --work "$WORK"
+      - name: obtain pinned consumer admission inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-consumer-inputs --out "$WORK/shared"
+      - name: obtain the preceding temporary controls
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-state-promotion --out "$WORK/previous"
+      - name: exercise the real rollback protocol once
+        run: python3 -B scripts/native-rehearsal-consumer.py rollback --work "$WORK" --inputs "$WORK/shared"
+      - name: retain the consumer result
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-result-rollback
+          path: ${{ env.WORK }}/result.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: pass the temporary controls to the successor
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-state-rollback
+          path: ${{ env.WORK }}/state
+          retention-days: 90
+          if-no-files-found: error
+      - name: archive consumer traces and protocol files without losing modes
+        if: always()
+        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-rollback.tar.gz" -C "$WORK" .
+      - name: retain complete consumer evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-evidence-rollback
+          path: |
+            ${{ runner.temp }}/rehearsal-rollback.tar.gz
+            ${{ env.NATIVE_FETCH_LOG }}
+            ${{ runner.temp }}/rehearsal-root/rehearsal-root.json
+            ${{ runner.temp }}/rehearsal-root/*.log
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 1
+
+
+  rehearsal-revocation:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
+    name: rehearsal consumer revocation
+    needs: [rehearsal-rollback]
+    runs-on: ubuntu-24.04
+    # budget: 3x 300s initial consumer estimate.
+    timeout-minutes: 30
+    env:
+      WORK: ${{ runner.temp }}/consumer-revocation
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the pinned C compiler
+        run: ./scripts/pinned-cc.sh
+      - name: install verified isolation tools and validate the namespace
+        run: python3 -B scripts/native-rehearsal-consumer.py tools --work "$WORK"
+      - name: obtain pinned consumer admission inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-consumer-inputs --out "$WORK/shared"
+      - name: obtain the preceding temporary controls
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-state-rollback --out "$WORK/previous"
+      - name: exercise the real revocation protocol once
+        run: python3 -B scripts/native-rehearsal-consumer.py revocation --work "$WORK" --inputs "$WORK/shared"
+      - name: retain the consumer result
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-result-revocation
+          path: ${{ env.WORK }}/result.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: archive consumer traces and protocol files without losing modes
+        if: always()
+        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-revocation.tar.gz" -C "$WORK" .
+      - name: retain complete consumer evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-evidence-revocation
+          path: |
+            ${{ runner.temp }}/rehearsal-revocation.tar.gz
+            ${{ env.NATIVE_FETCH_LOG }}
+            ${{ runner.temp }}/rehearsal-root/rehearsal-root.json
+            ${{ runner.temp }}/rehearsal-root/*.log
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 1
+
+
+  rehearsal-install:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
+    name: rehearsal consumer install
+    needs: [rehearsal-revocation]
+    runs-on: ubuntu-24.04
+    # budget: 3x 300s initial consumer estimate.
+    timeout-minutes: 30
+    env:
+      WORK: ${{ runner.temp }}/consumer-install
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the pinned C compiler
+        run: ./scripts/pinned-cc.sh
+      - name: install verified isolation tools and validate the namespace
+        run: python3 -B scripts/native-rehearsal-consumer.py tools --work "$WORK"
+      - name: obtain pinned consumer admission inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-consumer-inputs --out "$WORK/shared"
+      - name: exercise the real install protocol once
+        run: python3 -B scripts/native-rehearsal-consumer.py install --work "$WORK" --inputs "$WORK/shared"
+      - name: retain the consumer result
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-result-install
+          path: ${{ env.WORK }}/result.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: archive consumer traces and protocol files without losing modes
+        if: always()
+        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-install.tar.gz" -C "$WORK" .
+      - name: retain complete consumer evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-evidence-install
+          path: |
+            ${{ runner.temp }}/rehearsal-install.tar.gz
+            ${{ env.NATIVE_FETCH_LOG }}
+            ${{ runner.temp }}/rehearsal-root/rehearsal-root.json
+            ${{ runner.temp }}/rehearsal-root/*.log
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 1
+
+
+  rehearsal-upgrade:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
+    name: rehearsal consumer upgrade
+    needs: [rehearsal-install]
+    runs-on: ubuntu-24.04
+    # budget: 3x 300s initial consumer estimate.
+    timeout-minutes: 30
+    env:
+      WORK: ${{ runner.temp }}/consumer-upgrade
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: the pinned C compiler
+        run: ./scripts/pinned-cc.sh
+      - name: install verified isolation tools and validate the namespace
+        run: python3 -B scripts/native-rehearsal-consumer.py tools --work "$WORK"
+      - name: obtain pinned consumer admission inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-consumer-inputs --out "$WORK/shared"
+      - name: acquire the pinned JDK for the real old JAR starting installation
+        run: python3 -B scripts/native_fetch.py jdk --distribution graalvm --feature 21 --out "$RUNNER_TEMP/rehearsal-old-jdk"
+      - name: exercise the real upgrade protocol once
+        env:
+          JAVA_HOME: ${{ runner.temp }}/rehearsal-old-jdk
+        run: python3 -B scripts/native-rehearsal-consumer.py upgrade --work "$WORK" --inputs "$WORK/shared"
+      - name: retain the consumer result
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-result-upgrade
+          path: ${{ env.WORK }}/result.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: archive consumer traces and protocol files without losing modes
+        if: always()
+        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-upgrade.tar.gz" -C "$WORK" .
+      - name: retain complete consumer evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-evidence-upgrade
+          path: |
+            ${{ runner.temp }}/rehearsal-upgrade.tar.gz
+            ${{ env.NATIVE_FETCH_LOG }}
+            ${{ runner.temp }}/rehearsal-root/rehearsal-root.json
+            ${{ runner.temp }}/rehearsal-root/*.log
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 1
+
+
+  rehearsal-collect:
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
+    needs: [rehearsal-promotion, rehearsal-rollback, rehearsal-revocation, rehearsal-install, rehearsal-upgrade]
+    runs-on: ubuntu-24.04
+    # budget: 3x 300s bounded terminal registry polling
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: collect terminal consumer jobs and replay the exact registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -B scripts/native-rehearsal-consumer.py collect --work "$RUNNER_TEMP/consumer-collection"
+      - name: retain the canonical consumer set and polling evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-consumer-set
+          path: ${{ runner.temp }}/consumer-collection
+          retention-days: 90
+          if-no-files-found: error
+
+  rehearsal-cleanup:
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
+    needs: [rehearsal, rehearsal-inputs, rehearsal-promotion, rehearsal-rollback, rehearsal-revocation, rehearsal-install, rehearsal-upgrade, rehearsal-collect]
+    runs-on: ubuntu-24.04
+    # budget: 3x 30s initial cleanup and registry replay estimate.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: replay the terminal set and always remove this temporary origin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REHEARSAL_COLLECT_RESULT: ${{ needs.rehearsal-collect.result }}
+        run: python3 -B scripts/native-rehearsal-consumer.py cleanup --work "$RUNNER_TEMP/consumer-cleanup"
+      - name: retain cleanup and absence evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-cleanup-evidence
+          path: |
+            ${{ runner.temp }}/consumer-cleanup
             ${{ env.NATIVE_FETCH_LOG }}
           retention-days: 90
           if-no-files-found: error

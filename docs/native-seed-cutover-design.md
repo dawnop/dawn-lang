@@ -1839,3 +1839,15 @@ python3 -B scripts/native-rehearsal-root.py run --root /tmp/install-root --work 
 升级入口 `native-seed-rehearse.py` 必须显式提供同一根的 `--root`，不允许退回宿主执行安装。
 每个错误升级还必须匹配对应的摘要、版本、build identity 或截断 ELF 拒绝原因，不能用 TLS
 或根配置错误冒充升级保旧成功。
+
+## 30. P3-5h：托管消费演练与有界抖动（补裁二十七）
+
+消费演练由 release workflow 的显式 `operation=rehearsal` 分支承担。晋级、回滚、撤销拒绝、无 Java 安装和真实 v0.106.0 JAR 升级保旧各占独立托管 runner，按该顺序串行；每个交易只写临时控制目录。失败保留原证据并阻止后项，不重跑凑数。B 的完整资格包从指定成功资格 run 按 provider SHA-256 获取、全清单验证，晋级仍使用原 qualification reader 与精确 compilation 校验，不授予新的控制权限。
+
+每项结果绑定实际 runner、source、run/attempt、原始下载字节和版本。后继 collector 等所有被描述 job/step 终态（含 Complete job），保留原始 registry，按 canonical 精确比较证据；不得在 job 内描述自身终态。收尾 job 无论前项成功或失败均执行，删除该 run 专属 prerelease 与精确远端 tag，并核验缺席。正式 tag push 和其它 dispatch operation 均不能进入消费或收尾路线。
+
+获取采用最多四次 Full Jitter：第 k 次失败后从 `[0, min(60, 2 × 2^(k−1))]` 秒均匀抽样；记录每次窗口、实际等待、累计时间和总时长上限。只重试连接中断、TLS EOF、5xx、429；摘要、协议、证书验证错误及其它 HTTP 拒绝不重试。429 的有效 Retry-After 作为等待下限；超过单次 60 秒或剩余总预算时直接失败，不截短服务器要求后提前重试。无 Retry-After 时沿用同一抖动规则，取代此前分钟级无抖动等待。整个获取调用上限 900 秒，包含传输、校验和等待；嵌套调用不能延长外层截止时间。
+
+修改前的单字节实测证明 installer、共享 transport core 及适配层均在 200 项构建闭包外，三次修改均保持 compilation `9af6a7c0b8b629542aba2b4c52b85a7504aa79c68da6d4c8aeadf06a68915922`。此实现不改种子、控制记录或构建配方；image 和完整环境继续单独留档。七日窗口是否保持须在最终 head 再核 job/steps、selector、lock、recipe 和 compilation。
+
+不做的：不重试整个资格或演练步骤，不放宽 origin/摘要检查，不借开发机网络结果代表托管用户环境，不以准备成功替代真实安装结果。

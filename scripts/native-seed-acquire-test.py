@@ -26,20 +26,20 @@ def main():
         tmp = Path(temporary)
         payload = b'pinned input'
         def retry_after():
-            response = urllib.error.HTTPError('https://example.invalid', 429, 'limited', {'Retry-After':'73'}, None)
+            response = urllib.error.HTTPError('https://example.invalid', 429, 'limited', {'Retry-After':'37'}, None)
             with patch.object(fetch.urllib.request, 'urlopen', side_effect=[response, io.BytesIO(payload)]), patch.object(fetch.time, 'sleep') as sleep:
                 assert fetch.bytes_url('https://example.invalid', fetch.digest(payload)) == payload
-                assert sleep.call_args_list == [((73,), {})], sleep.call_args_list
+                assert sleep.call_args_list == [((37,), {})], sleep.call_args_list
         check('429 honors Retry-After', retry_after)
         def retry_date():
             import datetime
             import email.utils
-            deadline = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=90)
+            deadline = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=45)
             response = urllib.error.HTTPError('https://example.invalid',429,'limited',
                 {'Retry-After':email.utils.format_datetime(deadline,usegmt=True)},None)
             with patch.object(fetch.urllib.request,'urlopen',side_effect=[response,io.BytesIO(payload)]), patch.object(fetch.time,'sleep') as sleep:
                 fetch.bytes_url('https://example.invalid',fetch.digest(payload))
-                assert 88 <= sleep.call_args.args[0] <= 90
+                assert 43 <= sleep.call_args.args[0] <= 45
         check('429 honors an HTTP-date Retry-After', retry_date)
         def bounded_429():
             response = urllib.error.HTTPError('https://example.invalid', 429, 'limited', {}, None)
@@ -50,7 +50,7 @@ def main():
                 except urllib.error.HTTPError:
                     pass
                 assert get.call_count == 4
-                assert [call.args[0] for call in sleep.call_args_list] == [60,120,240]
+                assert len(sleep.call_args_list)==3 and all(0<=x.args[0]<=limit for x,limit in zip(sleep.call_args_list,[2,4,8]))
             response.headers = {'Retry-After':'901'}
             with patch.object(fetch.urllib.request, 'urlopen', side_effect=response) as get, patch.object(fetch.time, 'sleep') as sleep:
                 try:
@@ -95,7 +95,7 @@ def main():
                     except fetch.FetchError:
                         pass
                     assert len(calls) == 12 and not destination.exists(), calls
-                    assert [c.args[0] for c in sleep.call_args_list] == [1,2,4]*3
+                    assert len(sleep.call_args_list)==9 and all(0<=x.args[0]<=limit for x,limit in zip(sleep.call_args_list,[2,4,8]*3))
                 else:
                     assert module().acquire_package(row,destination,mirrors=['https://first.invalid/ubuntu']) == payload
                     assert destination.read_bytes() == payload and len(calls) == 2
