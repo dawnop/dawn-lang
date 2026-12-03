@@ -40,6 +40,7 @@ def check_workflow(workflow):
     jobs=workflow['jobs'];previous='rehearsal-inputs'
     for phase in EXERCISES:
         job=jobs['rehearsal-'+phase]
+        c.require('runner.' not in json.dumps(job.get('env',{})), 'rehearsal-layout','runner context is available only after a job starts')
         c.require(job['if']==CONDITION and job['runs-on']=='ubuntu-24.04' and previous in job['needs'],
                   'rehearsal-layout','consumers require independent sequential hosted jobs')
         c.require(not any('consumer.py collect' in s.get('run','') for s in job['steps']),

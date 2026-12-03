@@ -21,6 +21,8 @@ def main():
     for name in m.EXERCISES:
         bad=copy.deepcopy(workflow);bad['jobs']['rehearsal-'+name]['if']="github.event_name == 'push'"
         refuses(lambda:m.check_workflow(bad))
+    bad=copy.deepcopy(workflow);bad['jobs']['rehearsal-promotion']['env']={'WORK':'${{ runner.temp }}/work'}
+    refuses(lambda:m.check_workflow(bad))
     bad=copy.deepcopy(workflow);bad['jobs']['rehearsal-collect']['needs'].remove('rehearsal-upgrade')
     refuses(lambda:m.check_workflow(bad))
     bad=copy.deepcopy(workflow);bad['jobs']['rehearsal-install']['steps'].append({'run':'python3 -B scripts/native-rehearsal-consumer.py collect'})
