@@ -17,7 +17,7 @@ ROOT=Path(__file__).resolve().parents[1]
 CONSUMERS=(ROOT/'scripts/install-native.py', ROOT/'scripts/advance-native-seed.py',
            ROOT/'scripts/native-seed-chain.py', ROOT/'scripts/native-seed-rehearse.py',
            ROOT/'scripts/native-seed-archive.py', ROOT/'scripts/native_release.py',
-           ROOT/'scripts/native_consumer.py')
+           ROOT/'scripts/native_consumer.py', ROOT/'scripts/native_installer_bundle.py')
 
 
 def direct_network(source):
