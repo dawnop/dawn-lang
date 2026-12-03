@@ -4,10 +4,21 @@ from pathlib import Path
 import ast
 import copy
 import hashlib
+import importlib.util
 import shutil
+import subprocess
+import sys
 import tempfile
 from unittest.mock import patch
-import native_rehearsal_root as roots
+from native_seed import policy
+
+# Use the real module path so the gate reader follows the fixture and its
+# authenticated inputs instead of treating a scripts-root sibling as opaque.
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('native_rehearsal_root',
+                                            ROOT / 'scripts/native_rehearsal_root.py')
+roots = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(roots)
 
 
 def refuses(action):
@@ -19,6 +30,9 @@ def refuses(action):
 
 
 def main():
+    cli = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/native-rehearsal-root.py'),
+                          '--help'], capture_output=True)
+    assert cli.returncode == 0 and b'prepare' in cli.stdout and b'run' in cli.stdout
     with tempfile.TemporaryDirectory(prefix='native-root-controls-') as temp:
         root = Path(temp) / 'root'
         (root / 'usr/bin').mkdir(parents=True)
@@ -47,6 +61,10 @@ def main():
         assert '--clearenv' in command and '--ro-bind' in command
         assert '--share-net' not in command and 'SSL_CERT_FILE' not in command
         assert 'shutil.which' in command[-3]
+        guest = {command[index + 1]: command[index + 2]
+                 for index, value in enumerate(command) if value == '--setenv'}
+        with patch.object(policy.tempfile, 'gettempdir', return_value=guest['TMPDIR']):
+            assert policy.rehearsal_destination('/work/installed') == Path('/work/installed')
         injected = work / 'java'
         injected.write_bytes(b'Java in the writable mount')
         refuses(lambda: roots.sandbox(root, work, ['/usr/bin/python3', '-V']))
