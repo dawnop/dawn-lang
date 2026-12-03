@@ -824,6 +824,7 @@ def main():
     subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-consumer-fetch-test.py')], check=True)
     subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-rehearsal-root-test.py')], check=True)
     subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-fetch-jitter-test.py')], check=True)
+    subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-fetch-ratelimit-test.py')], check=True)
     subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-rehearsal-consumer-test.py')], check=True)
     print('OK: '+str(passed)+' orchestration controls')
 

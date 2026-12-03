@@ -97,6 +97,12 @@ def assert_no_java(root):
                     'Java package is forbidden in the rehearsal root: ' + name)
 
 
+def api_token_input():
+    token = os.environ.get('GITHUB_TOKEN')
+    require(not token or ('\n' not in token and '\r' not in token), 'invalid API authentication token')
+    return (token + '\n').encode() if token else None
+
+
 def sandbox(root, work, command, *, network=False):
     root, work = Path(root).resolve(), Path(work).resolve()
     require(root != work and root not in work.parents and work not in root.parents,
@@ -120,6 +126,9 @@ def sandbox(root, work, command, *, network=False):
             '--setenv', 'NATIVE_FETCH_LOG', '/work/fetch-attempts.jsonl']
     if network:
         argv.insert(2, '--share-net')
+        if os.environ.get('GITHUB_TOKEN'):
+            # stdin carries the optional secret, never the recorded argv or a file.
+            argv += ['--setenv', 'DAWN_REHEARSAL_TOKEN_STDIN', '1']
         for name in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy'):
             value = os.environ.get(name)
             if not value:
@@ -134,12 +143,15 @@ def sandbox(root, work, command, *, network=False):
     # guess about whether an installed directory might be reachable.
     probe = ('import os,shutil,sys; '
              'assert shutil.which("java") is None,"Java is reachable in rehearsal PATH"; '
+             'token=sys.stdin.buffer.readline().decode().rstrip("\\n") if os.environ.pop("DAWN_REHEARSAL_TOKEN_STDIN",None) else ""; '
+             'os.environ.update({"GITHUB_TOKEN":token} if token else {}); '
              'os.execvpe(sys.argv[1],sys.argv[1:],os.environ)')
     return [*argv, '/usr/bin/python3', '-B', '-c', probe, *map(str, command)]
 
 
 def run(root, work, command, *, network=False, timeout=600):
     return subprocess.run(sandbox(root, work, command, network=network),
+                          input=api_token_input() if network else None,
                           capture_output=True, timeout=timeout)
 
 
