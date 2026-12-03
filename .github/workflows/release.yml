@@ -656,6 +656,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
     needs: [rehearsal]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     # budget: 3x 180s initial archive verification estimate.
     timeout-minutes: 20
     steps:
@@ -690,6 +693,9 @@ jobs:
     name: rehearsal consumer promotion
     needs: [rehearsal-inputs]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     # budget: 3x 900s initial consumer estimate.
     timeout-minutes: 55
     steps:
@@ -708,6 +714,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-consumer-inputs --out "$WORK/shared"
       - name: exercise the real promotion protocol once
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 -B scripts/native-rehearsal-consumer.py promotion --work "$WORK" --inputs "$WORK/shared"
       - name: retain the consumer result
         uses: actions/upload-artifact@v4
@@ -725,9 +733,14 @@ jobs:
           if-no-files-found: error
       - name: archive consumer traces and protocol files without losing modes
         if: always()
-        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-promotion.tar.gz" -C "$WORK" .
+        id: archive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -B scripts/native-rehearsal-consumer.py audit --work "$WORK"
+          tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-promotion.tar.gz" -C "$WORK" .
       - name: retain complete consumer evidence including failures
-        if: always()
+        if: always() && steps.archive.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: rehearsal-evidence-promotion
@@ -746,6 +759,9 @@ jobs:
     name: rehearsal consumer rollback
     needs: [rehearsal-promotion]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     # budget: 3x 900s initial consumer estimate.
     timeout-minutes: 55
     steps:
@@ -768,6 +784,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-state-promotion --out "$WORK/previous"
       - name: exercise the real rollback protocol once
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 -B scripts/native-rehearsal-consumer.py rollback --work "$WORK" --inputs "$WORK/shared"
       - name: retain the consumer result
         uses: actions/upload-artifact@v4
@@ -785,9 +803,14 @@ jobs:
           if-no-files-found: error
       - name: archive consumer traces and protocol files without losing modes
         if: always()
-        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-rollback.tar.gz" -C "$WORK" .
+        id: archive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -B scripts/native-rehearsal-consumer.py audit --work "$WORK"
+          tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-rollback.tar.gz" -C "$WORK" .
       - name: retain complete consumer evidence including failures
-        if: always()
+        if: always() && steps.archive.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: rehearsal-evidence-rollback
@@ -806,6 +829,9 @@ jobs:
     name: rehearsal consumer revocation
     needs: [rehearsal-rollback]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     # budget: 3x 300s initial consumer estimate.
     timeout-minutes: 30
     steps:
@@ -828,6 +854,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-state-rollback --out "$WORK/previous"
       - name: exercise the real revocation protocol once
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 -B scripts/native-rehearsal-consumer.py revocation --work "$WORK" --inputs "$WORK/shared"
       - name: retain the consumer result
         uses: actions/upload-artifact@v4
@@ -838,9 +866,14 @@ jobs:
           if-no-files-found: error
       - name: archive consumer traces and protocol files without losing modes
         if: always()
-        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-revocation.tar.gz" -C "$WORK" .
+        id: archive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -B scripts/native-rehearsal-consumer.py audit --work "$WORK"
+          tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-revocation.tar.gz" -C "$WORK" .
       - name: retain complete consumer evidence including failures
-        if: always()
+        if: always() && steps.archive.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: rehearsal-evidence-revocation
@@ -859,6 +892,9 @@ jobs:
     name: rehearsal consumer install
     needs: [rehearsal-revocation]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     # budget: 3x 300s initial consumer estimate.
     timeout-minutes: 30
     steps:
@@ -877,6 +913,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 -B scripts/native_fetch.py artifact --run "$GITHUB_RUN_ID" --commit "$GITHUB_SHA" --name rehearsal-consumer-inputs --out "$WORK/shared"
       - name: exercise the real install protocol once
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 -B scripts/native-rehearsal-consumer.py install --work "$WORK" --inputs "$WORK/shared"
       - name: retain the consumer result
         uses: actions/upload-artifact@v4
@@ -887,9 +925,14 @@ jobs:
           if-no-files-found: error
       - name: archive consumer traces and protocol files without losing modes
         if: always()
-        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-install.tar.gz" -C "$WORK" .
+        id: archive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -B scripts/native-rehearsal-consumer.py audit --work "$WORK"
+          tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-install.tar.gz" -C "$WORK" .
       - name: retain complete consumer evidence including failures
-        if: always()
+        if: always() && steps.archive.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: rehearsal-evidence-install
@@ -908,6 +951,9 @@ jobs:
     name: rehearsal consumer upgrade
     needs: [rehearsal-install]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     # budget: 3x 300s initial consumer estimate.
     timeout-minutes: 30
     steps:
@@ -929,6 +975,7 @@ jobs:
         run: python3 -B scripts/native_fetch.py jdk --distribution graalvm --feature 21 --out "$RUNNER_TEMP/rehearsal-old-jdk"
       - name: exercise the real upgrade protocol once
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JAVA_HOME: ${{ runner.temp }}/rehearsal-old-jdk
         run: python3 -B scripts/native-rehearsal-consumer.py upgrade --work "$WORK" --inputs "$WORK/shared"
       - name: retain the consumer result
@@ -940,9 +987,14 @@ jobs:
           if-no-files-found: error
       - name: archive consumer traces and protocol files without losing modes
         if: always()
-        run: tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-upgrade.tar.gz" -C "$WORK" .
+        id: archive
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -B scripts/native-rehearsal-consumer.py audit --work "$WORK"
+          tar --exclude=./toolchain/root --exclude=./shared --exclude=./previous -czf "$RUNNER_TEMP/rehearsal-upgrade.tar.gz" -C "$WORK" .
       - name: retain complete consumer evidence including failures
-        if: always()
+        if: always() && steps.archive.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: rehearsal-evidence-upgrade
@@ -960,6 +1012,9 @@ jobs:
     if: always() && github.event_name == 'workflow_dispatch' && inputs.operation == 'rehearsal'
     needs: [rehearsal-promotion, rehearsal-rollback, rehearsal-revocation, rehearsal-install, rehearsal-upgrade]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     # budget: 3x 300s bounded terminal registry polling
     timeout-minutes: 15
     steps:

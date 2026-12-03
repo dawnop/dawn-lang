@@ -56,8 +56,8 @@ def main():
                 try:
                     fetch.bytes_url('https://example.invalid', fetch.digest(payload))
                     raise AssertionError('unbounded delay accepted')
-                except urllib.error.HTTPError:
-                    pass
+                except fetch.FetchError as exc:
+                    assert 'rate limit' in str(exc) and 'budget' in str(exc)
                 assert get.call_count == 1 and not sleep.called
         check('429 is minute-scale and bounded without retrying early', bounded_429)
         def api_header():

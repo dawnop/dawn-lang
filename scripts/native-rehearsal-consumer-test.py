@@ -21,6 +21,20 @@ def main():
     for name in m.EXERCISES:
         bad=copy.deepcopy(workflow);bad['jobs']['rehearsal-'+name]['if']="github.event_name == 'push'"
         refuses(lambda:m.check_workflow(bad))
+        bad=copy.deepcopy(workflow);bad['jobs']['rehearsal-'+name]['permissions']['contents']='write'
+        refuses(lambda:m.check_workflow(bad))
+        bad=copy.deepcopy(workflow)
+        step=next(s for s in bad['jobs']['rehearsal-'+name]['steps'] if s.get('name')=='exercise the real '+name+' protocol once')
+        step['env'].pop('GITHUB_TOKEN')
+        refuses(lambda:m.check_workflow(bad))
+        bad=copy.deepcopy(workflow)
+        archive=next(s for s in bad['jobs']['rehearsal-'+name]['steps'] if s.get('id')=='archive')
+        archive['run']='tar -czf evidence.tar.gz .'
+        refuses(lambda:m.check_workflow(bad))
+        bad=copy.deepcopy(workflow)
+        upload=next(s for s in bad['jobs']['rehearsal-'+name]['steps'] if s.get('name')=='retain complete consumer evidence including failures')
+        upload['if']='always()'
+        refuses(lambda:m.check_workflow(bad))
     bad=copy.deepcopy(workflow);bad['jobs']['rehearsal-promotion']['env']={'WORK':'${{ runner.temp }}/work'}
     refuses(lambda:m.check_workflow(bad))
     bad=copy.deepcopy(workflow);bad['jobs']['rehearsal-collect']['needs'].remove('rehearsal-upgrade')

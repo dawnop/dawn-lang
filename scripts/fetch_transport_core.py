@@ -23,6 +23,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 
 from contextvars import ContextVar
 QUIET = ContextVar("consumer_fetch_quiet", default=False)
@@ -51,6 +52,10 @@ def digest(data):
 
 def record(row, log=None):
     line = json.dumps(dict(schema=1, kind='native-external-fetch', **row), sort_keys=True)
+    for key in ('GITHUB_TOKEN', 'GH_TOKEN'):
+        secret = os.environ.get(key)
+        if secret:
+            line = line.replace(json.dumps(secret)[1:-1], '[REDACTED]')
     selected = log or os.environ.get('NATIVE_FETCH_LOG')
     if selected:
         path = Path(selected)
@@ -61,10 +66,47 @@ def record(row, log=None):
         print('NATIVE_FETCH_ATTEMPT ' + line, file=sys.stderr, flush=True)
 
 
+def response_headers(exc):
+    return {name.lower(): str(value) for name, value in (getattr(exc, 'headers', None) or {}).items()}
+
+
+def rate_signals(status, headers, text=''):
+    if status == 429:
+        return ['http429']
+    if status != 403:
+        return []
+    signals = []
+    if headers.get('x-ratelimit-remaining', '').strip() == '0':
+        signals.append('remaining-zero')
+    if 'retry-after' in headers:
+        signals.append('retry-after')
+    if re.search(r'rate[ -]?limit', text, re.I):
+        signals.append('error-message')
+    return signals
+
+
+def rate_limit_signals(exc):
+    cached = getattr(exc, '_rate_limit_signals', None)
+    if cached is None:
+        status = getattr(exc, 'code', None)
+        headers = response_headers(exc)
+        text = str(exc)
+        if status == 403 and not rate_signals(status, headers, text) and isinstance(exc, urllib.error.HTTPError):
+            try:
+                text += exc.read(65536).decode('utf-8', 'replace')
+            except (OSError, ValueError):
+                pass
+            finally:
+                exc.close()
+        cached = rate_signals(status, headers, text)
+        exc._rate_limit_signals = cached
+    return cached
+
+
 def transient(exc):
     status = getattr(exc, 'code', None)
     if status is not None:
-        return status == 429 or 500 <= status <= 599
+        return bool(rate_limit_signals(exc)) or 500 <= status <= 599
     if isinstance(exc, FetchError):
         return exc.retryable
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
@@ -76,6 +118,23 @@ def transient(exc):
 
 def backoff(attempt):
     return random.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2 ** (attempt - 1)))
+
+
+def rate_wait(exc):
+    headers = response_headers(exc)
+    hint = headers.get('retry-after')
+    if hint is not None:
+        try:
+            hint = hint.strip()
+            delay = int(hint) if hint.isdigit() else (
+                email.utils.parsedate_to_datetime(hint) - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+            return max(0, delay), 'retry-after'
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            pass
+    reset = headers.get('x-ratelimit-reset', '').strip()
+    if reset.isdigit():
+        return max(0, int(reset) - time.time()), 'rate-limit-reset'
+    return 0, 'jitter'
 
 
 def remaining():
@@ -135,23 +194,23 @@ def _acquire(name, operation, validate, *, pin, log=None):
             retry = transient(exc) and attempt < ATTEMPTS
             wait = backoff(attempt) if retry else 0
             status = getattr(exc, 'code', None)
-            header = getattr(exc, 'headers', {}).get('Retry-After') if getattr(exc, 'headers', None) else None
-            if retry and status == 429 and header is not None:
-                try:
-                    hint = header.strip()
-                    requested = max(0, int(hint)) if hint.isdigit() else max(0, (
-                        email.utils.parsedate_to_datetime(hint) - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
-                    wait = max(wait, requested)
-                except (ValueError, TypeError, OverflowError, AttributeError):
-                    pass
-            if wait > BACKOFF_CAP or wait >= remaining() or waited + wait > MAX_BACKOFF:
+            headers = response_headers(exc)
+            limited = rate_limit_signals(exc)
+            requested, reason = rate_wait(exc) if retry and limited else (0, None)
+            wait = max(wait, requested)
+            exhausted = retry and (wait >= remaining() or waited + wait > MAX_BACKOFF)
+            if exhausted:
                 retry, wait = False, 0
             record(dict(row, state='transport-error', error_type=type(exc).__name__, http_status=status,
-                        retry=retry, backoff_seconds=wait, retry_after=header,
+                        retry=retry, backoff_seconds=wait, retry_after=headers.get('retry-after'),
+                        rate_limit_reset=headers.get('x-ratelimit-reset'), rate_limit_signals=limited,
+                        server_wait_seconds=requested, wait_reason=reason, wait_budget_exceeded=bool(exhausted),
                         jitter_cap_seconds=min(BACKOFF_CAP, BACKOFF_BASE * 2 ** (attempt-1)),
                         backoff_budget_seconds=MAX_BACKOFF, total_elapsed_seconds=time.monotonic()-overall,
                         elapsed_seconds=time.monotonic()-started), log)
             if not retry:
+                if exhausted and limited:
+                    raise FetchError('rate limit wait exceeds the remaining acquisition budget', code=status) from None
                 raise
             time.sleep(wait)
             waited += wait
@@ -173,7 +232,7 @@ def _acquire(name, operation, validate, *, pin, log=None):
 def bytes_url(url, expected, *, log=None):
     require(re.fullmatch('[0-9a-f]{64}', expected), 'a SHA-256 pin is required')
     def transfer():
-        with urllib.request.urlopen(url, timeout=min(30, remaining())) as response:
+        with url_response(url, timeout=30) as response:
             return response.read()
     def validate(data):
         require(digest(data) == expected, 'download SHA-256 mismatch: ' + url)
@@ -217,8 +276,14 @@ def command(argv, *, cwd=None, timeout=45):
             raise NotFound('external object not found', code=404)
         retry = bool(re.search(r'(?:HTTP |error: )(429|5[0-9]{2})|timed? out|[Tt]imeout|[Cc]onnection|[Cc]ould not resolve|EOF|[Cc]ouldn.t connect|[Cc]onnection reset', error))
         status = re.search(r'(?:HTTP |error: )([0-9]{3})', error)
-        raise FetchError('external transfer failed: ' + str(argv[0]), retry, int(status[1]) if status else None,
-                         {'Retry-After':headers['retry-after']} if 'retry-after' in headers else {})
+        status = int(status[1]) if status else None
+        # Keep only classification signals, never an API response body or credentials.
+        safe_headers = {k:v for k,v in headers.items() if k in ('retry-after','x-ratelimit-reset','x-ratelimit-remaining')}
+        if 'retry-after' in safe_headers:
+            safe_headers['Retry-After'] = safe_headers['retry-after']
+        failure = FetchError('external transfer failed: ' + str(argv[0]), retry, status, safe_headers)
+        failure._rate_limit_signals = rate_signals(status, headers, error + output.decode('utf-8', 'replace'))
+        raise failure
     return output
 
 
@@ -238,13 +303,49 @@ def json_value(raw):
 
 
 
+def api_request(url):
+    """Keep optional API credentials off URLs, redirects and evidence records."""
+    token = os.environ.get('GITHUB_TOKEN')
+    if not token:
+        return url
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        allowed = (parsed.scheme == 'https' and parsed.hostname == 'api.github.com' and
+                   parsed.port in (None, 443) and parsed.username is None and parsed.password is None)
+    except ValueError:
+        allowed = False
+    if not allowed:
+        return url
+    require(token.isascii() and all(32 < ord(ch) < 127 for ch in token), 'invalid API authentication token')
+    request = urllib.request.Request(url)
+    # urllib's redirect handler copies headers but omits unredirected headers.
+    request.add_unredirected_header('Authorization', 'Bearer ' + token)
+    return request
+
+
+@contextmanager
+def url_response(url, *, timeout):
+    request = api_request(url)
+    try:
+        with urllib.request.urlopen(request, timeout=min(timeout, remaining())) as response:
+            yield response
+    except urllib.error.HTTPError as exc:
+        if isinstance(request, urllib.request.Request) and request.has_header('Authorization'):
+            failure = FetchError('GitHub API request failed with HTTP ' + str(exc.code),
+                                 code=exc.code, headers=response_headers(exc))
+            failure._rate_limit_signals = rate_limit_signals(exc)
+            exc.close()
+            raise failure from None
+        raise
+
+
 def url_bytes(url, *, timeout=60, limit=None):
-    with urllib.request.urlopen(url, timeout=min(timeout, remaining())) as response:
+    with url_response(url, timeout=timeout) as response:
         return response.read() if limit is None else response.read(limit)
 
 
 def redirect_url(url):
-    with urllib.request.urlopen(url, timeout=min(60, remaining())) as response:
+    with url_response(url, timeout=60) as response:
         return response.geturl()
 
 

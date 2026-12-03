@@ -43,6 +43,18 @@ def check_workflow(workflow):
         c.require('runner.' not in json.dumps(job.get('env',{})), 'rehearsal-layout','runner context is available only after a job starts')
         c.require(job['if']==CONDITION and job['runs-on']=='ubuntu-24.04' and previous in job['needs'],
                   'rehearsal-layout','consumers require independent sequential hosted jobs')
+        c.require(job.get('permissions')=={'contents':'read','actions':'read'},
+                  'rehearsal-layout','consumer token must have only read permissions')
+        step=next(s for s in job['steps'] if s.get('name')=='exercise the real '+phase+' protocol once')
+        c.require(step.get('env',{}).get('GITHUB_TOKEN')=='${{ secrets.GITHUB_TOKEN }}',
+                  'rehearsal-layout','consumer API requests require the read-only job token')
+        archive=next(s for s in job['steps'] if s.get('id')=='archive')
+        c.require('consumer.py audit --work' in archive.get('run','') and archive.get('if')=='always()' and
+                  archive.get('env',{}).get('GITHUB_TOKEN')=='${{ secrets.GITHUB_TOKEN }}',
+                  'rehearsal-layout','evidence must be checked without storing credentials')
+        upload=next(s for s in job['steps'] if s.get('name')=='retain complete consumer evidence including failures')
+        c.require(upload.get('if')=="always() && steps.archive.outcome == 'success'",
+                  'rehearsal-layout','unsafe evidence cannot be uploaded')
         c.require(not any('consumer.py collect' in s.get('run','') for s in job['steps']),
                   'rehearsal-layout','a consumer cannot collect its own terminal registry')
         previous='rehearsal-'+phase
@@ -78,11 +90,11 @@ def initial_controls(destination):
     return destination
 
 
-def command(work,name,argv,*,refusal=None,env=None):
+def command(work,name,argv,*,refusal=None,env=None,input_bytes=None):
     started=time.monotonic();rows=c.read_json(work/'calls.json') if (work/'calls.json').exists() else []
     c.require(name not in [r['name'] for r in rows],'rehearsal-repeat','a protocol step cannot be repeated')
     row=dict(name=name,argv=list(map(str,argv)),state='started');rows.append(row);replace_json(work/'calls.json',rows)
-    result=subprocess.run(row['argv'],capture_output=True,env=env,timeout=2400)
+    result=subprocess.run(row['argv'],capture_output=True,env=env,input=input_bytes,timeout=2400)
     for stream in ('stdout','stderr'):(work/(name+'.'+stream)).write_bytes(getattr(result,stream))
     row.update(state='completed',exit_code=result.returncode,wall_seconds=time.monotonic()-started,
                stdout_sha256=c.digest(result.stdout),stderr_sha256=c.digest(result.stderr));replace_json(work/'calls.json',rows)
@@ -217,7 +229,7 @@ def exercise(phase,work,source):
             for name in ('install-native.py','dawn-toolchain.json'):shutil.copyfile(work/'assets'/name,work/name)
             shutil.copyfile(ROOT/'scripts/native-rehearsal-install-probe.py',work/'driver.py')
             argv=['/usr/bin/strace','-f','-ttt','-s','4096','-e','trace=execve,execveat,network','-o',str(work/'syscalls.log'),*roots.sandbox(root,work,['/usr/bin/python3','-B','/work/driver.py',tag],network=True)]
-            command(work,'no-java-install',argv)
+            command(work,'no-java-install',argv,input_bytes=roots.api_token_input())
             trace=(work/'syscalls.log').read_text();actual=c.read_json(work/'install-result.json')
             c.require(not any(Path(p).name in ('java','javac','jar') for p in re.findall(r'execve\("([^"\n]+)"',trace)), 'rehearsal-java','Java executed')
             after=[line for line in trace.splitlines() if re.search(r'(?:connect|sendto|sendmsg)\(',line) and 'AF_INET' in line and
@@ -312,13 +324,42 @@ def tools(work):
     command(work,'probe-bwrap',['/usr/bin/bwrap','--unshare-all','--die-with-parent','--ro-bind','/','/','/usr/bin/true'])
 
 
+def audit_credentials(work):
+    """Refuse uploading evidence if an active API credential escaped into it."""
+    secrets=[v.encode() for k in ('GITHUB_TOKEN','GH_TOKEN') if (v:=os.environ.get(k))]
+    if not secrets:
+        return
+    paths=[]
+    for directory,dirs,files in os.walk(work):
+        base=Path(directory)
+        if base==work:
+            dirs[:]=[d for d in dirs if d not in ('shared','previous')]
+        if base==work/'toolchain':
+            dirs[:]=[d for d in dirs if d!='root']
+        paths.extend(base/name for name in files)
+    root=work.parent/'rehearsal-root'
+    paths.extend(root.glob('*.log'));paths.append(root/'rehearsal-root.json')
+    if os.environ.get('NATIVE_FETCH_LOG'):
+        paths.append(Path(os.environ['NATIVE_FETCH_LOG']))
+    overlap=max(map(len,secrets))-1
+    for path in paths:
+        if path.is_file() and not path.is_symlink():
+            with path.open('rb') as stream:
+                tail=b''
+                while chunk:=stream.read(1024*1024):
+                    data=tail+chunk
+                    c.require(not any(secret in data for secret in secrets),'rehearsal-credentials','credential in evidence; upload refused')
+                    tail=data[-overlap:] if overlap else b''
+
+
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=('inputs','tools','collect','cleanup',*EXERCISES));parser.add_argument('--work',type=Path,required=True);parser.add_argument('--inputs',type=Path);parser.add_argument('--qualification-run',default='')
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=('inputs','tools','collect','cleanup','audit',*EXERCISES));parser.add_argument('--work',type=Path,required=True);parser.add_argument('--inputs',type=Path);parser.add_argument('--qualification-run',default='')
     args=parser.parse_args();route();args.work.mkdir(parents=True,exist_ok=True)
     if args.command=='inputs':acquire_inputs(args.work,args.qualification_run)
     elif args.command=='tools':tools(args.work)
     elif args.command=='collect':collect(args.work)
     elif args.command=='cleanup':cleanup(args.work)
+    elif args.command=='audit':audit_credentials(args.work)
     else:exercise(args.command,args.work,args.inputs)
     print('OK hosted rehearsal '+args.command)
     return 0

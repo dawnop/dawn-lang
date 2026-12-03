@@ -12,13 +12,17 @@ def main():
     def audit(event,args):
      if event=='urllib.Request':
       url,data,headers,method=args; parts=urllib.parse.urlsplit(url)
-      assert not any(k.lower() in ('authorization','proxy-authorization') for k in headers)
+      for key,value in headers.items():
+       if key.lower() in ('authorization','proxy-authorization'):
+        assert key.lower()=='authorization' and parts.scheme=='https' and parts.hostname=='api.github.com' and parts.port in (None,443)
+        assert value=='Bearer '+os.environ['GITHUB_TOKEN']
       with (work/'download-requests.jsonl').open('a') as out:
        out.write(json.dumps(dict(time=time.time(),url=urllib.parse.urlunsplit(parts._replace(query='',fragment='')),url_sha256=hashlib.sha256(url.encode()).hexdigest(),method=method))+'\n')
     sys.addaudithook(audit)
     sys.argv=['/work/install-native.py','--env','rehearsal','--tag',tag,'--prefix','/work/install']
     try:runpy.run_path('/work/install-native.py',run_name='__main__')
     except SystemExit as exc:assert exc.code in (None,0)
+    os.environ.pop('GITHUB_TOKEN',None)
     installed_at=time.time()
     assert shutil.which('cc') == '/usr/bin/cc'
     exe=pathlib.Path('/work/install/bin/dawn')
