@@ -1853,3 +1853,59 @@ python3 -B scripts/native-rehearsal-root.py run --root /tmp/install-root --work 
 修改前的单字节实测证明 installer、共享 transport core 及适配层均在 200 项构建闭包外，三次修改均保持 compilation `9af6a7c0b8b629542aba2b4c52b85a7504aa79c68da6d4c8aeadf06a68915922`。此实现不改种子、控制记录或构建配方；image 和完整环境继续单独留档。七日窗口是否保持须在最终 head 再核 job/steps、selector、lock、recipe 和 compilation。
 
 不做的：不重试整个资格或演练步骤，不放宽 origin/摘要检查，不借开发机网络结果代表托管用户环境，不以准备成功替代真实安装结果。
+
+## 31. P3-5：最终资格与正式托管演练证据索引（2026-12-03）
+
+在 main `1a2ea85afb2ee1548037f53f8abb53acc9b4e9f2` 上，全部 [push workflow](https://github.com/dawnop/dawn-lang/actions/runs/47109771785) completed/success，逐 job/step 均为 success/skipped。F0‴ 与补裁二十五后的冻结精确相等，沿用三项正式资格；本次只重做五项正式演练，不写仓内控制记录。
+
+| 冻结项 | 复核结果 |
+| --- | --- |
+| compilation | `9af6a7c0b8b629542aba2b4c52b85a7504aa79c68da6d4c8aeadf06a68915922` |
+| recipe identity | `787ca4038c64b8d163689ec04bfe213c5e3be12118c85609ed8417333cfe976f` |
+| 构建闭包 | 200 项，195 实存文件、5 missing sentinel，逐项相等 |
+| steps lock | `b01c5e5f5b021a48902800aa7bcb715dc978ad583df841cb22a25283fa3de4a4`；31 families / 57 gate jobs / 222 run steps，main 实际 59 jobs / 600 steps |
+| active seq1 lock | `c4ccabf76c5eb236e6761b26695e0bae1f98d42c2cd4591b4d1e268e1fb33b3b`；默认 jar、版本 0.107.0 |
+| history 0 | `baaf9634852b7a92aef55906a582956efdfb2d71abb3d1c15dd9771bd9af4a5d` |
+| 窗口形态 | `5b0256fcd97b064e9223ba199f07bdba8fbae09d41c5fa2feb0aaa2f24680e04` |
+| tile inputs | `969bf723414c` |
+
+### 31.1 保留的三项正式资格
+
+下列每个 arm 均有完整 Q1–Q10 资格包、run 和独立 verify，包内 source/run/attempt 与原成功 Actions run 相等。receipt 命名的完整包位于各 run 的 90 天中转 artifacts，长期归档按 §18.3 在正式发布时完成；当前只读复核不改签、不重跑。
+
+| 资格 / arm | run / verify | 秒：run / verify | image | receipt SHA-256 |
+| --- | --- | ---: | --- | --- |
+| initial 1/1 | [run](https://github.com/dawnop/dawn-lang/actions/runs/47012658825/job/143934741513#step:9:1) / [verify](https://github.com/dawnop/dawn-lang/actions/runs/47012658825/job/143934741513#step:10:1) | 1803 / 12 | ubuntu24/20261122.23.1 | `bf8826f588b698ce0949e8b51304a09d6690dc39ac9980d72c279a9be2f069c1` |
+| pairs 1/1 | [run](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582874#step:9:1) / [verify](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582874#step:10:1) | 1567 / 10 | ubuntu24/20261129.29.1 | `c09f714a6ea0cacfeb200d355d635235ecf689c1a6a51b9f44fa90387fc86882` |
+| pairs 1/2 | [run](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582873#step:9:1) / [verify](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582873#step:10:1) | 2265 / 14 | ubuntu24/20261122.23.1 | `6ccf73f9b7b2fa27cc4635c02f3251f1ca78a5a4f699f4c6b5be6dd1837353eb` |
+| pairs 2/1 | [run](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582865#step:9:1) / [verify](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582865#step:10:1) | 1578 / 10 | ubuntu24/20261122.23.1 | `76f64ee711b57b52f69c53140d0295f0b07891720c5987018b1416c603e79daf` |
+| pairs 2/2 | [run](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582856#step:9:1) / [verify](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582856#step:10:1) | 2282 / 14 | ubuntu24/20261122.23.1 | `36d036bedecf9926528537eea84f1590757f8564bfebce6a9785f38afdfd9772` |
+| pairs 3/1 | [run](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582944#step:9:1) / [verify](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582944#step:10:1) | 2334 / 14 | ubuntu24/20261122.23.1 | `fc32c10eba503f54832281bebeaf586d4d86194a5598c92ff915a3dbea4c60a0` |
+| pairs 3/2 | [run](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582881#step:9:1) / [verify](https://github.com/dawnop/dawn-lang/actions/runs/47018866179/job/143955582881#step:10:1) | 1557 / 10 | ubuntu24/20261122.23.1 | `8f3249e3bb6123ccef7aad4df4f00a28eaee6fe142322dea471d157929304cd3` |
+| promotion 1/1 | [run](https://github.com/dawnop/dawn-lang/actions/runs/47037345782/job/144017240126#step:9:1) / [verify](https://github.com/dawnop/dawn-lang/actions/runs/47037345782/job/144017240126#step:10:1) | 1594 / 11 | ubuntu24/20261129.29.1 | `661a21aa4e007e6e5e4c23b1c762b28d2f3fd76d932d67decc765e92c2952384` |
+
+最终输入资格 47012658825 绑定 active seq1，只保存资格包；三组配对 47018866179 连续 **3/3 × 3**，六个独立 arm 均通过。其 compilation 为 9af6a7c0…，recipe 为 787ca403…，跨 image 按同 recipe 比较。B 自身的 seed-promotion 资格 47037345782 及独立 verify、后继终态 canonical 精确重放均通过；B-subject compilation 为 a914f69b…，与 active-S 的输入语义分开核验。
+
+拟发布 B 的 ELF SHA-256 为 `c0c1984ed82595c7ba2a28e6604d57a12b107a1ff866aad3b893b9ae534174b0`。其原资格 source 为 `df9df6caa2e5224cab7024eba5203bee704faf6e`；保留资格的依据是构建闭包、recipe、selector、lock 与窗口形态均未变。
+
+### 31.2 本轮正式五项演练
+
+唯一正式 [release run 47115739261](https://github.com/dawnop/dawn-lang/actions/runs/47115739261) / attempt 1 使用 `operation=rehearsal`、资格 47037345782。在当前 main 按 release 协议重建 JAR/native origin，B 完整身份与原资格精确相等；真实下载经过原 origin/metadata 验收。五个独立托管 runner 依次执行，临时控制目录不进入仓库。
+
+| 演练 | 实际 job | exercise 秒 | image | 结果 |
+| --- | --- | ---: | --- | --- |
+| promotion | [job](https://github.com/dawnop/dawn-lang/actions/runs/47115739261/job/144291736906) | 1180.486 | ubuntu24/20261122.23.1 | PASS |
+| rollback | [job](https://github.com/dawnop/dawn-lang/actions/runs/47115739261/job/144305007738) | 827.134 | ubuntu24/20261129.29.1 | PASS |
+| revocation | [job](https://github.com/dawnop/dawn-lang/actions/runs/47115739261/job/144315125237) | 10.873 | ubuntu24/20261122.23.1 | PASS |
+| install | [job](https://github.com/dawnop/dawn-lang/actions/runs/47115739261/job/144315572282) | 21.007 | ubuntu24/20261122.23.1 | PASS |
+| upgrade | [job](https://github.com/dawnop/dawn-lang/actions/runs/47115739261/job/144316129646) | 18.864 | ubuntu24/20261129.29.1 | PASS |
+
+晋级、回滚均实际 cold-run 双 root 并独立 verify，B==C 且与原资格的完整阶段身份相等。撤销后晋级、回滚及原 source launcher 均以 seed-revoked 拒绝。无 Java 安装在签名及摘要钉住的 Ubuntu Base 24.04 根内完成，根内/PATH 无 Java、syscall 无 Java 执行；真实安装 0.107.0、完整 build identity、hello 均通过。升级保旧从真实 v0.106.0 JAR（SHA-256 71ea4ac860dbf9da48110e83347087cde39fb59115b2507fb8136d07a25c2822）开始，四种协议拒绝后旧 launcher/JAR 字节不变，独立执行仍输出 0.106.0。
+
+后继 collector 采集含 Complete job 的终态 registry，consumer-set canonical SHA-256 `36b421928c86592827829bed8cd5324467e28cf24dade73a63c4cfe2ca7e9196`；本机对保存快照和最终 API 精确重放，未删字段。全部 provider-pin 归档均核 SHA-256/长度/CRC。always 收尾逐个删除专属 prerelease 与精确 tag `rehearsal-p3-47115739261-1`，本机独立 API 404 和空远端 ref 再次确认缺席。
+
+### 31.3 七日窗口边界
+
+窗口起点保持 **2026-12-03T00:58:02Z**，即 [F0‴ 首次全绿 main push](https://github.com/dawnop/dawn-lang/actions/runs/47007576247) 的创建时间。截至 **2026-12-03T13:38:09Z**，官方只读读者枚举 main push 及两条资格 workflow 得到 **1 个 UTC 样本日 / 3 次成功 main push**，native 归因失败 0。qualification、rehearsal、分支 CI 与外部集群不增加 main 样本。
+
+当前 observation_ready=false。七个有样本日且至少十次成功 main push 的 P3-6 收口仍按原规则独立完成；本索引不授权 P4、默认链切换、正式 tag、正式发布或部署。
