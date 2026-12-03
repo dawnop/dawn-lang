@@ -22,7 +22,9 @@ import native_consumer
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def upgrade_controls(tag, assets, prefix):
+def upgrade_controls(tag, assets, prefix, *, root):
+    import native_rehearsal_root
+    native_rehearsal_root.assert_no_java(root)
     installer = nr.installer
     environment.select('rehearsal', prefix)
     installer.release_tag(tag, 'rehearsal')
@@ -77,11 +79,21 @@ def upgrade_controls(tag, assets, prefix):
                 (trial / (c.ASSET + '.sha256')).write_text(f'{c.digest(payload.read_bytes())}  {c.ASSET}\n')
             (trial / installer.METADATA).write_bytes(c.canonical(changed))
             try:
-                installer.install(tag, prefix, trial, 'rehearsal')
+                result = native_rehearsal_root.install(root, assets / 'install-native.py',
+                                                       tag, prefix, trial)
+                if result.returncode:
+                    message = result.stderr.decode('utf-8', 'replace').strip()
+                    raise ValueError(message.removeprefix('error: '))
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 rejection = str(exc)
             else:
                 raise c.Rejected('rehearsal-install: invalid upgrade was accepted: ' + name)
+            expected = {'digest': 'native checksum mismatch',
+                        'version': 'native version does not match metadata',
+                        'build-id': 'native version does not match metadata'}
+            c.require(rejection.startswith('truncated ELF') if name == 'truncated'
+                      else rejection == expected[name], 'rehearsal-install',
+                      'upgrade refusal differs from its control: ' + name + ': ' + rejection)
             c.require(old_bin.read_bytes() == launcher and old_jar.read_bytes() == jar,
                       'rehearsal-install', 'failed upgrade changed the old JAR installation')
             rows.append({'control': name, 'rejection': rejection, 'old_bin_sha256': c.digest(launcher),
@@ -96,11 +108,13 @@ def main():
     p.add_argument('--tag', required=True)
     p.add_argument('--assets', type=Path, required=True)
     p.add_argument('--prefix', type=Path, required=True)
+    p.add_argument('--root', type=Path, required=True,
+                   help='pinned Java-free Ubuntu rehearsal root')
     p.add_argument('--out', type=Path, required=True)
     args = p.parse_args()
     try:
         nr.installer.rehearsal_destination(args.out)
-        c.atomic_json(args.out, upgrade_controls(args.tag, args.assets, args.prefix))
+        c.atomic_json(args.out, upgrade_controls(args.tag, args.assets, args.prefix, root=args.root))
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print('REJECT ' + str(exc), file=sys.stderr)
         return 1
