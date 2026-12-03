@@ -96,6 +96,13 @@ def advance(work,name,verb,target,state,*extra,refusal=None):
                     '--env','rehearsal','--scripts-dir',state,*extra],refusal=refusal)
 
 
+def qualification_execution(info,request,run):
+    execution=request['execution']
+    c.require(request['commit']==info['head_sha']==execution['commit'] and
+              execution['run_id']==run and execution['run_attempt']==str(info['run_attempt']),
+              'rehearsal-input','qualification execution differs from the selected original run')
+
+
 def acquire_inputs(work,run):
     tag,execution=route();c.require(run.isdigit(),'rehearsal-input','qualification run required')
     prefix='repos/'+execution['repository']+'/actions/runs/'+run
@@ -118,8 +125,9 @@ def acquire_inputs(work,run):
                 p=q/name;p.parent.mkdir(parents=True,exist_ok=True)
                 with package.extractfile(member) as source,p.open('xb') as output:shutil.copyfileobj(source,output)
     actual,commit=o.advance().qualification_receipt(q,'seed-promotion');c.require(actual==receipt,'rehearsal-input','receipt differs')
+    qualification_execution(info,c.read_json(q/'request.json'),run)
     active=lockchain.load((ROOT/'scripts/native-seed-lock.json').parent);fetch.seed(active.lock,target/'active-seed')
-    metadata=dict(qualification_run=run,qualification_source=commit,receipt=receipt,
+    metadata=dict(qualification_run=run,qualification_source=commit,qualification_run_attempt=info['run_attempt'],qualification_artifact_id=row['id'],receipt=receipt,
                   provider_zip_sha256=row['digest'],complete_manifest_sha256=c.digest(c.canonical(manifest)),
                   active_lock_sha256=c.digest(active.raw),execution=execution,inventory=inventory(target))
     c.atomic_json(target/'consumer-inputs.json',metadata);shutil.rmtree(download)

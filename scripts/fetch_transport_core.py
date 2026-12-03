@@ -138,8 +138,9 @@ def _acquire(name, operation, validate, *, pin, log=None):
             header = getattr(exc, 'headers', {}).get('Retry-After') if getattr(exc, 'headers', None) else None
             if retry and status == 429 and header is not None:
                 try:
-                    requested = max(0, int(header)) if header.isdigit() else max(0, (
-                        email.utils.parsedate_to_datetime(header) - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+                    hint = header.strip()
+                    requested = max(0, int(hint)) if hint.isdigit() else max(0, (
+                        email.utils.parsedate_to_datetime(hint) - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
                     wait = max(wait, requested)
                 except (ValueError, TypeError, OverflowError, AttributeError):
                     pass

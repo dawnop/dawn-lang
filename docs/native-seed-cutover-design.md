@@ -1842,7 +1842,7 @@ python3 -B scripts/native-rehearsal-root.py run --root /tmp/install-root --work 
 
 ## 30. P3-5h：托管消费演练与有界抖动（补裁二十七）
 
-消费演练由 release workflow 的显式 `operation=rehearsal` 分支承担。晋级、回滚、撤销拒绝、无 Java 安装和真实 v0.106.0 JAR 升级保旧各占独立托管 runner，按该顺序串行；每个交易只写临时控制目录。失败保留原证据并阻止后项，不重跑凑数。B 的完整资格包从指定成功资格 run 按 provider SHA-256 获取、全清单验证，晋级仍使用原 qualification reader 与精确 compilation 校验，不授予新的控制权限。
+消费演练由 release workflow 的显式 `operation=rehearsal` 分支承担。晋级、回滚、撤销拒绝、无 Java 安装和真实 v0.106.0 JAR 升级保旧各占独立托管 runner，按该顺序串行；每个交易只写临时控制目录。失败保留原证据并阻止后项，不重跑凑数。B 的完整资格包从指定成功资格 run 按 provider SHA-256 获取、全清单验证，且包内 execution 必须与指定原始资格 run 的 source/run/attempt 一致；晋级仍使用原 qualification reader 与精确 compilation 校验，不授予新的控制权限。
 
 每项结果绑定实际 runner、source、run/attempt、原始下载字节和版本。后继 collector 等所有被描述 job/step 终态（含 Complete job），保留原始 registry，按 canonical 精确比较证据；不得在 job 内描述自身终态。收尾 job 无论前项成功或失败均执行，删除该 run 专属 prerelease 与精确远端 tag，并核验缺席。正式 tag push 和其它 dispatch operation 均不能进入消费或收尾路线。
 

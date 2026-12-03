@@ -26,7 +26,7 @@ def main():
         tmp = Path(temporary)
         payload = b'pinned input'
         def retry_after():
-            response = urllib.error.HTTPError('https://example.invalid', 429, 'limited', {'Retry-After':'37'}, None)
+            response = urllib.error.HTTPError('https://example.invalid', 429, 'limited', {'Retry-After':' 37 '}, None)
             with patch.object(fetch.urllib.request, 'urlopen', side_effect=[response, io.BytesIO(payload)]), patch.object(fetch.time, 'sleep') as sleep:
                 assert fetch.bytes_url('https://example.invalid', fetch.digest(payload)) == payload
                 assert sleep.call_args_list == [((37,), {})], sleep.call_args_list
