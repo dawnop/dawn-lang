@@ -35,6 +35,12 @@ def main():
     assert result.returncode==0 and b'cleanup' in result.stdout
     probe=subprocess.run([sys.executable,'-B',str(ROOT/'scripts/native-rehearsal-install-probe.py'),'--help'],capture_output=True)
     assert probe.returncode==0
+    info=dict(head_sha='a'*40,run_attempt=1)
+    request=dict(commit='a'*40,execution=dict(commit='a'*40,run_id='123',run_attempt='1'))
+    m.qualification_execution(info,request,'123')
+    refuses(lambda:m.qualification_execution(dict(info,head_sha='b'*40),request,'123'))
+    refuses(lambda:m.qualification_execution(info,request,'124'))
+    refuses(lambda:m.qualification_execution(dict(info,run_attempt=2),request,'123'))
     jobs=[dict(name='rehearsal consumer '+p,status='completed',conclusion='success',steps=[dict(name='Complete job',number=1,status='completed',conclusion='success')]) for p in m.EXERCISES]
     value=dict(jobs=copy.deepcopy(jobs));m.verify_set(value,jobs)
     for field,changed in [('status','in_progress'),('conclusion',None)]:
