@@ -6,11 +6,16 @@
 > 收口：Kotlin 实现归档在 `kotlin-final` tag，main 上只剩 selfhost**
 > （[m8-selfhost-only.md](history/m8-selfhost-only.md)）。本文回答一个问题：
 > **源码如何从锁定种子构建当前工具链，以及每一步靠什么验收**。JAR 链已交付；
-> D12-2 P1/P2 已交付协议与选链机制，native 源码两阶段链按下文 P4 合同实施，默认尚未切换。
+> D12-2 已交付 native 源码两阶段链；P4-0 通过 seq2 合法切到 native 默认。
+> 正式发布仍须切链后的新窗口通过 P3-6，不能沿用旧窗口样本。
 
 ## 种子（seed）
 
-**现行默认 JAR 链（M8 后）**：种子 = `scripts/seed-release.txt` 钉住的上一 release 的
+**现行默认 native 链**：`scripts/native-seed-lock.json` 的 seq2 指定 `chain=native`，
+种子仍是已资格的 v0.104.0 ELF 与其配对 std/runtime。源码 `bin/dawn` 构建并缓存当前 B，
+不直接执行旧 S；Linux x86_64、Python 3.11+ 与 C 工具链为必需项，完整合同见下文。
+
+**显式 JAR 链（自 M8 延续）**：使用 `DAWN_SEED_CHAIN=jar ./bin/dawn ...`；种子 = `scripts/seed-release.txt` 钉住的上一 release 的
 `dawn-selfhost.jar`。`bin/dawn` 首次运行自动下载到 `.dawn/seeds/` 并用它编译
 HEAD 工具链（`selfhost/` 加独立 `compiler-plan/` 及其 local dependency closure；
 `DAWN_SEED=<jar>` 指本地 jar 覆盖，不能指 ELF）。种子 jar 自带一切：编译器类、
@@ -128,7 +133,8 @@ PR 运行是子集，见下文协议段），否则拒绝这个 tag（此前的�
 1. **链选择唯一**：lock 的 `chain` 是默认的唯一真相，`DAWN_SEED_CHAIN=jar|native` 是显式覆盖；
    空串/未知值拒绝。lock/history/revoked 任一存在即严格验整链，显式 jar 也不能绕过撤销或损坏；
    全无记录时默认 jar。P2 落地时只在 native 验 S 后退出；P4-pre1/pre2 已实现显式构建及 exec B（设计 §15）。
-   pre0/pre1/pre2/pre3 不改默认，真正 P4 才通过 `advance-native-seed.py set-chain native` 生成合法历史。
+   pre0/pre1/pre2/pre3 当时不改默认；P4-0 现通过
+   `advance-native-seed.py set-chain native --reason p4-default` 生成 seq2，history/1 保存原 seq1 字节。
 2. **三种模式分别确定最终工具**：源码检出 native 执行 S→A→B、缓存并 exec 当前 B，jar exec 当前 JAR；
    源码启动器可要求 Python 3.11+。无源码 bin/ 加 build/ 部署声明为 JVM-only，由调用者显式选 jar，
    直接 exec 随部署 JAR，不自举、不调用 Python；请求 native、缺失/错误选择或种子覆盖均报错。
@@ -153,7 +159,8 @@ PR 运行是子集，见下文协议段），否则拒绝这个 tag（此前的�
    当前种子被撤销时失败关闭；恢复由维护者显式回滚到未撤销历史，不能自动选别的种子。
    JAR 三文件仍只用 `advance-seed.sh`，不手改、不把 ELF 填进 JAR 摘要表。
 7. **先实现、再冻结资格、最后切换**：pre1 builder/完整 chain receipt → pre2 两阶段缓存与三模式 →
-   pre3 site/Playground/release-native/gates/编辑器消费者逐个显式选链（不全局 jar）→ 最终 P3 → P4。
+   pre3 site/Playground/release-native/gates/编辑器消费者逐个显式选链（不全局 jar）→ P3-5 资格与演练
+   → P4-0 切默认（seq2）→ 新窗口的 P3-6 → 正式发布。
    P3 先实现 qualify `--lock`、receipt 绑定实际种子 lock、`check --base` 接 CI，补 P2 约 +8.5 s 预算；
    各前置新增 W 当刀写 Gate-Budget，改 gates.yml 要 record steps_lock，不等 P5。
 8. **最终输入与资格对象不可偷换**：S3/S4、前置实现、机制修补与 0.107.0 版本准备都先收完。
@@ -162,14 +169,16 @@ PR 运行是子集，见下文协议段），否则拒绝这个 tag（此前的�
    拟晋级 B 自身须 seed-promotion 资格与独立 verify；receipt 输入 lock 不得要求等于含该 receipt 摘要的未来 lock，
    final-inputs 证据不反写正在资格的 lock。VERSION、initial/set-chain、原型删除、merge/rebase 改变绑定身份时重核/重跑，
    不手改 receipt 或复用旧 sha 证明。补裁五第 4 条已将原型删除前移至 pre3；删除后的真实发布输入也必须资格。
-9. **发布与晋级**：P3 放行后才能真正 P4 默认切换与 v0.107.0 九件封存；tag 的 B、full build id、commit、lock、proof
+9. **发布与晋级**：P4-0 已切默认；新窗口满足七个 UTC 样本日、至少十次成功 main push 且 native 归因失败零，
+   P3-6 放行后才能 v0.107.0 九件封存。旧窗口不拼接；tag 的 B、full build id、commit、lock、proof
    冷下载聚合核对，无 Java 安装 hello，同 tag 重跑只验证。发布 B 与已资格候选 B/tag/配对树完全相符才复用其
-   seed-promotion receipt，否则重跑；再 promote 与安排 JAR 推进。任一配对失败、native 归因失败、固定点或来源身份不符，
+   seed-promotion receipt，否则重跑；再 promote 生成 seq3，与 JAR 推进分别安排。任一配对失败、native 归因失败、固定点或来源身份不符，
    停并回交，旧 S 不兼容走桥接裁定，不用 JAR fallback。D 的 pole 红灯按裁定归 CI 刀 5，不属本项观测。
 
 三类证据分别是种子 qualification、构建 chain、日常 generation receipt，互不替代；公开资产仍九件，A/C 与完整 chain receipt
 不新增为公开下载。pre1 跨 job 留存完整 receipt 90 天，并由 producer 核验实际 builder/CC；pre2 需报告热启动；
-pre3 需全量调用表、双链同树对拍与离线部署预检，ci/tile 全部 completed/success；P3 若输入变化即顺延，数据不足不切 P4。
+pre3 需全量调用表、双链同树对拍与离线部署预检，ci/tile 全部 completed/success；
+P3 若编译输入变化须重新资格，新窗口数据不足不发正式 tag。
 部署仍按 tag 先 Playground 后 site，保留 `DAWN_WASM_CC`；站点 prepare 去 JVM 属 P4 后的 D12-3。
 
 ### 链条表（早期 JAR 信任根）
@@ -315,14 +324,15 @@ P4-pre1 的 builder 与非循环资格接口见 [native-seed-cutover-design.md](
 `native-seed-qualify.py run|verify` 必须给 `--lock`，proposed B 还须给完整 pinned builder 来源；
 资格 package 绑定编译输入摘要与受测 ELF 摘要，实际 lock 摘要单独审计。
 晋级核对 ELF、配对树与编译输入，控制记录改变不要求重资格；编译输入变化必须重跑。
-本机开发 CC 使用独立 recipe，不能被 release/资格引用。默认仍 jar，显式 native 的启动器构建与缓存现已交付（设计 §15）。
+本机开发 CC 使用独立 recipe，不能被 release/资格引用。启动器构建与缓存现已交付（设计 §15），
+P4-0 已将源码默认切为 native；JAR 链继续显式可用。
 
 工具链按补裁七分层：跨主机核对 `recipe_identity`（clang、driver 解析输入、recipe/flags、ld 版本串），
 完整工具链字节与头文件清单各 receipt 如实留存；跨主机 B 须逐字节相同。本机 builder 一律记开发 stamp，
 资格与发布只接受托管环境来源，producer 还核对当前 workflow run。配方相同而 B 不同即停止回交。
 
-P4-pre2 已实现显式 native 的源码启动：`DAWN_SEED_CHAIN=native ./bin/dawn <命令>`
-调用同一 builder 构建并缓存当前 B，默认仍 jar。覆盖需要同时设置 `DAWN_NATIVE_SEED`、
+P4-pre2 已实现 native 的源码启动，P4-0 使 `./bin/dawn <命令>` 默认调用同一 builder 构建并缓存当前 B；
+`DAWN_SEED_CHAIN=native` 可显式选择这条链。覆盖需要同时设置 `DAWN_NATIVE_SEED`、
 `DAWN_NATIVE_SEED_LOCK` 与 `DAWN_NATIVE_SEED_TREE`；最后一个是包含配对 std/runtime 的根目录。
 `DAWN_PRINT_STAMP=1` 返回带 native 类型的 development 身份；
 `DAWN_NATIVE_PRINT_GENERATION=1` 返回已验证的 executable、receipt 与 stamp。
