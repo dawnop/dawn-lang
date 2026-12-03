@@ -13,7 +13,11 @@ from unittest.mock import patch
 from native_seed import builder, contract as c, inputs, import_graph, lockchain, test_support
 
 ROOT=Path(__file__).resolve().parents[1]
-CONSUMERS=('install-native.py','advance-native-seed.py','native-seed-chain.py','native-seed-rehearse.py','native-seed-archive.py','native_release.py','native_consumer.py')
+# Exact files avoid claiming directory-wide coverage for unrelated scripts.
+CONSUMERS=(ROOT/'scripts/install-native.py', ROOT/'scripts/advance-native-seed.py',
+           ROOT/'scripts/native-seed-chain.py', ROOT/'scripts/native-seed-rehearse.py',
+           ROOT/'scripts/native-seed-archive.py', ROOT/'scripts/native_release.py',
+           ROOT/'scripts/native_consumer.py')
 
 
 def direct_network(source):
@@ -53,13 +57,13 @@ def main():
             mode,raw=changed[key];changed[key]=(mode,raw+b'\n'+code.encode())
             changed['scripts/native_seed/network_fixture.py']=('100644',b'import requests\n')
             assert import_graph.audit(changed,inputs.BUILDER_FILES),'network dependency escaped'
-        tc=test_support.compiler_record();lock=lockchain.load(ROOT/'scripts').lock
+        tc=test_support.compiler_record();lock=lockchain.load((ROOT/'scripts/native-seed-lock.json').parent).lock
         before=inputs.compilation_sha(files,lock,tc);changed=dict(files)
         mode,raw=changed['scripts/install-native.py'];changed['scripts/install-native.py']=(mode,raw+b'\n')
         assert inputs.compilation_sha(changed,lock,tc)==before,'installer still changes compilation'
     check('pure builder graph and installer exclusion',closure)
     def structure():
-        for name in CONSUMERS:assert not direct_network((ROOT/'scripts'/name).read_text()),name
+        for path in CONSUMERS:assert not direct_network(path.read_text()),str(path)
         assert direct_network('import urllib.request\nurllib.request.urlopen("https://example.invalid")')
         assert direct_network('import requests\nrequests.get("https://example.invalid")')
         assert direct_network('from urllib.request import urlopen as fetch\nfetch("https://example.invalid")')

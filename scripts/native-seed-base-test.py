@@ -43,7 +43,7 @@ def fixture(tmp, name, records=True, revoked=True, duplicate=False):
     scripts = repo / 'scripts'
     scripts.mkdir(parents=True)
     shutil.copytree(ROOT / 'scripts/native_seed', scripts / 'native_seed')
-    sources = (ROOT / 'scripts/native-seed-chain.py', ROOT / 'scripts/repo_env.py',
+    sources = (ROOT / 'scripts/native-seed-chain.py', ROOT / 'scripts/fetch_transport_core.py', ROOT / 'scripts/repo_env.py',
                ROOT / 'scripts/repo.env', ROOT / 'scripts/native-seed-base.py')
     for source in sources:
         if source.exists():
