@@ -1798,3 +1798,44 @@ installer 反向导入政策，独立交付时由 producer 嵌入同一份政策
 闭包清单由 199 项变为 200 项。单独修改 installer、transport、消费适配器或单文件封包器均不改新摘要，
 修改纯政策则必须改摘要；注入 installer、网络模块或交互入口必须拒绝。旧资格仅保留历史事实，
 合并后按补裁二十五重做三项资格并重新开始七日窗口。
+
+## 29. P3-5g：发行版演练根（补裁二十六）
+
+无 Java 安装与升级尝试共用钉住字节的 Ubuntu Base 24.04.4 amd64 根。先按 Ubuntu 官方
+CD Image 签名指纹验证 SHA256SUMS.gpg，再验证 SHA256SUMS 中的 rootfs 摘要；根归档、
+签名、清单和信任公钥的摘要都入仓。Python 3、curl、ca-certificates 及其解析依赖独立钉住；
+hello 探针所需的 GCC/C 开发包作为显式 profile，不能从宿主复制库或工具链来拼根。
+.deb 使用 runner 配置镜像、钉住 snapshot、archive 的既定有序多源规则，逐源逐次留证并验摘要。
+依赖配置和 CA 更新在无网络隔离根内执行，不改宿主包管理状态。
+
+每次执行前检查根与工作目录没有 Java 可执行文件、JDK/JRE 目录或 JVM 库，并在根内重新检查
+PATH 无 java。根只读挂载；只有临时工作目录可写，DNS 是显式记录的运行配置，不挂入宿主
+CA、Python 或 C 库。TLS 保持默认验证，不提供忽略证书或跳过 origin 的接口。
+升级保旧的真实旧 JAR 启动在独立 Java 阶段核验；随后四类升级尝试在同一无 Java 根中执行，
+直接挂载该旧安装目录并逐字节验证保旧，JDK 不进入安装演练根。
+
+负控覆盖删除 ca-certificates 后真实 TLS 必拒、注入 java 必被结构检查拒、归档或包摘要不符必拒。
+本夹具、清单和测试在构建闭包之外；加入它们不得改变 compilation、tile inputs、push steps
+或窗口形态。installer、生产协议与控制记录不变；本刀只验证机制，不执行正式五项演练。
+
+### 29.1 固定来源与复验入口
+
+基底取自 [Ubuntu Base 官方目录](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/)，
+按 [Ubuntu 官方验签步骤](https://ubuntu.com/tutorials/how-to-verify-ubuntu)核验完整指纹
+`843938DF228D22F7B3742BC0D94AA3F0EFE21092`。24.04.4 amd64 归档的 SHA-256 为
+`c1e67ef7b17a6300e136118bd1dc04725009cb376c1aad10abcf8cd453628d58`。
+原始签名清单、公钥和签名保存于 `scripts/native-rehearsal-trust/`，每次物化均先验摘要和 GPG
+签名，再读取 rootfs；不重新信任滚动目录里可能变化的清单。全部包的 snapshot 为
+`20261203T000000Z`，入仓前对照签名 APT 索引，且逐件实测该 snapshot 下的实际字节。
+最小安装 profile 共 32 包；包含 hello 编译依赖的 profile 共 74 包，完整版本与摘要见
+`scripts/native-rehearsal-inputs.json`。
+
+```sh
+python3 -B scripts/native-rehearsal-root.py prepare --profile install --cache /tmp/root-inputs --out /tmp/install-root
+python3 -B scripts/native-rehearsal-root.py run --root /tmp/install-root --work /tmp/install-work --network -- /usr/bin/python3 /work/install-native.py --tag rehearsal-p3-123-1 --env rehearsal --prefix /work/installed
+```
+
+工作目录须预先创建，放入九件资产中原始的独立 installer；演练传输与真实 origin 检查照常执行。
+升级入口 `native-seed-rehearse.py` 必须显式提供同一根的 `--root`，不允许退回宿主执行安装。
+每个错误升级还必须匹配对应的摘要、版本、build identity 或截断 ELF 拒绝原因，不能用 TLS
+或根配置错误冒充升级保旧成功。

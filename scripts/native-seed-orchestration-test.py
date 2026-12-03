@@ -822,6 +822,7 @@ def main():
         ok('fail-fast: false' in workflow and workflow.count('if: always()')>=3 and 'retention-days: 90' in workflow,
            'workflow preserves failures and complete evidence')
     subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-consumer-fetch-test.py')], check=True)
+    subprocess.run([sys.executable, '-B', str(ROOT/'scripts/native-rehearsal-root-test.py')], check=True)
     print('OK: '+str(passed)+' orchestration controls')
 
 
