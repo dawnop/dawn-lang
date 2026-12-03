@@ -48,7 +48,7 @@ class PushControls(unittest.TestCase):
         (root / 'selfhost/src/main.dawn').write_text('')
         (root / 'bin').mkdir()
         (root / 'scripts/native-seed-lock.json').parent.mkdir()
-        for name in ('bin/dawn', 'scripts/seedjar.sh', 'scripts/native-seed-chain.py',
+        for name in ('bin/dawn', 'scripts/seedjar.sh', 'scripts/native-seed-chain.py', 'scripts/fetch_transport_core.py',
                      'scripts/repo_env.py', 'scripts/repo.env'):
             shutil.copy2(ROOT / name, root / name)
         shutil.copytree(ROOT / 'scripts/native_seed', root / 'scripts/native_seed')
