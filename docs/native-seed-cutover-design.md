@@ -1,6 +1,6 @@
 # Native 种子链生产切换（D12-2 P）设计
 
-> 状态：**current**（已采纳，2026-11-25；补裁一至四与 P1/P2 落地见 §10 至 §13；§13 是 P4 native 链与启动器的合同，pre2 显式缓存见 §15，尚待最终资格）。
+> 状态：**current**（已采纳，2026-11-25；补裁一至四与 P1/P2 落地见 §10 至 §13；§13 是 P4 native 链与启动器的合同，pre2 缓存见 §15，P3-5 资格与演练见 §31，P4-0 默认切换与新窗口见 §32）。
 >
 > 前置：[native-seed-input-contract-design.md](native-seed-input-contract-design.md)（K1-K5，资格工具与隔离原型已交付，生产 no-go）。
 > 本页覆盖 P0-P5 及补裁四新增的 P4-pre0/pre1/pre2/pre3；前置开发不授权改默认或发版。不含 D12-3（站点 prepare 去 JVM），它依赖本页 P 的 builder 合同，在 P4 之后另起设计页。
@@ -11,7 +11,7 @@
 ### 1.1 P0 时的基线（历史快照）
 
 以下是 P0 的八件/schema 1 旧状态。P1 已实现九件/schema 2 与不可覆盖发布，P2 已实现 lock 消费；
-P3-4 已生成首份真实 qualified lock，来源与 F1 候选证据见 §21；P3 生产放行尚未完成，源码启动器默认仍 jar，显式 native 两阶段缓存见 §15。
+P3-4 已生成首份真实 qualified lock，来源与 F1 候选证据见 §21；当前源码默认已由 P4-0 切为 native（§32），正式发布仍待新窗口 P3-6 放行。
 
 - **发布合同是八件资产，schema 1**。`.github/workflows/release.yml` 的 publish 步把资产分成两张表：
   `INSTALL_ASSETS`（`dawn-selfhost.jar`、`dawn-selfhost.jar.sha256`、`dawnc-linux-x86_64`、
@@ -365,15 +365,18 @@ K5 的 P 前 no-go 清单第 4 项（原型与模块 installer 不替代生产�
 
 ### 5.1 P4
 
-前提：P0 至 P3 全部验收，且门槛 (a)(b) 满足。v0.106.0 已先发（旧八件合同的最后一版）。
+补裁三十将默认切换前移为 P4-0：先合法切到 native，再按新形态完成七日/十次窗口。
+v0.106.0 已先发（旧八件合同的最后一版）；首个 schema 2 正式发布仍以 P3-6 放行和门槛 (a)(b) 满足为前提。
 
-1. `VERSION=0.107.0` 已在 P3 冻结前准备；P3 放行后通过 `advance-native-seed.py set-chain native` 生成合法历史，不能手改默认。
+1. `VERSION=0.107.0` 已在 P3 冻结前准备；P4-0 用
+   `advance-native-seed.py set-chain native --reason p4-default` 生成 seq2，不能手改默认。
+   合并后的第一次合格 main push 开新窗口，旧窗口作废、不迁移；新窗口 P3-6 放行后，
    精确 tag commit 的实际输入、lock、合并及原型删除均须重核并满足 §13.7，等 main CI 全绿后只推该 tag（禁止 `git push --tags`）。
 2. release.yml 按 §2.5 发九件；失败走状态机，不覆盖。
 3. **真实 tag 冷下载与同提交聚合**：在干净环境下载九件，跑聚合与 installer；metadata 的 `release.commit` 等于 tag
    commit，`bootstrap.seed` 等于该 commit 里的 lock。
 4. 冷下载发布 B，与 P3 待晋级 B、tag commit、配对 std/runtime 逐项对账；相同才可消费该 B 的 `seed-promotion` receipt，否则重新资格及独立 verify。
-   然后用 `advance-native-seed.py promote v0.107.0` 晋级（§3.3），JAR 三文件仍由原入口按发布安排推进。
+   然后用 `advance-native-seed.py promote v0.107.0` 晋级为 seq3（§3.3），JAR 三文件仍由原入口按发布安排推进。
 5. 部署仍按既有规则以 tag 为准：先 Playground 后站点，站点带 `DAWN_WASM_CC`。native 种子只换构建链，
    对同 tag、同配方可比的 C/wasm/site 文件集逐字节对拍并做既有服务/CLI 验收；pre3 必须列明文件集。
    JAR 与 ELF、不同链来源 receipt 分别核身份，不能要求它们互相字节相等，也不能据此豁免可比运行产物。
@@ -693,7 +696,8 @@ pre3 的完成证据须包含扩展后的全量调用表及未迁入口为零的
 
 ### 13.7 刀序、验收与停止判据
 
-每刀一 PR；pre0/pre1/pre2/pre3 全部保持默认 jar。S3/S4 与全部前置实现完成，再冻结 P3 输入，P3 放行后才有真正 P4。
+每刀一 PR；pre0/pre1/pre2/pre3 当时全部保持默认 jar。S3/S4 与全部前置实现完成后冻结 P3 输入；
+补裁三十现将 P4-0 切默认放在 P3-5 之后、新窗口 P3-6 之前，正式 tag 仍待 P3-6 放行。
 
 | 刀 | 内容与验收 | 停止判据 |
 |---|---|---|
@@ -702,12 +706,14 @@ pre3 的完成证据须包含扩展后的全量调用表及未迁入口为零的
 | P4-pre2 启动器 | 两阶段 generation、输入/ELF/toolchain stamp、锁和原子提交；默认 jar，显式 native 可用；三模式行为与 Python 边界明确。验 argv/cwd/退出码、热命中零编译、逐类输入失效、中断/并发/污染拒绝，native Java exec=0；报告冷/热实测 | 自动回退、直接执行旧 S、跨链缓存混用、dirty 源未失效或 native 需要 JVM，任一拒绝合并 |
 | P4-pre3 消费者 | §13.6 逐入口钉链并扩展间接调用；双链同树对拍、部署离线预检；README 英文先改与译本同步；原型引用迁移与删除输入安排；所有应执行 gates/ci/tile completed/success，steps_lock/Gate-Budget 完整 | site/Playground 仍猜 JAR、oracle 同源、暗增 N 次冷建或预算无来源，不切默认 |
 | P3 机制修补与最终资格 | 先让 qualify 接 `--lock` 并验证实际种子绑定；`check --base` 接 CI 并补 P2 预算；机制可在前置期间单独 PR，但 gates.yml 写者串行。最终冻结后 initial/真实 lock、三组配对、B 自身种子资格与独立 verify、五项演练、七日观测全部齐备 | 输入在变则顺延；任一配对失败或 native seed 归因失败，P4 停并回交；失败样本不得删除再凑 3/3 |
-| P4 默认与首个 schema 2 发布 | P3 放行；合法 set-chain 历史、精确 tag commit 证据和完整门禁；v0.107.0 九件封存。冷下载聚合核 B/full build id/commit/lock/proof，无 Java 安装 hello，同 tag 重跑只验证；源码默认执行当前 B，显式 jar 可用 | 资格/观测失格、E2、聚合不符或部署可比产物不符，停并回交；不改已发布资产，错版新 tag |
+| P4-0 默认切换 | P3-5 关账；合法 seq2 chain 历史与完整门禁，compilation、recipe、B、job/steps 与准备形态不变；合并开新窗口 | 除 lock 与窗口形态摘要外有变化即停报；不得改 workflow/gates |
+| P4 首个 schema 2 发布 | 新窗口 P3-6 放行；精确 tag commit 证据和完整门禁；v0.107.0 九件封存。冷下载聚合核 B/full build id/commit/lock/proof，无 Java 安装 hello，同 tag 重跑只验证；源码默认执行当前 B，显式 jar 可用 | 资格/观测失格、E2、聚合不符或部署可比产物不符，停并回交；不改已发布资产，错版新 tag |
 | P4 后晋级 | 发布 B 与 P3 候选 B、tag commit、配对树完全相同才复用 B 的 seed-promotion receipt，否则重跑资格与独立 verify；advance-native-seed promote，JAR 原协议另推进；新 S 能编当前源且回滚演练可用 | receipt 对象是旧 S 或错 tag 即拒绝；不得以“旧 S 造出 B”替代“B 可作 S” |
 
 最终冻结顺序：S3/S4、全部 P4-pre、P3 机制修补与 0.107.0 版本准备收完 → initial-seed 资格并生成真实 lock（仍 jar）
-→ 对实际 lock/commit/tree 重新冻结 → P3 最终输入资格、三组配对、拟晋级 B 的种子资格及独立 verify、演练、七日观测
-→ 满足门槛才切默认并发布 → 冷下载对账与晋级 → P5 长期预算收口；D12-3 另起设计。
+→ 对实际 lock/commit/tree 重新冻结 → P3 最终输入资格、三组配对、拟晋级 B 的种子资格及独立 verify、演练
+→ P4-0 合法切默认（seq2 chain）→ 新形态七日/十次窗口与 P3-6 放行 → 正式发布
+→ 冷下载对账与晋级（seq3 promote）→ P5 长期预算收口；D12-3 另起设计。
 
 `initial`、`set-chain`、VERSION、原型删除、merge/rebase 都可能改变当前协议绑定的 commit/tree。
 补裁五已把 P0 隔离 schema 2 原型的引用迁移与删除前移到 pre3；
@@ -723,7 +729,8 @@ P3 的 `--lock` 与晋级消费者必须把这条非循环关系落实为可验�
 三组配对是同一最终冻结输入的两次完整重链为一组、共三组；P1 六个 runner 成功不等于 P3 3/3。
 七日按补裁一为至少七个有样本日、至少十次成功 main push 经过 native 路径、归因失败零。
 默认 jar 时可通过显式 native 固定路径观测，但须覆盖最终 selector/lock/失败语义与准备成本；
-默认切换若改变 job/steps/实际成本，须先消除差异或重新起窗。K5/P1 旧证据不替代最终 P3。
+P4-0 因 lock 摘要变化必开新窗口，不迁移默认 jar 时的样本；若另改变 job/steps/准备形态或成本，须停报。
+正常墙钟抖动逐次留档，仍须在已登记的单次冷建与 680 秒预算内。K5/P1 旧证据不替代最终 P3。
 D 的 pole 红灯仍归 CI 刀 5，不属本项观测；不降低 native 归因审计标准。
 
 ### 13.8 尚须定稿的实施边界
@@ -1510,8 +1517,10 @@ producer 继续核当前 run 与完整 chain receipt。只创建指向当前 dis
 
 The sequence 1 qualification belongs to the previous compilation definition. P3-4b retained it
 and investigated possible transitions. Ruling 17 resolves that question: preserve sequence 1,
-record new qualifications as separate assets, and append sequence 2 only when a new released B
-passes normal promotion. No revoke, repeated initial or requalification transition is introduced.
+record new qualifications as separate assets, and retain the original control bytes. Ruling 30
+sets the next transitions to sequence 2 for `set-chain native --reason p4-default`, then sequence 3
+when the released v0.107.0 B passes normal promotion. No revoke, repeated initial or
+requalification transition is introduced.
 `check --base` still requires the original control bytes. See §23 for the reader audit.
 
 
@@ -1909,3 +1918,43 @@ python3 -B scripts/native-rehearsal-root.py run --root /tmp/install-root --work 
 窗口起点保持 **2026-12-03T00:58:02Z**，即 [F0‴ 首次全绿 main push](https://github.com/dawnop/dawn-lang/actions/runs/47007576247) 的创建时间。截至 **2026-12-03T13:38:09Z**，官方只读读者枚举 main push 及两条资格 workflow 得到 **1 个 UTC 样本日 / 3 次成功 main push**，native 归因失败 0。qualification、rehearsal、分支 CI 与外部集群不增加 main 样本。
 
 当前 observation_ready=false。七个有样本日且至少十次成功 main push 的 P3-6 收口仍按原规则独立完成；本索引不授权 P4、默认链切换、正式 tag、正式发布或部署。
+
+## 32. P4-0：默认 native 与新窗口（补裁三十，2026-12-03）
+
+§31 保留 P3-5 收尾时的资格、演练与旧窗口快照。补裁二十九确认 P3-5 关账，补裁三十调整顺序：
+先合法切默认，再在新窗口完成 P3-6，之后才能正式 tag。旧窗口起点 2026-12-03T00:58:02Z
+及其样本作废、不迁移，不把 PR 或外部门禁当作成功 main push。
+
+本刀以 main `6ae173fc43c1f5c11e4d5ceac4253d074ae4ee25` 为基点；其全部
+[push workflow](https://github.com/dawnop/dawn-lang/actions/runs/47135933678) completed/success，
+59 个实际 job 全 success，600 个 steps 全 success/skipped 后，执行唯一一次
+`python3 -B scripts/advance-native-seed.py set-chain native --reason p4-default`。
+没有手改控制记录；history/1 与该基点的 seq1 lock 原字节相同，history/0 保留原样。
+
+| 身份 | 切换后实测 |
+| --- | --- |
+| active lock | seq2，qualified，chain=native，transition=chain，reason=p4-default |
+| lock SHA-256 | `d25981a9dea449c59699acee1466c627577713ace8743dffdf152b81a0b73cd1` |
+| history/1，即旧 seq1 | `c4ccabf76c5eb236e6761b26695e0bae1f98d42c2cd4591b4d1e268e1fb33b3b`，逐字节相同 |
+| compilation | `9af6a7c0b8b629542aba2b4c52b85a7504aa79c68da6d4c8aeadf06a68915922`，不变 |
+| recipe identity | `787ca4038c64b8d163689ec04bfe213c5e3be12118c85609ed8417333cfe976f`，不变 |
+| 构建闭包 | 200 项，195 文件与 5 missing sentinel，逐项字节与模式不变 |
+| 计划集合 | 57 gate jobs / 222 run steps / 31 families，全部 workflow 与 steps lock 字节不变 |
+| 新窗口形态 | `ecbb02543b25460853fb2c24e7eb6a1fae00446dcb496e48f99b3836c2b23be5` |
+| tile inputs | `969bf723414c`，不变 |
+
+新形态由现行 `observation.identity` 在基点终态的真实 59 jobs / 600 steps 上重算，
+与旧形态相比只有 lock 字段改变；这是切链后的预期身份，不是已发生的新 main 样本。
+合并后的首个合格 main push 才是新窗口起点。准备形态仍为显式 native、空 generation 缓存、
+一次 S→A→B、locked-release seed、Git 配对树，预算仍 680 秒；正常墙钟抖动逐次留档。
+任何 compilation、recipe、B、job/steps 或准备策略/预算变化均须停报。
+
+seq2 仍使用 v0.104.0 S 与原配对 std/runtime、原种子资格引用，未 promote。
+§31 的三项正式资格与五项演练保留原 source/run/receipt，不改签；旧窗口样本不随资格包迁移。
+新窗口满足至少七个 UTC 样本日、至少十次成功 main push 且 native 归因失败零，由 P3-6 独立收口。
+之后发布 v0.107.0 的 B，核实际身份并正常 promote 才生成 seq3。
+恢复 jar 默认须 `set-chain jar` 追加下一序号并重起窗口，不能 revert 删除 seq2 历史。
+
+本刀不改 VERSION、JAR 三文件、构建代码、workflow/gates 或 tile inputs；不推 tag、不发布、不部署。
+README 英文正本与中文译本同步，英文发行正文在
+[v0.107.0-release-notes.en.md](v0.107.0-release-notes.en.md)，正式发布状态仍为 proposed。

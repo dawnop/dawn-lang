@@ -70,7 +70,8 @@ comptime 字节常量设计：[comptime-bytes-design.md](comptime-bytes-design.m
 
 ## 当前架构与流程
 
-[v0.107.0 发布说明草稿](v0.107.0-release-notes.md)（proposed，尚未发布）。
+[v0.107.0 英文发行正文](v0.107.0-release-notes.en.md)与
+[中文说明及准备状态](v0.107.0-release-notes.md)（均 proposed，尚未发布；源码默认已切 native）。
 
 [JVM 差分输出与 perf-data 审查](jvm-perf-data-audit.md)。
 

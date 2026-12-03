@@ -138,10 +138,11 @@ digest. A release asset is never replaced after it is published: a wrong release
 is fixed by a new tag.
 
 **From a checkout**, which is what the rest of this file assumes: `./bin/dawn`
-uses the seed lock's default chain, currently `jar`. Select `DAWN_SEED_CHAIN=jar`
-for JVM output, Java dependencies, `lock`, or Java-aware LSP sessions. Select
-`DAWN_SEED_CHAIN=native` for the source native chain: it builds and caches
-S → A → B from current sources and runs B. Source launchers need Python 3.11+;
+uses the seed lock's default chain, now `native`. It builds and caches
+S → A → B from current sources and runs B. Select `DAWN_SEED_CHAIN=jar`
+for JVM output, Java dependencies, `lock`, or Java-aware LSP sessions.
+`DAWN_SEED_CHAIN=native` explicitly selects the default native chain.
+Source launchers need Python 3.11+;
 the native chain also needs Linux x86_64 and a C toolchain. Neither chain falls
 back to the other. The JAR seed is verified against `scripts/seed-checksums.txt`;
 the native seed and its paired std/runtime are verified against the seed lock.
@@ -327,7 +328,7 @@ Choose the entry point explicitly:
 | Entry point | Compiler host and default build output |
 |---|---|
 | Installed `dawn` | Native C backend; `dawn build app -o app` writes a native executable. Linux x86_64 only. |
-| Checkout `./bin/dawn` | Selected source chain, currently JAR by default. `DAWN_SEED_CHAIN=jar ./bin/dawn build app -o app.jar` writes an executable JAR and requires JDK 21+. Explicit `native` builds and runs current B on Linux x86_64. Both source chains need Python 3.11+. |
+| Checkout `./bin/dawn` | Native source chain by default: builds and runs current B on Linux x86_64, with a C toolchain; `./bin/dawn build app -o app` writes a native executable. `DAWN_SEED_CHAIN=jar ./bin/dawn build app -o app.jar` writes an executable JAR and requires JDK 21+. Both source chains need Python 3.11+. |
 | `java -jar /absolute/versioned/dawn-selfhost.jar` | Explicit JVM toolchain from that release, with the same JVM build output. Requires JDK 21 or newer. |
 
 The installed command does not switch to Java after a failure. Putting a checkout's
@@ -338,8 +339,8 @@ selecting a particular compiler in an editor.
 as the entry point).
 
 ```bash
-# Needs JDK 21. The first run downloads the seed (the previous release's
-# dawn-selfhost.jar) automatically and compiles HEAD with it.
+# Needs Linux x86_64, Python 3.11+ and a C toolchain. The first run fetches
+# the locked native seed and its paired libraries, then builds current stage B.
 ./bin/dawn run examples/projects/hello_mod        # compile and run (single file or multi-module project)
 ./bin/dawn test <target>                    # run the test blocks inlined in the source (stripped at build)
 DAWN_SEED_CHAIN=jar ./bin/dawn build <target> -o app.jar        # JVM backend: an executable jar
@@ -372,7 +373,7 @@ the JAR with GraalVM `native-image`, and `use java` still works. Installed `dawn
 builds through C, embeds `std` and the runtime, and refuses `use java`; it rejects
 `--native` because native output is already its default. The JAR seed remains
 `scripts/seed-release.txt`; native source bootstrapping has its own qualified seed
-lock. The default chain is still JAR, and the JVM backend remains a first-class target.
+lock. The default source chain is native; the explicit JVM backend remains a first-class target.
 The rest is in [docs/native-driver-plan.md](docs/native-driver-plan.md).
 
 ## Documentation
@@ -411,9 +412,10 @@ handlers, package management, and the
 design documents under `docs/`, and [docs/history.md](docs/history.md) lists them in
 order, one entry each.
 
-The [v0.107.0 release draft](docs/v0.107.0-release-notes.md) (Chinese) describes
-the migration. Version preparation retains the JAR default; the native default
-and publication still require P3 approval and the P4 cutover.
+The [v0.107.0 release notes](docs/v0.107.0-release-notes.en.md) describe the
+migration ([Chinese status and notes](docs/v0.107.0-release-notes.md)). Source
+checkouts now default to native. Publication remains pending the required
+observation period after this default change.
 
 ## Roadmap and contributing
 

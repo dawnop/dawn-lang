@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 **Dawn** —— 一门自制语言，有 JVM 字节码与 Core IR → C → ELF 两个后端。
 编译器**已自举且只此一套**：`selfhost/` 用 Dawn 写成（词法到 codegen + LSP），
 JAR 链从上一 release 的种子 JAR 自举；native 链从配对 std/runtime 的已资格 ELF 自举。
-源码 native 启动器构建 S→A→B 并执行当前 B，release/资格再构建 C 验 B==C；默认仍 jar。
+源码启动器默认走 native，构建 S→A→B 并执行当前 B，release/资格再构建 C 验 B==C。
+P4-0 通过合法 set-chain 生成 seq2；JVM 能力由调用者显式选择 jar。
 最初的 Kotlin 实现归档在 `kotlin-final` tag。
 它不是玩具：同作者的 [dawnop-site](https://github.com/dawnop/dawnop-site)
 整个生产后端（博客 + 网盘 + WebDAV）100% 跑在它编出来的代码上。
@@ -26,6 +27,7 @@ JAR 链从上一 release 的种子 JAR 自举；native 链从配对 std/runtime 
   `README.zh-CN.md` 是它的译本。**改对外文案时先改英文，再改中文译本**——
   译本头部的 `<!-- doc-check: translation-of ... @ <digest> -->` 记着原文的摘要，
   英文一动、中文没跟，`scripts/doc-check.py` 就红（登记表在该脚本的 `TRANSLATIONS`）。
+  公开发行正文 `docs/v0.107.0-release-notes.en.md` 同样用英文；中文说明另记准备与放行状态。
   方向是这么定的：谁是派生物，腐烂就落在谁身上；对外层的读者大多不读中文，
   把英文做成派生物等于把腐烂藏在最多人看、最没人校对的那一面。
 - **提交信息也是英文**，一行祈使句主题。这里曾长期写着 `type(scope): 中文摘要`——
@@ -174,10 +176,12 @@ release）、`selfhost-run-diff.sh`（CLI 转写）、`selfhost-fmt-diff.sh`（�
 
 ## 发布与跨仓契约
 
-版本在 `selfhost/src/version.dawn` 的 `VERSION`。D12-2 当前处于前置开发，
-**P3 未放行前禁止正式 tag**；pre0/pre1/pre2/pre3 不切默认。0.107.0 的版本准备必须在
-最终输入冻结前完成，不能在资格后临时 bump。P3 要求最终输入资格、拟晋级 B 自身的种子资格与
-独立 verify、三组重链配对、七个有样本日且至少十次成功 main push 的 native 归因失败零及演练。
+版本在 `selfhost/src/version.dawn` 的 `VERSION`，当前为 0.107.0，已在最终输入冻结前准备。
+D12-2 P3-5 的最终输入资格、拟晋级 B 自身资格与独立 verify、三组重链配对及五项演练已通过。
+P4-0 先通过 `set-chain native --reason p4-default` 生成 seq2 并切默认，再开始新形态窗口；
+旧窗口样本不迁移。**P3-6 未在新窗口达到七个 UTC 样本日、至少十次成功 main push 且 native
+归因失败零并放行前，禁止正式 tag。** pre0/pre1/pre2/pre3 保持 jar 是这些历史阶段的边界。
+后续发布 B 并核实际身份后，promote v0.107.0 才生成 seq3；不能在资格后临时 bump。
 具体条件见 [native-seed-cutover-design.md](docs/native-seed-cutover-design.md) §13。
 放行后提交并等 main CI 通过，再推精确 tag ref（`git push origin refs/tags/<tag>`）；
 禁止 `git push --tags`。`release.yml` 并行执行 native S→A→B→C 与双 JDK JAR reference，
