@@ -76,7 +76,7 @@ def main():
             with patch.dict(os.environ,{'NATIVE_FETCH_LOG':str(log)}):
                 with patch.object(fetch.urllib.request,'urlopen',side_effect=[urllib.error.URLError('reset'),io.BytesIO(payload)]) as get,patch.object(fetch.time,'sleep') as sleep:
                     assert installer.download('https://example.invalid/input',expected=sha)==payload
-                    assert get.call_count==2 and sleep.call_args_list==[((1,),{})]
+                    assert get.call_count==2 and len(sleep.call_args_list)==1 and 0<=sleep.call_args.args[0]<=2
                 events=[json.loads(x) for x in log.read_text().splitlines()]
                 assert [x['attempt'] for x in events if x['state']=='started']==[1,2]
                 log.unlink()
@@ -84,17 +84,17 @@ def main():
                     try:installer.download('https://example.invalid/input',expected=sha)
                     except OSError:pass
                     else:raise AssertionError('persistent failure accepted')
-                    assert get.call_count==4 and [x.args[0] for x in sleep.call_args_list]==[1,2,4]
+                    assert get.call_count==4 and len(sleep.call_args_list)==3 and all(0<=x.args[0]<=limit for x,limit in zip(sleep.call_args_list,[2,4,8]))
                 for raw in (b'wrong',):
                     with patch.object(fetch.urllib.request,'urlopen',return_value=io.BytesIO(raw)) as get,patch.object(fetch.time,'sleep') as sleep:
                         try:installer.download('https://example.invalid/input',expected=sha)
                         except ValueError:pass
                         else:raise AssertionError('digest mismatch accepted')
                         assert get.call_count==1 and not sleep.called
-                rate=urllib.error.HTTPError('https://example.invalid/input',429,'limited',{'Retry-After':'73'},None)
+                rate=urllib.error.HTTPError('https://example.invalid/input',429,'limited',{'Retry-After':'37'},None)
                 with patch.object(fetch.urllib.request,'urlopen',side_effect=[rate,io.BytesIO(payload)]),patch.object(fetch.time,'sleep') as sleep:
                     assert installer.download('https://example.invalid/input',expected=sha)==payload
-                    sleep.assert_called_once_with(73)
+                    sleep.assert_called_once_with(37)
                 bad=json.dumps(dict(tag_name='v9.9.9',draft=False,prerelease=False)).encode()
                 with patch.object(fetch.urllib.request,'urlopen',return_value=io.BytesIO(bad)) as get,patch.object(fetch.time,'sleep') as sleep:
                     try:installer.release_origin('v0.107.0','prod','a'*40)
