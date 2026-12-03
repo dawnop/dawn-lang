@@ -22,8 +22,9 @@ import native_fetch as fetch
 from native_seed_acquire import acquire_package
 
 HERE = Path(__file__).resolve().parent
-MANIFEST = HERE / 'native-rehearsal-inputs.json'
-TRUST = HERE / 'native-rehearsal-trust'
+ROOT = HERE.parent
+MANIFEST = ROOT / 'scripts/native-rehearsal-inputs.json'
+TRUST = ROOT / 'scripts/native-rehearsal-trust'
 SIGNER = '843938DF228D22F7B3742BC0D94AA3F0EFE21092'
 SEARCH_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 JAVA_FILES = frozenset(('java', 'javaw', 'javac', 'javap', 'javadoc', 'jar',
@@ -112,7 +113,9 @@ def sandbox(root, work, command, *, network=False):
             '--bind', str(work), '/work', '--bind', str(work / 'tmp'), '/tmp',
             '--proc', '/proc', '--dev', '/dev', '--chdir', '/work',
             '--setenv', 'PATH', SEARCH_PATH, '--setenv', 'HOME', '/work/home',
-            '--setenv', 'TMPDIR', '/tmp', '--setenv', 'LANG', 'C.UTF-8',
+            # /work is this namespace's private temporary root. Keep the
+            # mapped old installation inside the unchanged rehearsal policy.
+            '--setenv', 'TMPDIR', '/work', '--setenv', 'LANG', 'C.UTF-8',
             '--setenv', 'PYTHONDONTWRITEBYTECODE', '1',
             '--setenv', 'NATIVE_FETCH_LOG', '/work/fetch-attempts.jsonl']
     if network:
