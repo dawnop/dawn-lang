@@ -8,9 +8,9 @@ is compared, never replaced, and nothing here deletes anything. The state
 machine is docs/native-seed-cutover-design.md section 2.5.
 
 The pivot is the order. `dawn-toolchain.json` is uploaded last and is the seal:
-before it exists every consumer refuses the release (no metadata), so a
-half-published release is invisible to the trust chain. After it exists the
-release is sealed and this tool can only verify it.
+only an asset in state `uploaded` counts as present. A `starter` placeholder
+is an interrupted upload requiring manual incident handling. After metadata
+is uploaded the release is sealed and this tool can only verify it.
 
 States on entry, from the release's asset listing:
   R0  no release            create it, then R1
@@ -20,6 +20,7 @@ States on entry, from the release's asset listing:
   E1  sealed, name missing  fail (re-uploading would mint a trusted asset)
   E2  bytes differ          fail; the maintainer decides, usually a new tag
   E3  a contract name twice fail
+  E5  upload not completed  fail; manual incident handling, never delete or replace
 
 Two asset classes. The identity assets (all but the two reports) must equal
 the bytes this run rebuilt. The reports are adopted: the pub-API diff is taken
@@ -70,7 +71,7 @@ class Gh:
                  *(["--prerelease", "--verify-tag"] if environment.MODE.get() == "rehearsal" else []))
 
     def assets(self, tag):
-        return [a["name"] for a in native_fetch.release_info(tag, repo=self.repo)["assets"]]
+        return native_fetch.release_info(tag, repo=self.repo)["assets"]
 
     def download(self, tag, name):
         return native_fetch.release_asset(tag, name, repo=self.repo)
@@ -93,6 +94,19 @@ def validate_report(name, data):
         c.require(len(data) > 0, "published-report", f"{name} is empty")
 
 
+def uploaded_names(assets, tag):
+    names = [asset["name"] for asset in assets]
+    for name in nr.UPLOAD_ORDER:
+        c.require(names.count(name) <= 1, "published-duplicate", f"{name} appears {names.count(name)} times")
+    for asset in assets:
+        if asset["name"] in nr.UPLOAD_ORDER:
+            c.require(asset.get("state") == "uploaded", "published-interrupted-upload",
+                      f"{asset['name']} on {tag} has state {asset.get('state')!r}; "
+                      "interrupted upload: expected 'uploaded'; manual incident handling required; "
+                      "nothing was deleted or replaced (docs/native-seed-cutover-design.md section 2.5.1)")
+    return [asset["name"] for asset in assets if asset.get("state") == "uploaded"]
+
+
 def publish(gh, tag, directory, patience=3, delay=5.0, log=print):
     directory = Path(directory)
     nr.aggregate(directory, tag)
@@ -102,9 +116,7 @@ def publish(gh, tag, directory, patience=3, delay=5.0, log=print):
         if not gh.exists(tag):
             log(f"R0: no release {tag}; creating it")
             gh.create(tag)
-        names = gh.assets(tag)
-        for name in nr.UPLOAD_ORDER:
-            c.require(names.count(name) <= 1, "published-duplicate", f"{name} appears {names.count(name)} times")
+        names = uploaded_names(gh.assets(tag), tag)
         sealed = SEAL in names
         if sealed:
             missing = [name for name in nr.UPLOAD_ORDER if name not in names]
@@ -139,7 +151,7 @@ def publish(gh, tag, directory, patience=3, delay=5.0, log=print):
                 # moment later. Look again before calling it a failure.
                 for _ in range(patience):
                     time.sleep(delay)
-                    if name in gh.assets(tag):
+                    if name in uploaded_names(gh.assets(tag), tag):
                         break
                 else:
                     raise
@@ -149,7 +161,7 @@ def publish(gh, tag, directory, patience=3, delay=5.0, log=print):
         # Final check on what is actually published, not on what we meant to publish.
         final = Path(scratch) / "published"
         final.mkdir()
-        listing = gh.assets(tag)
+        listing = uploaded_names(gh.assets(tag), tag)
         for name in nr.UPLOAD_ORDER:
             c.require(listing.count(name) == 1, "published-count",
                       f"release asset {name} appears {listing.count(name)} times; expected exactly once")

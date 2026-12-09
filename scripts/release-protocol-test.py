@@ -88,6 +88,9 @@ class FakeGh:
         self.fail_at = None
         self.cut_off = False
         self.late = {}
+        self.starter = False
+        self.states = {}
+        self.downloads = []
 
     def exists(self, tag):
         return tag in self.releases
@@ -97,9 +100,12 @@ class FakeGh:
         self.releases[tag] = {}
 
     def assets(self, tag):
-        return sorted(self.releases[tag]) + sorted(self.late.get(tag, {}))
+        return [dict(name=name, state=self.states.get((tag, name), "uploaded"))
+                for name in sorted(self.releases[tag]) + sorted(self.late.get(tag, {}))]
 
     def download(self, tag, name):
+        assert self.states.get((tag, name), "uploaded") == "uploaded", "an unfinished upload was downloaded"
+        self.downloads.append(name)
         store = {**self.releases[tag], **self.late.get(tag, {})}
         return store[name]
 
@@ -110,7 +116,10 @@ class FakeGh:
         if self.fail_at is not None and len(self.uploads) == self.fail_at:
             if self.cut_off:
                 self.late.setdefault(tag, {})[name] = Path(path).read_bytes()
-            raise subprocess.CalledProcessError(1, "gh release upload")
+            if self.starter:
+                self.releases[tag][name] = b""
+                self.states[tag, name] = "starter"
+            raise subprocess.CalledProcessError(1, "gh release upload", stderr=b"HTTP 502: Bad Gateway")
         self.releases[tag][name] = Path(path).read_bytes()
 
 
@@ -333,6 +342,12 @@ def main():
                     raise AssertionError("installer accepted " + name)
 
         # ---- the publisher: states, interruption points, no replacement
+        listing = [dict(name=installer.METADATA, state="starter"),
+                   dict(name=nr.ASSET, state="uploaded")]
+        with patch.object(rp.native_fetch, "release_info", return_value={"assets": listing}) as fetch:
+            ok(rp.Gh(repo="example/repo").assets(tag) == listing, "the GitHub listing preserves asset states")
+            fetch.assert_called_once_with(tag, repo="example/repo")
+
         def stage(gh, directory=good):
             logs = []
             rp.publish(gh, tag, directory, patience=1, delay=0, log=logs.append)
@@ -366,11 +381,47 @@ def main():
                set(gh.uploads).isdisjoint(partial),
                f"re-run after interruption at upload {k} converges to the same assets without re-uploading any")
 
+        for name in (nr.ASSET, installer.METADATA):
+            gh = FakeGh()
+            gh.fail_at, gh.cut_off = nr.UPLOAD_ORDER.index(name) + 1, True
+            stage(gh)
+            ok({**gh.releases[tag], **gh.late[tag]} == before and gh.uploads.count(name) == 1,
+               f"a cut-off {name} upload that completes late is compared, not re-uploaded")
+
+            gh = FakeGh()
+            gh.fail_at, gh.starter = nr.UPLOAD_ORDER.index(name) + 1, True
+            logs = []
+            refuses(f"HTTP 502 leaving {name} in starter state", "published-interrupted-upload",
+                    lambda: rp.publish(gh, tag, good, patience=1, delay=0, log=logs.append))
+            partial, uploads = dict(gh.releases[tag]), list(gh.uploads)
+            ok(partial[name] == b"" and name not in gh.downloads and gh.uploads[-1] == name and
+               not any(line.startswith("R2") for line in logs),
+               f"the {name} placeholder is neither verified nor treated as a seal")
+            gh.fail_at = None
+            refuses(f"rerun with {name} still in starter state", "manual incident handling required",
+                    lambda: stage(gh))
+            ok(gh.releases[tag] == partial and gh.uploads == uploads,
+               f"the {name} placeholder is kept and the rerun uploads nothing")
+
+        for state in ("starter", "unknown", None):
+            gh = FakeGh()
+            stage(gh)
+            gh.states[tag, nr.ASSET] = state
+            refuses(f"a sealed release with asset state {state!r}", "published-interrupted-upload",
+                    lambda: stage(gh))
+            ok(gh.uploads == list(nr.UPLOAD_ORDER), "an unfinished asset never makes a sealed release writable")
+
         gh = FakeGh()
-        gh.fail_at, gh.cut_off = 3, True
         stage(gh)
-        ok(gh.releases[tag] == before or {**gh.releases[tag], **gh.late[tag]} == before,
-           "a cut-off upload that completes late is recognised and compared, not re-uploaded")
+        complete = gh.assets(tag)
+        unfinished = copy.deepcopy(complete)
+        next(asset for asset in unfinished if asset['name'] == installer.METADATA)['state'] = 'starter'
+        gh.downloads.clear()
+        with patch.object(gh, 'assets', side_effect=[complete, unfinished]):
+            refuses("a starter metadata asset in the final listing", "published-interrupted-upload",
+                    lambda: stage(gh))
+        ok(len(gh.downloads) == len(nr.UPLOAD_ORDER) and gh.uploads == list(nr.UPLOAD_ORDER),
+           "the final listing is checked before aggregate downloads, without another upload")
 
         gh = FakeGh()
         gh.fail_at = 2
@@ -395,10 +446,13 @@ def main():
         stage(gh)
         gh.late[tag] = {nr.ASSET: read(good, nr.ASSET)}
         refuses("E3 a contract name published twice", "published-duplicate", lambda: stage(gh))
+        gh.states[tag, nr.ASSET] = "starter"
+        refuses("E3 duplicate names cannot be hidden by starter state", "published-duplicate", lambda: stage(gh))
 
         gh = FakeGh()
         gh.create(tag)
         gh.releases[tag]["historical-extra.txt"] = b"older release carried it"
+        gh.states[tag, "historical-extra.txt"] = "starter"
         stage(gh)
         ok("historical-extra.txt" in gh.releases[tag], "E4 an unrelated historical asset is tolerated and kept")
 
