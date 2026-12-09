@@ -13,7 +13,7 @@
 
 observe 机制（handler 臂的 `origin` 子句、`std/provenance`、`observed` 孪生编译、JVM `Provenance` 与 C `dawn_provenance` 两套运行时、
 native 的可空观察者 ABI）**正确，但在 R4-f 之后没有任何产品消费者**。留着它每次 push 付近一千秒的 CI，每次改
-lower/emit/reach/checker 都要背孪生不变量，所以整体删除。语言面是**已发版特性的删除**（v0.103.0 到 v0.105.0），
+lower/emit/reach/checker 都要背孪生不变量，所以整体删除。语言面是**已发版特性的删除**（v0.103.0 到 v0.106.0），
 按「破坏性变更不做兼容层」直接删，没有弃用别名。
 
 ## 二、为什么删
@@ -71,7 +71,8 @@ lower/emit/reach/checker 都要背孪生不变量，所以整体删除。语言�
 2. **R2 / R2b / R2′**：站点表上限与 8000 字节切分、分翻译单元的 `dawn_prov_site_*`、`jvm/outline.dawn` 的线性化
    （`8454fcd9` 一次算全部后缀的事实，`1003624d` 去掉每层复制余下语句）及孪生「不拆内层函数」的约束。只服务观察孪生，没有孪生就没有消费者。
 3. **W1**（`758f0d0a`）静态身份层：保留非观察读者的部分，其余随删。
-4. **W2**（`92df11b0`）`origin o` 子句、基本 observe/note/completed：已发版 v0.103.0 到 v0.105.0，S2 删除。
+4. **W2**（`92df11b0`）`origin o` 子句、基本 observe/note/completed：原始 API 在 v0.103.0 到 v0.105.0 中的 `completed` 返回 `String`；
+   v0.106.0 继续提供该机制，`completed` 返回 `TraceSnapshot`。S2 删除。
 5. 随之退役的还有 Playground warm 门（它量的是观察成本面），VS Code 语法对 `origin` 的特殊规则（随下一次扩展发版生效，S2 未单独发版）。
 
 ## 六、被推翻的前提
