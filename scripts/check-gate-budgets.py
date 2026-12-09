@@ -963,8 +963,14 @@ jobs:
     expected_rows.append('tail.yml:4 (slow): declares 600s but ran 889.1s')
     if sorted(row for _, row in extracted) != sorted(expected_rows):
         failures.append(f"failed-claim summary changed: {extracted}")
+    prefix = 'first push ubuntu-24.04@fixture steps=shape input=tree runs=[1]: '
+    prefixed = '\n'.join(prefix + row for row in report_rows)
+    if failed_claims(prefixed) != extracted:
+        failures.append('observation provenance hides or duplicates failed claims')
     if failed_claims('\n'.join('note: ' + note for note in tail_notes)):
         failures.append('a P99-accepted worst run was summarized as a failure')
+    if failed_claims('note: ' + prefix + expected_rows[0]):
+        failures.append('a provenance-prefixed note was summarized as a failure')
     summary = '\n'.join(row for _, row in extracted)
     changed_times = summary.replace('889.1s', '890.2s').replace('400.5s', '401.5s')
     if (verdict(summary) != verdict(changed_times)

@@ -11,7 +11,7 @@ import re
 
 
 FAILED_CLAIM = re.compile(
-    r"^(?P<identity>[A-Za-z0-9_.-]+\.yml:\d+ \([^)]+\)): "
+    r"(?P<identity>[A-Za-z0-9_.-]+\.yml:\d+ \([^)]+\)): "
     r"(?:declares \d+s but ran|claims the floor but ran) "
     r"(?P<seconds>\d+(?:\.\d+)?)s\b"
 )
@@ -20,7 +20,10 @@ FAILED_CLAIM = re.compile(
 def failed_claims(text):
     claims = {}
     for line in text.splitlines():
-        match = FAILED_CLAIM.match(line)
+        if line.startswith(('note:', 'warning:')):
+            continue
+        # Older reports prefix refusals with their observation provenance.
+        match = FAILED_CLAIM.search(line)
         if match:
             identity = match['identity']
             seconds = float(match['seconds'])
