@@ -272,8 +272,7 @@ jobs:
           cat budgets.txt
           # The claims below the P99 rule, one line each, for the summary
           # and the issue; the same text is the issue's verdict.
-          grep -o '[A-Za-z_.-]*\.yml:[0-9]* ([^)]*): .* but ran [0-9]*s' budgets.txt \
-            | sort -u > claims.txt || true
+          python3 scripts/gate_budget_report.py claims budgets.txt > claims.txt
           warnings=$(grep -c '^warning: ' budgets.txt || true)
           {
             echo "### Budget audit: $(wc -l < claims.txt) claim(s) below the P99 rule (or a worst run when under 10 runs), ${warnings:-0} warning line(s)"
@@ -328,7 +327,7 @@ jobs:
             # The verdict is the set of claims, so a night with the same
             # claims is not commented again whatever else the output says.
             if [ -s claims.txt ]; then
-              echo "<!-- verdict: claims-$(sha256sum claims.txt | cut -c1-16) -->"
+              echo "<!-- verdict: claims-$(python3 scripts/gate_budget_report.py verdict claims.txt) -->"
             else
               echo "<!-- verdict: no-claims-named -->"
             fi

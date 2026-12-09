@@ -184,6 +184,7 @@ red has never been observed is a checker nobody can rely on.
 import argparse
 import importlib.util
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -405,11 +406,12 @@ def check_observed(records, observations, name):
             declared = int(three_x.group(1))
             if len(samples) < MIN_SAMPLES:
                 if seconds > declared:
+                    recommended = math.ceil(seconds)
                     problems.append(
                         f"{where}: declares {declared}s but ran {seconds}s"
                         f" -- {seconds - declared}s of the worst case is undeclared;"
-                        f" restate the line as 3x {seconds}s and take the timeout to"
-                        f" {-(-MULTIPLE * seconds // 60)}min"
+                        f" restate the line as 3x {recommended}s and take the timeout to"
+                        f" {-(-MULTIPLE * recommended // 60)}min"
                     )
                 continue
             needed, base = required_claim(samples)
@@ -787,13 +789,16 @@ def workflow_texts(root):
 
 
 def selftest(root):
-    for path in (root / "scripts/gate_observation_data.py",
+    for path in (root / "scripts/gate_budget_report.py",
+                 root / "scripts/gate_observation_data.py",
                  root / "scripts/gate_observation_test.py"):
         spec = importlib.util.spec_from_file_location(path.stem, path)
         module = importlib.util.module_from_spec(spec)
         sys.modules[path.stem] = module
         spec.loader.exec_module(module)
     module.selftest()
+    from gate_budget_report import failed_claims, verdict
+
     """Every rule must be seen refusing something before its silence means pass."""
     good = """
 jobs:
@@ -913,6 +918,59 @@ jobs:
             failures.append(f"quantile audit: {label}: {found or notes}")
         else:
             print(f"  accepted: {label}")
+
+    # Decimal API durations must stay visible, while replacement claims must
+    # round-trip through the integer-only parser and its timeout arithmetic.
+    report_rows = []
+    for seconds, recommended, minutes in ((889, 889, 45), (889.0, 889, 45),
+                                           (889.1, 890, 45), (600.01, 601, 31),
+                                           (620.01, 621, 32)):
+        for count in (1, 9):
+            found, _ = tail_audit(600, [seconds] * count)
+            replacement = re.search(r"restate the line as (3x \d+s) and take"
+                                    r" the timeout to (\d+)min", '\n'.join(found))
+            if not replacement:
+                failures.append(f"invalid replacement claim for {seconds}s: {found}")
+                continue
+            claim, timeout = replacement.groups()
+            text = (f"jobs:\n  slow:\n    # budget: {claim}\n"
+                    f"    timeout-minutes: {timeout}\n")
+            if (claim != f"3x {recommended}s" or int(timeout) != minutes
+                    or check_text(text, 'replacement.yml')
+                    or THREE_X_RE.match(claim).group(1) != str(recommended)
+                    or f"ran {seconds}s" not in found[0]):
+                failures.append(f"replacement did not round-trip for {seconds}s: {found}")
+            report_rows.extend(found)
+
+    # Fixtures include both failure kinds and numeric spellings, duplicate
+    # claims with different observations, and a P99-accepted over-budget run.
+    expected_rows = []
+    for name, runs in (("integer.yml", {"slow": 889, "quick": 400}),
+                       ("decimal.yml", {"slow": 889.1, "quick": 400.5})):
+        found, notes = check_observed(collect_budgets(observed_good, name), runs, name)
+        if len(found) != 2 or notes:
+            failures.append(f"report fixture did not fail both claims: {found}, {notes}")
+        report_rows.extend(found)
+        expected_rows.extend((f"{name}:4 (slow): declares 600s but ran {runs['slow']}s",
+                              f"{name}:7 (quick): claims the floor but ran {runs['quick']}s"))
+    tail_found, _ = tail_audit(530, [380.0] * 49 + [640.5])
+    report_rows.extend(tail_found)
+    _, tail_notes = tail_audit(600, [380.0] * 49 + [640.5])
+    report_rows.extend('note: ' + note for note in tail_notes)
+    extracted = failed_claims('\n'.join(reversed(report_rows)))
+    # The tail fixture shares an identity with the worst-run failures above;
+    # deduplication retains its largest observed duration, once.
+    expected_rows.append('tail.yml:4 (slow): declares 600s but ran 889.1s')
+    if sorted(row for _, row in extracted) != sorted(expected_rows):
+        failures.append(f"failed-claim summary changed: {extracted}")
+    if failed_claims('\n'.join('note: ' + note for note in tail_notes)):
+        failures.append('a P99-accepted worst run was summarized as a failure')
+    summary = '\n'.join(row for _, row in extracted)
+    changed_times = summary.replace('889.1s', '890.2s').replace('400.5s', '401.5s')
+    if (verdict(summary) != verdict(changed_times)
+            or verdict(summary) == verdict(summary.replace('decimal.yml', 'renamed.yml'))):
+        failures.append('nightly verdict is not keyed by claim identity')
+    print('  checked: decimal summaries, claim identities and integer replacement round-trips')
     if check_text(good, "good.yml"):
         failures.append("the unmutated input was refused: " + "; ".join(check_text(good, "good.yml")))
     for label, text in mutants:
