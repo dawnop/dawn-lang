@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from unittest.mock import patch
 
 from native_seed import builder, contract as c, dependencies, inputs, launcher, probes, provenance, stat_cache, test_support, toolchain
@@ -216,6 +215,9 @@ int main(int n, char **v) {
     lock_path.write_bytes(c.canonical(lock))
     tc = test_support.compiler_record()
     calls, fail = fixture / 'calls', fixture / 'fail'
+    context = multiprocessing.get_context('fork')
+    partial_ready, release_partial = context.Event(), context.Event()
+    callers_ready = None
 
     def capture(*args, **kwargs):
         return tree, files if MUTANT == 'dirty' else c.scan(source)
@@ -226,15 +228,17 @@ int main(int n, char **v) {
                       key + '-pairing', 'fixture pair differs')
 
     def build(repo, locked, seed, seed_tree, out, cc, **kwargs):
+        if callers_ready is not None:
+            callers_ready.wait(20)
         with calls.open('a') as log:
             log.write('build\n')
         out.mkdir()
         if fail.exists():
             (out / 'partial').write_text('interrupted stage A')
             if fail.read_text() == 'wait':
-                time.sleep(60)
+                partial_ready.set()
+                release_partial.wait(60)
             raise c.Rejected('fixture-build: failed after partial output')
-        time.sleep(0.05)
         current = capture()[1]
         c.write_tree(out / 'source', inputs.compilation_files(current))
         c.write_tree(out / 'seed', c.scan(pair))
@@ -392,14 +396,34 @@ int main(int n, char **v) {
         target = source / 'selfhost/src/nmain.dawn'
         target.write_bytes(target.read_bytes() + b'concurrent\n')
         count = len(calls.read_text().splitlines())
-        context = multiprocessing.get_context('fork')
         queue = context.Queue()
-        children = [context.Process(target=lambda: queue.put(get())) for _ in range(3)]
-        for child in children:
-            child.start()
-        for child in children:
-            child.join(20)
-            assert child.exitcode == 0
+        callers_ready = context.Barrier(3)
+        flock = launcher.fcntl.flock
+        def contend(fd, flags):
+            try:
+                flock(fd, flags | launcher.fcntl.LOCK_NB)
+            except BlockingIOError:
+                # The builder waits until both other callers have observed
+                # the held production lock. With the locking mutant, all
+                # three builders reach the same barrier before writing.
+                callers_ready.wait(20)
+                flock(fd, flags)
+        children = []
+        try:
+            with patch.object(launcher.fcntl, 'flock', side_effect=contend):
+                for _ in range(3):
+                    child = context.Process(target=lambda: queue.put(get()))
+                    child.start()
+                    children.append(child)
+                for child in children:
+                    child.join(20)
+                    assert child.exitcode == 0
+        finally:
+            for child in children:
+                if child.is_alive():
+                    child.terminate()
+                child.join(20)
+            callers_ready = None
         results = [queue.get(timeout=2) for _ in children]
         assert results[0] == results[1] == results[2]
         assert len(calls.read_text().splitlines()) == count + 1, 'concurrent callers built more than once'
@@ -409,12 +433,12 @@ int main(int n, char **v) {
         partials = set((repo / 'build/native-toolchain').glob('.staging-*/generation/partial'))
         child = context.Process(target=get)
         child.start()
-        deadline = time.monotonic() + 10
-        while not (set((repo / 'build/native-toolchain').glob('.staging-*/generation/partial')) - partials) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert set((repo / 'build/native-toolchain').glob('.staging-*/generation/partial')) - partials, 'builder never reached partial output'
-        child.terminate()
-        child.join(10)
+        try:
+            assert partial_ready.wait(10), 'builder never reached partial output'
+            assert set((repo / 'build/native-toolchain').glob('.staging-*/generation/partial')) - partials, 'builder never reached partial output'
+        finally:
+            child.terminate()
+            child.join(10)
         assert child.exitcode != 0
         fail.unlink()
         recovered = get()
@@ -460,6 +484,8 @@ def main():
                                  capture_output=True, text=True, timeout=60)
             assert run.returncode != 0 and ('AssertionError' in run.stderr), mutant + ' survived\n' + run.stdout + run.stderr
             print('OK RED mutant ' + mutant, flush=True)
+        subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/native-launcher-scheduling-test.py')],
+                       check=True)
     return 0
 
 

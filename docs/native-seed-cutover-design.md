@@ -1958,3 +1958,26 @@ seq2 仍使用 v0.104.0 S 与原配对 std/runtime、原种子资格引用，未
 本刀不改 VERSION、JAR 三文件、构建代码、workflow/gates 或 tile inputs；不推 tag、不发布、不部署。
 README 英文正本与中文译本同步，英文发行正文在
 [v0.107.0-release-notes.en.md](v0.107.0-release-notes.en.md)，正式发布状态仍为 proposed。
+
+## 33. Launcher fixture scheduling controls (#1034)
+
+The fallback mutant reaches `control missed: fixture-build` after 31 synthetic
+builds. Each previously slept for 50 ms while holding the launcher lock. Sleep
+is a minimum delay; delayed wakeups can consume the unchanged 60-second mutant
+deadline independently of the fallback mutation. This mechanism does not prove
+the cause of the historical full-suite timeout.
+
+Build completion now needs no artificial delay. The concurrent-call control
+uses a barrier: the builder and two callers observing the held production lock
+must arrive before output is written. Disabling locking instead sends all three
+builders to that barrier, preserving the existing negative control. Interrupted
+builds signal partial-output readiness and wait for release, with the existing
+10-second readiness and 60-second hold limits. Parent cleanup terminates and
+joins children before removing their files.
+
+`python3 -B scripts/native-launcher-scheduling-test.py` models two-second wakeup
+and contender delays. With `--harness <old-test.py> --only fallback`, the old
+fixture exhausts the original 60-second deadline. The current fixture reaches
+the exact fallback assertion; delayed contenders also preserve the locking
+mutant verdict and the unmutated control. The existing launcher self-test runs
+this reproduction without adding workflow jobs or steps.
