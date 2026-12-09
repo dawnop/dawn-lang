@@ -29,10 +29,23 @@ settings to the absolute path of the executable. The extension runs
 The default settings run the installed native command as `dawn lsp`.
 
 To use a checkout, set `dawn.lspPath` to its absolute `bin/dawn` path and leave
-`dawn.lspArgs` empty. Its chain comes from the seed lock, currently JAR by default.
-For Java-aware sessions, use a wrapper that exports `DAWN_SEED_CHAIN=jar` and
-executes that launcher (see [editor setup](../README.md)); set `dawn.lspPath` to
-the wrapper. To use a release JAR explicitly:
+`dawn.lspArgs` empty. Its chain comes from the seed lock, now native by default.
+The source launcher builds and caches the native compiler from current sources.
+It needs Python 3.11+, Linux x86_64 and a C toolchain.
+
+For JVM bytecode, JAR builds, Java dependencies or Java-aware language-server
+sessions, select `DAWN_SEED_CHAIN=jar` explicitly. For the editor, save this wrapper
+as an executable file and set `dawn.lspPath` to its absolute path, leaving
+`dawn.lspArgs` empty:
+
+```sh
+#!/bin/sh
+export DAWN_SEED_CHAIN=jar
+exec /absolute/checkout/bin/dawn "$@"
+```
+
+The source JAR chain needs Python 3.11+ and JDK 21 or newer. Neither source chain
+falls back to the other. To use a release JAR explicitly:
 
 ```json
 {
