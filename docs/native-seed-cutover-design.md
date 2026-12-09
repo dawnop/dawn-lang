@@ -1981,3 +1981,13 @@ fixture exhausts the original 60-second deadline. The current fixture reaches
 the exact fallback assertion; delayed contenders also preserve the locking
 mutant verdict and the unmutated control. The existing launcher self-test runs
 this reproduction without adding workflow jobs or steps.
+
+The sleep observer attributes a call to the fixture only when its immediate
+caller is the exact code object of `caches.<locals>.build`. Timed process waits
+in CPython 3.12 use `subprocess.Popen._wait` polling, which also calls
+`time.sleep`; those dependency waits retain their real duration and do not
+count as build sleeps. A same-interval unrelated sleep and a real process that
+closes its output before exiting exercise that boundary. A negative control
+restores the old 50 ms sleep in the actual build body and must fail the same
+sleep assertion. Loading the historical harness still applies the two-second
+build delay and reproduces the original 60-second timeout.
