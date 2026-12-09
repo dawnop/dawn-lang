@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 from types import ModuleType
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -421,11 +421,12 @@ class SamplerClock:
     a cadence. Cleanup paths that sleep are not profile_command's own.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_tick: Callable[[], None] = lambda: None) -> None:
         self._now = time.perf_counter_ns()
         self._lock = threading.Lock()
         self.ticks: list[float] = []
         self._real_target: int | None = None
+        self._on_tick = on_tick
 
     def perf_counter_ns(self) -> int:
         with self._lock:
@@ -451,6 +452,8 @@ class SamplerClock:
                 real_delay = self._real_target - real_now
                 if real_delay <= 0:
                     self._real_target = real_now
+        if tick:
+            self._on_tick()
         if real_delay > 0:
             time.sleep(real_delay / 1_000_000_000)
 
@@ -487,10 +490,117 @@ def tick_selftest() -> None:
     print("PASS  the tick verdict tells a 2 ms schedule from the others")
 
 
-def wait_for_ready(work: Path, names: Sequence[str]) -> dict[str, int]:
+class TreeProgress:
+    """Release a ready fixture after sampling and all requested heap queries.
+
+    A fixed ten-second hold consumed half the profiler deadline even when
+    scheduling had already delayed readiness. Count sampler ticks instead,
+    and wait for queries actually requested by the sampler. Requiring all
+    expected roles here would deadlock the one-hop descendant mutant.
+    """
+
+    def __init__(self) -> None:
+        self.ready = threading.Event()
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+        self._ticks = 0
+        self._requested: set[object] = set()
+        self._finished: set[object] = set()
+
+    def requested(self, identity: object) -> None:
+        with self._lock:
+            self._requested.add(identity)
+
+    def finished(self, identity: object) -> None:
+        with self._lock:
+            self._finished.add(identity)
+            self._release_if_sampled()
+
+    def tick(self) -> None:
+        with self._lock:
+            if self.ready.is_set():
+                self._ticks += 1
+                self._release_if_sampled()
+
+    def _release_if_sampled(self) -> None:
+        if self._ticks >= 3 and self._requested and self._requested <= self._finished:
+            self.release.set()
+
+
+def tree_progress_selftest() -> None:
+    progress = TreeProgress()
+    progress.requested("parent")
+    for _ in range(3):
+        progress.tick()
+    if progress.release.is_set():
+        raise AssertionError("sampling before readiness released the tree")
+    progress.ready.set()
+    for _ in range(3):
+        progress.tick()
+    if progress.release.is_set():
+        raise AssertionError("an unfinished heap query released the tree")
+    progress.requested("child")
+    progress.finished("parent")
+    if progress.release.is_set():
+        raise AssertionError("a queued child heap query was ignored")
+    progress.finished("child")
+    if not progress.release.is_set():
+        raise AssertionError("completed queries did not release a sampled tree")
+    progress = TreeProgress()
+    progress.ready.set()
+    progress.requested("parent")
+    progress.finished("parent")
+    for _ in range(2):
+        progress.tick()
+    if progress.release.is_set():
+        raise AssertionError("heap completion bypassed the sampling ticks")
+    progress.tick()
+    if not progress.release.is_set():
+        raise AssertionError("a missing mutant role blocked fixture release")
+    with tempfile.TemporaryDirectory(prefix="selfhost-bench-release-") as raw:
+        work = Path(raw)
+        for role in ("parent", "child", "grandchild", "sibling"):
+            (work / ("ready." + role)).write_text(str(os.getpid()), encoding="ascii")
+        progress = TreeProgress()
+        failures: list[BaseException] = []
+        observer = threading.Thread(
+            target=capture_tree_and_release, args=(work, {}, failures, progress)
+        )
+        observer.start()
+        try:
+            if not progress.ready.wait(timeout=5):
+                raise AssertionError("ready fixture did not reach the release handshake")
+            if (work / "release.tree").exists():
+                raise AssertionError("ready fixture was released without sampler progress")
+        finally:
+            progress.release.set()
+            observer.join(timeout=5)
+        if observer.is_alive() or failures or not (work / "release.tree").exists():
+            raise AssertionError("observer did not release immediately on cancellation")
+    with tempfile.TemporaryDirectory(prefix="selfhost-bench-cancel-") as raw:
+        progress = TreeProgress()
+        failures: list[BaseException] = []
+        observer = threading.Thread(
+            target=capture_tree_and_release, args=(Path(raw), {}, failures, progress)
+        )
+        observer.start()
+        progress.release.set()
+        observer.join(timeout=5)
+        if observer.is_alive() or failures:
+            raise AssertionError("cancelled readiness observer did not finish cleanly")
+        if not (Path(raw) / "release.tree").exists():
+            raise AssertionError("cancelled observer did not release the fixture")
+    print("PASS  tree release waits for readiness, sampling and requested heap queries")
+
+
+def wait_for_ready(
+    work: Path, names: Sequence[str], *, cancelled: threading.Event | None = None
+) -> dict[str, int]:
     paths = {name: work / f"ready.{name}" for name in names}
     deadline = time.monotonic() + 15
     while True:
+        if cancelled is not None and cancelled.is_set():
+            return {}
         pids: dict[str, int] = {}
         for name, path in paths.items():
             try:
@@ -504,7 +614,10 @@ def wait_for_ready(work: Path, names: Sequence[str]) -> dict[str, int]:
             return pids
         if time.monotonic() >= deadline:
             raise AssertionError(f"HeapTree roles did not become ready: {list(names)!r}")
-        time.sleep(0.01)
+        if cancelled is None:
+            time.sleep(0.01)
+        else:
+            cancelled.wait(0.01)
 
 
 def direct_starttime(pid: int) -> int:
@@ -536,14 +649,20 @@ def direct_status(pid: int) -> dict[str, int]:
 
 
 def capture_tree_and_release(
-    work: Path, oracle: dict[str, object], failures: list[BaseException]
+    work: Path, oracle: dict[str, object], failures: list[BaseException],
+    progress: TreeProgress,
 ) -> None:
     try:
-        pids = wait_for_ready(work, ("parent", "child", "grandchild", "sibling"))
+        pids = wait_for_ready(
+            work, ("parent", "child", "grandchild", "sibling"), cancelled=progress.release
+        )
+        if not pids:
+            return
         statuses = {name: direct_status(pid) for name, pid in pids.items()}
         oracle["parent_identity"] = (pids["parent"], direct_starttime(pids["parent"]))
         oracle["parent_hwm"] = statuses["parent"]["VmHWM"]
-        time.sleep(10)
+        progress.ready.set()
+        progress.release.wait()
     except BaseException as error:
         failures.append(error)
     finally:
@@ -725,7 +844,8 @@ def nonzero_cleanup_probe(
 
 
 def main_tree_probe(
-    module: ModuleType, classes: Path, java: Path, jcmd: Path, env: dict[str, str]
+    module: ModuleType, classes: Path, java: Path, jcmd: Path, env: dict[str, str],
+    progress: TreeProgress,
 ) -> tuple[object, object, object, dict[str, object]]:
     with tempfile.TemporaryDirectory(prefix="selfhost-bench-tree-") as raw:
         work = Path(raw)
@@ -775,22 +895,43 @@ def main_tree_probe(
         failures: list[BaseException] = []
         releaser = threading.Thread(
             target=capture_tree_and_release,
-            args=(work, oracle, failures),
+            args=(work, oracle, failures, progress),
             daemon=True,
         )
+        query_max_heap = module.query_max_heap
+
+        def classify(view: object, root: object) -> str | None:
+            role = module.heap_tree_classifier(view, root)
+            if role in {"parent", "child", "grandchild"} and module.is_java_argv(view.argv):
+                # Register before executor.submit so a queued query also keeps
+                # the fixture alive when its worker has not been scheduled.
+                progress.requested(view.identity)
+            return role
+
+        def query(jcmd: Path, identity: object) -> int:
+            try:
+                return query_max_heap(jcmd, identity)
+            finally:
+                # Errors still propagate through the real Future. Releasing
+                # the fixture lets the profiler report them and clean up.
+                progress.finished(identity)
+
+        module.query_max_heap = query
         releaser.start()
         try:
             result = module.profile_command(
                 [java, "-Xmx64m", "-cp", classes, "HeapTree", "parent", work],
                 cwd=ROOT,
                 env=env,
-                classifier=module.heap_tree_classifier,
+                classifier=classify,
                 expected_roles=("parent", "child", "grandchild"),
                 java_roles={"parent", "child", "grandchild"},
                 jcmd=jcmd,
                 timeout=20,
             )
         finally:
+            progress.release.set()
+            module.query_max_heap = query_max_heap
             (work / "release.tree").touch()
             (work / "release.sibling").touch()
             try:
@@ -804,10 +945,10 @@ def main_tree_probe(
                 pass
             decoy.wait(timeout=5)
             releaser.join(timeout=5)
+            if releaser.is_alive():
+                raise AssertionError("tree releaser did not finish")
         if failures:
             raise failures[0]
-        if releaser.is_alive():
-            raise AssertionError("tree releaser did not finish")
         if result.returncode != 0:
             raise AssertionError(
                 f"HeapTree parent failed: {result.stdout!r} {result.stderr!r}"
@@ -885,13 +1026,14 @@ def process_assertions(
 ) -> tuple[dict[str, bool], dict[str, object]]:
     env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
     env["JAVA_HOME"] = os.fspath(java.parent.parent)
-    clock = SamplerClock()
+    progress = TreeProgress()
+    clock = SamplerClock(progress.tick)
     real_time = module.time
     real_started = time.perf_counter_ns()
     module.time = clock
     try:
         result, sibling_stat, decoy_stat, oracle = main_tree_probe(
-            module, classes, java, jcmd, env
+            module, classes, java, jcmd, env, progress
         )
     finally:
         module.time = real_time
@@ -1306,6 +1448,7 @@ def main() -> int:
     matrix = parse_matrix(matrix_text, mutations)
     failure_report_selftest()
     tick_selftest()
+    tree_progress_selftest()
     schema_contract(module)
     shell_contract()
     mutation_contract(module, matrix, mutations)
