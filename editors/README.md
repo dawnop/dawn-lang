@@ -8,9 +8,9 @@ Choose the compiler explicitly:
 
 - Installed native: follow the [project installation instructions](../README.md#install)
   for Linux x86_64, put its `bin` on PATH, and run `dawn lsp`. It refuses `use java`.
-- Checkout: `./bin/dawn` selects the source chain, currently JAR by default. With
-  JDK 21 or newer, `DAWN_SEED_CHAIN=jar ./bin/dawn --version` builds the JVM toolchain. Select its
-  absolute path in the editor.
+- Checkout: `./bin/dawn` selects the source chain from the seed lock, currently native by default.
+  Set its absolute path in the editor for pure Dawn sessions. For Java-aware sessions,
+  select the JAR chain in the server's environment using the wrapper below; it requires JDK 21 or newer.
 - Explicit JVM: with JDK 21 or newer, run
   `java -jar /absolute/versioned/dawn-selfhost.jar lsp` from a verified release.
   JDK options go before `-jar`.
