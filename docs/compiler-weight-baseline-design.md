@@ -206,6 +206,17 @@ mutator 的可执行 key 直接来自 `mutate.py --list`，运行时必须与 ma
 snapshot assertion 只构造临时 Git 仓库，不执行正式构建。这三条规则各自有修改生产路径的唯一
 source mutant 与 owner，不是只在正常实现上运行的正向 probe。
 
+主树探针的释放改为显式同步（#1023）：独立观察者记录全部夹具的就绪状态、真实 starttime 与
+VmHWM 后，等待采样器再经过三个调度 tick，且已经请求的 heap query 全部结束，才释放进程树。
+query 在提交线程池前登记，排队但尚未执行的 attach 也会阻止释放；失败仍经原 Future 上报。
+只等待采样器实际请求的 query，不把预期角色集合当作释放条件，因此 one-hop mutant 缺失
+grandchild 时仍能结束并由原 assertion 判红。异常路径显式取消观察者，先释放、join，再销毁临时目录。
+
+原先就绪后固定等待 10 秒，会消耗采样器 20 秒总期限的一半；独立观察线程延迟 11 秒时，
+`skip-post-cmdline-identity` 可稳定触发原有超时。这证明同步存在调度依赖，不把它等同于已证明
+历史失败的全部原因，尤其不推断随后进程组清理失败的原因。修复保持 20 秒采样超时、15 秒就绪
+期限、身份复核、进程组退出检查及全部 mutant 的 owner/control 判据。
+
 CI 只运行 schema、synthetic `/proc` probe 与 mutant matrix，不运行 release 构建、硬件 record
 或硬件 check。
 
