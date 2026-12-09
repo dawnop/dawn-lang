@@ -2,7 +2,7 @@
 
 *[English](design.en.md) —— 本文是正本；英文是它的译本，`scripts/doc-check.py` 盯着两者不脱节。*
 
-> 状态：**historical**。本文是 M0–M7 时期（截至 2026-07-22）的决策记录，正文照原样保留、M7 之后不再更新；
+> 状态：**historical**。本文保留 M0–M7 时期（截至 2026-07-22）的决策记录，以下注明日期的 REPL 理由校正除外；
 > 其中哪些决定已被推翻、被什么取代、在何时，见 [history.zh-CN.md](history.zh-CN.md) 末尾的「被推翻的决定」表。
 >
 > 语法与语义的权威定义在 [spec.md](spec.md)（那篇是 normative）。本文只讲"为什么"。
@@ -26,8 +26,17 @@
 | 宏 | comptime 覆盖主要场景，且不引入第二门语言 |
 | 自定义运算符 | 防生态长成早期 Scala |
 | Java → Dawn 方向互操作 | 双向 ABI 稳定是大语言的活 |
-| REPL | 与 comptime/整体编译模型冲突，性价比低 |
+| REPL | 延后：Core comptime 求值器尚不具备交互会话运行器的能力（现有限制见下文） |
 | 自定义 GC / 内存模型 | JVM 的 GC 就是我们的 GC |
+
+**REPL 理由校正（2026-12-09）。** comptime 与整体编译本身不排斥 REPL。当前 Core 求值器可折叠纯代码，
+包括由被调用的纯函数安装的无状态 handler；运行期 I/O、handler 状态 cell 与一次性控制
+（`ctl_run`/`ctl_yield`）则拒绝求值，直接写在 const 初始化式或 comptime 块里的 `with handle` 也仍被拒绝。
+每次折叠从空的局部环境开始，产物须为常量值；缓存降低后的函数不等于保留会话绑定。
+通用 REPL 仍需运行期效果与控制支持，以及跨输入保留定义和值的会话合同。
+这些是尚需设计与实现的工作，不能笼统归因为与 comptime 冲突。
+代码依据：`selfhost/src/ir/interp.dawn:1533`、`:1587`、`:2995`；`selfhost/src/check/checker.dawn:8419`；
+三种 handler 的现有回归见 `selfhost/src/ir/interp_test.dawn:475`。
 
 ## 3. 决策记录
 
@@ -324,3 +333,9 @@ impl 方法 invokestatic 直调、自引用作值走闭包重建（spec §3.1、
 函数签名推断——非 pub 可省返回类型与效果，按调用图拓扑序推导，递归/`?`/`return`
 须标注；const 检查拆两段（先登记类型后查初始化器）以便 const 调用推断函数
 （spec §3.1）。web 框架/站点生成器同日 dogfood 换用 `[]`。
+
+## 6. 本次未做的（理由）
+
+- **实现 REPL 或会话持久化**：上述会话合同与运行期支持仍延后，本次只校正理由。
+- **让 comptime 执行运行期 I/O、有状态 handler 或控制 handler**：求值器的现有限制不变，
+  REPL 需要单独设计执行方式。

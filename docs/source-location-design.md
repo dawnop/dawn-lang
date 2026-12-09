@@ -2,21 +2,26 @@
 
 > 状态：**current**（L1、L2、L3、L4 已落地；L4 的设计与落地记录在 [caller-location-design.md](caller-location-design.md)）。2026-10-03：L1 分支 `fix/source-position-paths`，关 #401；
 > L2 分支 `feat/panic-call-site`，关 #396（第五节）；L3 分支 `feat/dbg-builtin`（第六节）。
-> 依据：裁决 `agent-handoff/ruling-source-location-20261003.md`，调研 `agent-handoff/research-debug-print-report-20261003.md`
-> （仓库行号指 `9fb834d0`，外部出处抓取于 2026-10-03）。本文是那份调研 §一至§三的压缩，加上 L1 的落地说明。
+> 本文保留 2026-10-03 的调研与 L1 的落地说明，原有仓库行号指 `9fb834d0`，外部出处抓取于 2026-10-03。
+> Core 静态调用位置的后续实现见 [source-span-map-design.md](source-span-map-design.md)；下文已校正相关历史前提。
 
 ## 一、现状
 
-### 1.1 位置今天从哪里来
+### 1.1 L1 前的位置从哪里来
 
-全语言唯一带源码位置的运行期失败是 `e!`：消息由 checker 写（`unwrapped None from f()`），
+L1 前，全语言唯一带源码位置的运行期失败是 `e!`：消息由 checker 写（`unwrapped None from f()`），
 位置由 `check/tast_positions.dawn` 在**声明出口**补上（`site`，`XUnwrap` 臂），形如 `at <path>:<line>`。
 在声明出口补而不是在 checker 里当场写，是因为 TAST 的 span 在检查期间是相对声明的偏移，
 函数体会被跨模块复用，只有声明出口那一刻基址唯一；声明只是移动时，位置跟着移动后的行走。
 
-lower、两个后端、comptime 解释器都只把这条消息当普通字符串：**位置是 Core 里的一个字符串常量**，
-后端看不到「位置」这个概念。Core 本身没有 span，这是既有裁决（`docs/native-backend-plan.md`
-「保持 Core 无 span 是有意的」；审计文 03 的 Core golden 判据）。
+当时 lower、两个后端、comptime 解释器都只把这条消息当普通字符串：**位置是 Core 里的一个字符串常量**。
+「Core 无 span」是这一阶段的历史前提，后来已被静态调用位置模型取代。
+
+**当前情况（2026-12-09 核对）**：`selfhost/src/ir/core.dawn:117` 的 `CSite` 已含 `CAt`，
+调用 span 相对 `CFun.origin` 所指声明保存；C/JVM 可按需写出独立侧表（`c/cmap.dawn:42`、`jvm/jmap.dawn:43`，
+均在 `selfhost/src/` 下）。这些静态位置不记录运行调用实例或调用链，默认 Core dump 也不打印 site
+（`selfhost/src/ir/coredump.dawn:296`）。`caller()` 另在编译期填 `Loc`，显式转传后并入失败消息
+（`selfhost/src/ir/lower.dawn:4922`、`:4950`、`:4964`），没有从栈上恢复位置。
 
 `panic`、`todo`、`assert` 在 L2 之前都**不带位置**（L2 之后见第五节）；std 的 `Cx` 没有 `src_path`，std 里的 `!` 也不带位置。
 
@@ -66,8 +71,11 @@ Swift 把同一件事做成了一个提案（SE-0274，`#file` 改为 `#fileID` 
   代价是带行号的字面量进 Core，Core golden 随位置变化（L2 裁归一）。
 - **(b) 调用者位置作默认参数**（采纳为第二阶段，L4）。`at: Loc = caller()`，让 `expect` 一类库函数报**调用者**的行。
   转传显式；丢失规则就是现有的「函数当值用丢默认值」。
-- **(c) 运行期栈 + 行号表**（不做）。要给 Core 加 span，推翻既有裁决；emit 语料与 Core golden 从此随行号漂移；
-  native 要 unwinder 与符号化，wasm32-wasi 没有平台 unwinder；自尾调用转循环与 cc 内联吃帧，TCO 下的栈不可信。
+- **(c) 运行期栈 + 行号表**（未实现，仍不在本方案内）。Core 已有静态调用 span，按需侧表也不必改变默认产物，
+  不能再用「Core 无 span」解释延期。运行期栈迹仍需定义帧或 PC 到源码的映射、回溯与符号化；
+  静态侧表本身不提供运行调用历史。自尾调用已降低为循环（`selfhost/src/ir/lower.dawn:3317`），
+  运行期帧不能还原完整的源码调用历史。当前 panic 只打印消息并退出，不打印栈
+  （`selfhost/src/jvm/emit.dawn:1790`、`runtime/c/dawn_rt.c:2438`）；错误传播所用的 unwinding 不等于栈迹。
 
 ### 3.2 `dbg` 的形态（L3）
 

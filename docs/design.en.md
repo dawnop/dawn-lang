@@ -1,11 +1,12 @@
-<!-- doc-check: translation-of docs/design.md @ d18999eabef107cb -->
+<!-- doc-check: translation-of docs/design.md @ 45aa9b3fbf82e671 -->
 
 # Early design decisions (M0–M7)
 
 *[中文](design.md) — the Chinese text is the original; this is its translation, and `scripts/doc-check.py` watches the two for drift.*
 
 > Status: **historical**. This is the record of the decisions taken during M0–M7 (up to
-> 2026-07-22); the body is kept as it was written and has not been updated since M7.
+> 2026-07-22); the body preserves that record, except for the dated REPL rationale
+> correction below.
 > Which of its decisions have since been overturned, what replaced them and when, is in the
 > "Decisions that were reversed" table at the end of [history.md](history.md).
 >
@@ -34,8 +35,21 @@
 | macros | comptime covers the main cases, and it does not introduce a second language |
 | custom operators | keeps the ecosystem from growing into early Scala |
 | Java → Dawn direction of interop | a stable ABI in both directions is a big language's job |
-| REPL | conflicts with comptime and the whole-program compilation model; poor value for effort |
+| REPL | deferred: the Core comptime evaluator does not yet provide an interactive session runtime (current limits below) |
 | custom GC / memory model | the JVM's GC is our GC |
+
+**REPL rationale correction (2026-12-09).** Comptime and whole-program compilation do not
+by themselves rule out a REPL. The current Core evaluator folds pure code, including a
+stateless handler installed by a called pure function. It refuses runtime I/O, handler
+state cells and one-shot control (`ctl_run`/`ctl_yield`); `with handle` written directly
+in a const initializer or comptime block is also rejected. Each fold starts with an empty
+local environment and produces a constant value; its lowered-function cache is not a
+session's bindings. A general REPL still needs runtime effects/control and a contract for
+retaining definitions and values across inputs. These are additional design and
+implementation work, rather than an inherent conflict with comptime.
+Code evidence: `selfhost/src/ir/interp.dawn:1533`, `:1587`, `:2995`;
+`selfhost/src/check/checker.dawn:8419`; the three handler cases are pinned by
+`selfhost/src/ir/interp_test.dawn:475`.
 
 ## 3. Decision record
 
@@ -454,3 +468,10 @@ effect, derived in topological order over the call graph, with recursion/`?`/`re
 an annotation; const checking was split into two passes (register the types first, check the
 initialisers second) so that a const can call an inferred function (spec §3.1). The web
 framework and the site generator dogfooded `[]` the same day.
+
+## 6. Not doing in this correction (with reasons)
+
+- **Implementing a REPL or session persistence**: the session contract and runtime support
+  above remain deferred; this correction supplies neither.
+- **Expanding comptime to execute runtime I/O, stateful handlers or control handlers**:
+  the evaluator's current restrictions remain in force; a REPL needs its own execution design.

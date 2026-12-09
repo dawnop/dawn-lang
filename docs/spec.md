@@ -2881,8 +2881,10 @@ fn as_http[T](r: Result[T, String], status: Int) -> Result[T, HttpError] =
 - 位置是消息的一部分，`catch_panic` 拿到的 `message` 同样带它（§9.8）。
 - std 没有位置路径：std 里省掉 `at` 的失败不带位置。把 `panic` 当函数值用时 `at` 是普通形参
   （`fn(String, Loc) -> Never`），调用方必须给出一个 `Loc`。
-- 没有运行期栈迹：Core 不带 span，位置只在编译期知道的调用点上
-  （理由见 `docs/source-location-design.md`）。
+- 没有运行期栈迹。Core 已带静态调用 span（`CSite`/`CAt`），供按需生成源码映射侧表，
+  但它们不记录运行期调用链。`caller()` 在编译期填入位置，`Loc` 的转传须显式写出（§8.4）。
+  两者的区别见 [source-location-design.md](source-location-design.md) 与
+  [source-span-map-design.md](source-span-map-design.md)。
 
 **后缀 `!`**：`o!` 把 `Option[T]` 解成 `T`，`None` 则 panic。语义同
 `expect(o, msg)`，唯一区别是**消息由编译器生成**——含产生 `None` 的调用与源位置
