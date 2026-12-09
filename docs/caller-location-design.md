@@ -1,9 +1,8 @@
 # 调用者位置：`caller()` 默认参数与 `Loc`
 
 > 状态：**current**（L4，2026-10-05 设计并落地，分支 `feat/loc-caller`）。源码位置一线的第四刀；前三刀与刀序见
-> [source-location-design.md](source-location-design.md)。依据：裁决 `agent-handoff/ruling-source-location-20261003.md`
-> 的 L4 行（`caller()` 默认参数 + `Loc`；`panic`/`todo` 签名加 `at`；不做隐式调用者位置），
-> 调研 `agent-handoff/research-debug-print-report-20261003.md` §3.2(b) 与 §四刀 4。仓库行号指 `bc745727`。
+> [source-location-design.md](source-location-design.md)。L4 采用 `caller()` 默认参数与 `Loc`，
+> `panic`/`todo` 签名加 `at`，不做隐式调用者位置。原有仓库行号指 `bc745727`。
 
 2026-10-25 的[效果来源提案](history/effect-provenance-design.md)曾重新裁决本文对隐式传播的否决，
 把观察型来源改为按作用域隐式携带；该机制已于 2026-11 拆除（[observe-removal.md](observe-removal.md)），
@@ -34,8 +33,11 @@ L2 之后，失败消息带的是**写下 `panic` 的那一行**。对程序自�
 | Kotlin | 没有语言机制 | 无宏、无编译器按位置填的参数；日志库靠运行期 `Throwable().stackTrace` |
 | Go `runtime.Caller(skip)` | 运行期按帧回溯 | `skip` 数帧；文档提醒内联会吃帧，要用 `CallersFrames` 校正 |
 
-两种编译期形状：**隐式参数**（Rust、Scala、Haskell）与**显式默认参数**（Swift）。运行期回溯（Go、JVM 栈）已在
-source-location-design 3.1(c) 否决（Core 无 span、TCO 下栈不可信），这里不再展开。
+两种编译期形状：**隐式参数**（Rust、Scala、Haskell）与**显式默认参数**（Swift）。运行期回溯（Go、JVM 栈）
+仍不在本方案内，理由见 [source-location-design.md](source-location-design.md) 3.1(c)。Core 已有 `CSite`/`CAt`
+与按需源码映射侧表（[source-span-map-design.md](source-span-map-design.md)），但静态 span 不记录运行期调用链；
+自尾调用转循环也不会留下对应帧。`caller()` 在编译期填入单个调用点，`Loc` 的转传是显式数据流，
+不是运行期回溯（`selfhost/src/ir/lower.dawn:3317`、`:4922`、`:4964`）。
 
 ### 为什么选显式默认参数
 
@@ -269,6 +271,16 @@ std/loc 是它的拥有者，所以在 std/loc 里 `Loc` 与 `String` 互相可�
 状态（2026-10-05）：`tea-dom` 那一条已落地，tea_dom 0.3.0 的 `to_html`/`to_document` 收 `at: Loc = caller()`，api-diff 记为新增（函数值处类型变），0.x 按兼容类升 minor。`web` 那一条要等下一次发版：`selfhost-prev-diff.sh` 用种子（v0.84.0）和它自带的 std 编 packages/web，而那份 std 里没有 `Loc`、`caller`，`panic` 也没有 `at`，探针三处报错。和 K3 的 web 日志中间件是同一个原因（`docs/clock-design.md`）。
 | `c[i]` 越界报调用者位置 | `Index` 是 trait 方法，不收默认值；若要做，是 L2 式的 `XIndex` 带位置，另行设计 |
 
+## 出处（抓取于 2026-10-05）
+
+- Swift SE-0274：https://github.com/swiftlang/swift-evolution/blob/main/proposals/0274-magic-file.md
+- Rust `track_caller`：https://doc.rust-lang.org/reference/attributes/codegen.html
+- Zig `@src()`：https://ziglang.org/documentation/master/ （`@src` 一节）
+- Scala `sourcecode`：https://github.com/com-lihaoyi/sourcecode
+- Haskell `GHC.Stack`：https://hackage-content.haskell.org/package/base-4.22.0.0/docs/GHC-Stack.html （见 2026-10-03 调研）
+- Go `runtime.Caller`：https://pkg.go.dev/runtime#Caller
+- Kotlin：语言参考里没有调用点位置机制；默认实参在调用点的相关讨论只到 KT-18695（访问默认值，不是位置）：https://youtrack.jetbrains.com/issue/KT-18695
+
 ## 九、不做的（理由）
 
 - **隐式调用者位置**（Rust `track_caller`、Scala 隐式、Haskell `HasCallStack`）：不进类型，经函数值静默丢失（Rust 文档自称 hint）；
@@ -282,15 +294,6 @@ std/loc 是它的拥有者，所以在 std/loc 里 `Loc` 与 `String` 互相可�
 - **std 用自己的路径（`std/list.dawn:120:5`）代替「无位置」**：L1 已裁 std 无展示路径；std 的行号对用户没有用，且每次 std 改动都会动产物。
 - **让 builtin 带普通默认值**：普通默认值要在声明模块合成函数，builtin 没有声明模块；K19 的既定方向是迁 std。本刀只开 `caller()` 这一种不合成函数的默认值。
 - **`at` 之外的名字约定**（`loc`、`site`、`caller`）：裁决已用 `at`，读起来是 `panic(msg, at = at)`，与消息里的 ` at ` 同词。不做强制，只是约定。
-- **多个层级的位置（调用栈）**：一个 `Loc` 是一个点。要两层就声明两个形参；把栈做进 `Loc` 就是运行期栈迹，第一刀已否。
+- **多个层级的位置（调用栈）**：一个 `Loc` 是一个点。要两层就声明两个形参；多级来源需要另定表示与传播合同，
+  已有静态调用 span 与侧表不提供运行期调用链，本方案也不实现运行期栈迹。
 - **`ForeignError` 带 `Loc` 字段**：位置是消息的一部分（L2 已裁），决定看 `kind`。
-
-## 出处（抓取于 2026-10-05）
-
-- Swift SE-0274：https://github.com/swiftlang/swift-evolution/blob/main/proposals/0274-magic-file.md
-- Rust `track_caller`：https://doc.rust-lang.org/reference/attributes/codegen.html
-- Zig `@src()`：https://ziglang.org/documentation/master/ （`@src` 一节）
-- Scala `sourcecode`：https://github.com/com-lihaoyi/sourcecode
-- Haskell `GHC.Stack`：https://hackage-content.haskell.org/package/base-4.22.0.0/docs/GHC-Stack.html （见 2026-10-03 调研）
-- Go `runtime.Caller`：https://pkg.go.dev/runtime#Caller
-- Kotlin：语言参考里没有调用点位置机制；默认实参在调用点的相关讨论只到 KT-18695（访问默认值，不是位置）：https://youtrack.jetbrains.com/issue/KT-18695
