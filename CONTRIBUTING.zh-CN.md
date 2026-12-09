@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of CONTRIBUTING.md @ 4e95944961ae3ff8 -->
+<!-- doc-check: translation-of CONTRIBUTING.md @ 727b9e3ce2ef1ab3 -->
 
 # 怎么在这个仓库里做事
 
@@ -135,7 +135,9 @@ v0.107.0 的版本准备不授权打 tag。必须先完成 P3 最终输入资格
 只推目标 tag ref，例如 `git push origin refs/tags/v0.107.0`；禁止 `git push --tags`。
 
 推进种子前先核同 tag 的全部九件 schema 2 资产，包括冷下载的 B 及配对 std/runtime；已发布资产不可覆盖。
-native 通过 `python3 scripts/advance-native-seed.py promote v0.107.0` 晋级，需要该 B 的 seed-promotion 资格。
+native 通过
+`python3 -B scripts/advance-native-seed.py promote v0.107.0 --qualification <qualification-directory>`
+晋级，需要该 B 完整且已独立验证的 seed-promotion 资格目录，不能只给 `receipt.json`。
 JAR 另通过 `./scripts/advance-seed.sh v0.107.0` 推进，它核 Release JAR 与 tag 的 std，按摘要清单、
 std 清单、指针的顺序同步推进，不手改种子记录。推进后按 tag 部署，先 Playground 后站点，
 显式选择 JAR，命令见 [docs/bootstrap.md](docs/bootstrap.md)。

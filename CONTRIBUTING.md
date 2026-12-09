@@ -182,8 +182,10 @@ never `git push --tags`.
 
 Verify all nine schema 2 assets from that tag, including the downloaded B and
 its paired std/runtime, before advancing a seed. Published assets cannot be
-overwritten. Native promotion uses `python3 scripts/advance-native-seed.py promote v0.107.0`
-and requires that B's seed-promotion qualification. JAR advancement
+overwritten. Native promotion uses
+`python3 -B scripts/advance-native-seed.py promote v0.107.0 --qualification <qualification-directory>`
+and requires that B's complete, independently verified seed-promotion qualification
+directory, rather than only `receipt.json`. JAR advancement
 separately uses `./scripts/advance-seed.sh v0.107.0`, which validates the Release
 JAR and tagged std, then advances the digest manifest, std manifest and pointer
 in order. Do not hand-edit seed records. Deploy from the tag after advancement,

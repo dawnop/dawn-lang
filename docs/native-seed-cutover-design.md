@@ -138,11 +138,11 @@ metadata 引用 proof 的字节摘要，proof 引用 metadata 去 `proof` 键后
 
 #### 2.5.1 原则
 
-- **资产的「被引用」分两级。** *已封存*（sealed）：该 release 上 `dawn-toolchain.json` 已存在；
+- **资产的「被引用」分两级。** *已封存*（sealed）：该 release 上 `dawn-toolchain.json` 的 `state` 为 `uploaded`；
   此后任何消费者（installer、`advance-seed`）都可能已经依据它信任其余资产。*已入锁*：某个 lock 或历史记录
   已按摘要引用这些字节。两级之后任何覆盖都不允许；`--clobber` 全仓 0 命中（grep 负控）。
-- **封存标记就是 `dawn-toolchain.json` 本身，并且最后上传。** 之前的任何中间态对消费者都是「metadata 不存在」，
-  consumer 一律拒绝，所以未封存阶段的半成品对信任链没有影响。这条是整套语义的支点。
+- **metadata 最后上传，只有 `uploaded` 的 `dawn-toolchain.json` 才是封存标记。** metadata 缺失时消费者不得消费；
+  `starter`、未知或缺失的 `state` 都不是封存证据，publisher 按 E5 停线，不能把同名记录当作已完成资产。
 - **工作流永远不删除、不替换已存在的资产。** 发现不一致就红，由维护者决定：新 tag（默认），或者在
   尚未封存且无人引用时手工清理再重跑（事故处理，记录在案，不写进自动路径）。
 
@@ -160,28 +160,31 @@ metadata 引用 proof 的字节摘要，proof 引用 metadata 去 `proof` 键后
 | 采纳 | 7、8 | 下载已发布字节，通过格式校验（JSON 可解析且有快照必需字段；diff 非空）后**用它替换本地副本**，不比较。理由：pub-API 的 diff 取「上一个 release」，两次运行之间若又出了新 release，重生成的 diff 会不同；而 metadata 与 proof 不引用这两件，采纳不影响身份链 |
 
 逐字节比对要求同输入同字节：B 与 JAR 均已有固定点（B==C，K5 两 root 一致），metadata 与 proof 无时间戳（§2.3）。
-P1 已实测跨托管 runner 同字节，失败上传也不留截断资产，结果与边界见 §11.1。
+P1 已实测跨托管 runner 同字节，四次上传中断未留下截断资产，观察范围见 §11.1；该结果不排除 API 返回 `starter`。
 
 #### 2.5.4 状态机
 
-对一个 tag 上的 release，运行开始时读取状态：
+对一个 tag 上的 release，运行开始时读取完整资产列表：先检查所有记录中的合同名重复，再检查合同资产的状态。
+任何合同资产的 `state` 非 `uploaded` 都进入 E5，不能先过滤状态再把它当缺件。只有 `uploaded` 的 metadata 才进入封存判断。
+上传失败后的重查和最终资产列表也使用同一规则（[修复 #1037](https://github.com/dawnop/dawn-lang/pull/1037)）。
 
 | 状态 | 判定 | 本次运行做什么 |
 |---|---|---|
 | R0 无 release | `gh release view` 失败 | 创建 release（只此一处 `gh release create`），转 R1 |
-| R1 未封存，资产为合同名的某个子集 | 无 `dawn-toolchain.json` | 按 2.5.2 顺序逐件：缺则上传；在则按 2.5.3 比对；全部就绪后转 R2 |
-| R2 全九件到齐且已封存 | 九名各恰一次，metadata 在 | 只做验证：把九件下载到干净目录，跑聚合检查与 installer 的前置核对；通过则成功，**不上传任何东西** |
-| E1 已封存但缺件 | metadata 在，有合同名缺失 | 红，不补传。缺的是被引用的字节，补传等于由工作流再造一份受信资产；维护者发新 tag |
+| R1 未封存，资产为合同名的某个子集 | 无 metadata，已有合同资产均为 `uploaded` | 按 2.5.2 顺序逐件：缺则上传；在则按 2.5.3 比对；全部就绪后转 R2 |
+| R2 全九件到齐且已封存 | 九名各恰一次，均为 `uploaded` | 只做验证：把九件下载到干净目录，跑聚合检查与 installer 的前置核对；通过则成功，**不上传任何东西** |
+| E1 已封存但缺件 | metadata 为 `uploaded`，有合同名缺失 | 红，不补传。缺的是被引用的字节，补传等于由工作流再造一份受信资产；维护者发新 tag |
 | E2 字节不等 | 逐字节类别比对失败 | 红，不覆盖不删除。输出两侧摘要。未封存时维护者可手工清理该资产后重跑；已封存则只能新 tag |
-| E3 多余合同名重复或未知同名 | 某合同名出现次数不为 1 | 红（沿用现有「恰好一次」断言） |
-| E4 历史额外资产 | 非合同名的资产 | 容忍（沿用现有语义），但不得与合同名冲突 |
+| E3 合同名重复 | 某合同名出现多于一次，无论状态 | 红，`published-duplicate`；在检查状态前拒绝 |
+| E4 历史额外资产 | 非合同名的资产 | 容忍，不对其状态套用合同资产规则，但不得与合同名冲突 |
+| E5 上传未完成 | 任一合同资产 `state` 非 `uploaded`（含 `starter`、未知或缺失） | 红，`published-interrupted-upload`；不删除、不覆盖，不继续上传；交维护者按 §2.5.1 处理 |
 
 中断点与重跑结果：
 
 | 中断位置 | 留下的状态 | 重跑 |
 |---|---|---|
 | create 之后、首件上传之前 | R1，零资产 | 正常补齐 |
-| 某件上传中途 | R1。P1 实测不留截断资产，但中断后完整资产可能延迟出现（§11.1） | 上传失败后重看列表；出现则按已存在比对，不出现则报错，重跑再收敛；字节不等落 E2 |
+| 某件上传中途 | 可能缺失、延迟完整 `uploaded`，或留下 `starter` | 上传失败后有界重查；`uploaded` 则按已存在比对，持续缺失则失败，`starter` 或其他非 `uploaded` 状态立即 E5；后续重跑仍按同一规则，字节不等落 E2 |
 | 前八件已传、metadata 未传 | R1，未封存 | 比对前八件并补传 metadata；未封存期间消费者看不见可信 metadata |
 | metadata 刚传完、最终核对未跑 | R2 | 只验证，通过即成功 |
 | 最终核对中失败（如下载损坏） | R2 | 重跑再验证；持续失败即事故，维护者发新 tag |
@@ -240,7 +243,7 @@ P0 时 `scripts/bootstrap-guards/run.sh` 的守卫要求旧上传整行及顺序
 
 ### 3.3 晋级（`advance-native-seed`）
 
-`scripts/advance-native-seed.py promote TAG` 是 native 晋级入口，保持与 JAR 版同样的「指针最后动」纪律：
+`python3 -B scripts/advance-native-seed.py promote TAG --qualification <完整资格目录>` 是 native 晋级入口，保持与 JAR 版同样的「指针最后动」纪律：
 
 1. 从 origin 新鲜解析 tag commit，前后复核 tag 未移动，tag 是 HEAD 祖先；
 2. 下载九件资产，跑 §2.2 的聚合检查与 installer 前置核对；
@@ -248,8 +251,8 @@ P0 时 `scripts/bootstrap-guards/run.sh` 的守卫要求旧上传整行及顺序
    `lineage.parent_lock_sha256` = 当前 lock 字节摘要，`parent_receipt_sha256` = 该 tag 的 metadata 所记的
    上一代 receipt；
 4. 检查**未被撤销**：新种子 sha256 不在撤销名单；
-5. 要求一份对该 ELF 的 `seed-promotion` 资格 receipt（K5 工具的 `native-seed-qualify.py run`，reason
-   `seed-promotion`），其摘要写入 `lineage.qualification_sha256`；没有就拒绝，不允许先晋级后补；
+5. `--qualification` 要求对该 ELF 完整且已独立验证的 `seed-promotion` 资格目录（K5 工具的 `native-seed-qualify.py run`，reason
+   `seed-promotion`），不能只给 `receipt.json`；receipt 摘要写入 `lineage.qualification_sha256`，没有就拒绝，不允许先晋级后补；
 6. 先把旧 lock 原字节写入 `native-seed-history/<旧 sequence>.json`，再原子替换 `native-seed-lock.json`。
    中断恢复：历史文件先于 lock 落盘，重跑见到「历史已写、lock 未换」时幂等收敛；见到「lock 已换、历史缺失」不可能
    发生（顺序保证），出现即判污染，拒绝并报错。
@@ -376,7 +379,7 @@ v0.106.0 已先发（旧八件合同的最后一版）；首个 schema 2 正式�
 3. **真实 tag 冷下载与同提交聚合**：在干净环境下载九件，跑聚合与 installer；metadata 的 `release.commit` 等于 tag
    commit，`bootstrap.seed` 等于该 commit 里的 lock。
 4. 冷下载发布 B，与 P3 待晋级 B、tag commit、配对 std/runtime 逐项对账；相同才可消费该 B 的 `seed-promotion` receipt，否则重新资格及独立 verify。
-   然后用 `advance-native-seed.py promote v0.107.0` 晋级为 seq3（§3.3），JAR 三文件仍由原入口按发布安排推进。
+   然后用 `python3 -B scripts/advance-native-seed.py promote v0.107.0 --qualification <完整资格目录>` 晋级为 seq3（§3.3）；目录须含该 B 完整且已独立验证的 `seed-promotion` 资格，不能只给 `receipt.json`。JAR 三文件仍由原入口按发布安排推进。
 5. 部署仍按既有规则以 tag 为准：先 Playground 后站点，站点带 `DAWN_WASM_CC`。native 种子只换构建链，
    对同 tag、同配方可比的 C/wasm/site 文件集逐字节对拍并做既有服务/CLI 验收；pre3 必须列明文件集。
    JAR 与 ELF、不同链来源 receipt 分别核身份，不能要求它们互相字节相等，也不能据此豁免可比运行产物。
@@ -503,7 +506,7 @@ D12-3（站点 prepare 去 JVM）在 P4 之后另起设计页，不并入 P，P2
 | (a) 失败上传留半个资产 | 托管 runner 上对 400 MB 文件 `gh release upload` 分别 KILL、TERM 中断；本机对 150 MB 文件 KILL 中断，另用 `curl` 限速 5 MB/s 直传 REST 上传端点后 KILL；每次轮询资产列表 30 s | 四次都没有截断资产，`state` 恒为 `uploaded`。托管 runner 的两次中断后 5 s 内列表为空，随后该资产以**完整大小**出现（客户端被杀时请求体已发完，服务端异步落盘）；本机两次 30 s 内始终为空。同名重传（不带覆盖标志）报 `asset under the same name already exists`，rc 1 |
 | (b) 同 tag 不同 runner 逐字节同 | 同一提交的 JAR 链（JDK 21）与 release-native 在两台并发 runner 上各建一次；native 链 S→A→B→C 在 6 台 runner 上建（含不同提交的演练 tag） | JAR、B（JAR 链产物）、sidecar、旧 metadata、installer 两台完全一致；native 链 A、B 与 chain 收据摘要在所有 runner 上一致，且跨不同提交保持（`selfhost` 源未变则 B 的 sha256 不变，`13542f15...`） |
 
-两个前提都成立，不退草稿 release 后备。唯一的修正：中断的上传可能**稍后**以完整字节出现，所以 publisher 在上传失败后重看列表，出现则按「已存在」比对，不出现才报错（§2.5.4 的「某件上传中途」一行据此成立，不会遇到截断资产，E2 只会来自真实的字节不同）。
+P1 的有限实测支持保留逐件上传方案，不构成无半成品保证。#1037 后仅 `uploaded` 可参与封存与比对，`starter`、未知或缺失状态按 E5 停线；上传失败后有界重查，完整资产可能稍后出现，持续缺失则失败。不得据此自动删除或覆盖资产，事故处理仍按 §2.5.1。
 
 ### 11.2 release 内 native 链的墙钟（补裁一第 6 条）
 
@@ -555,7 +558,7 @@ P2 只做机制，不改默认链，也不创建真实的 `scripts/native-seed-l
 
 ### 12.3 晋级
 
-`scripts/advance-native-seed.py`：`initial`、`promote TAG`、`rollback N`、`revoke SHA`、`set-chain jar|native`。`promote` 复核 tag 在 origin 上的 commit（前后两次）、tag 是 HEAD 祖先、版本大于所有历史种子；下载九件并跑 `native_release.aggregate`（与当前 lock 对账，所以基于旧种子建的包会因 `release-lineage` 被拒）；用 `--version` 与 `version -m` 复核 ELF；std/runtime 身份取自 tag commit。资格证据要求 `native-seed-qualify.py` 的 `run` 与独立 `verify` 都完整通过（十三步与两步全 0、receipt 摘要一致、请求原因是 `seed-promotion`、commit 等于 tag commit）；没有就拒绝，不允许先晋级后补。
+`scripts/advance-native-seed.py`：`initial`、`promote TAG --qualification <完整资格目录>`、`rollback N`、`revoke SHA`、`set-chain jar|native`。`promote` 复核 tag 在 origin 上的 commit（前后两次）、tag 是 HEAD 祖先、版本大于所有历史种子；下载九件并跑 `native_release.aggregate`（与当前 lock 对账，所以基于旧种子建的包会因 `release-lineage` 被拒）；用 `--version` 与 `version -m` 复核 ELF；std/runtime 身份取自 tag commit。资格证据要求 `native-seed-qualify.py` 的 `run` 与独立 `verify` 都完整通过（十三步与两步全 0、receipt 摘要一致、请求原因是 `seed-promotion`、commit 等于 tag commit）；没有就拒绝，不允许先晋级后补。
 
 ### 12.4 release 拒绝 null 资格
 
@@ -1991,3 +1994,9 @@ closes its output before exiting exercise that boundary. A negative control
 restores the old 50 ms sleep in the actual build body and must fail the same
 sleep assertion. Loading the historical harness still applies the two-second
 build delay and reproduces the original 60-second timeout.
+
+## 34. 本次文档修订未做的事与原因
+
+- 不改 publisher 或晋级工具：`uploaded` 状态检查已由 #1037 交付，完整资格目录要求也已在代码中强制；本次只同步合同说明与现有命令。
+- 不发布、晋级或部署：P4 正式发布仍是待新窗口 P3-6 放行后执行的计划，文档修订不构成放行。
+- 不改构建闭包、工作流步骤或控制记录：窗口身份必须保持不变；本 PR 沿用 main 的扩展版本，扩展发布另行处理。

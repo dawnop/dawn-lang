@@ -187,8 +187,8 @@ P4-0 先通过 `set-chain native --reason p4-default` 生成 seq2 并切默认�
 禁止 `git push --tags`。`release.yml` 并行执行 native S→A→B→C 与双 JDK JAR reference，
 各验 B==C；JAR 唯一配方仍为 `scripts/build-release-jar.sh`。producer 核完整 chain receipt、
 来源、实际工具链与资格，发布九件/schema 2 资产；已发布资产不可覆盖。
-**发布不等于自动晋级**：native 通过 `scripts/advance-native-seed.py promote <tag>`
-核被晋级 B 的资格、配对树与 lock/history/revoked；JAR 另用 `./scripts/advance-seed.sh <tag>`
+**发布不等于自动晋级**：native 通过 `python3 -B scripts/advance-native-seed.py promote <tag> --qualification <完整资格目录>`
+核被晋级 B 完整且已独立验证的 seed-promotion 资格（不能只给 `receipt.json`）、配对树与 lock/history/revoked；JAR 另用 `./scripts/advance-seed.sh <tag>`
 依次推进 `seed-checksums.txt`、`seed-std-checksums.txt`、`seed-release.txt`，不得手改记录。
 仓库名（`DAWN_GITHUB_REPO`）与站点源（`DAWN_SITE_ORIGIN`）只写在 `scripts/repo.env`：
 脚本 source 它或经 `scripts/repo_env.py` 读，`check-no-server-identity.py` 拦新的硬编码。
