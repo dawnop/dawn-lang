@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.8
+
+- Remove contextual keyword highlighting for handler-arm `origin` clauses,
+  which Dawn v0.107.0 removes. `origin` is an ordinary identifier again.
+- Update source-checkout setup for the native default chain. Document an
+  explicit `DAWN_SEED_CHAIN=jar` wrapper for JVM features and Java-aware
+  language-server sessions, alongside direct release JAR configuration.
+  Neither chain falls back to the other.
+
 ## 0.1.7
 
 - Highlight the `calls` clause of an effect declaration as a contextual keyword;
