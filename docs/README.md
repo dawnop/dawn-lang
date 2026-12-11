@@ -391,3 +391,4 @@ GitHub URL——那套实现不在 main。
 逼它们都变成整模块会毁掉行文。**正确性重要的示例请自己标上** `run` 或 `compile`。
 
 - [GPU N1a：F16 输入、F32 累加 GEMM](gpu-n1a-f16-gemm-design.md)
+- [GPU N3：residual + RMSNorm 数值 oracle 提案（proposed）](gpu-residual-rmsnorm-oracle-design.md)
