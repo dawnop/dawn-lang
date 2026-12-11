@@ -45,6 +45,15 @@ argument list, a list literal, a concatenation or an initializer; a block
 argument that assigns a variable an earlier argument read; `?` inside the
 right-hand side of an assignment that reads its own target.
 
+Every twentieth case, at index % 20 == 9, instead routes two stateless user
+effects through one helper. Their operations have the same signature and
+their handlers return distinct small integers, so selecting evidence by the
+wrong effect identity produces a type-correct wrong answer. Values, handler
+installation order and operation call order vary independently. The case
+handles both effects locally and stays pure for comptime. It replaces one
+slot rather than increasing the batch size; slot 9 also keeps it in the
+formatter's default ten-case batches without moving their earlier cases.
+
 Growth invariant: a statement that grows a collection or string var (an
 assignment, or the trace append) never reads that var or any var whose value
 was computed from it. Otherwise a loop doubles the value each iteration
@@ -112,6 +121,7 @@ class Ctx:
 class CaseGen:
     def __init__(self, seed, index, no_never=False):
         self.rng = random.Random(f"{seed}:{index}")
+        self.index = index
         self.p = f"c{index}"
         self.n = 0
         self.helpers = []         # (name, [param types], ret type)
@@ -642,7 +652,27 @@ class CaseGen:
         self.helpers.append((name, params, ret))
         return f"fn {name}({sig}) -> {self.T(ret)} = {{\n" + "\n".join(lines + [tail]) + "\n}"
 
+    def effect_case(self):
+        P, p = self.P, self.p
+        left, right = self.rng.sample([-64, -1, 0, 1, 7, 19, 64, 1000003], 2)
+        handlers = [f"  with handle {P}Left {{ {p}_left() => {left} }}",
+                    f"  with handle {P}Right {{ {p}_right() => {right} }}"]
+        calls = [f"{p}_left()", f"{p}_right()"]
+        if self.pick([False, True]):
+            handlers.reverse()
+        if self.pick([False, True]):
+            calls.reverse()
+        return "\n\n".join([
+            f"effect {P}Left {{ fn {p}_left() -> Int }}",
+            f"effect {P}Right {{ fn {p}_right() -> Int }}",
+            f"fn {p}_read() -> (Int, Int) !({P}Left | {P}Right) = ({', '.join(calls)})",
+            f"fn {p}_case() -> String = {{\n" + "\n".join(handlers) +
+            f"\n  to_string({p}_read())\n}}",
+        ])
+
     def case(self):
+        if self.index % 20 == 9:
+            return self.effect_case()
         P, p = self.P, self.p
         decls = [
             f"type {P}R = {{ a: Int, b: String, c: Bool }} derive Show",
