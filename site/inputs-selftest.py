@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise receipt refusals without rebuilding a compiler for each mutation.
+"""Exercise metadata publication and receipt refusals without compiler rebuilds.
 
-These fixtures test the consumer boundary, not compiler semantics. Every case
-starts from accepted byte identities, changes one input, and must name the
-broken identity rather than silently accepting a cache or an empty document.
+Producer fixtures inject failures before publication. Consumer fixtures start
+from accepted byte identities and must name the broken identity rather than
+silently accepting a cache or an empty document. Neither tests compiler semantics.
 """
 import copy
 import importlib.util
@@ -11,13 +11,151 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+from unittest.mock import patch
+import warnings
+import zipfile
 
 spec = importlib.util.spec_from_file_location('site_inputs', Path(__file__).with_name('inputs.py'))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
+def metadata_producer_controls():
+    spec = importlib.util.spec_from_file_location(
+        'java_metadata_prepare', m.ROOT / 'scripts/java-metadata/prepare.py')
+    producer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(producer)
+    payloads = {'fixture.base': b'first class bytes', 'fixture.extra': b'second class bytes'}
+    cases = [
+        ('success', None, None),
+        ('release digest', ValueError, 'JDK release identity mismatch'),
+        ('module digest', ValueError, 'JDK module identity mismatch: fixture.extra'),
+        ('duplicate entry', ValueError, 'duplicate archive entry'),
+        ('missing class', KeyError, 'classes/fixture/Second.class'),
+        ('class size', ValueError, 'class identity mismatch: fixture.Second'),
+        ('class digest', ValueError, 'class identity mismatch: fixture.Second'),
+        ('second class write', OSError, 'injected second class write'),
+        ('manifest write', OSError, 'injected manifest write'),
+        ('rename', OSError, 'injected rename'),
+        ('existing directory', ValueError, 'metadata destination already exists'),
+        ('existing file', ValueError, 'metadata destination already exists'),
+    ]
+    for label, error_type, diagnostic in cases:
+        with tempfile.TemporaryDirectory(prefix='metadata-producer-') as work:
+            root = Path(work)
+            jdk = root / 'jdk'
+            (jdk / 'jmods').mkdir(parents=True)
+            release = b'JAVA_VERSION="fixture"\n'
+            (jdk / 'release').write_bytes(release)
+            lock = {'platform': {'release_sha256': m.sha(release)},
+                    'modules': [], 'classes': [], 'required_roots': ['fixture.First']}
+            for module, name in [('fixture.base', 'fixture.First'),
+                                 ('fixture.extra', 'fixture.Second')]:
+                archive_path = jdk / 'jmods' / (module + '.jmod')
+                relative = 'classes/' + name.replace('.', '/') + '.class'
+                data = payloads[module]
+                # These are extraction fixtures, not valid JVM class files or a JDK.
+                with zipfile.ZipFile(archive_path, 'w') as archive:
+                    if label != 'missing class' or name != 'fixture.Second':
+                        archive.writestr(relative, data)
+                    archive.writestr('classes/fixture/Unselected.class', b'not selected')
+                    if label == 'duplicate entry' and name == 'fixture.Second':
+                        with warnings.catch_warnings():
+                            warnings.filterwarnings('ignore', message='Duplicate name:',
+                                                    category=UserWarning)
+                            archive.writestr(relative, data)
+                lock['modules'].append({'name': module, 'sha256': m.sha(archive_path.read_bytes())})
+                lock['classes'].append({'module': module, 'name': name,
+                                       'path': 'classes/' + module + '/' + relative[8:],
+                                       'size': len(data), 'sha256': m.sha(data)})
+            if label == 'release digest':
+                lock['platform']['release_sha256'] = '0' * 64
+            if label == 'module digest':
+                lock['modules'][1]['sha256'] = '0' * 64
+            if label == 'class size':
+                lock['classes'][1]['size'] += 1
+            if label == 'class digest':
+                lock['classes'][1]['sha256'] = '0' * 64
+            lock['classes_sha256'] = m.identity(lock['classes'])
+            fixture_lock = root / 'producer-lock.json'
+            # Formatting is deliberately preserved by the producer's manifest copy.
+            raw = (json.dumps(lock, indent=2) + '\n').encode()
+            fixture_lock.write_bytes(raw)
+            site_lock = root / 'site-lock.json'
+            m.write_json(site_lock, dict(lock, manifest_size=len(raw), manifest_sha256=m.sha(raw)))
+            parent = root / 'published'
+            parent.mkdir()
+            destination = parent / 'metadata'
+            if label == 'existing directory':
+                (destination / 'nested').mkdir(parents=True)
+                (destination / 'nested/old.class').write_bytes(b'keep old class')
+                (destination / 'manifest.json').write_bytes(b'keep old manifest')
+            if label == 'existing file':
+                destination.write_bytes(b'keep old destination')
+            before = m.tree_records(parent)
+            entries_before = sorted(parent.iterdir())
+            first, second = [entry['path'] for entry in lock['classes']]
+            write_bytes, rename = Path.write_bytes, Path.rename
+            writes, commits = [], []
+
+            def write(target, data):
+                if target.is_relative_to(parent):
+                    assert not destination.exists(), label + ': published before writes completed'
+                    if target.as_posix().endswith(second) or target.name == 'manifest.json':
+                        staging = parent / target.relative_to(parent).parts[0]
+                        assert (staging / first).read_bytes() == payloads['fixture.base']
+                    writes.append(target.relative_to(parent).as_posix().split('/', 1)[1])
+                    if ((label == 'second class write' and target.as_posix().endswith(second)) or
+                            (label == 'manifest write' and target.name == 'manifest.json')):
+                        write_bytes(target, data[:1])
+                        raise OSError('injected ' + label)
+                return write_bytes(target, data)
+
+            def publish(staging, target):
+                assert target == destination
+                assert not destination.exists(), label + ': destination exists before commit'
+                assert (staging / 'manifest.json').read_bytes() == raw
+                assert writes == [first, second, 'manifest.json'], label + ': incomplete commit'
+                commits.append(target)
+                if label == 'rename':
+                    raise OSError('injected rename')
+                return rename(staging, target)
+
+            with patch.object(producer, 'LOCK', fixture_lock), \
+                    patch.object(Path, 'write_bytes', write), patch.object(Path, 'rename', publish):
+                try:
+                    result = producer.prepare(jdk, destination)
+                except Exception as error:
+                    assert error_type is not None and isinstance(error, error_type), (label, error)
+                    assert diagnostic in str(error), (label, error)
+                else:
+                    assert error_type is None, label + ': failure was accepted'
+                    assert result == m.sha(raw)
+            if error_type is None:
+                expected = {entry['path']: payloads[entry['module']] for entry in lock['classes']}
+                expected['manifest.json'] = raw
+                actual = {p.relative_to(destination).as_posix(): p.read_bytes()
+                          for p in destination.rglob('*') if p.is_file()}
+                assert actual == expected, 'success: wrong published inventory or bytes'
+                assert list(parent.iterdir()) == [destination], 'success: staging leaked'
+                assert commits == [destination]
+                with patch.object(m, 'LOCK', site_lock):
+                    m.check_data(destination / 'manifest.json')
+            else:
+                assert sorted(parent.iterdir()) == entries_before, label + ': destination or staging leaked'
+                assert m.tree_records(parent) == before, label + ': old destination changed'
+                if label not in ('release digest', 'existing directory', 'existing file'):
+                    assert first in writes, label + ': did not reach extraction'
+                if label == 'rename':
+                    assert commits == [destination], 'rename failure was not exercised'
+                else:
+                    assert not commits, label + ': reached publication after failure'
+            print('PASS: metadata producer ' + label)
+    print('OK: ' + str(len(cases)) + ' metadata producer controls')
+
+
 def main():
+    metadata_producer_controls()
     original = m.ROOT
     with tempfile.TemporaryDirectory(prefix='site-input-controls-') as work:
         m.ROOT = Path(work)
