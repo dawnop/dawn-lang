@@ -1,11 +1,15 @@
 """Offline controls for the Actions observation reader; no token or network."""
 
+from contextlib import redirect_stderr
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
+import json
 from pathlib import Path
 import sys
+import tempfile
+from unittest.mock import patch
 import zipfile
 
 from gate_observation_data import grouped, headers_from_archive, image_from_log, read_pages, rebuild, stats
@@ -238,49 +242,108 @@ def selftest():
             "data quality errors fail the collector by default")
     require(collector.quality_status(["e"], True) == 0,
             "--quality-warnings reports them without failing")
-    run_process, sleep = collector.subprocess.run, collector.time.sleep
-    calls, waits = [], []
+    calls, waits, responses = [], [], []
+    clock = [0.0]
+    evidence = io.StringIO()
+    endpoint = "repos/example/project/actions/runs/1/attempts/1/jobs?token=private-value"
+    private_error = "Authorization: Bearer private-value; https://private-value@example.invalid"
 
-    def transient_then_success(*args, **kwargs):
-        calls.append(args)
-        if len(calls) == 1:
-            return collector.subprocess.CompletedProcess(args, 1, "", "HTTP 502")
-        return collector.subprocess.CompletedProcess(args, 0, "response", "")
+    def process(args, **kwargs):
+        calls.append(kwargs)
+        result, elapsed = responses.pop(0)
+        clock[0] += kwargs["timeout"] if elapsed is None else elapsed
+        if isinstance(result, Exception):
+            raise result
+        return collector.subprocess.CompletedProcess(args, *result)
 
-    try:
-        collector.subprocess.run = transient_then_success
-        collector.time.sleep = waits.append
-        require(collector._gh(["gh", "api", "fixture"]) == "response" and
-                len(calls) == 2 and waits == [collector.GH_RETRY_WAIT],
-                "transient API failure retries without a real network or sleep")
-        calls.clear()
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
 
-        def forbidden(*args, **kwargs):
-            calls.append(args)
-            return collector.subprocess.CompletedProcess(args, 1, "", "HTTP 403")
-
-        collector.subprocess.run = forbidden
-        try:
-            collector._gh(["gh", "api", "fixture"])
-        except SystemExit:
-            require(len(calls) == 1, "negative control: API refusal is final, not retried")
-        else:
-            require(False, "API refusal must not become a successful response")
+    def reset(*items):
         calls.clear()
         waits.clear()
+        clock[0] = 0.0
+        evidence.seek(0)
+        evidence.truncate()
+        responses[:] = items
 
-        def binary_retry(*args, **kwargs):
-            calls.append(args)
-            if len(calls) == 1:
-                return collector.subprocess.CompletedProcess(args, 1, b"", b"HTTP 502")
-            return collector.subprocess.CompletedProcess(args, 0, b"archive", b"")
+    def failures():
+        return [json.loads(line.removeprefix("gh failure: "))
+                for line in evidence.getvalue().splitlines()]
 
-        collector.subprocess.run = binary_retry
-        require(collector._gh(["gh", "api", "fixture"], binary=True) == b"archive" and
-                len(calls) == 2 and waits == [collector.GH_RETRY_WAIT],
-                "binary archive retry preserves bytes and decodes error messages")
-    finally:
-        collector.subprocess.run, collector.time.sleep = run_process, sleep
+    def refused(action):
+        try:
+            action()
+        except SystemExit as error:
+            require(error.code != 0 and "private-value" not in str(error),
+                    "failed reads exit nonzero with redacted diagnostics")
+        else:
+            require(False, "an error response must never become zero samples")
+
+    ok = ((0, "response", ""), 0)
+    bad_gateway = ((1, '{"total_count": 0, "workflow_runs": []}',
+                    "HTTP 502 " + private_error), 0)
+    with patch.object(collector.subprocess, "run", process), \
+            patch.object(collector.time, "sleep", sleep), \
+            patch.object(collector.time, "monotonic", lambda: clock[0]), \
+            redirect_stderr(evidence):
+        reset(ok)
+        require(collector._gh(["gh", "api", endpoint]) == "response" and
+                calls[0]["timeout"] == 30 and not waits and not failures(),
+                "successful reads retain stdout with an explicit per-call timeout")
+        reset(bad_gateway, ok)
+        require(collector._gh(["gh", "api", endpoint]) == "response" and
+                len(calls) == 2 and waits == [5],
+                "transient API failure retries without a real network or sleep")
+        require(failures() == [{"endpoint": endpoint.split("?")[0] + "?[redacted]",
+                                "attempt": 1, "error_class": "http_502", "redacted": True}],
+                "recovered failures retain endpoint, attempt and class without raw details")
+        raw = fixture()
+        reset(((0, json.dumps(raw["raw_run_pages"][0]), ""), 0),
+              ((0, json.dumps(raw["raw_attempts"][0]["run"]), ""), 0),
+              bad_gateway, bad_gateway, bad_gateway)
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "observations.json"
+            with patch.object(sys, "argv", ["gate-observations.py", "--repo", "example/project",
+                                           "--out", str(target), "--allow-empty", "--quality-warnings"]):
+                refused(collector.main)
+            require(not target.exists(),
+                    "persistent API failure writes no zero-sample report even with --allow-empty")
+        require(len(calls) == 5 and waits == [5, 10] and
+                [r["attempt"] for r in failures()] == [1, 2, 3] and
+                all(r["error_class"] == "http_502" for r in failures()) and
+                "private-value" not in evidence.getvalue(),
+                "persistent 502 retains all three failed attempts with unchanged backoff")
+        reset(((1, "{}", "HTTP 403 timeout " + private_error), 0))
+        refused(lambda: collector.gh_json(["gh", "api", endpoint]))
+        require(len(calls) == 1 and not waits and failures()[0]["error_class"] == "http_403",
+                "non-retryable HTTP refusal stays final even when its body says timeout")
+        expired = collector.subprocess.TimeoutExpired(
+            ["gh", "api", endpoint], 30, output=b"private-value", stderr=b"private-value")
+        reset((expired, None), (expired, None))
+        refused(lambda: collector._gh(["gh", "api", endpoint], binary=True))
+        require([c["timeout"] for c in calls] == [30, 25] and waits == [5] and
+                clock[0] == 60 and [r["error_class"] for r in failures()] == ["timeout", "timeout"] and
+                "private-value" not in evidence.getvalue(),
+                "timeouts include backoff in the total limit and discard partial output")
+        reset((expired, None), ok)
+        require(collector._gh(["gh", "api", endpoint]) == "response" and clock[0] == 35 and
+                failures()[0]["error_class"] == "timeout",
+                "a timeout can recover within the same total deadline")
+        reset((bad_gateway[0], 29), (bad_gateway[0], 20))
+        refused(lambda: collector._gh(["gh", "api", endpoint]))
+        require(len(calls) == 2 and waits == [5] and clock[0] == 54,
+                "a retry is refused when its backoff would exhaust the remaining time")
+        reset(((1, b"", b"HTTP 502 " + private_error.encode()), 0), ((0, b"archive", b""), 0))
+        require(collector._gh(["gh", "api", endpoint], binary=True) == b"archive" and
+                len(calls) == 2 and waits == [5] and not calls[0]["text"],
+                "binary archive retries preserve bytes and classify decoded errors")
+        reset((FileNotFoundError(private_error), 0))
+        refused(lambda: collector._gh(["gh", "api", endpoint]))
+        require(len(calls) == 1 and not waits and failures()[0]["error_class"] == "os_error" and
+                "private-value" not in evidence.getvalue(),
+                "process launch failures are final and do not expose exception details")
 
     def archive_bytes(entries):
         payload = io.BytesIO()

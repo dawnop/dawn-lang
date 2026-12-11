@@ -25,3 +25,29 @@ job 时钟矛盾属于数据质量错误，保留原值并隔离，不修正为�
 匹配原始记录，保留压缩包摘要与读取计数。日志包未就绪时才逐 job 回退；
 不按文件名猜身份，不在不同 job 或 attempt 间借用镜像。此策略避免两周
 main 窗口的 1377 次逐 job 日志请求挤占默认令牌配额，不改变工作流。
+
+Each `_gh` operation allows at most three subprocess attempts, with the existing
+5 and 10 second backoffs. Each subprocess has a 30 second timeout. A monotonic
+60 second deadline covers the whole operation, including backoff; a later
+attempt receives only the remaining time, and a backoff that would exhaust it
+ends the operation. These limits also apply to binary log archives. They bound
+one API operation, not the entire collection window.
+
+Every failed attempt immediately emits a `gh failure: ` JSON record to stderr
+with `endpoint`, `attempt` (one based), `error_class` and `redacted: true`.
+Query values and raw response bodies, headers, partial output and exception
+details are omitted. The existing nightly capture retains these records in
+`budgets.txt` or `totals.txt`, including failures followed by a successful retry.
+Exhausted retries, deadlines and non-retryable refusals still raise an error;
+an unread run or jobs response cannot produce an empty successful report, even
+with `--allow-empty` or `--quality-warnings`. The existing archive-to-job log
+fallback remains available. No retry count or statistical threshold changes,
+and these bounds do not fix the upstream HTTP 502 cause (Refs #742).
+
+The existing `budget-observations` job limit remains 30 minutes. The completed
+[2026-12-10 nightly run](https://github.com/dawnop/dawn-lang/actions/runs/48636571031)
+spent 511 seconds in that job, leaving 1,289 seconds of headroom. Four 60 second
+operations would consume 240 seconds of that headroom, without raising the job
+limit. This is a capacity check against an observed run, not a worst-case bound
+on every request or archive fallback in a full window. The offline selftest
+uses a simulated clock, so timeout coverage adds no network waits to CI.

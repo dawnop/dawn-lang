@@ -38,6 +38,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -54,6 +55,8 @@ import repo_env  # scripts/repo_env.py, the reader of scripts/repo.env
 # is final and is not repeated.
 GH_ATTEMPTS = 3
 GH_RETRY_WAIT = 5  # seconds before the second try, doubled for the third
+GH_CALL_TIMEOUT = 30  # seconds for one subprocess, including log archives
+GH_TOTAL_TIMEOUT = 60  # seconds for one _gh operation, including backoff
 _TRANSIENT = (
     "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "Server Error",
     "connection reset", "timeout", "timed out", "EOF",
@@ -61,28 +64,61 @@ _TRANSIENT = (
 
 
 def _gh(args, *, binary=False):
-    """Run `gh` with the proxy vars cleared, retrying a transient failure;
-    -> the stdout, or a SystemExit naming the last failure."""
+    """Return stdout or fail within the retry deadline, recording each failure.
+
+    Evidence goes to stderr, retained by the existing nightly output capture.
+    Omit response bodies, headers and query values from public diagnostics.
+    """
     env = dict(os.environ)
     for key in (
         "https_proxy", "http_proxy", "all_proxy", "HTTPS_PROXY", "HTTP_PROXY"
     ):
         env.pop(key, None)
-    for attempt in range(1, GH_ATTEMPTS + 1):
-        proc = subprocess.run(
-            args, capture_output=True, text=not binary, env=env, check=False
-        )
-        if proc.returncode == 0:
-            return proc.stdout
-        error = (proc.stderr.decode("utf-8", "replace")
-                 if isinstance(proc.stderr, bytes) else proc.stderr)
-        transient = any(t in error for t in _TRANSIENT)
+    endpoint = next((arg for arg in args if arg.startswith("repos/")), "[redacted]")
+    if "?" in endpoint:
+        endpoint = endpoint.split("?", 1)[0] + "?[redacted]"
+    deadline = time.monotonic() + GH_TOTAL_TIMEOUT
+    error_class = "deadline_exceeded"
+    attempt = 0
+    for next_attempt in range(1, GH_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        attempt = next_attempt
+        try:
+            proc = subprocess.run(
+                args, capture_output=True, text=not binary, env=env, check=False,
+                timeout=min(GH_CALL_TIMEOUT, remaining),
+            )
+        except subprocess.TimeoutExpired:
+            error_class, transient = "timeout", True
+        except OSError:
+            error_class, transient = "os_error", False
+        else:
+            if proc.returncode == 0:
+                return proc.stdout
+            error = (proc.stderr.decode("utf-8", "replace")
+                     if isinstance(proc.stderr, bytes) else proc.stderr)
+            status = re.search(r"HTTP (\d{3})\b", error)
+            transient = any(t in error for t in _TRANSIENT)
+            if status:
+                error_class = "http_" + status[1]
+                transient = status[1] in ("500", "502", "503", "504")
+            else:
+                error_class = "transient" if transient else "non_retryable"
+        print("gh failure: " + json.dumps({
+            "endpoint": endpoint, "attempt": attempt,
+            "error_class": error_class, "redacted": True,
+        }, sort_keys=True), file=sys.stderr, flush=True)
         if not transient or attempt == GH_ATTEMPTS:
             break
-        time.sleep(GH_RETRY_WAIT * 2 ** (attempt - 1))
+        wait = GH_RETRY_WAIT * 2 ** (attempt - 1)
+        if wait >= deadline - time.monotonic():
+            break
+        time.sleep(wait)
     raise SystemExit(
-        f"{' '.join(args)} failed ({proc.returncode}) after {attempt}"
-        f" attempt(s):\n{error.strip()}"
+        f"gh api {endpoint} failed after {attempt} attempt(s): {error_class} "
+        f"(retry limit {GH_ATTEMPTS}, total limit {GH_TOTAL_TIMEOUT}s; details redacted)"
     )
 
 
