@@ -3,6 +3,7 @@
 
 import contextlib
 import copy
+import errno
 import hashlib
 import importlib.util
 import io
@@ -20,6 +21,119 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("installer", Path(__file__).with_name("install-native.py"))
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
+
+
+def transaction_failures(installed, info, rejected, ok):
+    """Fail each pre-commit stage, preserving either kind of existing entry."""
+    order = ["write", "flush", "fchmod", "fsync", "--version", "version -m", "replace"]
+    version = f"dawnc {info['release']['version']} (native) {info['native']['build_id'][:15]}\n".encode()
+    build = b"\tbuild\t" + info["native"]["build_id"].encode() + b"\n"
+    real_open, real_close = os.open, os.close
+    path_open, real_run = Path.open, subprocess.run
+    real_fchmod, real_fsync = os.fchmod, os.fsync
+
+    def attempt(stage, fault):
+        name = stage + " " + fault + (" with old symlink" if installed.is_symlink() else " with old file")
+        events, directory_fds, closed = [], [], []
+        candidate = None
+
+        def directory_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if Path(path) == installed.parent and flags & os.O_NOFOLLOW:
+                directory_fds.append(fd)
+            return fd
+
+        def close(fd):
+            if fd in directory_fds:
+                closed.append(fd)
+            return real_close(fd)
+
+        def disk_step(step, operation, *args):
+            events.append(step)
+            if stage == step:
+                raise OSError("injected " + step + " failure")
+            return operation(*args)
+
+        class Stream:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def write(self, data):
+                if stage == "write":
+                    self.stream.write(data[:64])
+                return disk_step("write", self.stream.write, data)
+
+            def flush(self):
+                return disk_step("flush", self.stream.flush)
+
+            def fileno(self):
+                return self.stream.fileno()
+
+        @contextlib.contextmanager
+        def staged_open(path, *args, **kwargs):
+            nonlocal candidate
+            with path_open(path, *args, **kwargs) as stream:
+                if path.name == "dawn" and path.parent.name.startswith(".dawn-install-"):
+                    candidate = path
+                    yield Stream(stream)
+                else:
+                    yield stream
+
+        def probe(args, **kwargs):
+            if candidate is None or args[0] != str(candidate):
+                return real_run(args, **kwargs)
+            step = "--version" if args[1:] == ["--version"] else "version -m"
+            ok(args[1:] in (["--version"], ["version", "-m", str(candidate)]) and
+               kwargs.get("check") is True and kwargs.get("timeout") == 30,
+               name + " uses a checked, bounded identity probe")
+            events.append(step)
+            stdout, stderr = (version if step == "--version" else build), b""
+            if stage == step:
+                if fault == "nonzero exit":
+                    raise subprocess.CalledProcessError(7, args, output=stdout)
+                if fault == "timeout":
+                    raise subprocess.TimeoutExpired(args, 30, output=stdout)
+                if fault == "stderr":
+                    stderr = b"unexpected diagnostic\n"
+                if fault == "missing build id":
+                    stdout = (f"dawnc {info['release']['version']} (native)\n".encode()
+                              if step == "--version" else b"\tpath\tdawn\n")
+                if fault == "duplicate build id":
+                    stdout += stdout
+            return subprocess.CompletedProcess(args, 0, stdout, stderr)
+
+        def replace(*args, **kwargs):
+            events.append("replace")
+            raise AssertionError(name + " must not activate the candidate")
+
+        error = ("injected " + stage + " failure" if stage in order[:4] else
+                 "returned non-zero" if fault == "nonzero exit" else
+                 "timed out" if fault == "timeout" else
+                 "native version" if stage == "--version" else "native build id")
+        with contextlib.ExitStack() as stack:
+            for target, attribute, replacement in (
+                (installer.os, "open", directory_open), (installer.os, "close", close),
+                (Path, "open", staged_open),
+                (installer.os, "fchmod", lambda *args: disk_step("fchmod", real_fchmod, *args)),
+                (installer.os, "fsync", lambda *args: disk_step("fsync", real_fsync, *args)),
+                (installer.subprocess, "run", probe), (installer.os, "replace", replace),
+            ):
+                stack.enter_context(patch.object(target, attribute, replacement))
+            rejected(name, error=error)
+        ok(events == order[:order.index(stage) + 1], name + " stops at the failed stage")
+        ok(len(directory_fds) == 1 and closed == directory_fds, name + " closes the directory fd once")
+        try:
+            os.fstat(directory_fds[0])
+        except OSError as exc:
+            ok(exc.errno == errno.EBADF, name + " leaves no open directory fd")
+        else:
+            raise AssertionError(name + " leaked the directory fd")
+
+    for stage in order[:4]:
+        attempt(stage, "failure")
+    for stage in order[4:6]:
+        for fault in ("nonzero exit", "timeout", "stderr", "missing build id", "duplicate build id"):
+            attempt(stage, fault)
 
 
 def main(package):
@@ -83,6 +197,7 @@ def main(package):
                 if change:
                     change(assets)
                 before = installed.read_bytes()
+                modes = installed.lstat().st_mode, installed.stat().st_mode
                 link = os.readlink(installed) if installed.is_symlink() else None
                 caught = None
                 with mock if mock is not None else contextlib.nullcontext():
@@ -92,9 +207,14 @@ def main(package):
                         caught = exc
                 ok(caught is not None and error in str(caught), name + " is refused")
                 ok(installed.read_bytes() == before and
+                   (installed.lstat().st_mode, installed.stat().st_mode) == modes and
                    (os.readlink(installed) if installed.is_symlink() else None) == link and
                    not list(installed.parent.glob(".dawn-install-*")),
                    name + " preserves the old entry and cleans staging")
+
+            installed.write_bytes(b"previous installation\n")
+            installed.chmod(0o751)
+            transaction_failures(installed, info, rejected, ok)
 
             def metadata(key, value):
                 def change(data):
@@ -190,8 +310,10 @@ def main(package):
                 installed.parent.chmod(mode)
             old_target = root / "checkout-entry"
             old_target.write_bytes(b"old checkout entry\n")
+            old_target.chmod(0o751)
             installed.unlink()
             installed.symlink_to(old_target)
+            transaction_failures(installed, info, rejected, ok)
             rejected("bad checksum with old symlink", lambda data: data.update(
                 {installer.ASSET + ".sha256": b"bad"}), "checksum mismatch")
             assets = dict(original)
