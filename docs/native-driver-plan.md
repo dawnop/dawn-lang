@@ -1,6 +1,6 @@
 # B 线：native 驱动补全 + 把后端契约摆到明面上
 
-> 状态：**B 线落地记录**（2026-08-03 立项，任务 #128；现状于 2026-11-08 核对）。
+> 状态：**B 线落地记录**（2026-08-03 立项，任务 #128；现状于 2026-12-11 核对）。
 > K-B1 的实现见 [intrinsic-parity.py](../scripts/intrinsic-parity.py)；K-B2/K-B3 的命令接线见
 > [nmain.dawn](../selfhost/src/nmain.dawn)；K-B4 的测试驱动见 [ctestrun.dawn](../selfhost/src/c/ctestrun.dawn)；
 > K-B5 的常量发射见 [emitc.dawn](../selfhost/src/c/emitc.dawn)；K-B7 的发布配方见
@@ -10,10 +10,14 @@
 > `use c` 不是现行语法；F4 的完整语法门禁扩展仍未结账。
 >
 > native 的 fmt/doc/test/lsp 接线已在 [nmain.dawn](../selfhost/src/nmain.dawn)，
-> 但仓库 [bin/dawn](../bin/dawn) 仍启动 JVM。安装入口默认 native 的后续方向是直接安装现有驱动，
-> JVM 使用者显式调用同版本 `java -jar`；尚不能宣告交付，也不新增后端分派或静默回退。
-> native doc 的 Java 元数据上下文也尚未实现，建站边界见
-> [native-backend-plan.md](native-backend-plan.md) 的状态摘要。
+> 仓库 [bin/dawn](../bin/dawn) 已在 P4-0 后按 seed lock 默认走 native，自举并缓存 S -> A -> B；
+> JVM 输出、Java 依赖、`lock` 和 Java-aware LSP 须显式设置 `DAWN_SEED_CHAIN=jar`。
+> [安装器](../scripts/install-native.py) 已实现直接安装 native ELF；指定 release 的 JVM
+> 使用者显式调用同 tag 的 `java -jar`，两条链不静默回退。安装实现与发布资产的可用性须分开核对，
+> 见 [安装迁移说明](native-install-migration.md)。
+> native doc 的显式 Java 元数据上下文已由 D31-1 交付，入口为 `doc --java-signatures <manifest> <target>`；
+> 这不提供 Java 执行或通用 Maven 解析。实现与交付提交见 [Java 元数据设计](java-class-metadata-design.md)，
+> 建站制备仍有显式 JAR 调用，消费与制备边界见 [建站输入设计](site-native-inputs-design.md)。
 > 下文刀表、D4/D7 与估时按 2026-08-03/04 的历史范围阅读，不是今日任务或余量；
 > 2026-10-04 的「C FFI 未立项」补记已由上述交付取代。
 >
@@ -986,3 +990,8 @@ error: --expect 0.50.0 but selfhost/src/version.dawn says 0.49.1
    A==B 照样绿；防陈旧靠的是「先删后建」加检查 2 的版本断言（M1b 与 M3 分别是这两条的
    证明）。
 5. **它不说产物是可复现构建。** §22.3 末尾那个恒定的 sha 是一次观察，不是被断言的性质。
+
+## 本次不做的（理由）
+
+本次只纠正开头的当前状态，历史刀表与实验按原日期保留。不修改驱动、安装器或建站制备链，
+因为入口事实修正不需要实现变更；不把已实现的安装器写成 v0.107.0 已发布，发布仍需独立验收。

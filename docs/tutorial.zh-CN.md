@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/tutorial.md @ 398a6af83a6aaf5d -->
+<!-- doc-check: translation-of docs/tutorial.md @ 2cd9cb7fc39439d2 -->
 
 # Dawn 教程
 
@@ -29,13 +29,15 @@ native 元数据。显式选择入口：
 | 入口 | 运行身份 |
 |---|---|
 | 安装后的 `dawn` | Linux x86_64 上的 native C 后端，内嵌 `std` 与运行时，拒绝 `use java`。 |
-| 检出中的 `./bin/dawn` | 从源码构建编译器的 JVM bootstrap 驱动。需要 JDK 21 及以上。 |
+| 检出中的 `./bin/dawn` | 按 seed lock 的默认链从源码构建并缓存编译器，当前默认 native。需要 Python 3.11+、Linux x86_64 和 C 工具链。 |
+| `DAWN_SEED_CHAIN=jar ./bin/dawn` | 从源码构建 JVM 编译器。需要 Python 3.11+ 和 JDK 21 及以上。 |
 | `java -jar /absolute/versioned/dawn-selfhost.jar` | 已校验 release 的 JVM 工具链，内嵌 `std`。需要 JDK 21 及以上，没有 native release 的平台也可使用。 |
 
 下文命令中的 `dawn` 指安装后的 native 入口。native 的 `run`、`build`、`test` 需要 C 编译器，
 包下载需要 curl，WebAssembly 需要 clang 与 WASI。使用检出时，把 `dawn` 替换为 `./bin/dawn`；
 使用显式 JVM release 时，替换为 `java -jar /absolute/versioned/dawn-selfhost.jar`。
-安装后的命令不会在失败后选择 Java；把检出的 `bin` 放到 PATH 最前面，就会选中该检出的 JVM 驱动。
+把检出的 `bin` 放到 PATH 最前面，会选中该检出及其默认 native 链，除非用
+`DAWN_SEED_CHAIN` 显式覆盖。两条链都不会回退到另一条链。
 
 ```bash
 dawn run  hello.dawn        # 编译并运行
@@ -43,14 +45,21 @@ dawn test hello.dawn        # 运行文件里的 test 块
 dawn fmt  hello.dawn        # 就地格式化
 ```
 
-**从源码构建**，前提是有一份检出和 JDK 21：`./bin/dawn` 就代替 `dawn`。它首次运行时
-下载种子（`scripts/seed-release.txt` 钉住的那个 release 的 `dawn-selfhost.jar`，按
-`scripts/seed-checksums.txt` 校验），再用种子编译 `selfhost/` 里的编译器。在检出里，
-`./bin/dawn build hello.dawn --native -o hello` 用 GraalVM native-image 打包 JVM 构建，
-安装后的 `dawn build hello.dawn -o hello` 经 C 构建，不接受 `--native`。
+**从源码构建**时，`./bin/dawn` 代替 `dawn`。默认 native 链按
+`scripts/native-seed-lock.json` 校验种子及配对的 std/runtime，用当前源码构建
+S -> A -> B，缓存结果并运行 B。这套源码自举需要 Linux x86_64、Python 3.11+
+和 C 工具链；安装后的可执行文件直接运行，不需要 Python 或 JDK。
 
-VS Code 默认启动 `dawn lsp`。要使用检出的 JVM 驱动，把 `dawn.lspPath` 设为其中 `bin/dawn`
-的绝对路径。使用显式 JVM release 时，把 `dawn.lspPath` 设为 `java`，把 `dawn.lspArgs` 设为
+JVM 输出、Java 依赖、`lock` 或理解 Java 的 LSP 会话使用
+`DAWN_SEED_CHAIN=jar ./bin/dawn`。这条链下载 `scripts/seed-release.txt` 钉住的
+`dawn-selfhost.jar`，按 `scripts/seed-checksums.txt` 校验，并用 JDK 21 及以上构建
+JVM 编译器。例如，`DAWN_SEED_CHAIN=jar ./bin/dawn build hello.dawn --native -o hello`
+使用 GraalVM `native-image`。安装后的 `dawn build hello.dawn -o hello` 与检出默认的
+`./bin/dawn build hello.dawn -o hello` 都经 C 构建，拒绝 `--native`。
+
+VS Code 默认启动 `dawn lsp`。把 `dawn.lspPath` 设为检出中 `bin/dawn` 的绝对路径，
+会使用其默认 native 链。检出中的 Java 会话须在启动编辑器时向环境传入
+`DAWN_SEED_CHAIN=jar`。使用显式 JVM release 时，把 `dawn.lspPath` 设为 `java`，把 `dawn.lspArgs` 设为
 `["-jar", "/absolute/versioned/dawn-selfhost.jar"]`；JDK 参数放在 `-jar` 之前。扩展在末尾追加
 `lsp`，不经 shell 逐元素传递原始参数，任一配置变化都会重启服务。Neovim 与 Helix 的 argv 数组
 见[编辑器集成](https://github.com/dawnop/dawn-lang/tree/main/editors)。
@@ -542,8 +551,10 @@ pub fn main() -> Unit !io =
 
 ## 11. 调用 Java
 
-*仅限 JVM 工具链。* 本章需要 `dawn-selfhost.jar` 或检出里的 `./bin/dawn`。
-安装后的 `dawn` 经 C 编译、拒绝 `use java`，用它的话请直接跳到第 12 章。
+*仅限 JVM 工具链。* 使用 JDK 21 及以上，以
+`java -jar /absolute/versioned/dawn-selfhost.jar` 或
+`DAWN_SEED_CHAIN=jar ./bin/dawn` 运行本章命令。安装后的 `dawn` 和检出默认的 native 链
+都拒绝 `use java`；使用它们时请直接跳到第 12 章。
 
 `use java "..."` 直接调 Java 类。所有 Java 调用自动视为 `!io`；引用类型返回值
 自动包成 `Option[T]`——null 进不了 Dawn。构造用 `.new`，静态方法用类名。
@@ -1409,7 +1420,8 @@ subdir = "packages/json"      # 包在归档里的位置
 
 第三张表 `[java-deps]` 列的是给第 11 章 `use java` 用的 Maven 坐标
 （`sqlite = "org.xerial:sqlite-jdbc:3.36.0.3"`，只收精确版本）。JVM 工具链负责解析和
-下载；安装后的 `dawn` 拒绝 `use java`，也就用不上它们。设计与理由见
+下载；检出中须显式选择 `DAWN_SEED_CHAIN=jar`。安装后的 `dawn` 与检出的 native 链
+都拒绝 Java 依赖。设计与理由见
 [package-design.md](package-design.md) 和
 [package-visibility-design.md](package-visibility-design.md)。
 
@@ -1419,8 +1431,9 @@ subdir = "packages/json"      # 包在归档里的位置
 
 ## 19. 后端与目标
 
-同一份源码有两种编法。安装后的 `dawn` 是 native C 后端：`dawn run` 发出 C，交给 `cc`
-编译后运行，`dawn build app -o app` 写出本机可执行文件。检出中的 `./bin/dawn` 和显式的
+同一份源码有两种编法。安装后的 `dawn` 和检出默认的 `./bin/dawn` 使用 native C 后端：
+`run` 发出 C，交给 `cc` 编译后运行，`build app -o app` 写出本机可执行文件。
+`DAWN_SEED_CHAIN=jar ./bin/dawn` 和显式的
 `java -jar /absolute/versioned/dawn-selfhost.jar` 是 JVM 驱动：`run` 编成字节码再启动 JVM，
 `build app -o app.jar` 写出可执行 JAR。只有 JVM 驱动支持第 11 章的 `use java`。
 `check`、`test`、`fmt`、`doc`、`add`、`lsp` 两个后端都有。
@@ -1429,10 +1442,14 @@ subdir = "packages/json"      # 包在归档里的位置
 
 | 命令 | 得到什么 | `use java` |
 |---|---|---|
-| `./bin/dawn build app -o app.jar` | 检出驱动生成的 JVM 字节码 JAR | 可以 |
+| `./bin/dawn build app -o app` | 检出默认 native 链交给 `cc` 编译的 C | 不行 |
+| `DAWN_SEED_CHAIN=jar ./bin/dawn build app -o app.jar` | 检出显式 JAR 链生成的 JVM 字节码 JAR | 可以 |
 | `java -jar /absolute/versioned/dawn-selfhost.jar build app -o app.jar` | release 工具链生成的 JVM 字节码 JAR | 可以 |
 | `java -jar /absolute/versioned/dawn-selfhost.jar build app --native -o app` | 上面的 JAR，由 GraalVM `native-image` 预先编译 | 可以 |
 | `dawn build app -o app` | 安装后的 native `dawn` 交给 `cc` 编译的 C | 不行 |
+
+输出文件名不选择链。`.jar` 后缀不会把 native 检出切换到 JVM 输出。
+`--native` 属于 JVM 驱动的 GraalVM 打包模式，不是源码 native 链的选择开关。
 
 不调用 Java 的程序在两边打印出相同的字节。这是验过的，不是指望：仓库让语料走两个后端，
 逐字节比对输出，而且 C 后端编得动编译器自己。
