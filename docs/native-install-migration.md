@@ -43,8 +43,22 @@ java -Xss512m -jar /absolute/versioned/dawn-selfhost.jar check project/
 java -Xss512m -jar /absolute/versioned/dawn-selfhost.jar lsp
 ```
 
-源码 checkout 的 `./bin/dawn` 是 JVM 自举入口。
-从源码开发、使用安装版和运行指定版本 JAR 时，各自使用明确的入口路径。
+源码 checkout 的 `./bin/dawn` 按 seed lock 选链，P4-0 后默认 native：校验 native
+种子及配对的 std/runtime，用当前源码构建并缓存 S -> A -> B，再运行 B。
+源码启动器需要 Python 3.11+，native 链还需要 Linux x86_64 和 C 工具链；
+安装版直接运行 ELF，不需要 Python 或 JDK。
+
+| 场景 | 入口 | `build` 的产物 |
+|---|---|---|
+| 安装版 native | `dawn build app -o app` | 经 C 编译的本机可执行文件 |
+| 源码默认 native | `./bin/dawn build app -o app` | 经 C 编译的本机可执行文件 |
+| 源码显式 JVM | `DAWN_SEED_CHAIN=jar ./bin/dawn build app -o app.jar` | JVM 字节码 JAR |
+| 指定 release JVM | `java -jar /absolute/versioned/dawn-selfhost.jar build app -o app.jar` | JVM 字节码 JAR |
+
+源码 JVM 链需要 Python 3.11+ 与 JDK 21 及以上，使用校验后的 JAR 种子。
+`DAWN_SEED_CHAIN=native` 可显式选择 native 链；两条链都不静默回退。
+`.jar` 输出后缀不切链，`--native` 是 JVM 驱动的 GraalVM 打包选项，native 驱动拒绝它。
+安装器已实现不等于新版资产已经发布；使用前仍须核对本页所列 tag 资产。
 
 ## 进程与终端
 
@@ -68,4 +82,7 @@ VS Code 默认 `dawn.lspPath` 为 `dawn`，`dawn.lspArgs` 为空数组。
 扩展按 `lspArgs + ["lsp"]` 传递 argv，数组中的路径、空格与空串逐元素保留。
 修改任一启动配置会重启服务。Output 中的实际 executable、argv 和服务版本
 用于确认所选工具链。其他编辑器同样使用明确的 executable 与 argv 数组。
+若把 `dawn.lspPath` 设为 checkout 的绝对 `bin/dawn` 路径，默认会启动 native LSP。
+要使用 checkout 的 Java-aware LSP，须在启动编辑器时向环境传入 `DAWN_SEED_CHAIN=jar`；
+显式 release JAR 则使用上面的 `java` 与参数数组。
 详细配置见编辑器说明。[编辑器配置](../editors/README.md)

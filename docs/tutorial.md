@@ -31,15 +31,16 @@ explicitly:
 | Entry point | What runs |
 |---|---|
 | Installed `dawn` | The native C backend on Linux x86_64, with `std` and the runtime embedded. It refuses `use java`. |
-| Checkout `./bin/dawn` | The JVM bootstrap driver, which builds the compiler from source. Requires JDK 21 or newer. |
+| Checkout `./bin/dawn` | Builds and caches the compiler from source using the seed lock's default chain, currently native. Requires Python 3.11+, Linux x86_64 and a C toolchain. |
+| `DAWN_SEED_CHAIN=jar ./bin/dawn` | Builds the JVM compiler from source. Requires Python 3.11+ and JDK 21 or newer. |
 | `java -jar /absolute/versioned/dawn-selfhost.jar` | A verified release's JVM toolchain, with `std` embedded. Requires JDK 21 or newer, including on platforms without a native release. |
 
 The commands below use installed `dawn`. Native `run`, `build` and `test` need a C
 compiler; package downloads need curl, and WebAssembly needs clang and WASI. To use
 a checkout, replace `dawn` with `./bin/dawn`; for an explicit JVM release, replace
-it with `java -jar /absolute/versioned/dawn-selfhost.jar`. The installed command
-does not choose Java after a failure. Putting a checkout's `bin` first on PATH
-selects that checkout's JVM driver.
+it with `java -jar /absolute/versioned/dawn-selfhost.jar`. Putting a checkout's
+`bin` first on PATH selects that checkout and its default native chain, unless
+`DAWN_SEED_CHAIN` explicitly overrides it. Neither chain falls back to the other.
 
 ```bash
 dawn run  hello.dawn        # compile and run
@@ -47,16 +48,24 @@ dawn test hello.dawn        # run the test blocks in the file
 dawn fmt  hello.dawn        # format the file in place
 ```
 
-**From source**, if you have a checkout and JDK 21: `./bin/dawn` stands in for `dawn`.
-Its first run downloads the seed (the `dawn-selfhost.jar` of the release pinned by
-`scripts/seed-release.txt`, checked against `scripts/seed-checksums.txt`) and compiles
-the compiler in `selfhost/` with it. There `./bin/dawn build hello.dawn --native -o hello`
-packages the JVM build with GraalVM native-image. Installed `dawn build hello.dawn -o hello`
-instead builds through C and does not accept `--native`.
+**From source**, `./bin/dawn` stands in for `dawn`. The default native chain
+verifies the seed and its paired std/runtime against `scripts/native-seed-lock.json`,
+builds S -> A -> B from current sources, caches the result and runs B. This source
+bootstrap needs Python 3.11+ and a C toolchain on Linux x86_64; the installed
+executable runs directly without Python or a JDK.
+
+Select `DAWN_SEED_CHAIN=jar ./bin/dawn` for JVM output, Java dependencies, `lock`
+or Java-aware LSP sessions. This chain downloads the `dawn-selfhost.jar` pinned by
+`scripts/seed-release.txt`, verifies `scripts/seed-checksums.txt`, and builds the
+JVM compiler with JDK 21 or newer. For example,
+`DAWN_SEED_CHAIN=jar ./bin/dawn build hello.dawn --native -o hello` uses GraalVM
+`native-image`. Both installed `dawn build hello.dawn -o hello` and the checkout's
+default `./bin/dawn build hello.dawn -o hello` build through C and reject `--native`.
 
 For VS Code, the default settings start `dawn lsp`. Set `dawn.lspPath` to a
-checkout's absolute `bin/dawn` path to use that JVM driver. For an explicit JVM
-release, set `dawn.lspPath` to `java` and `dawn.lspArgs` to
+checkout's absolute `bin/dawn` path to use its default native chain. For a Java-aware
+checkout session, start the editor with `DAWN_SEED_CHAIN=jar` in its environment.
+For an explicit JVM release, set `dawn.lspPath` to `java` and `dawn.lspArgs` to
 `["-jar", "/absolute/versioned/dawn-selfhost.jar"]`; JDK options go before `-jar`.
 The extension appends `lsp`, passes literal argv elements without a shell, and
 restarts when either setting changes. See [editor integration](https://github.com/dawnop/dawn-lang/tree/main/editors)
@@ -581,9 +590,10 @@ See also: [spec.en.md](spec.en.md) §7
 
 ## 11. Calling Java
 
-*JVM toolchain only.* This chapter needs `dawn-selfhost.jar` or a checkout's `./bin/dawn`.
-Installed `dawn` compiles through C and refuses `use java`, so with it, skip to
-chapter 12.
+*JVM toolchain only.* With JDK 21 or newer, use
+`java -jar /absolute/versioned/dawn-selfhost.jar` or
+`DAWN_SEED_CHAIN=jar ./bin/dawn` for this chapter's commands. Installed `dawn` and
+the checkout's default native chain refuse `use java`; with either, skip to chapter 12.
 
 `use java "..."` calls a Java class directly. Every Java call counts as `!io`, and a
 reference return type is wrapped in `Option[T]` automatically — null does not get into
@@ -1515,8 +1525,9 @@ so a major version that renames the package (`json2`) can still be spelled
 
 The third table, `[java-deps]`, lists Maven coordinates for chapter 11's `use java`
 (`sqlite = "org.xerial:sqlite-jdbc:3.36.0.3"`, an exact version and nothing else). The
-JVM toolchain resolves and fetches them; installed `dawn` refuses `use java` and so has no use for
-them. The design and its reasons are in [package-design.md](package-design.md) and
+JVM toolchain resolves and fetches them; select `DAWN_SEED_CHAIN=jar` in a checkout.
+Installed `dawn` and the checkout's native chain reject Java dependencies.
+The design and its reasons are in [package-design.md](package-design.md) and
 [package-visibility-design.md](package-visibility-design.md), in Chinese.
 
 See also: [spec.en.md](spec.en.md) §10.1, §10.4
@@ -1525,9 +1536,10 @@ See also: [spec.en.md](spec.en.md) §10.1, §10.4
 
 ## 19. Backends and targets
 
-One source compiles two ways. Installed `dawn` is the native C backend: `dawn run`
-emits C, hands it to `cc`, and runs the executable; `dawn build app -o app` writes a
-native executable. The checkout's `./bin/dawn` and explicit
+One source compiles two ways. Installed `dawn` and the checkout's default
+`./bin/dawn` use the native C backend: `run` emits C, hands it to `cc`, and runs
+the executable; `build app -o app` writes a native executable.
+`DAWN_SEED_CHAIN=jar ./bin/dawn` and explicit
 `java -jar /absolute/versioned/dawn-selfhost.jar` are JVM drivers: `run` compiles
 bytecode and starts a JVM, and `build app -o app.jar` writes an executable JAR.
 Only the JVM drivers support chapter 11's `use java`. `check`, `test`, `fmt`, `doc`,
@@ -1537,10 +1549,15 @@ Choose both the compiler host and the output explicitly:
 
 | Command | What you get | `use java` |
 |---|---|---|
-| `./bin/dawn build app -o app.jar` | JVM bytecode in a JAR, using the checkout driver | yes |
+| `./bin/dawn build app -o app` | C compiled by `cc`, using the checkout's default native chain | no |
+| `DAWN_SEED_CHAIN=jar ./bin/dawn build app -o app.jar` | JVM bytecode in a JAR, using the checkout's explicit JAR chain | yes |
 | `java -jar /absolute/versioned/dawn-selfhost.jar build app -o app.jar` | JVM bytecode in a JAR, using a release | yes |
 | `java -jar /absolute/versioned/dawn-selfhost.jar build app --native -o app` | That JAR, compiled ahead of time by GraalVM `native-image` | yes |
 | `dawn build app -o app` | C compiled by `cc`, using installed native `dawn` | no |
+
+The output filename does not select a chain. A `.jar` suffix does not switch a
+native checkout to JVM output. `--native` belongs to the JVM driver's GraalVM
+packaging mode; it does not select the source native chain.
 
 A program that does not call Java prints the same bytes under both. That is checked
 rather than hoped for: the repository runs its corpora through both backends and compares

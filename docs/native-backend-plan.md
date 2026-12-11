@@ -1,6 +1,6 @@
 # native 后端计划
 
-> 状态：**current —— 自举主线的落地日志，现状于 2026-11-12 核对**。2026-07-25 的
+> 状态：**current —— 自举主线的落地日志，现状于 2026-12-11 核对**。2026-07-25 的
 > Phase −1…6 与重排后的 S0–S4 记录保留在 §7、§11.4、§14.x。
 > **Phase 6（native 自举）于 2026-07-30 达成**（§14.23，main 提交 `83def2d`）；
 > 当前源码与出口门见 [nmain.dawn](../selfhost/src/nmain.dawn)、
@@ -15,12 +15,17 @@
 > 下文 `use c` 只保留为历史拼写，不是当前或待实现语法。
 >
 > **后续边界**：native 驱动已有 fmt/doc/test/lsp（[nmain.dawn](../selfhost/src/nmain.dawn)），
-> 仓库 [bin/dawn](../bin/dawn) 仍以 JVM 自举；安装入口默认 native 尚未交付，后续方向是直接安装
-> 现有 native 驱动，JVM 使用者显式调用同版本 `java -jar`，不自动回退。
+> 仓库 [bin/dawn](../bin/dawn) 在 P4-0 后按 seed lock 默认以 native 自举并缓存 S -> A -> B。
+> JVM 输出、Java 依赖、`lock` 和 Java-aware LSP 显式设置 `DAWN_SEED_CHAIN=jar`；
+> [安装器](../scripts/install-native.py) 已实现直接安装现有 native ELF，JVM 使用者也可
+> 显式调用同 tag 的 `java -jar`，不自动回退。安装实现不代表新版资产已经发布，
+> 使用前核对 [安装迁移说明](native-install-migration.md) 中的 tag 资产。
 > 建站 [package-docs.sh](../site/package-docs.sh) 的十四包均用 native doc；web-jvm 显式
 > 提供锁定的原始 class 元数据，完整检查与 `InputStream` 公开签名保持。工具与数据由
 > [prepare.sh](../site/prepare.sh) 独立制备，build 校验收据后重新生成全部 JSON；JVM
-> 只作独立对照门的参考。消费边界见 [建站输入设计](site-native-inputs-design.md)。
+> 在文档消费时只作独立对照门的参考；制备仍在 [inputs.py](../site/inputs.py) 与
+> [dawnc.sh](../site/dawnc.sh) 中显式选择 JAR，不能据此声称整个建站流程已无 Java。
+> 消费边界见 [建站输入设计](site-native-inputs-design.md)。
 > D31-1 的 reader、签名宿主、显式 doc 和建站收据均已合入；提交与剩余扩围边界见
 > [后续进度](history/m7-progress.md) 与 [Java 元数据设计](java-class-metadata-design.md)。
 > std 的后续状态见 [std-audit.md](std-audit.md)，不再把旧 S5 清单整份视为待办。
@@ -1739,3 +1744,8 @@ JVM 分支保留,不再是过渡态。备选「给 native doc 加一个不解析
 
 **不做的。** 不改 `doc` 本身(native 一侧零改动);不动 `selfhost-param-diff.sh`、`api-snapshot.py`
 这些自己调 `dawn doc` 的门(它们的对象是 JVM 驱动与上一 release,不是站点建站路径)。
+
+## 本次不做的（理由）
+
+本次只核对并修正当前入口摘要，不重写历史阶段与实验，也不修改源码启动器、控制记录或建站制备。
+这些实现不属于文档纠错范围；制备链迁移和正式发布须各自满足后续验收，不能由当前摘要提前宣告完成。
