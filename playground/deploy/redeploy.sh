@@ -46,8 +46,12 @@ fi
 cd "$repo"
 
 # Server login name is not committed (public repo); set DEPLOY_USER in your env.
+. "$repo/scripts/repo.env"
+site_host="${DAWN_SITE_ORIGIN#https://}"
+site_host="${site_host%%/*}"
+play_host="play.${site_host}"
 if [ "$preflight_only" = 0 ]; then
-  HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@dawnop.com"
+  HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@${DEPLOY_HOST:-$play_host}"
 fi
 REMOTE=/opt/dawn
 NATIVE_BIN="${DAWN_NATIVE_BIN:-dawnc-linux-x86_64}"
@@ -437,4 +441,4 @@ echo "=== done ==="
 # Overridable for a deployment elsewhere.
 echo "the runner is live on /run/dawn-play/http.sock and passed its checks."
 echo "$ROUTING_LINE"
-echo "verify: curl ${PLAY_HEALTH_URL:-https://play.dawnop.com/api/health}"
+echo "verify: curl ${PLAY_HEALTH_URL:-https://$play_host/api/health}"

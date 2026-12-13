@@ -136,7 +136,7 @@ by hand, with the server reachable.
    recorded there).
 
 8. **nginx**: add `nginx-play.conf`'s locations into the existing
-   `server { server_name dawn-lang.dawnop.com; … }`, and all listed
+   `server { server_name dawnlang.org; … }`, and all listed
    `limit_req_zone` / `limit_conn_zone` declarations into `http { … }`. Then
    `nginx -t && systemctl reload nginx`. The shipped snippet routes `/api/run`,
    `/api/check`, `/api/compile` and `/api/health` to the runner's unix socket,

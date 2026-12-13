@@ -49,7 +49,7 @@ SITE_ORIGIN = COORDINATES["DAWN_SITE_ORIGIN"]
 SITE_HOST = urllib.parse.urlsplit(SITE_ORIGIN).hostname
 
 # The site's own domains. Whatever they resolve to is what must not appear.
-OWN_DOMAINS = ["dawnop.com", SITE_HOST]
+OWN_DOMAINS = ["dawnop.com", SITE_HOST, f"play.{SITE_HOST}"]
 
 # Where a program could read a copy of the coordinates.
 COORDINATE_SCAN = ("scripts/", "playground/", "site/src/", ".github/")

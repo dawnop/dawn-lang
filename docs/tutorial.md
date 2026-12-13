@@ -1581,7 +1581,7 @@ three things: `memory`, `_initialize` and `dawn_turn`. The host calls `_initiali
 after instantiating the module and before anything else, then calls `dawn_turn` with each
 message, and each call runs `main` once ([spec.en.md](spec.en.md) §12.5). `std/reactor`'s `serve` is what carries state from one turn to the next: it reads a
 line, hands it to your step function together with the state so far, and keeps the state
-the step returns. The site's [Demo](https://dawn-lang.dawnop.com/tea.html) page is three
+the step returns. The site's [Demo](https://dawnlang.org/tea.html) page is three
 of these (a counter, a to-do list and the site search), each built with
 `dawn build --target wasm --reactor` and driven from JavaScript by `packages/tea-dom`.
 The wasm side only ever reads and writes messages, never a DOM node, and the same
@@ -2123,7 +2123,7 @@ running sum, and it is FlashAttention: `flash_attn` in `scripts/tile-golden/kern
 is one generic loop with three `var`s. Its public `flash_attn_bf16_demo` recording
 uses bf16 inputs and f32 state, scale and output, with `p.to(BF16)` before the second
 product, exp2 with FTZ, and a launch scale changed to base 2 once. The
-[GPU page](https://dawn-lang.dawnop.com/gpu.html) shows what the backend records for
+[GPU page](https://dawnlang.org/gpu.html) shows what the backend records for
 kernels of that size, and how their answers on a device are checked.
 
 ### When cells cannot say it: `Shared`
@@ -2250,7 +2250,7 @@ both, and `scripts/tile-golden/install-tileiras.sh <dir>` installs that `tileira
 its wheels. On a card the program should print what the fake device printed in the cells
 section. If it prints something else, the kernel and the reference disagree, and finding
 that out is what the repository's device gates are for; the
-[GPU page](https://dawn-lang.dawnop.com/gpu.html) describes them.
+[GPU page](https://dawnlang.org/gpu.html) describes them.
 
 Where to go from here: `examples/projects/gpu_fake` is a whole program of kernels with
 their host side. `packages/tileir/README.md` lists the parameter markers and what the

@@ -7,7 +7,7 @@ Playground——它带一份编辑器 bundle，并需要后端的 `/api/run`、`
 `home.js`（日月轮转、计数）。无脚本时每页照样完整可读；设计与取舍见
 [docs/site-home-design.md](../docs/site-home-design.md) 与 [docs/site-pages-design.md](../docs/site-pages-design.md)。
 
-- 域名：`https://dawn-lang.dawnop.com`（与 GitHub 仓库名一致）
+- 域名：`https://dawnlang.org`（与 GitHub 仓库名一致）
 - 验收：站点上线，且生成它的程序是 Dawn 写的；生成器 JVM 与 native 跑出的
   `dist/` **逐字节一致**——由 `scripts/site-dist-diff.sh` 管着（进了 CI）。
   2026-10-20 起 `site/build.sh` 用 native（dawnc）出站，发布的是 native 产物，JVM 产物是
@@ -211,7 +211,7 @@ fetch 失败或版本不认识时面板照旧只搜标题，底栏照旧写「�
 - [x] 刀 6：main 组装 + 全量生成 + 断链自检（32 页 / 318 内链）
 - [x] 刀 7：验证（31 个 test 块绿；`fmt --check` 干净；**JVM 与 native 产物逐字节一致**——
       当时是人手跑的，2026-08-05 才变成门禁 `scripts/site-dist-diff.sh`）
-- [x] 刀 8：部署 `dawn-lang.dawnop.com`（nginx + 通配符证书 + `redeploy.sh`）——
+- [x] 刀 8：部署 `dawnlang.org`（nginx + 通配符证书 + `redeploy.sh`）——
       2026-07 上线，此后一直在跑
 
 ## 构建
