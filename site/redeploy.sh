@@ -58,25 +58,28 @@ if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
 fi
 cd "$repo"
 
-HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@dawnop.com"
-export DAWN_WASM_CC="${DAWN_WASM_CC:-clang-20}"
 # The public origin, named once in scripts/repo.env (DAWN_SITE_ORIGIN in the
 # environment wins). It is what the CDN purge refreshes and what this prints.
 site_origin="${DAWN_SITE_ORIGIN:-$(. scripts/repo.env && printf '%s' "$DAWN_SITE_ORIGIN")}"
 [ -n "$site_origin" ] || { echo "error: scripts/repo.env names no DAWN_SITE_ORIGIN" >&2; exit 1; }
+site_host="${site_origin#https://}"
+site_host="${site_host%%/*}"
+play_host="play.${site_host}"
+HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@${DEPLOY_HOST:-$play_host}"
+export DAWN_WASM_CC="${DAWN_WASM_CC:-clang-20}"
 
 play_origin="${DAWN_SITE_PLAY_ORIGIN:-}"
 if [ -z "$play_origin" ]; then
   echo "refusing to deploy: DAWN_SITE_PLAY_ORIGIN is unset or empty." >&2
   echo "  The production pages are served by a CDN that has no /api; without the" >&2
   echo "  Playground's origin the page would call the CDN and get 404." >&2
-  echo "  Set it to a bare origin, e.g. DAWN_SITE_PLAY_ORIGIN=https://play.dawnop.com" >&2
+  echo "  Set it to a bare origin, e.g. DAWN_SITE_PLAY_ORIGIN=https://$play_host" >&2
   exit 1
 fi
 if ! printf '%s' "$play_origin" | grep -Eq '^https?://[A-Za-z0-9.:-]+$'; then
   echo "refusing to deploy: DAWN_SITE_PLAY_ORIGIN is \"$play_origin\", not an origin." >&2
   echo "  Want http(s)://host[:port] with no path and no trailing slash," >&2
-  echo "  e.g. https://play.dawnop.com" >&2
+  echo "  e.g. https://$play_host" >&2
   exit 1
 fi
 
@@ -163,13 +166,15 @@ fi
 # expires on its own, so the worst case is the ten-minute wait we had anyway.
 # SITE_CDN_PURGE=0 skips it (e.g. a deploy to an origin not behind the CDN).
 if [ "${SITE_CDN_PURGE:-1}" != 0 ]; then
-  echo "=== purging the CDN page cache ==="
   # shellcheck disable=SC2029  # the URL is this side's; ~ is the host's
-  if purge_out="$(ssh "$HOST" "python3 ~/qiniu-cdn-domain.py refresh-dirs $site_origin/" 2>&1)"; then
-    echo "$purge_out"
-  else
-    echo "warning: CDN purge failed; pages refresh when the cache expires (ten minutes)" >&2
-    [ -n "$purge_out" ] && echo "$purge_out" >&2
+  if ssh "$HOST" "test -f ~/qiniu-cdn-domain.py" >/dev/null 2>&1; then
+    echo "=== purging the CDN page cache ==="
+    if purge_out="$(ssh "$HOST" "python3 ~/qiniu-cdn-domain.py refresh-dirs $site_origin/" 2>&1)"; then
+      echo "$purge_out"
+    else
+      echo "warning: CDN purge failed; pages refresh when the cache expires (ten minutes)" >&2
+      [ -n "$purge_out" ] && echo "$purge_out" >&2
+    fi
   fi
 fi
 

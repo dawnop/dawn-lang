@@ -23,7 +23,7 @@ every check passed.
 
 The page check reads the `data-endpoint` the live playground page hands the
 editor and asserts that the origin it resolves to is `PLAY_EXPECT_ORIGIN`
-(default `https://play.dawnop.com`), that this origin's `/api/health` answers
+(default `https://play.<site-host>`), that this origin's `/api/health` answers
 200, and that it allows the site origin by CORS. It exists because a deploy
 built without DAWN_SITE_PLAY_ORIGIN (2026-10-08) shipped a page calling its own
 CDN, and every other check here passed: they all talk to the API origin
@@ -42,7 +42,7 @@ come from the sidebar fixture's existing playground/test/contract.sh oracles.
 `PLAY_API_URL` is where the runner checks go, while the static checks stay on
 `PLAY_BASE_URL`. It is the `/api` base itself (no trailing `/run`). The public
 pages are on a CDN and the Playground service is not (docs/site-cdn-design.md),
-so it defaults to the service's own origin, `https://play.dawnop.com/api`,
+so it defaults to the service's own origin, `https://play.<site-host>/api`,
 whatever `PLAY_BASE_URL` says. Pointing `PLAY_BASE_URL` somewhere else (a local
 static site, a staging origin) does not move the runner checks; set both. With
 `--runner-only` the default is `PLAY_BASE_URL` itself, the bare runner.
@@ -70,8 +70,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SAMPLES = ROOT / "site" / "play-ui" / "samples"
 VERSION_DAWN = ROOT / "selfhost" / "src" / "version.dawn"
 DEFAULT_BASE = repo_env.site_origin()
-DEFAULT_API = "https://play.dawnop.com/api"
-DEFAULT_PLAY_ORIGIN = "https://play.dawnop.com"
+_SITE_HOST = urllib.parse.urlsplit(DEFAULT_BASE).hostname
+DEFAULT_PLAY_ORIGIN = f"https://play.{_SITE_HOST}"
+DEFAULT_API = f"{DEFAULT_PLAY_ORIGIN}/api"
 
 # Never route through a dev proxy: this box has http_proxy set, and urllib
 # honours it, which turns a localhost check into a 502 from somebody else.

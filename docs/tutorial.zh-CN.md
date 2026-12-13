@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/tutorial.md @ 2cd9cb7fc39439d2 -->
+<!-- doc-check: translation-of docs/tutorial.md @ f9b84a3045cf13fa -->
 
 # Dawn 教程
 
@@ -1469,7 +1469,7 @@ subdir = "packages/json"      # 包在归档里的位置
 宿主实例化模块之后先调一次 `_initialize`，之后每来一条消息就调一次 `dawn_turn`，每次调用
 跑一遍 `main`（[spec.md](spec.md) §12.5）。把状态从这一轮带到下一轮的是 `std/reactor` 的 `serve`：它读
 一行，连同到目前为止的状态一起交给你的 step 函数，再留下 step 返回的状态。站点的
-[演示](https://dawn-lang.dawnop.com/zh/tea.html)页就是三个这样的 reactor（一个计数器、
+[演示](https://dawnlang.org/zh/tea.html)页就是三个这样的 reactor（一个计数器、
 一个待办列表和站内搜索），各自用 `dawn build --target wasm --reactor` 编出，由
 `packages/tea-dom` 从 JavaScript 驱动。wasm 这边只读写消息，从不碰 DOM 节点；同一个程序
 在 shell 里也能应答：`echo '{"op":"init"}' | dawn run examples/projects/tea_dom_counter`。
@@ -1964,7 +1964,7 @@ NumPy 连 `[32]` 也会替你加宽。不这么做，是因为它的规则会在
 `scripts/tile-golden/kernels.dawn` 里的 `flash_attn` 是一份泛型循环，带三个 `var`。公开的
 `flash_attn_bf16_demo` 录制使用 bf16 输入与 f32 状态、scale 和输出；第二次乘积前
 `p.to(BF16)`，指数采用 exp2/FTZ，启动 scale 仅换底一次。
-[GPU 页](https://dawn-lang.dawnop.com/zh/gpu.html)展示了后端为这种规模的 kernel 记录下来的东西，
+[GPU 页](https://dawnlang.org/zh/gpu.html)展示了后端为这种规模的 kernel 记录下来的东西，
 以及它们在设备上的答案是怎么被核对的。
 
 ### 格子说不清的时候：`Shared`
@@ -2084,7 +2084,7 @@ dawn run vadd_card                                  # 在卡上启动 vadd
 那个 `tileiras`；两者都钉在 `scripts/tile-golden/toolchain.txt` 里，
 `scripts/tile-golden/install-tileiras.sh <dir>` 从 wheel 装那个 `tileiras`。在卡上，这个程序应当
 打印假设备在格子那一节打印的东西。如果打印的不一样，就是 kernel 和参考实现不一致，仓库的设备
-门禁就是为了发现这种事；[GPU 页](https://dawn-lang.dawnop.com/zh/gpu.html)讲了这些门禁。
+门禁就是为了发现这种事；[GPU 页](https://dawnlang.org/zh/gpu.html)讲了这些门禁。
 
 接下来去哪儿：`examples/projects/gpu_fake` 是一个完整程序，多个 kernel 加上它们的宿主一侧。
 `packages/tileir/README.md` 列了参数标记和记录器拒绝的东西，`dawn doc packages/tileir` 打印整个
