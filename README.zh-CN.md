@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of README.md @ 8d6a8c916f0f8f4c -->
+<!-- doc-check: translation-of README.md @ ed50c134556e51e6 -->
 
 <p align="center">
   <a href="https://dawnlang.org">
@@ -28,7 +28,7 @@
   <a href="LICENSE"><img
     src="https://img.shields.io/github/license/dawnop/dawn-lang" alt="License"></a>
   <a href="https://dawnlang.org"><img
-    src="https://img.shields.io/badge/website-dawn--lang.dawnop.com-4F46E5" alt="Website"></a>
+    src="https://img.shields.io/badge/website-dawnlang.org-4F46E5" alt="Website"></a>
   <a href="https://dawnlang.org/playground.html"><img
     src="https://img.shields.io/badge/playground-try%20it-7C3AED" alt="Playground"></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=dawnop.dawn-lang"><img

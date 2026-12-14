@@ -2954,9 +2954,11 @@ jobs:
           python3 scripts/api-diff.py --self-test
 
       # The refusals in the two production deploy scripts (commit pin, Playground
-      # origin, wasm reactors, native artifact, server prerequisites), driven
-      # against PATH-shimmed ssh/rsync with one removed-guard mutant per case.
-      # About 4s on a laptop, inside this job's claim.
+      # origin, ssh target, CDN choice and purge, upload order, wasm reactors,
+      # native artifact, server prerequisites), driven against PATH-shimmed
+      # ssh/rsync with one removed-guard mutant per case, plus the CDN helper's
+      # offline self-test. 2026-12-14, measured locally: 13s -> 23s for 114 -> 154 checks,
+      # inside this job's claim.
       - name: deploy guards (site and Playground redeploy scripts)
         run: ./scripts/deploy-guards/run.sh
 

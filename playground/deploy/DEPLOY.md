@@ -4,7 +4,7 @@ Two parts: a **one-time server setup**, then the repeatable **`redeploy.sh`**.
 Nothing here runs automatically — the runner ships only when you run the script
 by hand, with the server reachable.
 
-## One-time server setup (as root on dawnop.com)
+## One-time server setup (as root on each Playground server)
 
 1. **Service user** (unprivileged, distinct from the blog backend):
    ```sh
@@ -172,13 +172,27 @@ by hand, with the server reachable.
 ./scripts/release-native.sh -o dawnc-linux-x86_64  # or reuse the release asset
 ./dawnc-linux-x86_64 build playground -o dawn-play-linux-x86_64
 DAWN_SEED_CHAIN=jar DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) playground/deploy/redeploy.sh --preflight
-DAWN_SEED_CHAIN=jar DEPLOY_USER=<server login> DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) playground/deploy/redeploy.sh
-scripts/play-live-check.py         # then verify what is actually deployed
+DAWN_SEED_CHAIN=jar DEPLOY_USER=<server login> DEPLOY_HOST=<server> \
+  DAWN_SITE_PLAY_ORIGIN=<public API origin> \
+  DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) playground/deploy/redeploy.sh
+PLAY_EXPECT_ORIGIN=<public API origin> scripts/play-live-check.py   # then verify what is deployed
 ```
 
 `redeploy.sh` syncs the toolchain, the gateway and the runner binary,
 restarts the gateway, holds the new runner to the live one (the canary),
 swaps it in and checks it through the socket.
+
+Where it logs in and what the public calls are two settings. `DEPLOY_HOST`
+is the ssh target and has no default: when the Playground runs on more than
+one server behind one public origin, the same commit is deployed to each by
+running the script once per `DEPLOY_HOST`, with nothing in the tree changed.
+It may not be the site's own host, which resolves to the CDN in front of the
+pages and does not carry ssh. `DAWN_SITE_PLAY_ORIGIN` is the public API origin
+the closing hint names (default `https://play.<site host>`); it may be a
+dedicated API host or the site origin itself, when the origin server answers
+`/api` on the site's host. `DAWN_SITE_ORIGIN` in the environment wins over
+`scripts/repo.env`, as for every other reader of that file; the gateway's
+accepted Origin is still the `repo.env` the deploy ships.
 
 The source-side build and JAR version parsing explicitly select the JAR chain.
 `--preflight` runs only the local checks, without a login name or any server
@@ -477,8 +491,57 @@ inert without the JVM runner. To restore the site:
 rsync -a --delete /opt/dawn/.prev-0.88.0-20261014T101500Z-site/dist/ /var/www/dawnlang/dist/
 ```
 
-and then refresh the CDN page cache the way `site/redeploy.sh` does, or wait
-ten minutes for it to expire.
+and then purge the CDN page cache as in "Purging the site cache" below: the
+edge still holds the pages of the release you rolled back from.
+
+## The site deploy and its cache
+
+`site/redeploy.sh` publishes `site/dist` to `/var/www/dawnlang/dist` on
+`DEPLOY_HOST` (named by the caller, as above, never the site's own host).
+It needs `DAWN_SITE_CDN`, with no default: `cloudflare`, `qiniu` (the
+previous CDN, through its helper on the server) or `none`. The upload runs in
+an order no visitor sees half of: the new fingerprinted assets, then the
+pages and every other file (each replaced by rename), then the removal of
+what this release no longer ships, except the fingerprinted assets of the
+release just replaced, which stay until the next deploy so that pages still
+open in a browser can load them. `.dawn-manifest` in the tree records what
+each release shipped; it is how the next deploy knows which assets to keep.
+
+With `cloudflare`, the purge runs on the deploying machine:
+
+```sh
+DAWN_SITE_CDN=cloudflare DAWN_CF_ZONE_ID=<zone id> DAWN_CF_TOKEN_FILE=<path> \
+  DEPLOY_USER=<server login> DEPLOY_HOST=<server> DAWN_SITE_PLAY_ORIGIN=<API origin> \
+  DAWN_SEED_CHAIN=jar DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) DAWN_WASM_CC=clang-20 ./site/redeploy.sh
+```
+
+The token is an API token limited to Zone, Cache Purge, on that one zone, in
+a file owned by the deploying user with mode 600 (anything looser, a symlink,
+or more than one token in it is refused before the build). It is read by
+`scripts/site-cdn.py` and sent only in the request header; neither it nor the
+zone id is an argument or a line of output. The purge covers every page and
+non-fingerprinted file of the old and the new tree, and each directory's
+`/` beside its `index.html`, in batches of 100 URLs, each of which must come
+back `success: true`. Then the public origin is read back: the home pages
+and both Playground pages must name this build's fingerprinted assets and
+the Playground origin, and those assets must be served. If the purge or the
+read-back fails, the deploy exits non-zero and says the files are live but
+the release is not accepted; it does not print `=== done ===`.
+
+## Purging the site cache
+
+After a rollback, or to repeat a failed purge, list the live tree and purge
+it from the deploying machine:
+
+```sh
+ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd /var/www/dawnlang/dist && find . -type f -printf '%P\0'" >live.list0
+python3 -B scripts/site-cdn.py urls --origin <site origin> --list live.list0 >live.urls
+DAWN_CF_ZONE_ID=<zone id> DAWN_CF_TOKEN_FILE=<path> python3 -B scripts/site-cdn.py purge --urls live.urls
+```
+
+The listing names only the files that are there now; after a rollback, also
+purge the URLs of pages the rolled-back release added (or the whole host
+from the Cloudflare dashboard, which also empties the fingerprinted assets).
 
 ## Rollback without a copy
 

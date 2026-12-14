@@ -45,13 +45,44 @@ if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
 fi
 cd "$repo"
 
-# Server login name is not committed (public repo); set DEPLOY_USER in your env.
-. "$repo/scripts/repo.env"
-site_host="${DAWN_SITE_ORIGIN#https://}"
+# Where this deploy logs in and what it calls the public API are two settings,
+# not one name and a rule: the Playground may run on more than one server
+# behind the same public origin, or be reached on the site's own host, which
+# sits behind a caching proxy that does not carry ssh. So the ssh target is
+# DEPLOY_HOST, named by the caller (with DEPLOY_USER; neither is committed,
+# public repo) and never the site's host, and the public origin the closing
+# health hint names is DAWN_SITE_PLAY_ORIGIN, defaulting to play.<site host>.
+# DAWN_SITE_ORIGIN in the environment wins over scripts/repo.env, as for every
+# other reader of that file; the file is read in a subshell so that it cannot
+# overwrite what the caller set. (The LSP gateway's accepted Origin is the
+# repo.env this deploy ships, not this shell's environment.)
+site_origin="${DAWN_SITE_ORIGIN:-$(. "$repo/scripts/repo.env" && printf '%s' "$DAWN_SITE_ORIGIN")}"
+[ -n "$site_origin" ] || { echo "error: scripts/repo.env names no DAWN_SITE_ORIGIN" >&2; exit 1; }
+site_host="${site_origin#*://}"
 site_host="${site_host%%/*}"
-play_host="play.${site_host}"
+site_host="${site_host%%:*}"
+play_origin="${DAWN_SITE_PLAY_ORIGIN:-https://play.$site_host}"
+if ! printf '%s' "$play_origin" | grep -Eq '^https?://[A-Za-z0-9.:-]+$'; then
+  echo "error: DAWN_SITE_PLAY_ORIGIN is \"$play_origin\", not an origin (http(s)://host[:port])." >&2
+  exit 2
+fi
 if [ "$preflight_only" = 0 ]; then
-  HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@${DEPLOY_HOST:-$play_host}"
+  deploy_host="${DEPLOY_HOST:-}"
+  if [ -z "$deploy_host" ]; then
+    echo "refusing to deploy: DEPLOY_HOST is unset or empty." >&2
+    echo "  Name the server to install the runner on; it is not derived from the site's name." >&2
+    exit 1
+  fi
+  if ! printf '%s' "$deploy_host" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.:-]*$'; then
+    echo "refusing to deploy: DEPLOY_HOST is not a host name or address." >&2
+    exit 1
+  fi
+  if [ "$deploy_host" = "$site_host" ]; then
+    echo "refusing to deploy: DEPLOY_HOST is the site's own host ($site_host)," >&2
+    echo "  which resolves to the CDN in front of the pages and does not carry ssh." >&2
+    exit 1
+  fi
+  HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@$deploy_host"
 fi
 REMOTE=/opt/dawn
 NATIVE_BIN="${DAWN_NATIVE_BIN:-dawnc-linux-x86_64}"
@@ -435,10 +466,11 @@ if ! ssh "$HOST" bash -s -- --done "$REMOTE" runner <scripts/deploy-backup.sh; t
 fi
 
 echo "=== done ==="
-# The public health endpoint is on the service's own origin: the pages sit
-# behind a CDN that cannot carry the LSP WebSocket, so the four `/api/*`
-# endpoints moved off the site's origin (docs/site-cdn-design.md).
-# Overridable for a deployment elsewhere.
-echo "the runner is live on /run/dawn-play/http.sock and passed its checks."
+# The public health endpoint is on the API's public origin, which is not
+# necessarily this server's name: several servers can answer one origin, and
+# the five `/api/*` endpoints follow the origin the pages were built with
+# (docs/site-cdn-design.md). PLAY_HEALTH_URL overrides the whole URL.
+echo "the runner is live on $deploy_host at /run/dawn-play/http.sock and passed its checks."
 echo "$ROUTING_LINE"
-echo "verify: curl ${PLAY_HEALTH_URL:-https://$play_host/api/health}"
+echo "verify: curl ${PLAY_HEALTH_URL:-$play_origin/api/health}"
+echo "   and: PLAY_API_URL=$play_origin/api PLAY_EXPECT_ORIGIN=$play_origin python3 -B scripts/play-live-check.py"

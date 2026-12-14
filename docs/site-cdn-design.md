@@ -2,6 +2,10 @@
 
 > 状态：**current**。2026-10-02 落地仓库侧（生成器、play-ui、两个脚本）；CDN、源站 vhost、
 > DNS 的切换不在本仓库，由部署侧按第五节的清单做。
+>
+> 2026-12-14 更新：站点迁到 `dawnlang.org`，页面前面的缓存换成 Cloudflare（也缓存 HTML），
+> Playground 可以部署在多台机器上。第一至七节按原日期保留，描述的是七牛时期的前提；
+> 现行拓扑、五个端点、部署顺序与缓存清理见第八节。
 
 ## 一、问题
 
@@ -70,6 +74,8 @@ bundle 增量：`playground.js` 原始 +262 B，gzip -9 +91 B（143,680 → 143,
 `https://play.dawnop.com/api`（不再由 `PLAY_BASE_URL` 推出），`redeploy.sh` 的提示默认
 `https://play.dawnop.com/api/health`。`site/redeploy.sh` 在 rsync 之后经同一个 ssh 目标调用
 部署机上的刷新脚本清 HTML 缓存（凭据不离开那台机器），`SITE_CDN_PURGE=0` 跳过，失败只告警。
+（2026-12-14 起不再如此：缓存类型由 `DAWN_SITE_CDN` 显式选择，清理或回读失败即非零退出，
+`SITE_CDN_PURGE` 已删除，见第八节。）
 
 ## 五、源站要满足的契约
 
@@ -127,3 +133,88 @@ API origin 上线并通过 `PLAY_API_URL=<API origin>/api scripts/play-live-chec
 - **不让 CDN 代理 `/api/run` 与 `/api/check`。** CDN 支持 POST 回源，但 `/api/lsp` 反正要走
   另一个 origin，同一组端点分两处会让限流、健康探测与回滚各多一种情形。
 - **不改网关的 Origin 校验。** 页面 origin 没变，白名单不需要变。
+
+## 八、2026-12-14：Cloudflare 缓存与多机 Playground
+
+### 8.1 现行拓扑
+
+- 页面：`dawnlang.org` 经 Cloudflare 代理，HTML 与 `/assets/` 都可能在边缘缓存。
+  HTML 浏览器侧 `max-age=0`，边缘 TTL 只是兜底；新内容靠部署时清理生效。指纹资产
+  （`assets/<名>.<8 位 hex>.<扩展名>`）的名字随字节变，永不需要清理。
+- Playground：五个端点，都由页面上唯一的 `data-endpoint`（`<origin>/api/run`）推出：
+  `/api/health`（GET）、`/api/run`、`/api/check`、`/api/compile`（POST）与 `/api/lsp`
+  （WebSocket）。第一节写的「四个」是 `/api/compile` 加入之前的数字。
+- API 的公开 origin 有两种合法取值：独立的 API 主机（例如 `play.<站点主机>`，跨域，需要第五节
+  的 CORS 契约），或站点 origin 本身（源站在站点主机上应答 `/api`，同源，不需要 CORS）。
+  后者仍写成绝对地址 `DAWN_SITE_PLAY_ORIGIN=https://<站点主机>`，所以 `site/redeploy.sh`
+  拒绝空值的保护不必放宽。WebSocket 能否经 Cloudflare 代理、源站 vhost 怎样分流，属于部署侧，
+  不在本仓库。
+- 同一个公开 origin 背后可以有不止一台 runner 机器。仓库里不写任何主机名、IP、zone 或凭据。
+
+### 8.2 三个设置分开
+
+两个部署脚本以前从站点 origin 机械推出 ssh 目标（`play.<站点主机>`）。现在拆成三个各自给出的值：
+
+| 设置 | 含义 | 来源 |
+| --- | --- | --- |
+| `DEPLOY_HOST` | ssh 目标 | 调用者给出，无默认；等于站点主机时拒绝（那个名字解析到 CDN，不通 ssh） |
+| `DAWN_SITE_ORIGIN` | 页面的公开 origin | 环境变量优先，其次 `scripts/repo.env` |
+| `DAWN_SITE_PLAY_ORIGIN` | 页面写入的 API origin | 站点部署必填；Playground 部署只用于收尾提示，默认 `https://play.<站点主机>` |
+
+`playground/deploy/redeploy.sh` 以前直接 `source scripts/repo.env`，会覆盖调用者设的
+`DAWN_SITE_ORIGIN`；现在与站点脚本一样在子 shell 里读文件，环境变量优先。双机部署就是同一提交
+换 `DEPLOY_HOST` 各跑一次，不改代码。
+
+### 8.3 部署顺序
+
+`site/redeploy.sh` 不再用一次 `rsync --delete`。那一步在替换页面的同时删掉上一版的指纹资产，
+已经打开的旧页面（或边缘还缓存着的旧页面）再动态加载时得到 404。现在的顺序：
+
+1. 构建前：核对 `DAWN_SITE_CDN`（`cloudflare` / `qiniu` / `none`，无默认）；`cloudflare`
+   时核对 `DAWN_CF_ZONE_ID`（32 位小写 hex）与 `DAWN_CF_TOKEN_FILE`（属主是部署用户、权限不宽于
+   600、不是符号链接、只有一个 token）；`qiniu` 时核对服务器上有刷新脚本。
+2. 留回滚副本（不变）。
+3. 读服务器上现有文件清单与上一版留下的 `.dawn-manifest`。
+4. `scripts/site-cdn.py plan` 算出四份清单：新指纹资产、其余文件（页面、非指纹别名、
+   `.dawn-version`、新的 `.dawn-manifest`）、待删文件、待清理 URL。
+5. 先传新指纹资产，再传其余文件。rsync 每个文件先写临时名再改名，单个页面不会半截。
+6. 删除本版不再带的文件，但上一版 manifest 里的指纹资产保留到下一次部署。服务器上没有
+   manifest 时（第一次）一个指纹资产都不删。
+7. 清理缓存，再回读公开页面。任一失败即非零退出，提示文件已在源站上线、但发布未验收，
+   不打印 `=== done ===`。
+
+清理的 URL 是新旧两棵树里所有非指纹文件的并集，外加每个 `index.html` 的目录形式
+（`/`、`/zh/`、`/tutorial/` 等），所以删掉的页面也会被清掉。按 Cloudflare 单文件清理每次
+至多 100 个 URL 分批，每批要求 HTTP 200 且 `success: true`；429 按 `Retry-After` 等待
+（上限 60 秒），其余都是失败。token 只从文件读进 Python 内存、只放在请求头里，不进命令行参数，
+所有输出（含 Cloudflare 回来的错误文本）都把 token 与 zone id 替换掉。
+
+回读不比较整页字节，因为边缘可能改写 HTML（例如邮件地址混淆）。要求的是：两种语言的首页与
+Playground 页都带着本次构建写进去的全部指纹资产名，Playground 页带着
+`data-endpoint="<API origin>/api/run"`，这些资产都能取到 200。最多重试 6 次、间隔 5 秒。
+
+### 8.4 检查
+
+`scripts/play-live-check.py` 的三个变量应成组设置：`PLAY_BASE_URL`（页面 origin）、
+`PLAY_EXPECT_ORIGIN`（页面应调用的 API origin）、`PLAY_API_URL`（runner 检查的 `/api` 基址，
+不设时等于 `PLAY_EXPECT_ORIGIN` 加 `/api`）。同源部署三者分别是 `https://<站点>`、
+`https://<站点>`、`https://<站点>/api`。页面组在 API 与页面同源时不再要求 CORS 头
+（同源请求不需要，也不该为过检查而放开跨域），跨域时仍要求逐字等于站点 origin；并新增
+`/api/lsp` 的 WebSocket 握手：站点 Origin 必须拿到 101、正确的 `Sec-WebSocket-Accept` 与
+`dawn-lsp-v1` 子协议，外来 Origin 必须被拒。
+
+离线覆盖：`scripts/site-cdn.py --self-test`（计划、分批、凭据负控、对本机模拟 API 的清理与
+回读，含 `success=false`、403、非 JSON、第二批失败、429 与错误文本里带 token 的脱敏），
+`play-live-check.py --self-test` 一并运行它，外加 CORS 规则与对本机模拟网关的握手负控；
+`scripts/deploy-guards/run.sh` 驱动两个部署脚本的新拒绝分支，每个分支配一个去掉该保护的
+变异体。2026-12-14 本机实测该门禁由 114 项 13 秒变为 154 项 23 秒。
+
+### 8.5 不做的（理由）
+
+- **不在部署脚本里改 Cloudflare 配置**（缓存规则、DNS、代理开关）。那是部署侧的状态，
+  脚本只清理与回读；token 也只授 Cache Purge。
+- **不用整主机清理作默认。** 它会让指纹资产全部冷启动；只在回滚或结构大变时由人手做。
+- **不按时间保留旧指纹资产。** 资产的 mtime 是构建时间，不是失效时间；按「上一版 manifest」
+  保留一代，判据确定、可测，发布频率下也足够长。
+- **不默认 ssh 目标。** 由站点名推导曾指向 CDN 代理的名字；多机部署时任何默认都是错一半。
+- **不为同源 API 生成相对端点。** 绝对的同源地址在浏览器里同样同源，空值保护照旧有效。
