@@ -128,6 +128,17 @@ by hand, with the server reachable.
                                            # -> {"ok":true,"version":"<release>","build":"b1:..."}
    systemctl is-active dawn-play-lsp       # -> active
    ```
+   The gateway keeps one single-use warm child ready (`PLAY_LSP_WARM_POOL_SIZE`,
+   default 1 in the gateway itself, pinned to 1 in the unit), so a fresh
+   connection does not wait for `dawnc lsp` to prepare its std. A warm child has
+   received nothing yet, serves exactly one connection and is stopped with it;
+   warm and active children together stay within `PLAY_LSP_MAX_SESSIONS`, so
+   the slice ceiling is unchanged. Because the gateway's default is on, a new
+   `lsp_gateway.py` under an older unit file starts the pool too. To turn it
+   off without a code change, add a drop-in with
+   `Environment=PLAY_LSP_WARM_POOL_SIZE=0` and restart the unit. Each session's
+   end line in the journal carries `pool_hit`, `acquire_ms`, `warm_age_ms`,
+   `init_ms`, `close_by`, `close_code` and a sanitized `close_reason`.
 
 7. **Validate the sandbox** — run every item in `sandbox/SANDBOX.md`'s
    malicious-sample checklist against the runner's socket

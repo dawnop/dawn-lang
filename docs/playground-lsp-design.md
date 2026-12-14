@@ -1,6 +1,6 @@
 # Playground LSP 会话设计（#11）
 
-> 状态：**current** —— #11 当前变更集已经按本文落地「一个浏览器 buffer、一个隔离的
+> 状态：**current**。#11 当前变更集已经按本文落地「一个浏览器 buffer、一个隔离的
 > native LSP 进程、一个有界会话」。gateway 采用第 5.1 节的标准库 Python 窄实现；代码合并
 > 不等于生产上线。release 形态 `dawnc` 的资源数据仍须按第 7 节在 production-compatible
 > Linux cgroup 中填写，用来复核当前保守限额，而不是阻止协议与隔离实现接受评审。
@@ -155,7 +155,9 @@ notification 队列和 GC，状态面比「socket 断开即回收子进程」更
 
 ## 6. 会话生命周期与 sandbox
 
-gateway 只在 admission 成功后 spawn child。顺序固定：
+gateway 只在 admission 成功后让 child **服务**一个连接。（2026-12-14 起，child 可以是
+admission 之前就按同一条命令起好、尚未收到任何消息的一次性热实例，见第 12 节；
+没有热实例时仍在这里冷启。）顺序固定：
 
 1. 建立 WebSocket，创建一个 session id（只进日志，不成为客户端选择资源的凭证）。
 2. 在专用 transient unit 中启动 `dawnc lsp`，接上 stdin/stdout/stderr。
@@ -308,6 +310,7 @@ oracle 冒充 native 性能证据。
 ## 11. 不做的（以及重开条件）
 
 - **不做 shared LSP process**：第 4.1 节的 tenant ownership 没有 server-level abstraction。
+  第 12 节的热池也不改变这一条：一个进程从生到死只服务一个连接。
 - **不做项目/多文件**：需要可信的虚拟文件系统、package source 与跨文件 definition 策略；
   一个 buffer 的四项能力先证明 hosting 值得养。
 - **不做 Java / Maven completion**：native host 明确拒绝，且公网页面不该为输入时的 query 拉包。
@@ -316,3 +319,93 @@ oracle 冒充 native 性能证据。
 - **不把 compiler 放进浏览器 wasm**：当前 LSP 依赖 stdio、host IO 与 process lifecycle；改造成
   browser reactor 是另一条架构线。只有第 7 节证明 server-side 最小并发也不可部署时才重开。
 - **不承诺 production 自动发布**：真实 nginx 443 配置不在公开仓库，deploy 是维护者手工步骤。
+
+## 12. 一次性预热沙箱池与正常关闭的可观测性（2026-12-14）
+
+### 12.1 问题与实测出处
+
+2026-12-13 的生产复测（完整沙箱、release native `dawnc` 0.106.0、生产主机，n=3）给出：
+
+| 测量 | 中位数 | 范围 |
+|---|---|---|
+| 完整沙箱冷启，创建到 initialize 响应 | 2063.492 ms | 2017.852 至 2193.731 ms |
+| 同一完整沙箱，进程先启动 3 秒，initialize 请求到响应 | 0.949 ms | 0.758 至 1.249 ms |
+| 直接 `dawnc lsp`，execve 到首次 stdin read（strace） | 1936.820 ms | 1881.977 至 2088.698 ms |
+| 完整沙箱冷启的 cgroup `memory.current` | 约 90 MiB | 89.8 至 90.0 MiB |
+
+约 1.9 秒花在 `dawnc lsp` 读第一条消息**之前**（加载并检查 embedded std、建 library），
+不依赖任何会话输入。所以这段工作可以提前做，而不必等浏览器连上。同一次复测还发现：网关
+解析了浏览器正常 close 帧的 code/reason 却没有记录，历史上 5 至 6 秒的短会话无法事后归因。
+
+### 12.2 设计
+
+**一次性热实例。** 网关在没有连接时按 `PLAY_LSP_WARM_POOL_SIZE` 预先起若干个与冷启**完全
+相同**的子进程（同一个 `run-lsp-sandboxed.sh run <随机 id>`，同一套 transient unit 属性），
+它们停在「尚未收到任何一个字节」的状态。连接被 admission 接纳后：
+
+1. 同步地从池里取出最老的、仍存活的实例（取出与检查之间没有 `await`，单事件循环内天然
+   互斥）；存活检查同时看 `returncode` 和 `/proc/<pid>/stat` 的 Z/X 状态，已死的实例丢弃并
+   照常回收；
+2. 池为空时透明回退冷启，行为与改动前逐字相同；
+3. 会话结束时照旧 shutdown/exit 并 stop 整个 unit，**实例从不回池**；后台再异步补一个新实例。
+
+取出的实例可能还在做 std 准备（池刚补上时），这时 initialize 只等剩下的那段，仍不慢于冷启；
+日志里的 `warm_age_ms` 记录它被领取时已经活了多久。
+
+**总量只算子进程。** 池与冷启共用一个子进程预算，等于 `PLAY_LSP_MAX_SESSIONS`：活跃会话的
+子进程、池中实例、正在退役的实例三者之和永不超过它。补池只在有空余预算时发生；冷启在预算
+被退役中的实例暂占时短暂等待（受 setup deadline 约束），而不是越过上限。生产值
+`MAX_SESSIONS=2`、池 1：空闲时 1 个热实例（约 90 MiB），一个用户在线时 1 活跃加 1 热，两个
+用户时 2 活跃、0 热。最坏情形仍是两个各 `MemoryMax=256M`、`TasksMax=16` 的 unit，正好落在
+`dawn-play-lsp.slice` 的 `MemoryMax=512M`、`TasksMax=48` 之内，与改动前的最坏情形相同。
+
+**寿命轮换。** `RuntimeMaxSec=31m` 从 unit 启动开始计时，不从领取开始。所以：
+
+- 池中实例活到 `PLAY_LSP_WARM_MAX_AGE_SECONDS`（默认 600，硬上限 1200）就退役重热；
+- 领取到年龄为 `a` 的实例的会话，其绝对期限取 `min(PLAY_LSP_LIFETIME_SECONDS, 1860 − 30 − a)`，
+  到期以 1001 `session lifetime reached` 正常关闭，而不是被 systemd 在会话中途杀掉后报 1011。
+  默认 600 秒时命中池的会话至少还有 1230 秒（20.5 分钟）；取硬上限 1200 时最少 630 秒。默认
+  不取 1200 正是为了这条：轮换的代价是每 600 秒约 2 秒 CPU（约 0.33% 个 vCPU），远小于把命中
+  会话的寿命砍到 10 分钟的代价。
+
+**坏二进制不狂刷。** 池中实例在被领取前自行退出、或 spawn 本身失败，计一次失败，下一次补池
+推迟 `1 s × 2^(n−1)`，上限 60 秒；一次成功领取或一次正常的年龄退役清零。冷启不受退避影响，
+它本来就受 admission 约束。
+
+**关停零残留。** 收到 SIGTERM 后先停止补池，再按原顺序取消并回收全部活跃会话，最后逐个 stop
+池中实例并等待其退出。unit 侧的 `BindsTo=dawn-play-lsp.service` 与 `ExecStopPost` 的
+`cleanup` 仍是兜底，因为热实例与会话 unit 用同一个前缀。
+
+**关闭原因与阶段耗时。** `WebSocket.recv_text` 收到 close 帧时保存对端 code/reason（无载荷记
+1005）。会话结束行追加：`pool_hit`、`acquire_ms`（领取或冷启子进程的耗时）、`warm_age_ms`、
+`init_ms`（initialize 转发到响应）、`close_by=client|gateway`、`close_code`、`close_reason`。
+reason 先把 `str.isprintable()` 为假的字符（C0/C1 控制符、换行、双向控制符等）换成 `?`，截断到
+64 个字符，再以 JSON 字符串（ASCII 转义）落盘，所以无法伪造日志行或字段。仍然不记源码、
+协议正文、Cookie 与认证头；close reason 是协议控制字段，不是用户文档。
+
+### 12.3 安全边界不变的理由
+
+- 进程与 sandbox 属性完全不变：热实例就是提前执行的同一条冷启命令，argv 固定，不含任何会话
+  输入；systemd 侧的 DynamicUser、PrivateNetwork、seccomp、cgroup 限额照旧逐 unit 生效。
+- 一个进程只服务一个连接：领取即出池，结束即销毁；没有「归还」这条代码路径。
+- unit 名里的随机 id 在 spawn 时生成，与会话 id 分开记录；`stop` 仍只针对这一个 unit。
+
+### 12.4 门禁
+
+`playground/test/lsp_warm_pool_test.py`（由 `lsp-contract.sh` 运行）以带 1 秒「启动准备」的
+fake LSP 黑盒驱动网关：命中池时 initialize 远快于冷启；连续三个连接拿到三个不同 PID，且每个
+PID 在其会话结束后消失；池耗尽回退冷启且子进程总数不越预算；热实例死亡时透明冷启；超龄轮换出新
+PID；坏子进程退避；SIGTERM 后活跃与热实例（含模拟 systemd unit 的同组 helper 进程）全部消失；
+close code/reason 解析且控制符被清洗。六个变异体（关停不清池、会话结束把进程放回池、跳过超龄
+轮换、退避归零、领取不查存活、判死后不 stop）必须各自以**自己的断言**让对应用例变红，脚本在同一
+次运行里证明这点；因无关错误变红按失败处理。
+
+### 12.5 不做的（理由）
+
+- **不做多租户进程复用**：见第 4.1 节。处理过任何一位用户输入的进程不再服务第二位；热池
+  只移动「与输入无关的 std 准备」，不改变隔离边界。
+- **不在池里预发 initialize**：那样实例就不再是「从未收到任何消息」，而省下的只有约 1 ms。
+- **不额外放宽 slice 或 `RuntimeMaxSec`**：预算靠「池与活跃共用一个上限」守住，不靠加资源。
+- **不做 broker 或轻量沙箱替换**：每连接 sudo/systemd 开销约 88 ms，相对 2 秒不是主因
+  （复测第 3.2 节），替换它要重新论证整套隔离。
+- **不改 std 加载本身**：那是 selfhost 侧的另一条线，需要函数级剖析与资格验证；热池与它不冲突。

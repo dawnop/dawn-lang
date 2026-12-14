@@ -17,6 +17,15 @@ standard library already used by the repository's deployment checks:
 
 Every public limit has a hard ceiling below.  Environment variables are
 range-checked, and the production unit pins the intended public policy.
+
+``dawnc lsp`` spends about two seconds preparing its embedded std before it
+reads its first message, and none of that work depends on the session.  So
+the gateway may start that same sandboxed command before a browser arrives
+(``WarmSandboxPool``).  A warm child has never received a byte: a connection
+takes it out of the pool, owns it alone, and it is destroyed when the
+connection ends, exactly like a cold one.  It is never handed back.  Warm and
+active children share one budget, ``max_sessions``, so the slice ceiling of
+the cold-start design still holds (docs/playground-lsp-design.md §12).
 """
 
 from __future__ import annotations
@@ -37,7 +46,8 @@ import signal
 import struct
 import sys
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -76,6 +86,21 @@ HARD_MESSAGES_PER_SESSION = 20_000
 HARD_IO_SECONDS = 5
 MESSAGE_BURST = 64.0
 MESSAGE_RATE_PER_SECOND = 10.0
+# run-lsp-sandboxed.sh pins RuntimeMaxSec=31m on every transient unit.  That
+# clock starts when the unit starts, not when a connection claims it, so a
+# warm child's age is subtracted from the session it ends up serving.
+SANDBOX_RUNTIME_SECONDS = 31 * 60
+SANDBOX_RUNTIME_MARGIN_SECONDS = 30
+# A pool child older than this is retired and replaced.  The ceiling keeps a
+# claimed child at least 1860 - 30 - 1200 = 630 seconds of session.
+HARD_WARM_MAX_AGE_SECONDS = 1_200
+# A child that dies before it is claimed, or a spawn that fails, delays the
+# next refill: 1, 2, 4 ... seconds, capped, so a broken binary is not
+# restarted in a tight loop.  A claim or an age retirement resets it.
+WARM_BACKOFF_INITIAL_SECONDS = 1.0
+WARM_BACKOFF_MAX_SECONDS = 60.0
+# Peer close reasons are client-chosen text: logged as a short JSON string.
+CLOSE_REASON_LOG_CHARS = 64
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8088
@@ -88,6 +113,8 @@ DEFAULT_SETUP_SECONDS = HARD_SETUP_SECONDS
 DEFAULT_HANDSHAKE_SECONDS = 5
 DEFAULT_PING_SECONDS = 30
 DEFAULT_SHUTDOWN_SECONDS = 2
+DEFAULT_WARM_POOL_SIZE = 1
+DEFAULT_WARM_MAX_AGE_SECONDS = 600
 DEFAULT_SANDBOX = "/opt/dawn/playground/sandbox/run-lsp-sandboxed.sh"
 HTTP_TOKEN_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~"
@@ -197,6 +224,10 @@ class Config:
     # deploy has no such project (a tileir buffer is then the untitled one, as
     # before).
     tile_uri: str = ""
+    # Unclaimed warm children kept ready (0 disables the pool) and how long
+    # one may wait before it is replaced.
+    warm_pool_size: int = 0
+    warm_max_age_seconds: int = DEFAULT_WARM_MAX_AGE_SECONDS
 
     @staticmethod
     def from_env() -> "Config":
@@ -233,16 +264,29 @@ class Config:
                 "PLAY_LSP_SANDBOX_SCRIPT must be an absolute executable file"
             )
 
+        max_sessions = _env_int(
+            "PLAY_LSP_MAX_SESSIONS",
+            DEFAULT_MAX_SESSIONS,
+            minimum=1,
+            maximum=HARD_MAX_SESSIONS,
+        )
+        warm_pool_size = _env_int(
+            "PLAY_LSP_WARM_POOL_SIZE",
+            min(DEFAULT_WARM_POOL_SIZE, max_sessions),
+            minimum=0,
+            maximum=HARD_MAX_SESSIONS,
+        )
+        if warm_pool_size > max_sessions:
+            # Warm and active children share one budget; a larger pool could
+            # only ever be partly filled.
+            raise SystemExit(
+                "PLAY_LSP_WARM_POOL_SIZE must not exceed PLAY_LSP_MAX_SESSIONS"
+            )
         return Config(
             host=host,
             port=_env_int("PLAY_LSP_PORT", DEFAULT_PORT, minimum=1, maximum=65_535),
             origins=origins,
-            max_sessions=_env_int(
-                "PLAY_LSP_MAX_SESSIONS",
-                DEFAULT_MAX_SESSIONS,
-                minimum=1,
-                maximum=HARD_MAX_SESSIONS,
-            ),
+            max_sessions=max_sessions,
             source_bytes=_env_int(
                 "PLAY_LSP_SOURCE_BYTES",
                 DEFAULT_SOURCE_BYTES,
@@ -295,6 +339,13 @@ class Config:
             child_argv=child_argv,
             sandbox_script=sandbox_script,
             tile_uri=_tile_uri(),
+            warm_pool_size=warm_pool_size,
+            warm_max_age_seconds=_env_int(
+                "PLAY_LSP_WARM_MAX_AGE_SECONDS",
+                DEFAULT_WARM_MAX_AGE_SECONDS,
+                minimum=1,
+                maximum=HARD_WARM_MAX_AGE_SECONDS,
+            ),
         )
 
 
@@ -438,6 +489,19 @@ async def accept_upgrade(writer: asyncio.StreamWriter, upgrade: Upgrade) -> None
     await asyncio.wait_for(writer.drain(), timeout=HARD_IO_SECONDS)
 
 
+def close_reason_for_log(reason: str) -> str:
+    """A peer's close reason as one JSON string that cannot forge a log line.
+
+    The reason is up to 123 bytes of client-chosen UTF-8.  Every character
+    that is not printable (C0/C1 controls, line and paragraph separators,
+    bidi and other format characters) becomes ``?``; the result is cut to a
+    fixed length and JSON-quoted with ASCII escapes, so it can contain neither
+    a newline nor an unquoted ``key=value`` field.
+    """
+    cleaned = "".join(ch if ch.isprintable() else "?" for ch in reason)
+    return json.dumps(cleaned[:CLOSE_REASON_LOG_CHARS], ensure_ascii=True)
+
+
 class WebSocket:
     def __init__(
         self,
@@ -451,6 +515,9 @@ class WebSocket:
         self._write_lock = asyncio.Lock()
         self._closed = False
         self.last_pong = time.monotonic()
+        # The (code, reason) of the peer's close frame once one has arrived;
+        # 1005 stands for a close frame without a status (RFC 6455 §7.4.1).
+        self.peer_close: tuple[int, str] | None = None
 
     async def _send_frame(self, opcode: int, payload: bytes = b"") -> None:
         if len(payload) < 126:
@@ -537,6 +604,7 @@ class WebSocket:
                     raise GatewayError(1002, "invalid close payload")
                 code = 1000
                 reason = ""
+                received = 1005
                 if payload:
                     code = struct.unpack("!H", payload[:2])[0]
                     if (
@@ -550,6 +618,8 @@ class WebSocket:
                         reason = payload[2:].decode("utf-8")
                     except UnicodeDecodeError as exc:
                         raise GatewayError(1007, "close reason is not UTF-8") from exc
+                    received = code
+                self.peer_close = (received, reason)
                 await self.close(code, reason)
                 return None
             if opcode == 0x9:
@@ -1678,19 +1748,405 @@ def lsp_frame(body: bytes) -> bytes:
     return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
 
 
+def child_argv(config: Config, unit_id: str) -> tuple[str, ...]:
+    """The one fixed command for a child; nothing in it comes from a session."""
+    if config.unsafe_local:
+        return config.child_argv
+    return ("/usr/bin/sudo", "-n", config.sandbox_script, "run", unit_id)
+
+
+async def spawn_child(config: Config, unit_id: str) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        *child_argv(config, unit_id),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+
+
+def process_alive(proc: asyncio.subprocess.Process) -> bool:
+    """False once the child has exited, even before asyncio has reaped it."""
+    if proc.returncode is not None:
+        return False
+    try:
+        with open(f"/proc/{proc.pid}/stat", "rb") as stream:
+            stat = stream.read()
+    except OSError:
+        # Unreadable is not dead: procfs may hide the root-owned sudo child
+        # (hidepid).  Signal 0 still tells "gone" from "not ours to signal".
+        try:
+            os.kill(proc.pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    end = stat.rfind(b")")
+    return stat[end + 2 : end + 3] not in (b"Z", b"X")
+
+
+def session_lifetime_seconds(configured: int, child_age: float) -> float:
+    """A session's absolute deadline, measured from when it is admitted.
+
+    The transient unit's RuntimeMaxSec started when the child did, so a
+    session on a warm child ends cleanly (1001) before systemd would kill the
+    child under it.
+    """
+    left = SANDBOX_RUNTIME_SECONDS - SANDBOX_RUNTIME_MARGIN_SECONDS - child_age
+    return max(1.0, min(float(configured), left))
+
+
+async def stop_child(
+    config: Config,
+    unit_id: str,
+    proc: asyncio.subprocess.Process,
+    label: str,
+    *,
+    lsp_shutdown: bool,
+) -> None:
+    """Stop one child and return only once it is gone (or admission-held)."""
+    if proc.returncode is None and proc.stdin is not None:
+        try:
+            if lsp_shutdown:
+                shutdown = compact_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "gateway:shutdown",
+                        "method": "shutdown",
+                        "params": {},
+                    }
+                )
+                exiting = compact_json(
+                    {"jsonrpc": "2.0", "method": "exit", "params": {}}
+                )
+                proc.stdin.write(lsp_frame(shutdown) + lsp_frame(exiting))
+                await asyncio.wait_for(
+                    proc.stdin.drain(), timeout=config.shutdown_seconds
+                )
+        except (BrokenPipeError, ConnectionError, asyncio.TimeoutError):
+            pass
+        finally:
+            proc.stdin.close()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=config.shutdown_seconds)
+        return
+    except asyncio.TimeoutError:
+        pass
+
+    if not config.unsafe_local:
+        try:
+            stopper = await asyncio.create_subprocess_exec(
+                "/usr/bin/sudo",
+                "-n",
+                config.sandbox_script,
+                "stop",
+                unit_id,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(
+                    stopper.wait(), timeout=config.shutdown_seconds + 4
+                )
+            except asyncio.TimeoutError:
+                # sudo has changed all of its uids to root, so this
+                # unprivileged gateway cannot signal it.  The transient
+                # service's TimeoutStopSec and BindsTo remain authoritative.
+                LOG.warning("%s sandbox-stop-command-timeout", label)
+            else:
+                if stopper.returncode != 0:
+                    LOG.warning(
+                        "%s sandbox-stop-command-rc=%d",
+                        label,
+                        stopper.returncode,
+                    )
+        except OSError:
+            LOG.warning("%s sandbox-stop-launch-failed", label)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=config.shutdown_seconds)
+    except asyncio.TimeoutError:
+        if not config.unsafe_local:
+            # Fail closed on admission.  RuntimeMaxSec/BindsTo remain the
+            # authority for a wedged unit, but the gateway must not count
+            # its slot as free while the owning systemd-run process still
+            # exists.  In ordinary operation the explicit stop above
+            # makes this wait complete immediately.
+            LOG.error("%s sandbox-process-did-not-stop admission-held", label)
+            await proc.wait()
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=config.shutdown_seconds)
+        except asyncio.TimeoutError:
+            LOG.error("%s local-child-did-not-stop", label)
+
+
+@dataclass(eq=False)
+class SandboxChild:
+    """One child process and the transient unit id it was started under."""
+
+    unit_id: str
+    proc: asyncio.subprocess.Process
+    spawned: float
+    # warm: in the pool, untouched; claimed: owned by one session for good;
+    # retiring: being stopped (and then released) by the pool.
+    state: str = "warm"
+    watcher: asyncio.Task[Any] | None = field(default=None, repr=False)
+
+
+class WarmSandboxPool:
+    """Single-use, pre-started children under one shared child budget.
+
+    ``children`` counts every live slot: claimed children until their session
+    has reaped them, warm ones, ones being spawned and ones being retired.  It
+    never exceeds ``max_sessions``.  Everything here runs on the one event loop
+    and a claim never awaits, so two connections cannot take the same child.
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        spawn: Any = spawn_child,
+    ) -> None:
+        self.config = config
+        self.size = config.warm_pool_size
+        self.max_age = float(config.warm_max_age_seconds)
+        self.capacity = config.max_sessions
+        self._spawn = spawn
+        self.children = 0
+        self.entries: deque[SandboxChild] = deque()
+        self.spawning = 0
+        self.failures = 0
+        self.backoff_until = 0.0
+        self.closing = False
+        self._changed_event = asyncio.Event()
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._maintainer: asyncio.Task[Any] | None = None
+
+    # Notification: every waiter takes the current event before awaiting,
+    # and every change sets it and starts a new one.
+    def _changed(self) -> None:
+        self._changed_event.set()
+        self._changed_event = asyncio.Event()
+
+    async def _wait_changed(self, timeout: float | None) -> None:
+        event = self._changed_event
+        try:
+            await asyncio.wait_for(event.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+
+    def _track(self, coroutine: Any, name: str) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coroutine, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def start(self) -> None:
+        if self.size > 0 and self._maintainer is None:
+            self._maintainer = asyncio.create_task(self._maintain(), name="warm-pool")
+
+    def release(self) -> None:
+        """A child's slot is free: its process has been reaped."""
+        self.children -= 1
+        self._changed()
+
+    def _record_failure(self) -> None:
+        self.failures += 1
+        delay = min(
+            WARM_BACKOFF_MAX_SECONDS,
+            WARM_BACKOFF_INITIAL_SECONDS * 2 ** (self.failures - 1),
+        )
+        self.backoff_until = time.monotonic() + delay
+        LOG.warning("warm-backoff failures=%d delay_ms=%d", self.failures, int(delay * 1000))
+
+    def try_claim(self) -> SandboxChild | None:
+        """Take the oldest live warm child out of the pool, or None."""
+        while self.entries:
+            child = self.entries.popleft()
+            if not process_alive(child.proc):
+                # Stopped and released like any retirement, so a child that
+                # was wrongly judged dead still cannot outlive its slot.
+                LOG.warning("warm=%s discarded-dead pid=%s", child.unit_id, child.proc.pid)
+                self._record_failure()
+                self._retire(child, "dead")
+                continue
+            child.state = "claimed"
+            if child.watcher is not None:
+                child.watcher.cancel()
+            self.failures = 0
+            self._changed()
+            return child
+        return None
+
+    async def acquire(self, cold_unit_id: str, timeout: float) -> tuple[SandboxChild, bool]:
+        """A child for one admitted session, and whether it came from the pool.
+
+        With no warm child, start one cold under ``cold_unit_id``; if retiring
+        children still hold the budget, wait for them rather than exceed it.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            child = self.try_claim()
+            if child is not None:
+                return child, True
+            if self.children < self.capacity:
+                self.children += 1
+                try:
+                    proc = await self._spawn(self.config, cold_unit_id)
+                except BaseException:
+                    self.release()
+                    raise
+                return SandboxChild(cold_unit_id, proc, time.monotonic(), "claimed"), False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise GatewayError(1013, "language service busy")
+            await self._wait_changed(left)
+
+    async def _watch(self, child: SandboxChild) -> None:
+        await child.proc.wait()
+        if child.state != "warm":
+            return
+        try:
+            self.entries.remove(child)
+        except ValueError:
+            pass
+        child.state = "exited"
+        LOG.warning(
+            "warm=%s exited-unclaimed rc=%s age_ms=%d",
+            child.unit_id,
+            child.proc.returncode,
+            int((time.monotonic() - child.spawned) * 1000),
+        )
+        self._record_failure()
+        self.release()
+
+    def _retire(self, child: SandboxChild, reason: str) -> None:
+        child.state = "retiring"
+        if child.watcher is not None:
+            child.watcher.cancel()
+        self._track(self._retire_child(child, reason), f"warm-retire-{child.unit_id}")
+
+    async def _retire_child(self, child: SandboxChild, reason: str) -> None:
+        try:
+            await stop_child(
+                self.config,
+                child.unit_id,
+                child.proc,
+                f"warm={child.unit_id}",
+                lsp_shutdown=False,
+            )
+        finally:
+            LOG.info(
+                "warm=%s warm-retire reason=%s age_ms=%d rc=%s",
+                child.unit_id,
+                reason,
+                int((time.monotonic() - child.spawned) * 1000),
+                child.proc.returncode,
+            )
+            if reason == "age":
+                self.failures = 0
+            self.release()
+
+    def _wants_child(self) -> bool:
+        return (
+            not self.closing
+            and len(self.entries) + self.spawning < self.size
+            and self.children < self.capacity
+        )
+
+    async def _refill_one(self) -> None:
+        unit_id = secrets.token_hex(16)
+        self.children += 1
+        self.spawning += 1
+        try:
+            proc = await self._spawn(self.config, unit_id)
+        except Exception as exc:
+            LOG.warning("warm-spawn-failed kind=%s", type(exc).__name__)
+            self._record_failure()
+            self.release()
+            return
+        finally:
+            self.spawning -= 1
+        child = SandboxChild(unit_id, proc, time.monotonic())
+        LOG.info("warm=%s warm-spawn pid=%s", unit_id, proc.pid)
+        if self.closing:
+            self._retire(child, "shutdown")
+            return
+        self.entries.append(child)
+        child.watcher = self._track(self._watch(child), f"warm-watch-{unit_id}")
+        self._changed()
+
+    async def _maintain(self) -> None:
+        while not self.closing:
+            now = time.monotonic()
+            for child in list(self.entries):
+                if now - child.spawned >= self.max_age:
+                    self.entries.remove(child)
+                    self._retire(child, "age")
+            if self._wants_child() and now >= self.backoff_until:
+                try:
+                    await self._refill_one()
+                except Exception:
+                    # Never let one surprise end refilling for good; back off.
+                    LOG.exception("warm-refill-failure")
+                    self._record_failure()
+                continue
+            waits = [child.spawned + self.max_age - now for child in self.entries]
+            if self._wants_child():
+                waits.append(self.backoff_until - now)
+            await self._wait_changed(max(0.01, min(waits)) if waits else None)
+
+    def begin_close(self) -> None:
+        """Stop refilling and start retiring every warm child."""
+        self.closing = True
+        while self.entries:
+            self._retire(self.entries.popleft(), "shutdown")
+        self._changed()
+
+    async def aclose(self) -> None:
+        """Return once no child the pool started, warm or retiring, is alive."""
+        self.begin_close()
+        if self._maintainer is not None:
+            await asyncio.gather(self._maintainer, return_exceptions=True)
+        # The maintainer may have finished one last spawn and retired it.
+        while self.entries:
+            self._retire(self.entries.popleft(), "shutdown")
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+
 class Session:
     def __init__(
         self,
         session_id: str,
         config: Config,
         ws: WebSocket,
+        pool: WarmSandboxPool,
     ) -> None:
         self.id = session_id
         self.config = config
         self.ws = ws
+        self.pool = pool
         self.protocol = ClientProtocol(config.source_bytes, config.message_bytes, config.tile_uri)
+        self.child: SandboxChild | None = None
         self.proc: asyncio.subprocess.Process | None = None
         self.started = time.monotonic()
+        # Phase timings for the end-of-session line; never message contents.
+        self.pool_hit = False
+        self.acquire_ms = 0
+        self.warm_age_ms = 0
+        self.init_started: float | None = None
+        self.init_ms: int | None = None
         self.message_count = 0
         self.message_tokens = MESSAGE_BURST
         self.message_updated = self.started
@@ -1710,20 +2166,25 @@ class Session:
             raise GatewayError(1008, "session message rate exceeded")
         self.message_tokens -= 1.0
 
-    def child_argv(self) -> tuple[str, ...]:
-        if self.config.unsafe_local:
-            return self.config.child_argv
-        return ("/usr/bin/sudo", "-n", self.config.sandbox_script, "run", self.id)
-
     async def start_child(self) -> None:
-        self.proc = await asyncio.create_subprocess_exec(
-            *self.child_argv(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        LOG.info("session=%s child-start pid=%s", self.id, self.proc.pid)
+        began = time.monotonic()
+        child, hit = await self.pool.acquire(self.id, self.config.setup_seconds)
+        self.child = child
+        self.proc = child.proc
+        self.pool_hit = hit
+        claimed = time.monotonic()
+        self.acquire_ms = int((claimed - began) * 1000)
+        if hit:
+            self.warm_age_ms = int((claimed - child.spawned) * 1000)
+            LOG.info(
+                "session=%s child-claim warm=%s pid=%s warm_age_ms=%d",
+                self.id,
+                child.unit_id,
+                child.proc.pid,
+                self.warm_age_ms,
+            )
+        else:
+            LOG.info("session=%s child-start pid=%s", self.id, child.proc.pid)
 
     async def client_to_child(self) -> None:
         assert self.proc is not None and self.proc.stdin is not None
@@ -1737,7 +2198,10 @@ class Session:
             if body is None:
                 return
             self.consume_message_budget()
+            before = self.protocol.state
             narrowed = self.protocol.from_client(body)
+            if before == "new" and self.protocol.state == "initialize-sent":
+                self.init_started = time.monotonic()
             if narrowed is None:
                 continue
             if isinstance(narrowed, ClientReply):
@@ -1759,7 +2223,14 @@ class Session:
                 body = await read_lsp_body(self.proc.stdout, self.config.message_bytes)
             except EOFError:
                 raise ChildProtocolError("child closed stdout")
+            before = self.protocol.state
             narrowed = self.protocol.from_child(body)
+            if (
+                before == "initialize-sent"
+                and self.protocol.state != before
+                and self.init_started is not None
+            ):
+                self.init_ms = int((time.monotonic() - self.init_started) * 1000)
             if narrowed is not None:
                 await self.ws.send_text(narrowed)
 
@@ -1786,7 +2257,13 @@ class Session:
             await self.ws.send_ping()
 
     async def lifetime(self) -> NoReturn:
-        await asyncio.sleep(self.config.lifetime_seconds)
+        assert self.child is not None
+        await asyncio.sleep(
+            session_lifetime_seconds(
+                self.config.lifetime_seconds,
+                time.monotonic() - self.child.spawned,
+            )
+        )
         raise GatewayError(1001, "session lifetime reached")
 
     async def setup_deadline(self) -> NoReturn:
@@ -1801,96 +2278,19 @@ class Session:
         raise AssertionError("unreachable")
 
     async def graceful_child_stop(self) -> None:
-        proc = self.proc
-        if proc is None:
+        if self.child is None:
             return
-        if proc.returncode is None and proc.stdin is not None:
-            try:
-                if self.protocol.state in {"initialize-done", "initialized", "open"}:
-                    shutdown = compact_json(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": "gateway:shutdown",
-                            "method": "shutdown",
-                            "params": {},
-                        }
-                    )
-                    exiting = compact_json(
-                        {"jsonrpc": "2.0", "method": "exit", "params": {}}
-                    )
-                    proc.stdin.write(lsp_frame(shutdown) + lsp_frame(exiting))
-                    await asyncio.wait_for(
-                        proc.stdin.drain(), timeout=self.config.shutdown_seconds
-                    )
-            except (BrokenPipeError, ConnectionError, asyncio.TimeoutError):
-                pass
-            finally:
-                proc.stdin.close()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=self.config.shutdown_seconds)
-            return
-        except asyncio.TimeoutError:
-            pass
-
-        if not self.config.unsafe_local:
-            try:
-                stopper = await asyncio.create_subprocess_exec(
-                    "/usr/bin/sudo",
-                    "-n",
-                    self.config.sandbox_script,
-                    "stop",
-                    self.id,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                try:
-                    await asyncio.wait_for(
-                        stopper.wait(), timeout=self.config.shutdown_seconds + 4
-                    )
-                except asyncio.TimeoutError:
-                    # sudo has changed all of its uids to root, so this
-                    # unprivileged gateway cannot signal it.  The transient
-                    # service's TimeoutStopSec and BindsTo remain authoritative.
-                    LOG.warning("session=%s sandbox-stop-command-timeout", self.id)
-                else:
-                    if stopper.returncode != 0:
-                        LOG.warning(
-                            "session=%s sandbox-stop-command-rc=%d",
-                            self.id,
-                            stopper.returncode,
-                        )
-            except OSError:
-                LOG.warning("session=%s sandbox-stop-launch-failed", self.id)
-        else:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=self.config.shutdown_seconds)
-        except asyncio.TimeoutError:
-            if not self.config.unsafe_local:
-                # Fail closed on admission.  RuntimeMaxSec/BindsTo remain the
-                # authority for a wedged unit, but the gateway must not count
-                # its slot as free while the owning systemd-run process still
-                # exists.  In ordinary operation the explicit stop above
-                # makes this wait complete immediately.
-                LOG.error(
-                    "session=%s sandbox-process-did-not-stop admission-held",
-                    self.id,
-                )
-                await proc.wait()
-                return
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                await asyncio.wait_for(
-                    proc.wait(), timeout=self.config.shutdown_seconds
-                )
-            except asyncio.TimeoutError:
-                LOG.error("session=%s local-child-did-not-stop", self.id)
+        await stop_child(
+            self.config,
+            self.child.unit_id,
+            self.child.proc,
+            f"session={self.id}",
+            lsp_shutdown=self.protocol.state in {"initialize-done", "initialized", "open"},
+        )
+        # Reaped: the child's slot goes back to the shared budget.  The child
+        # itself never goes back to the pool.
+        self.child = None
+        self.pool.release()
 
     async def run(self) -> None:
         tasks: list[asyncio.Task[Any]] = []
@@ -1976,11 +2376,25 @@ class Session:
             await asyncio.gather(*tasks, return_exceptions=True)
             await self.ws.close(close_code, close_reason)
             await self.graceful_child_stop()
+            if self.ws.peer_close is not None:
+                close_by = "client"
+                close_code, close_reason = self.ws.peer_close
+            else:
+                close_by = "gateway"
             LOG.info(
-                "session=%s end child_rc=%s lifetime_ms=%d",
+                "session=%s end child_rc=%s lifetime_ms=%d pool_hit=%s"
+                " acquire_ms=%d warm_age_ms=%d init_ms=%s"
+                " close_by=%s close_code=%d close_reason=%s",
                 self.id,
                 self.proc.returncode if self.proc else None,
                 int((time.monotonic() - self.started) * 1000),
+                "true" if self.pool_hit else "false",
+                self.acquire_ms,
+                self.warm_age_ms,
+                "-" if self.init_ms is None else self.init_ms,
+                close_by,
+                close_code,
+                close_reason_for_log(close_reason),
             )
 
 
@@ -1990,6 +2404,7 @@ class Gateway:
         self.active = 0
         self.handshakes = 0
         self.connection_tasks: set[asyncio.Task[Any]] = set()
+        self.pool = WarmSandboxPool(config)
 
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         connection_task = asyncio.current_task()
@@ -2047,7 +2462,7 @@ class Gateway:
             peer = writer.get_extra_info("peername")
             LOG.info("session=%s accept peer=%s active=%d", session_id, peer, self.active)
             ws = WebSocket(reader, writer, self.config.message_bytes)
-            await Session(session_id, self.config, ws).run()
+            await Session(session_id, self.config, ws, self.pool).run()
         except (ConnectionError, BrokenPipeError, asyncio.IncompleteReadError):
             if session_id:
                 LOG.info("session=%s socket-ended", session_id)
@@ -2082,12 +2497,16 @@ class Gateway:
         sockets = server.sockets or []
         bound = ", ".join(str(sock.getsockname()) for sock in sockets)
         LOG.info(
-            "listening=%s max_sessions=%d source_bytes=%d message_bytes=%d",
+            "listening=%s max_sessions=%d source_bytes=%d message_bytes=%d"
+            " warm_pool_size=%d warm_max_age_s=%d",
             bound,
             self.config.max_sessions,
             self.config.source_bytes,
             self.config.message_bytes,
+            self.config.warm_pool_size,
+            self.config.warm_max_age_seconds,
         )
+        self.pool.start()
         stop = asyncio.Event()
         stop_requested = [False]
         previous_signals: dict[signal.Signals, Any] = {}
@@ -2132,6 +2551,10 @@ class Gateway:
             server.close()
             stop_task.cancel()
             signal_task.cancel()
+            # No refill from here on: a session ending below must not start a
+            # new warm child.  Warm children start retiring now, alongside the
+            # sessions, and aclose() below waits for every one of them.
+            self.pool.begin_close()
 
             # Cancel accepted connections only after the listener is closed;
             # each Session finally block then closes its WebSocket and child.
@@ -2149,6 +2572,8 @@ class Gateway:
                     task.cancel()
                 await asyncio.gather(*connections, return_exceptions=True)
                 LOG.info("gateway stopped-connection-batch count=%d", len(connections))
+            await self.pool.aclose()
+            LOG.info("gateway stopped-warm-pool children=%d", self.pool.children)
             await server.wait_closed()
             await asyncio.gather(
                 stop_task, signal_task, return_exceptions=True
