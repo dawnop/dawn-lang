@@ -787,6 +787,8 @@ for prefix, answer in table.items():
         if answer == "FAIL":
             sys.stderr.write("HTTP 502: stub outage\\n")
             sys.exit(1)
+        if "--include" in args:
+            sys.stdout.write("HTTP/2.0 200 OK\\nContent-Type: application/json\\r\\n\\r\\n")
         print(json.dumps(answer))
         sys.exit(0)
 sys.stderr.write("stub gh: unexpected call %r\\n" % (args,))
