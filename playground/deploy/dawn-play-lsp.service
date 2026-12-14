@@ -22,6 +22,14 @@ Environment=PLAY_LSP_MESSAGE_BYTES=262144
 Environment=PLAY_LSP_IDLE_SECONDS=600
 Environment=PLAY_LSP_LIFETIME_SECONDS=1800
 Environment=PLAY_LSP_SETUP_SECONDS=15
+# One single-use warm child waits for the next connection, so initialize does
+# not wait for the ~2 s std preparation.  Warm and active children share the
+# MAX_SESSIONS budget, so dawn-play-lsp.slice still holds at most two units.
+# A warm child is replaced after 600 s: the unit's RuntimeMaxSec=31m counts
+# from its start, and a claimed child must still have a long session ahead.
+# PLAY_LSP_WARM_POOL_SIZE=0 restores pure cold starts.
+Environment=PLAY_LSP_WARM_POOL_SIZE=1
+Environment=PLAY_LSP_WARM_MAX_AGE_SECONDS=600
 Environment=PLAY_LSP_SANDBOX_SCRIPT=/opt/dawn/playground/sandbox/run-lsp-sandboxed.sh
 
 # Remove sessions orphaned by a previous gateway crash before accepting new

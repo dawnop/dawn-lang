@@ -3,7 +3,9 @@
 
 import json
 import os
+import signal
 import sys
+import time
 
 
 DOCUMENT_URI = "untitled:dawn-playground/prog.dawn"
@@ -12,6 +14,49 @@ DIAGNOSTIC_VERSION = 1_000_003
 OMIT_DIAGNOSTIC_VERSION = os.environ.get(
     "FAKE_LSP_OMIT_DIAGNOSTIC_VERSION"
 ) == "1"
+# Warm-pool contract knobs.  STARTUP_DELAY models the real server's std
+# preparation before its first stdin read; PID_LOG records "start <pid>",
+# "first <pid>" (first message received) and "exit <pid>".  LINGER models the
+# production shape, where the direct child is only sudo and the server lives
+# in a systemd unit: the fake ignores stdin EOF and keeps a helper process in
+# its process group ("helper <pid>").  Killing just the direct child (which is
+# all asyncio's transport does at loop teardown) orphans the helper; only the
+# gateway's explicit stop (killpg here, `systemctl stop` in production) or a
+# clean LSP exit ends both.
+STARTUP_DELAY = float(os.environ.get("FAKE_LSP_STARTUP_DELAY", "0"))
+PID_LOG = os.environ.get("FAKE_LSP_PID_LOG")
+LINGER = float(os.environ.get("FAKE_LSP_LINGER", "0"))
+
+
+def pid_event(kind, pid=None):
+    if PID_LOG:
+        with open(PID_LOG, "a", encoding="ascii") as stream:
+            stream.write("%s %d\n" % (kind, os.getpid() if pid is None else pid))
+
+
+HELPER = []
+
+
+def start_helper():
+    pid = os.fork()
+    if pid == 0:
+        # Hold none of the gateway's pipes: asyncio waits for them to close.
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        time.sleep(LINGER)
+        os._exit(0)
+    HELPER.append(pid)
+    pid_event("helper", pid)
+
+
+def stop_helper():
+    for pid in HELPER:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
 # Not the real server's order on purpose: the contract asserts the browser is
 # handed this order, so a gateway that wrote its own legend shows up as a
 # different list rather than as the same one by coincidence.
@@ -99,11 +144,22 @@ def main():
     # gateway contract asserts that the gateway logs only the byte count.
     sys.stderr.write("SOURCE_CANARY_MUST_NOT_APPEAR\n")
     sys.stderr.flush()
+    pid_event("start")
+    if LINGER:
+        start_helper()
+    if STARTUP_DELAY:
+        time.sleep(STARTUP_DELAY)
     shutdown = False
+    first = True
     while True:
         message = read_message()
         if message is None:
+            if LINGER:
+                time.sleep(LINGER)
             return 0
+        if first:
+            pid_event("first")
+            first = False
         audit(message)
         method = message.get("method")
         request_id = message.get("id")
@@ -258,7 +314,12 @@ def main():
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        try:
+            code = main()
+        finally:
+            stop_helper()
+            pid_event("exit")
+        raise SystemExit(code)
     except Exception as error:
         sys.stderr.write("fake-lsp failure: %s\n" % type(error).__name__)
         raise

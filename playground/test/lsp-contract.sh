@@ -12,6 +12,10 @@ PYTHONDONTWRITEBYTECODE=1 \
   PLAY_LSP_CONTRACT_OMIT_FAKE_VERSION=0 \
   python3 -B playground/test/lsp_contract.py
 
+# The single-use warm sandbox pool and close-reason logging, with mutants
+# that must turn the pool's own checks red (see the file's docstring).
+PYTHONDONTWRITEBYTECODE=1 python3 -B playground/test/lsp_warm_pool_test.py
+
 # The same gateway in front of the real language server (`bin/dawn lsp`): a
 # program that imports tileir resolves it, as /run does. The fake child above
 # cannot say whether an import resolves.

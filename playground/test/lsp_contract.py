@@ -1050,6 +1050,8 @@ def deployment_contract():
         "Environment=PLAY_LSP_IDLE_SECONDS=600",
         "Environment=PLAY_LSP_LIFETIME_SECONDS=1800",
         "Environment=PLAY_LSP_SETUP_SECONDS=15",
+        "Environment=PLAY_LSP_WARM_POOL_SIZE=1",
+        "Environment=PLAY_LSP_WARM_MAX_AGE_SECONDS=600",
         "Environment=PLAY_LSP_SANDBOX_SCRIPT=/opt/dawn/playground/sandbox/run-lsp-sandboxed.sh",
         "ExecStartPre=/usr/bin/test -x /opt/dawn/bin/dawnc",
         "ExecStart=/usr/bin/python3 -I -B /opt/dawn/playground/lsp_gateway.py",
@@ -1708,7 +1710,11 @@ def main():
             assert response.startswith(b"HTTP/1.1 403 "), response
             stream.close()
             with open(log_path, encoding="utf-8", errors="replace") as stream_log:
-                assert "child-start" not in stream_log.read()
+                # A warm child may already exist ("warm-spawn"), but no refused
+                # upgrade may start or claim one.
+                refused_log = stream_log.read()
+                assert "child-start" not in refused_log, refused_log
+                assert "child-claim" not in refused_log, refused_log
             ok("Origin and dawn-lsp-v1 subprotocol are mandatory")
 
             smoke_environment = smoke_environment_for(port)
