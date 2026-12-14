@@ -251,6 +251,63 @@ class NotFound(FetchError):
     pass
 
 
+HEAD = r'HTTP/[0-9.]+ [0-9]{3}[^\r\n]*\r?\n((?:[^\r\n]+\r?\n)*)\r?\n'
+HEAD_BYTES = re.compile(HEAD.encode())
+HEAD_TEXT = re.compile(HEAD)
+
+
+def header_fields(block):
+    fields = {}
+    for line in (block.decode('utf-8', 'replace') if isinstance(block, bytes) else block).splitlines():
+        if ':' in line:
+            name, value = line.split(':', 1)
+            fields[name.lower()] = value.strip()
+    return fields
+
+
+def unframe(output, *, paginate, slurp, segments):
+    """Return what `gh api` prints without --include, appending (headers, body) per response.
+
+    gh frames each response as a header block followed by its body. A single
+    request is one frame; --paginate concatenates frames with a newline;
+    --slurp wraps them as `[frame\\n,frame]`. Header blocks are only accepted
+    where a response starts, and a page ends where its JSON value ends, so a
+    body that quotes a header is never rewritten. Any other shape raises
+    ValueError; `segments` then still holds every response read before it,
+    the last possibly with an unparsed body, so a failure keeps its headers.
+    """
+    if not paginate:
+        head = HEAD_BYTES.match(output)
+        if not head:
+            raise ValueError('response headers missing')
+        segments.append((header_fields(head[1]), output[head.end():]))
+        return output[head.end():]
+    text = output.decode('utf-8')
+    decoder = json.JSONDecoder()
+    space = re.compile(r'\s*')
+    pos = 1 if slurp else 0
+    if slurp and not text.startswith('['):
+        raise ValueError('slurped pages are not an array')
+    while True:
+        head = HEAD_TEXT.match(text, space.match(text, pos).end())
+        if not head:
+            raise ValueError('page headers missing')
+        start = space.match(text, head.end()).end()
+        segments.append((header_fields(head[1]), text[start:].encode()))
+        _, pos = decoder.raw_decode(text, start)
+        segments[-1] = (segments[-1][0], text[start:pos].encode())
+        pos = space.match(text, pos).end()
+        if slurp:
+            if text[pos:pos + 1] == ',':
+                pos += 1
+                continue
+            if text[pos:pos + 1] != ']' or text[pos + 1:].strip():
+                raise ValueError('slurped pages are not a closed array')
+            return b'[' + b','.join(body for _, body in segments) + b']'
+        if pos == len(text):
+            return b'\n'.join(body for _, body in segments)
+
+
 def command(argv, *, cwd=None, timeout=45):
     argv = list(map(str, argv))
     included = argv[:2] == ['gh', 'api']
@@ -260,16 +317,16 @@ def command(argv, *, cwd=None, timeout=45):
     headers = {}
     output = result.stdout
     if included:
-        pattern = rb'HTTP/[0-9.]+ [0-9]{3}[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n'
-        first = re.match(pattern, output)
-        if first:
-            for line in first[0].decode('utf-8', 'replace').splitlines()[1:]:
-                if ':' in line:
-                    name, value = line.split(':', 1)
-                    headers[name.lower()] = value.strip()
-            output = output[first.end():]
-            if '--paginate' in argv:
-                output = re.sub(pattern, b'', output)
+        segments = []
+        try:
+            output = unframe(output, paginate='--paginate' in argv, slurp='--slurp' in argv, segments=segments)
+        except ValueError as exc:
+            if not result.returncode:
+                raise IntegrityError('unexpected gh api response framing') from exc
+        # A failed page is the last frame gh wrote; classify by its headers and
+        # body, never by an earlier page's 200 or by header names.
+        if result.returncode and segments:
+            headers, output = segments[-1]
     if result.returncode:
         error = result.stderr.decode('utf-8', 'replace')
         if 'HTTP 404' in error:
