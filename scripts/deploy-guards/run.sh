@@ -75,6 +75,23 @@ mkrepo() {
   cp "$root/scripts/repo.env" "$root/scripts/deploy-backup.sh" "$R/scripts/"
   cp "$root/site/redeploy.sh" "$R/site/redeploy.sh"
   cp "$root/playground/deploy/redeploy.sh" "$R/playground/deploy/redeploy.sh"
+  # The CDN helper: check-cf and plan are the real ones (no network); purge
+  # and verify talk to Cloudflare and the public origin, so they are logged
+  # and fail on demand ($CDN_FAIL names the subcommand). The helper's own
+  # cases, network parts against a local mock, are c_cdn_self_test below.
+  cp "$root/scripts/site-cdn.py" "$R/scripts/site-cdn-real.py"
+  cat >"$R/scripts/site-cdn.py" <<'PY_STUB'
+import os, subprocess, sys
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+with open(os.environ["STUB_LOG"], "a") as log:
+    log.write("site-cdn " + " ".join(sys.argv[1:]) + "\n")
+if cmd in ("check-cf", "plan"):
+    real = os.path.join(os.path.dirname(os.path.abspath(__file__)), "site-cdn-real.py")
+    sys.exit(subprocess.call([sys.executable, "-B", real] + sys.argv[1:]))
+if os.environ.get("CDN_FAIL") == cmd:
+    print("stub: " + cmd + " failed", file=sys.stderr)
+    sys.exit(1)
+PY_STUB
   if [ -n "${MUT:-}" ]; then
     local f="$R/site/redeploy.sh"
     [ "$1" = play ] && f="$R/playground/deploy/redeploy.sh"
@@ -150,8 +167,8 @@ deploy() {
   local script="$R/site/redeploy.sh"
   [ "$kind" = play ] && script="$R/playground/deploy/redeploy.sh"
   env -i PATH="$shims:/usr/bin:/bin" HOME="$work/home" STUB_LOG="$LOG" \
-    DEPLOY_USER=u DAWN_DEPLOY_COMMIT="$HEAD_SHA" \
-    DAWN_SITE_PLAY_ORIGIN=https://play.example.test BUILD_MODE=ok \
+    DEPLOY_USER=u DEPLOY_HOST=origin.example.test DAWN_DEPLOY_COMMIT="$HEAD_SHA" \
+    DAWN_SITE_PLAY_ORIGIN=https://play.example.test DAWN_SITE_CDN=none BUILD_MODE=ok \
     DAWN_NATIVE_BIN="$work/dawnc" DAWN_PLAY_NATIVE_BIN="$work/dawn-play" \
     env "$@" bash "$script" >"$OUT" 2>"$ERR"
   RC=$?
@@ -204,12 +221,105 @@ c_s_cc_override() {
   mkrepo site; deploy site DAWN_WASM_CC=clang-99; shipped || return 1
   [ "$(cat "$LOG.cc")" = clang-99 ]
 }
-c_s_green_purge_fails() { mkrepo site; deploy site SSH_FAIL=refresh-dirs; shipped && grep -q 'CDN purge failed' "$ERR"; }
+
+# The ssh target is named, never derived, and never the site's own host
+# (behind the CDN, no ssh); DAWN_SITE_ORIGIN from the environment is what
+# that comparison uses.
+c_s_host_unset()     { mkrepo site; deploy site -u DEPLOY_HOST; refused 'DEPLOY_HOST is unset or empty' "$NOBUILD"; }
+c_s_host_bad()       { mkrepo site; deploy site DEPLOY_HOST=-oProxyCommand=x; refused 'DEPLOY_HOST is not a host name' "$NOBUILD"; }
+c_s_host_site() {
+  mkrepo site; deploy site DAWN_SITE_ORIGIN=https://site.example.test DEPLOY_HOST=site.example.test
+  refused "DEPLOY_HOST is the site's own host" "$NOBUILD"
+}
+c_s_origin_env() {
+  mkrepo site; deploy site DAWN_SITE_ORIGIN=https://site.example.test; shipped &&
+    grep -q '^site-cdn verify .*--origin https://site.example.test --play-origin https://play.example.test' "$LOG" &&
+    grep -q '^ssh u@origin.example.test ' "$LOG"
+}
+# The cache in front of the pages is chosen, every time.
+c_s_cdn_unset()      { mkrepo site; deploy site -u DAWN_SITE_CDN; refused 'DAWN_SITE_CDN is ""' "$NOBUILD"; }
+c_s_cdn_typo()       { mkrepo site; deploy site DAWN_SITE_CDN=cloudfare; refused 'DAWN_SITE_CDN is "cloudfare"' "$NOBUILD"; }
+# cloudflare: credentials are checked before anything is built, by the real
+# helper, and never printed.
+CF_ZONE=0123456789abcdef0123456789abcdef
+CF_TOKEN=tok_a1B2c3D4e5F6g7H8i9J0k1L2m3N4
+cf_token() { # cf_token <mode>: a token file in $work
+  printf '%s\n' "$CF_TOKEN" >"$work/cf-token"; chmod "$1" "$work/cf-token"
+}
+c_s_cf_no_zone() {
+  mkrepo site; cf_token 600
+  deploy site DAWN_SITE_CDN=cloudflare DAWN_CF_TOKEN_FILE="$work/cf-token"
+  refused 'DAWN_CF_ZONE_ID is unset' "$NOBUILD" && ! grep -q "$CF_TOKEN" "$OUT" "$ERR"
+}
+c_s_cf_loose_token() {
+  mkrepo site; cf_token 644
+  deploy site DAWN_SITE_CDN=cloudflare DAWN_CF_ZONE_ID=$CF_ZONE DAWN_CF_TOKEN_FILE="$work/cf-token"
+  refused 'readable by group or others' "$NOBUILD" && ! grep -q "$CF_TOKEN" "$OUT" "$ERR"
+}
+c_s_cf_green() { # purged after the pages are live, before the read-back, values unprinted
+  mkrepo site; cf_token 600
+  deploy site DAWN_SITE_CDN=cloudflare DAWN_CF_ZONE_ID=$CF_ZONE DAWN_CF_TOKEN_FILE="$work/cf-token"
+  shipped || return 1
+  local r p v
+  r="$(grep -n '^rsync' "$LOG" | tail -1 | cut -d: -f1)"
+  p="$(grep -n '^site-cdn purge --urls ' "$LOG" | head -1 | cut -d: -f1)"
+  v="$(grep -n '^site-cdn verify ' "$LOG" | head -1 | cut -d: -f1)"
+  [ -n "$r" ] && [ -n "$p" ] && [ -n "$v" ] && [ "$r" -lt "$p" ] && [ "$p" -lt "$v" ] &&
+    ! grep -q -e "$CF_TOKEN" -e "$CF_ZONE" "$OUT" "$ERR" "$LOG"
+}
+# A purge or a read-back that fails is a failed deploy: non-zero, no "done",
+# and it says the files are live.
+not_accepted() {
+  [ "$RC" -ne 0 ] && grep -q '^rsync' "$LOG" && grep -q 'release is NOT accepted' "$ERR" &&
+    ! grep -q '=== done ===' "$OUT"
+}
+c_s_cf_purge_fails() {
+  mkrepo site; cf_token 600
+  deploy site DAWN_SITE_CDN=cloudflare DAWN_CF_ZONE_ID=$CF_ZONE DAWN_CF_TOKEN_FILE="$work/cf-token" CDN_FAIL=purge
+  not_accepted
+}
+c_s_verify_fails()   { mkrepo site; deploy site CDN_FAIL=verify; not_accepted; }
+c_s_qiniu_missing()  { mkrepo site; deploy site DAWN_SITE_CDN=qiniu SSH_FAIL='test -f'; refused 'has no ~/qiniu-cdn-domain.py' '^(build|rsync)'; }
+c_s_qiniu_purge_fails() { mkrepo site; deploy site DAWN_SITE_CDN=qiniu SSH_FAIL=refresh-dirs; not_accepted; }
+c_s_none_green() {
+  mkrepo site; deploy site; shipped && grep -q 'DAWN_SITE_CDN=none: no cache to purge' "$OUT" &&
+    ! grep -q -e '^site-cdn purge' -e refresh-dirs "$LOG" && grep -q '^site-cdn verify ' "$LOG"
+}
+# The upload order: new fingerprinted assets, then the pages and the rest,
+# then the deletions, and no rsync --delete anywhere.
+c_s_upload_order() {
+  mkrepo site; deploy site; shipped || return 1
+  local h t d
+  h="$(grep -n '^rsync .*hashed\.list0' "$LOG" | head -1 | cut -d: -f1)"
+  t="$(grep -n '^rsync .*rest\.list0' "$LOG" | head -1 | cut -d: -f1)"
+  d="$(grep -n '^ssh .*xargs -0 -r rm -f' "$LOG" | head -1 | cut -d: -f1)"
+  [ -n "$h" ] && [ -n "$t" ] && [ -n "$d" ] && [ "$h" -lt "$t" ] && [ "$t" -lt "$d" ] &&
+    ! grep -q '^rsync .*--delete' "$LOG" && [ -f "$R/site/dist/.dawn-manifest" ]
+}
+c_s_read_fails()     { mkrepo site; deploy site SSH_FAIL='find . -type f'; refused 'could not read /var/www/dawnlang/dist' '^rsync'; }
+c_cdn_self_test()    { python3 -B "$root/scripts/site-cdn.py" --self-test >"$OUT" 2>&1; }
 
 c_p_commit_unset()   { mkrepo play; GOODNATIVE; deploy play -u DAWN_DEPLOY_COMMIT; refused 'DAWN_DEPLOY_COMMIT must be the full 40-hex' "$NOSHIP"; }
 c_p_commit_other()   { mkrepo play; GOODNATIVE; deploy play DAWN_DEPLOY_COMMIT=$OTHER; refused 'is not the requested commit' "$NOSHIP"; }
 c_p_dirty()          { mkrepo play; GOODNATIVE; echo x >>"$R/scripts/repo.env"; deploy play; refused 'uncommitted changes to tracked files' "$NOSHIP"; }
 c_p_no_user()        { mkrepo play; GOODNATIVE; deploy play -u DEPLOY_USER; refused 'set DEPLOY_USER' "$NOSHIP"; }
+c_p_host_unset()     { mkrepo play; GOODNATIVE; deploy play -u DEPLOY_HOST; refused 'DEPLOY_HOST is unset or empty' "$NOSHIP"; }
+c_p_host_site() {
+  mkrepo play; GOODNATIVE; deploy play DAWN_SITE_ORIGIN=https://site.example.test DEPLOY_HOST=site.example.test
+  refused "DEPLOY_HOST is the site's own host" "$NOSHIP"
+}
+# The environment wins over scripts/repo.env (the script used to source the
+# file over it), and the public API origin is its own setting, apart from
+# the ssh target: one script deploys to two servers behind one origin.
+c_p_env_wins() {
+  mkrepo play; GOODNATIVE; deploy play -u DAWN_SITE_PLAY_ORIGIN DAWN_SITE_ORIGIN=https://site.example.test
+  shipped && grep -qF 'verify: curl https://play.site.example.test/api/health' "$OUT"
+}
+c_p_play_origin() {
+  mkrepo play; GOODNATIVE; deploy play DEPLOY_HOST=second.example.test DAWN_SITE_PLAY_ORIGIN=https://api.example.test
+  shipped && grep -qF 'verify: curl https://api.example.test/api/health' "$OUT" &&
+    grep -q '^ssh u@second.example.test ' "$LOG" && ! grep -q 'api.example.test' "$LOG"
+}
 c_p_native_missing() { mkrepo play; GOODNATIVE; rm "$work/dawnc"; deploy play; refused 'release-native.sh' "$NOSHIP"; }
 c_p_native_version() { mkrepo play; GOODNATIVE; mknative "$work/dawnc" 'dawnc 0.0.1 (native)' x; deploy play; refused 'native artifact says' "$NOSHIP"; }
 c_p_native_tail()    { mkrepo play; GOODNATIVE; mknative "$work/dawnc" 'dawnc 9.9.9 (native) b1:zzz' x; deploy play; refused 'native artifact says' "$NOSHIP"; }
@@ -542,6 +652,24 @@ sed -n' ;;
     c_s_done_last) echo 'if ! ssh "$HOST" bash -s -- --done=>if ! true "$HOST" bash -s -- --done' ;;
     # finished declared before the canary: a failing canary run has said so
     c_p_no_done_on_fail) printf '%s\n' 'echo "=== checking the new runner against the live one (canary) ==="=>ssh "$HOST" bash -s -- --done "$REMOTE" runner </dev/null' ;;
+    c_s_host_unset|c_p_host_unset) echo 'if [ -z "$deploy_host" ]; then=>if false; then' ;;
+    c_s_host_bad) echo "if ! printf '%s' \"\$deploy_host\" | grep -Eq=>if false; then : | grep -Eq" ;;
+    c_s_host_site|c_p_host_site) echo 'if [ "$deploy_host" = "$site_host" ]; then=>if false; then' ;;
+    c_s_origin_env) echo 'site_origin="${DAWN_SITE_ORIGIN:-$(=>site_origin="$(' ;;
+    c_s_cdn_unset|c_s_cdn_typo) echo '  qiniu|none) ;;=>  qiniu|none|*) ;;' ;;
+    c_s_cf_no_zone|c_s_cf_loose_token) echo 'if ! python3 -B scripts/site-cdn.py check-cf; then=>if false; then' ;;
+    c_s_cf_green) echo 'python3 -B scripts/site-cdn.py purge --urls "$plan_dir/purge.urls" ||=>true ||' ;;
+    c_s_cf_purge_fails) echo 'not_accepted "the Cloudflare purge did not succeed."=>echo ignored' ;;
+    c_s_verify_fails) echo 'not_accepted "$site_origin does not serve this build yet."=>echo ignored' ;;
+    c_s_qiniu_missing) echo 'if ! ssh "$HOST" "test -f ~/qiniu-cdn-domain.py"; then=>if false; then' ;;
+    c_s_qiniu_purge_fails) echo 'not_accepted "the qiniu purge did not succeed."=>echo ignored' ;;
+    # the old single pass: everything in one rsync --delete
+    c_s_upload_order) echo 'rsync -avz --from0 --files-from="$plan_dir/hashed.list0" site/dist/=>rsync -avz --delete site/dist/' ;;
+    c_s_none_green) echo '    echo "=== DAWN_SITE_CDN=none: no cache to purge ===" ;;=>    ssh "$HOST" refresh-dirs ;;' ;;
+    c_s_read_fails) echo 'if ! ssh "$HOST" "if [ -d=>if ! true "$HOST" "if [ -d' ;;
+    # the bug this replaced: repo.env sourced over the caller's environment
+    c_p_env_wins) echo 'site_origin="${DAWN_SITE_ORIGIN:-$(. "$repo/scripts/repo.env" && printf '"'"'%s'"'"' "$DAWN_SITE_ORIGIN")}"=>. "$repo/scripts/repo.env"; site_origin="$DAWN_SITE_ORIGIN"' ;;
+    c_p_play_origin) echo '${PLAY_HEALTH_URL:-$play_origin/api/health}=>${PLAY_HEALTH_URL:-https://play.$site_host/api/health}' ;;
     *) echo - ;;
   esac
 }

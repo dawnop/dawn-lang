@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the site and push to production.
-# Prerequisites: SSH key loaded, user added to dawnop.com's known_hosts,
-# DEPLOY_USER set to the server login name (not committed: public repo).
+# Prerequisites: SSH key loaded; DEPLOY_USER and DEPLOY_HOST set to the server
+# login name and the ssh target (neither committed: public repo); the target
+# in known_hosts; DAWN_SITE_CDN naming the cache in front of the pages.
 #
 # The wasm half is why this is more than build-then-rsync (#319). site/build.sh
 # treats a missing wasm toolchain as a warning, on purpose: CI has none and the
@@ -22,10 +23,12 @@
 # The Playground origin is the same kind of hole. site/build.sh lets
 # DAWN_SITE_PLAY_ORIGIN default to empty, which is right for development (the
 # page calls its own /api) and wrong for production, where the pages sit on a
-# CDN with no /api at all: a deploy without it ships a Playground that calls
-# the CDN and gets 404 (2026-10-08), and play-live-check still passed because
-# it never looked at what the page points at. So this script refuses an empty
-# value and checks the built pages carry it.
+# CDN that does not run the Playground: a deploy without it ships a Playground
+# that calls the CDN and gets 404 (2026-10-08), and play-live-check still
+# passed because it never looked at what the page points at. So this script
+# refuses an empty value and checks the built pages carry it. Where the origin
+# server answers /api on the site's own host, the value is the site origin
+# itself: an absolute same-origin endpoint, still not empty.
 set -euo pipefail
 
 # Site preparation and its JVM oracle require the JAR product explicitly.
@@ -64,27 +67,83 @@ site_origin="${DAWN_SITE_ORIGIN:-$(. scripts/repo.env && printf '%s' "$DAWN_SITE
 [ -n "$site_origin" ] || { echo "error: scripts/repo.env names no DAWN_SITE_ORIGIN" >&2; exit 1; }
 site_host="${site_origin#https://}"
 site_host="${site_host%%/*}"
-play_host="play.${site_host}"
-HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@${DEPLOY_HOST:-$play_host}"
+
+# Three things this script used to derive from one name are separate now:
+# where it logs in (DEPLOY_HOST), where the pages are served (site_origin)
+# and where the pages send Playground requests (DAWN_SITE_PLAY_ORIGIN). The
+# site's own host sits behind a caching proxy that does not carry ssh, and
+# the Playground may run on more than one machine, so none of the three is
+# guessed from another: the ssh target is named by the caller, and the site's
+# own host is refused as one.
+SITE_BASE=/var/www/dawnlang
+deploy_host="${DEPLOY_HOST:-}"
+if [ -z "$deploy_host" ]; then
+  echo "refusing to deploy: DEPLOY_HOST is unset or empty." >&2
+  echo "  Name the server that holds $SITE_BASE as the ssh target; it is not derived." >&2
+  exit 1
+fi
+if ! printf '%s' "$deploy_host" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.:-]*$'; then
+  echo "refusing to deploy: DEPLOY_HOST is not a host name or address." >&2
+  exit 1
+fi
+if [ "$deploy_host" = "$site_host" ]; then
+  echo "refusing to deploy: DEPLOY_HOST is the site's own host ($site_host)." >&2
+  echo "  That name resolves to the CDN in front of the pages, which does not carry ssh;" >&2
+  echo "  name the origin server instead." >&2
+  exit 1
+fi
+HOST="${DEPLOY_USER:?set DEPLOY_USER to the server login name}@$deploy_host"
 export DAWN_WASM_CC="${DAWN_WASM_CC:-clang-20}"
+
+# Which cache sits in front of the pages, chosen every time: the deploy used to
+# skip the purge whenever the server lacked the previous CDN's helper, and a
+# skipped purge under an HTML cache is a deploy nobody sees. `cloudflare`
+# purges from this machine with a zone-scoped token (scripts/site-cdn.py has
+# why and how); `qiniu` runs the previous CDN's helper on the server; `none`
+# says out loud that nothing caches the pages.
+site_cdn="${DAWN_SITE_CDN:-}"
+case "$site_cdn" in
+  cloudflare)
+    if ! python3 -B scripts/site-cdn.py check-cf; then
+      echo "refusing to deploy: DAWN_SITE_CDN=cloudflare needs DAWN_CF_ZONE_ID and a private DAWN_CF_TOKEN_FILE." >&2
+      exit 1
+    fi ;;
+  qiniu|none) ;;
+  *)
+    echo "refusing to deploy: DAWN_SITE_CDN is \"$site_cdn\"; want cloudflare, qiniu or none." >&2
+    echo "  It names the cache whose pages this deploy must purge; there is no default." >&2
+    exit 1 ;;
+esac
 
 play_origin="${DAWN_SITE_PLAY_ORIGIN:-}"
 if [ -z "$play_origin" ]; then
   echo "refusing to deploy: DAWN_SITE_PLAY_ORIGIN is unset or empty." >&2
-  echo "  The production pages are served by a CDN that has no /api; without the" >&2
-  echo "  Playground's origin the page would call the CDN and get 404." >&2
-  echo "  Set it to a bare origin, e.g. DAWN_SITE_PLAY_ORIGIN=https://$play_host" >&2
+  echo "  The production pages are served by a CDN that does not run the Playground;" >&2
+  echo "  without its origin the page would call the CDN and get 404." >&2
+  echo "  Set it to a bare origin: the API host, or the site origin when the" >&2
+  echo "  origin server answers /api on it (e.g. DAWN_SITE_PLAY_ORIGIN=$site_origin)." >&2
   exit 1
 fi
 if ! printf '%s' "$play_origin" | grep -Eq '^https?://[A-Za-z0-9.:-]+$'; then
   echo "refusing to deploy: DAWN_SITE_PLAY_ORIGIN is \"$play_origin\", not an origin." >&2
   echo "  Want http(s)://host[:port] with no path and no trailing slash," >&2
-  echo "  e.g. https://$play_host" >&2
+  echo "  e.g. $site_origin" >&2
   exit 1
 fi
 
+# The qiniu helper lives on the server; check it is there before building
+# rather than after the files are live.
+if [ "$site_cdn" = qiniu ]; then
+  # shellcheck disable=SC2029  # ~ is the host's
+  if ! ssh "$HOST" "test -f ~/qiniu-cdn-domain.py"; then
+    echo "refusing to deploy: DAWN_SITE_CDN=qiniu but $deploy_host has no ~/qiniu-cdn-domain.py." >&2
+    exit 1
+  fi
+fi
+
 stamp="$(mktemp)"
-trap 'rm -f "$stamp"' EXIT
+plan_dir="$(mktemp -d)"
+trap 'rm -rf "$stamp" "$plan_dir"' EXIT
 
 echo "=== building (DAWN_WASM_CC=$DAWN_WASM_CC) ==="
 ./site/build.sh
@@ -132,7 +191,6 @@ done
 # after the marker was introduced is labelled `unknown`. Fails closed; a rerun
 # of a run that stopped before its --done below keeps that run's copy.
 # DAWN_DEPLOY_NO_BACKUP=1 skips it. DEPLOY.md, "Rollback", says how to restore.
-SITE_BASE=/var/www/dawnlang
 BACKUP_DIR="${DAWN_BACKUP_DIR:-/opt/dawn}"
 if [ "${DAWN_DEPLOY_NO_BACKUP:-}" = 1 ]; then
   echo "warning: DAWN_DEPLOY_NO_BACKUP=1, deploying without a rollback copy" >&2
@@ -148,8 +206,40 @@ else
 fi
 sed -n 's/^pub const VERSION: String = "\(.*\)"$/\1/p' selfhost/src/version.dawn >site/dist/.dawn-version
 
-echo "=== deploying to ${site_origin#https://} ==="
-rsync -avz --delete site/dist/ "$HOST:$SITE_BASE/dist/"
+# The upload, in an order no visitor sees half of (scripts/site-cdn.py has the
+# reasons). It used to be one `rsync --delete`, which removed the previous
+# release's fingerprinted assets while pages naming them were still open in
+# browsers and still held at the edge. Now: read what the server holds and the
+# manifest the previous deploy left there; upload the new fingerprinted
+# assets; then the pages and every other file, each replaced by rename; then
+# delete what this release no longer ships, except the fingerprinted files the
+# release just replaced, which stay until the next deploy. Nothing is deleted
+# before the pages that stop naming it are live.
+echo "=== reading what $deploy_host holds now ==="
+# shellcheck disable=SC2029
+if ! ssh "$HOST" "if [ -d '$SITE_BASE/dist' ]; then cd '$SITE_BASE/dist' && find . -type f -printf '%P\\0'; fi" \
+    >"$plan_dir/remote.list0" ||
+  ! ssh "$HOST" "cat '$SITE_BASE/dist/.dawn-manifest' 2>/dev/null || true" >"$plan_dir/prev.manifest"; then
+  echo "error: could not read $SITE_BASE/dist on $deploy_host; nothing was deployed." >&2
+  exit 1
+fi
+python3 -B scripts/site-cdn.py plan --dist site/dist --remote-list "$plan_dir/remote.list0" \
+  --prev-manifest "$plan_dir/prev.manifest" --origin "$site_origin" --out "$plan_dir"
+
+echo "=== deploying to ${site_origin#https://}: new fingerprinted assets ==="
+rsync -avz --from0 --files-from="$plan_dir/hashed.list0" site/dist/ "$HOST:$SITE_BASE/dist/"
+echo "=== deploying to ${site_origin#https://}: pages and the other files ==="
+if ! rsync -avz --from0 --files-from="$plan_dir/rest.list0" site/dist/ "$HOST:$SITE_BASE/dist/"; then
+  echo "error: the pages were only partly replaced; every page still finds its assets." >&2
+  echo "  Rerun this deploy, or restore the rollback copy (playground/deploy/DEPLOY.md, \"Rollback copies\")." >&2
+  exit 1
+fi
+echo "=== removing what this release no longer ships ==="
+# shellcheck disable=SC2029
+if ! ssh "$HOST" "cd '$SITE_BASE/dist' && xargs -0 -r rm -f -- && find . -mindepth 1 -type d -empty -delete" \
+    <"$plan_dir/delete.list0"; then
+  echo "warning: could not remove the files this release dropped; the next deploy retries." >&2
+fi
 # The tree is live: the next deploy copies it (a failed purge below does not
 # change that).
 # shellcheck disable=SC2029
@@ -157,26 +247,34 @@ if ! ssh "$HOST" bash -s -- --done "$BACKUP_DIR" site <scripts/deploy-backup.sh;
   echo "warning: could not clear $BACKUP_DIR/.deploy-pending-site; remove it by hand" >&2
 fi
 
-# The pages sit behind a CDN that caches HTML for ten minutes
-# (docs/site-cdn-design.md), so without a purge a deploy is invisible for up
-# to that long. Assets need none: their names carry a content hash. The purge
-# runs on the deploy host because the CDN credentials live there and never
-# leave it; this side only knows the script's path. A failed purge does not
-# fail the deploy: the files are already live at the origin and the cache
-# expires on its own, so the worst case is the ten-minute wait we had anyway.
-# SITE_CDN_PURGE=0 skips it (e.g. a deploy to an origin not behind the CDN).
-if [ "${SITE_CDN_PURGE:-1}" != 0 ]; then
-  # shellcheck disable=SC2029  # the URL is this side's; ~ is the host's
-  if ssh "$HOST" "test -f ~/qiniu-cdn-domain.py" >/dev/null 2>&1; then
-    echo "=== purging the CDN page cache ==="
-    if purge_out="$(ssh "$HOST" "python3 ~/qiniu-cdn-domain.py refresh-dirs $site_origin/" 2>&1)"; then
-      echo "$purge_out"
-    else
-      echo "warning: CDN purge failed; pages refresh when the cache expires (ten minutes)" >&2
-      [ -n "$purge_out" ] && echo "$purge_out" >&2
-    fi
-  fi
-fi
+# The pages sit behind a cache that holds HTML (docs/site-cdn-design.md), so
+# a deploy is not seen until the old pages are purged, and it is not done
+# until the public origin is read back and serves this build. Either failing
+# exits non-zero: the files are live at the origin, so this is not "nothing
+# happened", but it is not a finished release either, and printing "done"
+# over it is how a deploy went unseen before.
+not_accepted() {
+  echo "error: $1" >&2
+  echo "  The new files ARE live at the origin, but the release is NOT accepted:" >&2
+  echo "  rerun the purge (playground/deploy/DEPLOY.md, \"Purging the site cache\") or this deploy." >&2
+  exit 1
+}
+case "$site_cdn" in
+  cloudflare)
+    echo "=== purging the Cloudflare cache ($(wc -l <"$plan_dir/purge.urls") URLs) ==="
+    python3 -B scripts/site-cdn.py purge --urls "$plan_dir/purge.urls" ||
+      not_accepted "the Cloudflare purge did not succeed." ;;
+  qiniu)
+    echo "=== purging the qiniu page cache ==="
+    # shellcheck disable=SC2029  # the URL is this side's; ~ is the host's
+    ssh "$HOST" "python3 ~/qiniu-cdn-domain.py refresh-dirs $site_origin/" ||
+      not_accepted "the qiniu purge did not succeed." ;;
+  none)
+    echo "=== DAWN_SITE_CDN=none: no cache to purge ===" ;;
+esac
+echo "=== reading the public pages back ==="
+python3 -B scripts/site-cdn.py verify --dist site/dist --origin "$site_origin" --play-origin "$play_origin" ||
+  not_accepted "$site_origin does not serve this build yet."
 
 echo "=== done ==="
 echo "$site_origin"

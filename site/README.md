@@ -89,7 +89,9 @@ JVM/native 逐字节对拍照旧成立。
 每个资产**同时**再写一份原名（`style.css`）。这是过渡件不是第二份资产：HTML 每次访问都
 回源校验，一两次访问后没人再问原名了；但改动上线那一刻，手里还揣着旧 HTML 的访客问的
 正是原名，而 `redeploy.sh` 用 `rsync --delete`——少了这份别名他们拿到的是 404 和一张
-没有样式的页面。等旧 HTML 不再可能留在任何缓存里，这份别名就可以删。
+没有样式的页面。等旧 HTML 不再可能留在任何缓存里，这份别名就可以删。（2026-12-14 起
+`redeploy.sh` 不再整树 `--delete`：先传新指纹资产、再传页面，上一版的指纹资产多留一次
+部署，见 [docs/site-cdn-design.md](../docs/site-cdn-design.md) 第八节。）
 
 两道门禁盯着这件事，各盯一个方向：`gen/assets.dawn` 的别名配对（丢了原名 → 老访客 404；
 丢了哈希名 → 又回到不带版本的 URL），`gen/links.dawn` 的链接检查（页面链进 `assets/` 的
@@ -249,5 +251,7 @@ DAWN_WASM_CC=/usr/bin/clang-20 site/build.sh
 线上的规范页旧了两天；2026-09 又落后了三周，页脚现在印着构建版本，落后一眼可见。
 
 `redeploy.sh` 默认 `DAWN_WASM_CC=clang-20`，并且三个 reactor 只要有一个缺失、是占位
-文本、或不是本次构建新编出来的，就拒绝 rsync（#319）。`build.sh` 本身仍然只警告——
+文本、或不是本次构建新编出来的，就拒绝 rsync（#319）。它还要求调用者给出 ssh 目标
+`DEPLOY_HOST`（不能是站点主机本身）与缓存类型 `DAWN_SITE_CDN=cloudflare|qiniu|none`，
+清理或回读失败即非零退出（`playground/deploy/DEPLOY.md` 的 “The site deploy and its cache”）。`build.sh` 本身仍然只警告——
 CI 没有 wasm 工具链，其余页面照样要建出来。

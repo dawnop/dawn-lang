@@ -24,15 +24,23 @@ every check passed.
 The page check reads the `data-endpoint` the live playground page hands the
 editor and asserts that the origin it resolves to is `PLAY_EXPECT_ORIGIN`
 (default `https://play.<site-host>`), that this origin's `/api/health` answers
-200, and that it allows the site origin by CORS. It exists because a deploy
-built without DAWN_SITE_PLAY_ORIGIN (2026-10-08) shipped a page calling its own
-CDN, and every other check here passed: they all talk to the API origin
-directly and never look at what the page points at. `--page-file F` checks a
-saved page instead of fetching one (the live health probe still runs).
-`--page-only` runs just this group.
+200, that it allows the site origin by CORS when it is another origin (a
+same-origin API needs no CORS, and none is asked of it), and that its
+`/api/lsp` upgrades a WebSocket for the site's Origin and refuses a foreign
+one. It exists because a deploy built without DAWN_SITE_PLAY_ORIGIN
+(2026-10-08) shipped a page calling its own CDN, and every other check here
+passed: they all talk to the API origin directly and never look at what the
+page points at. `--page-file F` checks a saved page instead of fetching one
+(the live probes still run). `--page-only` runs just this group.
 
-`--self-test` runs the offline cases of the sample comparison below and talks
-to no server.
+Together the groups reach all five endpoints the page derives from its one
+`data-endpoint` (site/play-ui/src/endpoints.ts): `/api/health`, `/api/run`,
+`/api/check` and `/api/compile` in the runner group, `/api/lsp` in the page
+group.
+
+`--self-test` runs the offline cases of the sample comparison below, the
+page group's CORS rule and WebSocket handshake against a local mock, and
+scripts/site-cdn.py's own self-test; it talks to no server.
 
 Runner checks also append a fresh harmless comment to flash_attn and send it
 through /check, /run and all three /compile targets. These five cache misses
@@ -42,23 +50,34 @@ come from the sidebar fixture's existing playground/test/contract.sh oracles.
 `PLAY_API_URL` is where the runner checks go, while the static checks stay on
 `PLAY_BASE_URL`. It is the `/api` base itself (no trailing `/run`). The public
 pages are on a CDN and the Playground service is not (docs/site-cdn-design.md),
-so it defaults to the service's own origin, `https://play.<site-host>/api`,
-whatever `PLAY_BASE_URL` says. Pointing `PLAY_BASE_URL` somewhere else (a local
-static site, a staging origin) does not move the runner checks; set both. With
-`--runner-only` the default is `PLAY_BASE_URL` itself, the bare runner.
+so it defaults to `PLAY_EXPECT_ORIGIN` plus `/api`, the origin the page is
+expected to call, whatever `PLAY_BASE_URL` says. The three are one setting
+in three places and are best set together; for an API answered on the site's
+own origin, for instance:
+
+    PLAY_BASE_URL=https://<site> PLAY_EXPECT_ORIGIN=https://<site> \
+        PLAY_API_URL=https://<site>/api scripts/play-live-check.py
+
+With `--runner-only` the default is `PLAY_BASE_URL` itself, the bare runner.
 
 No server identity here: the public hostname is public, the ssh login is not
 (see scripts/check-no-server-identity.py) -- this script never needs to log in.
 """
 
 import argparse
+import base64
+import hashlib
+import importlib.util
 import json
 import os
 import pathlib
 import re
 import secrets
 import shlex
+import socket
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -72,7 +91,6 @@ VERSION_DAWN = ROOT / "selfhost" / "src" / "version.dawn"
 DEFAULT_BASE = repo_env.site_origin()
 _SITE_HOST = urllib.parse.urlsplit(DEFAULT_BASE).hostname
 DEFAULT_PLAY_ORIGIN = f"https://play.{_SITE_HOST}"
-DEFAULT_API = f"{DEFAULT_PLAY_ORIGIN}/api"
 
 # Never route through a dev proxy: this box has http_proxy set, and urllib
 # honours it, which turns a localhost check into a 502 from somebody else.
@@ -462,6 +480,94 @@ def current_flash_in_bundle(text):
     ])
 
 
+def cors_verdict(base, expect, allow):
+    """(needed, ok) for the API's Access-Control-Allow-Origin.
+
+    A page calling its own origin makes no cross-origin request, so nothing
+    is asked of the header there; opening it up just to satisfy a check
+    would be the wrong fix. Another origin must name the site exactly.
+    """
+    if expect == base:
+        return False, True
+    return True, allow == base
+
+
+LSP_PROTOCOL = "dawn-lsp-v1"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def lsp_handshake(api_origin, origin, timeout=15):
+    """Open `<api_origin>/api/lsp` as a WebSocket and close it at once.
+
+    Returns (status, headers, key) of the upgrade reply; the caller checks
+    the accept value. A raw socket, not urllib: there is no upgrade in it,
+    and like OPENER this never goes through a proxy.
+    """
+    u = urllib.parse.urlsplit(api_origin)
+    port = u.port or (443 if u.scheme == "https" else 80)
+    key = base64.b64encode(secrets.token_bytes(16)).decode()
+    sock = socket.create_connection((u.hostname, port), timeout=timeout)
+    try:
+        if u.scheme == "https":
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
+        sock.sendall((
+            f"GET /api/lsp HTTP/1.1\r\nHost: {u.netloc}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+            f"Sec-WebSocket-Protocol: {LSP_PROTOCOL}\r\nOrigin: {origin}\r\n\r\n"
+        ).encode())
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 16384:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        lines = data.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+        parts = lines[0].split()
+        status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        if status == 101:
+            # A masked close frame (code 1000), so the session ends now.
+            mask = secrets.token_bytes(4)
+            payload = bytes(b ^ mask[i & 3] for i, b in enumerate(b"\x03\xe8"))
+            sock.sendall(bytes((0x88, 0x82)) + mask + payload)
+        return status, headers, key
+    finally:
+        sock.close()
+
+
+def check_lsp(expect, base, r, attempts=3, pause=2.0):
+    """/api/lsp upgrades for the site's Origin and refuses a foreign one."""
+    want = None
+    for attempt in range(attempts):
+        try:
+            status, headers, key = lsp_handshake(expect, base)
+        except Exception as e:  # noqa: BLE001 - any transport failure is a failure
+            status, headers, key = None, {}, ""
+            want = f"request failed: {e}"
+        if status != 503 or attempt == attempts - 1:
+            break
+        time.sleep(pause)  # the gateway's two sessions are busy; it says Retry-After: 2
+    accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+    r.check(
+        status == 101 and headers.get("sec-websocket-accept") == accept
+        and headers.get("sec-websocket-protocol") == LSP_PROTOCOL,
+        f"{expect}/api/lsp upgrades a {LSP_PROTOCOL} WebSocket for {base}",
+        want or f"got {status} {headers}",
+    )
+    foreign = "https://not-the-site.invalid"
+    try:
+        status, _, _ = lsp_handshake(expect, foreign)
+        detail = f"got {status}"
+    except Exception as e:  # noqa: BLE001
+        status, detail = None, f"request failed: {e}"
+    r.check(status is not None and status != 101,
+            f"{expect}/api/lsp refuses a foreign Origin", detail)
+
+
 def check_page(base, expect, r, page_file=None):
     """What the live playground page points at, and that target is healthy."""
     page_url = base + "/playground.html"
@@ -485,11 +591,16 @@ def check_page(base, expect, r, page_file=None):
     )
     r.check(status == 200, f"{expect}/api/health -> 200", f"got {status}")
     allow = hdrs.get("Access-Control-Allow-Origin")
-    r.check(
-        allow == base,
-        f"{expect}/api/health allows the site origin by CORS",
-        f"Access-Control-Allow-Origin is {allow!r}, want {base!r}",
-    )
+    needed, ok = cors_verdict(base, expect, allow)
+    if needed:
+        r.check(
+            ok,
+            f"{expect}/api/health allows the site origin by CORS",
+            f"Access-Control-Allow-Origin is {allow!r}, want {base!r}",
+        )
+    else:
+        print(f"  note the API is the page's own origin: no CORS asked (header is {allow!r})")
+    check_lsp(expect, base, r)
 
 
 def self_test_page():
@@ -519,6 +630,101 @@ def self_test_page():
         failed += 1
         print("FAIL   the incident page differs from the expected origin")
     return failed
+
+
+def self_test_page_cors_lsp():
+    """The CORS rule, and the handshake check against a local mock gateway."""
+    import io
+    from contextlib import redirect_stdout
+
+    failed = 0
+
+    def check(ok, label):
+        nonlocal failed
+        print(f"  ok   {label}" if ok else f"FAIL   {label}")
+        failed += not ok
+
+    site, api = "https://site.example.test", "https://play.example.test"
+    check(cors_verdict(site, site, None) == (False, True), "same-origin API asks no CORS header")
+    check(cors_verdict(site, api, site) == (True, True), "cross-origin API naming the site passes")
+    check(cors_verdict(site, api, None) == (True, False), "cross-origin API without CORS fails")
+    check(cors_verdict(site, api, "*") == (True, False), "cross-origin API answering * fails")
+
+    def serve(mode):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+
+        def loop():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    head = dict(
+                        (k.strip().lower(), v.strip())
+                        for k, _, v in (line.partition(":") for line in
+                                        data.decode("latin-1").split("\r\n")[1:] if line))
+                    if head.get("origin") != site or mode == "refuse-all":
+                        conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        continue
+                    key = head.get("sec-websocket-key", "")
+                    accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+                    if mode == "bad-accept":
+                        accept = "x" + accept[1:]
+                    proto = "" if mode == "no-protocol" else f"Sec-WebSocket-Protocol: {LSP_PROTOCOL}\r\n"
+                    conn.sendall((f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                                  f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
+                                  f"{proto}\r\n").encode())
+                    conn.recv(64)
+
+        threading.Thread(target=loop, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.getsockname()[1]}"
+
+    def run(mode, open_to_all=False):
+        srv, origin = serve(mode)
+        result = Results()
+        try:
+            with redirect_stdout(io.StringIO()):
+                if open_to_all:
+                    # A gateway that upgrades any Origin: the foreign probe
+                    # must turn red, so it is sent as the site here.
+                    real = lsp_handshake
+                    def leaky(api_origin, _origin, timeout=15):
+                        return real(api_origin, site, timeout)
+                    globals()["lsp_handshake"] = leaky
+                    try:
+                        check_lsp(origin, site, result, attempts=1)
+                    finally:
+                        globals()["lsp_handshake"] = real
+                else:
+                    check_lsp(origin, site, result, attempts=1)
+        finally:
+            srv.close()
+        return result.passed, result.failed
+
+    check(run("good") == (2, 0), "a gateway that upgrades the site and refuses others passes both")
+    check(run("good", open_to_all=True) == (1, 1), "a gateway that upgrades a foreign Origin fails")
+    check(run("bad-accept") == (1, 1), "a wrong Sec-WebSocket-Accept fails")
+    check(run("no-protocol") == (1, 1), "a reply without the dawn-lsp-v1 subprotocol fails")
+    check(run("refuse-all") == (1, 1), "a gateway that refuses the site fails")
+    return failed
+
+
+def self_test_site_cdn():
+    """scripts/site-cdn.py's own cases: the deploy's purge and read-back."""
+    path = ROOT / "scripts" / "site-cdn.py"
+    spec = importlib.util.spec_from_file_location("site_cdn", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.self_test()
 
 
 def self_test_flash_miss():
@@ -669,6 +875,8 @@ def self_test():
         else:
             print(f"  ok   {label}")
     failed += self_test_page()
+    failed += self_test_page_cors_lsp()
+    failed += self_test_site_cdn()
     failed += self_test_flash_miss()
     print(f"\nself-test: {failed} failed")
     return 1 if failed else 0
@@ -700,12 +908,14 @@ def main():
         return self_test()
 
     base = os.environ.get("PLAY_BASE_URL", DEFAULT_BASE).rstrip("/")
-    api = base if args.runner_only else DEFAULT_API
+    expect = os.environ.get("PLAY_EXPECT_ORIGIN", DEFAULT_PLAY_ORIGIN).rstrip("/")
+    api = base if args.runner_only else f"{expect}/api"
     api = os.environ.get("PLAY_API_URL", api).rstrip("/")
+    if not args.runner_only and not api.startswith(expect + "/"):
+        print(f"note: the runner checks go to {api}, the page is expected to call {expect}")
 
     r = Results()
     if args.page_file or args.page_only:
-        expect = os.environ.get("PLAY_EXPECT_ORIGIN", DEFAULT_PLAY_ORIGIN).rstrip("/")
         check_page(base, expect, r, args.page_file)
         print(f"\n{r.passed} passed, {r.failed} failed")
         return 1 if r.failed else 0
@@ -714,7 +924,6 @@ def main():
     check_runner(api, r, 0.0 if args.runner_only else RUN_PACE_SECS)
     if not args.runner_only:
         check_site(base, r)
-        expect = os.environ.get("PLAY_EXPECT_ORIGIN", DEFAULT_PLAY_ORIGIN).rstrip("/")
         check_page(base, expect, r)
 
     print(f"\n{r.passed} passed, {r.failed} failed")
