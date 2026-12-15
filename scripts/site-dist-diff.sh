@@ -161,6 +161,19 @@ echo "== JVM =="
 }
 mv "$SNAP/site/dist" "$OUT/dist-jvm"
 
+# ---- SourcePlan input manifests: native producers vs the JVM ----
+# The site's receipts bind input trees through these manifests. Their only JVM
+# comparison on real projects used to sit in the cold branch of
+# `site/inputs.py prepare`, which D12-3 removes (docs/site-prepare-native-design.md,
+# section 3), so it is held here, in the explicit oracle, before the helper can
+# go. Queried on the working tree like prepare does; the fingerprint below and
+# the oracle's own before/after native queries separate a moved input from a
+# producer disagreement. The comparator first proves it can fail.
+echo "== SourcePlan: native producers vs JVM =="
+python3 site/source-plan-oracle.py selftest
+python3 site/source-plan-oracle.py compare --dawn "$ROOT/bin/dawn" --dawnc "$DAWNC_BIN" \
+  --helper "$ROOT/site/build/native/site_source_inputs" --bundle site/build/doc-inputs/receipt.json
+
 # ---- the toolchain has to have held still ----
 FP_AFTER=$(toolchain_fingerprint)
 if [ "$FP_BEFORE" != "$FP_AFTER" ]; then
