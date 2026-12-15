@@ -172,7 +172,7 @@ mv "$SNAP/site/dist" "$OUT/dist-jvm"
 echo "== SourcePlan: native producers vs JVM =="
 python3 site/source-plan-oracle.py selftest
 python3 site/source-plan-oracle.py compare --dawn "$ROOT/bin/dawn" --dawnc "$DAWNC_BIN" \
-  --helper "$ROOT/site/build/native/site_source_inputs" --bundle site/build/doc-inputs/receipt.json
+  --bundle site/build/doc-inputs/receipt.json
 
 # ---- the toolchain has to have held still ----
 FP_AFTER=$(toolchain_fingerprint)

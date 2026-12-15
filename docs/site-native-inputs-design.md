@@ -7,8 +7,10 @@
 不调用 JVM stamp、不启动 Java、不接收旧文档 JSON 作为替代。独立 JVM 对照门保留。
 
 工具收据绑定实际二进制、编译器 SourcePlan 输入、嵌入 std、runtime/c 与构建配方。
-一个小型 native 输入清单程序直接复用 compiler-plan 的 SourcePlan 序列化函数；它只
-提供身份记录，不增加解析器、依赖规划器或 checker，也不扩展 nmain 的命令能力。
+输入清单由已验证的 native 驱动自己回答（`dawnc __source-inputs`）；它只提供身份记录，
+不增加解析器、依赖规划器或 checker。617cccb4 当时另建的小程序复用同一个 compiler-plan
+序列化函数、由同一个 dawnc 编译，不构成第二个意见，已随 D12-3 K2 删除，JVM 对照改由
+`scripts/site-dist-diff.sh` 的 oracle 承担（[prepare 去 JVM 执行](site-prepare-native-design.md) §3）。
 输入树同时记录文件名与内容，缺失的可选 lock 也入摘要，新增文件不会绕过身份检查。
 共用 `site/dawnc.sh` 的独立 playground 与 C-only 自举合同保持；建站入口验证收据后
 显式传递已验证的 DAWNC_BIN，使其所有子消费者走 native 路径。
@@ -42,7 +44,8 @@ SourcePlan 输入、包 manifest 身份、实际 argv 与全部输出；多余�
 
 617cccb4（#940）交付本消费边界。先运行 `site/prepare.sh`，再运行 `site/build.sh`；
 准备工具可以使用既有 JVM 自举，原始数据由 Python 解包固定 JDK，消费不运行 Java。
-`dawn-doc-tool-v1`、独立准备收据与 `dawn-doc-bundle-v1` 分别绑定工具、数据和本次
+工具收据（交付时 `dawn-doc-tool-v1`，D12-3 K2 起 `dawn-doc-tool-v2`）、独立准备收据与
+`dawn-doc-bundle-v1` 分别绑定工具、数据和本次
 全部输出，不把收据加入正常 doc JSON。完整清单和 manifest pin 由
 `site/java-metadata.lock.json` 审阅固定，web-jvm 的 `InputStream` 公开签名保留。
 
