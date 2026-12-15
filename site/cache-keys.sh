@@ -18,4 +18,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . site/dawnc.sh
-printf 'native=%s\n' "$({ site_dawnc_stamp; site_prog_keys; sha256sum site/source-inputs/dawn.toml site/source-inputs/src/main.dawn; } | sha256sum | cut -d' ' -f1)"
+printf 'native=%s\n' "$({ site_dawnc_stamp; site_prog_keys; } | sha256sum | cut -d' ' -f1)"

@@ -182,23 +182,19 @@ def main():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture\n')
         (m.NATIVE / 'dawnc').write_bytes(b'native fixture')
-        (m.NATIVE / 'site_source_inputs').write_bytes(b'planner fixture')
         (m.NATIVE / 'dawnc').chmod(0o755)
-        (m.NATIVE / 'site_source_inputs').chmod(0o755)
         records = sorted(['R\tF\tapp/dawn.toml', 'R\tO\tapp/dawn.lock',
                           'R\tT\tapp/src', 'R\tF\tdep/dawn.toml', 'R\tT\tdep/src'])
         manifest = 'dawn-source-inputs-v1\n' + '\n'.join(records) + '\n'
         capture = {
             'source_inputs_sha256': m.source_state(manifest),
-            'planner_inputs_sha256': m.source_state(manifest),
             'embedded_std_sha256': m.identity(m.tree_records(m.ROOT / 'std')),
             'runtime_inputs_sha256': m.identity(m.tree_records(m.ROOT / 'runtime/c')),
             'recipe_sha256': m.recipe_sha(),
         }
-        tool = dict(capture, schema='dawn-doc-tool-v1', backend='native',
-                    source_commit='1' * 40, source_inputs=manifest, planner_inputs=manifest,
+        tool = dict(capture, schema=m.TOOL_SCHEMA, backend='native',
+                    source_commit='1' * 40, source_inputs=manifest,
                     binary_sha256=m.sha((m.NATIVE / 'dawnc').read_bytes()),
-                    planner_binary_sha256=m.sha((m.NATIVE / 'site_source_inputs').read_bytes()),
                     capture_before=capture)
         m.write_json(m.TOOL, tool)
         prepared = {'schema': 'dawn-site-prepared-v1',
@@ -229,8 +225,8 @@ def main():
             refused(label, lambda: path.write_bytes(raw),
                     lambda: path.write_bytes(before) if before is not None else path.unlink(), expected)
 
-        mutate_file('compiler bytes', m.NATIVE / 'dawnc', b'old compiler', 'binary_sha256')
-        mutate_file('planner bytes', m.NATIVE / 'site_source_inputs', b'old planner', 'planner_binary')
+        mutate_file('compiler bytes', m.NATIVE / 'dawnc', b'old compiler',
+                    'not the one the receipt attests')
         refused('nonexecutable tool', lambda: (m.NATIVE / 'dawnc').chmod(0o644),
                 lambda: (m.NATIVE / 'dawnc').chmod(0o755), 'not executable')
         mutate_file('source content', m.ROOT / 'app/src/main.dawn', b'changed', 'source_inputs')
@@ -278,6 +274,81 @@ def main():
             m.PREPARED.write_bytes(prepared_raw)
         refused('manifest self-hash forgery', forged_manifest, restore_manifest, 'site lock')
         mutate_file('missing preparation', m.PREPARED, b'{}', 'schema')
+
+        # Expiry and corruption must not share an answer: preparation rebuilds
+        # over the first and refuses the second, so each case states which it
+        # is and whether prepare() reached its cold path. The cold path is cut
+        # at its first command, since what it would build is not the question.
+        class Rebuilt(Exception):
+            """prepare() decided this receipt was expired."""
+
+        def rebuild(*argv, **options):
+            raise Rebuilt(argv[0] if argv else 'cold')
+
+        tool_raw = m.TOOL.read_bytes()
+
+        def classified(label, change, expired, expected, restore=None):
+            try:
+                change()
+                try:
+                    m.check_tool()
+                except Exception as error:
+                    m.require(isinstance(error, m.Stale) == expired,
+                              label + ': wrong class: ' + repr(error))
+                    m.require(expected in str(error) or expected in repr(error),
+                              label + ': wrong diagnostic: ' + repr(error))
+                else:
+                    raise AssertionError(label + ': mutation was accepted')
+                with patch.object(m, 'run', rebuild):
+                    try:
+                        m.prepare(None)
+                    except Rebuilt:
+                        m.require(expired, label + ': corruption was rebuilt over')
+                    except Exception as error:
+                        m.require(not expired, label + ': expiry was refused: ' + repr(error))
+                    else:
+                        raise AssertionError(label + ': prepare accepted the mutation')
+            finally:
+                m.TOOL.write_bytes(tool_raw)
+                (m.NATIVE / 'dawnc').chmod(0o755)
+                if restore is not None:
+                    restore()
+            m.check_prepared()
+            passed.append(label)
+
+        v1 = dict(tool, schema='dawn-doc-tool-v1', planner_inputs=manifest,
+                  planner_inputs_sha256=m.source_state(manifest),
+                  planner_binary_sha256=m.sha(b'planner fixture'))
+        classified('no receipt', m.TOOL.unlink, True, 'no site tool receipt')
+        classified('receipt of the previous generation',
+                   lambda: m.write_json(m.TOOL, v1), True, 'another generation')
+        classified('unknown receipt generation',
+                   lambda: m.write_json(m.TOOL, dict(tool, schema='dawn-doc-tool-v9')),
+                   True, 'another generation')
+        source = m.ROOT / 'app/src/main.dawn'
+        source_raw = source.read_bytes()
+        classified('source input moved', lambda: source.write_bytes(b'changed\n'),
+                   True, 'stale site tool receipt: source_inputs_sha256',
+                   lambda: source.write_bytes(source_raw))
+        classified('missing receipt field',
+                   lambda: m.write_json(m.TOOL, {k: v for k, v in tool.items()
+                                                 if k != 'recipe_sha256'}),
+                   False, 'recipe_sha256')
+        classified('receipt is not JSON', lambda: m.TOOL.write_bytes(tool_raw[:-4]),
+                   False, 'JSON')
+        classified('duplicate receipt key',
+                   lambda: m.TOOL.write_bytes(b'{"schema":"x","schema":"y"}'),
+                   False, 'duplicate JSON key')
+        classified('capture disagrees with the receipt',
+                   lambda: m.write_json(m.TOOL, dict(
+                       tool, capture_before=dict(capture, recipe_sha256='0' * 64))),
+                   False, 'moved during preparation')
+        classified('receipt attests another driver',
+                   lambda: m.write_json(m.TOOL, dict(tool, binary_sha256='0' * 64)),
+                   False, 'not the one the receipt attests')
+        classified('prepared driver is not executable',
+                   lambda: (m.NATIVE / 'dawnc').chmod(0o644),
+                   False, 'not executable')
 
         # SourcePlan execution is covered by the real build and JVM manifest
         # comparison. These receipt fixtures supply one deterministic plan.

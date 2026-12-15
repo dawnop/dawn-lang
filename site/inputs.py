@@ -25,14 +25,31 @@ TOOL = NATIVE / 'dawnc.tool.json'
 PREPARED = ROOT / 'site/build/prepared.json'
 DATA = ROOT / 'site/build/java-metadata/manifest.json'
 LOCK = ROOT / 'site/java-metadata.lock.json'
+TOOL_SCHEMA = 'dawn-doc-tool-v2'
 RECIPE = ['bin/dawn', 'scripts/cc-units.sh', 'scripts/pinned-cc.sh',
           'scripts/seedjar.sh', 'scripts/seed-release.txt',
           'scripts/seed-checksums.txt', 'scripts/seed-std-checksums.txt']
 
 
+class Stale(ValueError):
+    """A receipt that is legitimately out of date, which preparation rebuilds.
+
+    Separated from every other refusal because the two must not share an
+    answer: an integrity failure that is treated as a miss is repaired by
+    rebuilding, which is how a corrupt prepared directory becomes an attested
+    one (docs/site-prepare-native-design.md section 2.4). A consumer refuses
+    both; only prepare tells them apart, and it rebuilds on this one alone.
+    """
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def fresh(ok, message):
+    if not ok:
+        raise Stale(message)
 
 
 def sha(raw):
@@ -145,7 +162,12 @@ def source_state(manifest):
 
 
 def plan(project):
-    return run([NATIVE / 'site_source_inputs', ROOT, project],
+    # The prepared driver answers this itself (`__source-inputs`, selfhost/src/
+    # nmain.dawn). The helper program that used to answer it was compiled from
+    # the same compiler-plan source by the same dawnc, so it was never a second
+    # opinion; JVM agreement is now the site's explicit oracle instead
+    # (scripts/site-dist-diff.sh, docs/site-prepare-native-design.md section 3).
+    return run([NATIVE / 'dawnc', '__source-inputs', '--base', ROOT, project],
                capture_output=True, text=True).stdout
 
 
@@ -154,26 +176,38 @@ def recipe_sha():
 
 
 def check_tool():
+    """Refuse a prepared driver that is not the attested one; report expiry as expiry.
+
+    A receipt of another generation, or inputs that have moved since it was
+    written, is expiry: the bytes on disk are still what preparation produced,
+    they just no longer answer today's tree. Anything else is the receipt or
+    the prepared directory disagreeing with itself, which no rebuild may paper
+    over (docs/site-prepare-native-design.md section 2.4).
+    """
+    if not TOOL.is_file():
+        raise Stale('no site tool receipt')
     tool = read_json(TOOL)
-    require(tool['schema'] == 'dawn-doc-tool-v1' and tool['backend'] == 'native',
-            'unsupported site tool receipt')
+    fresh(tool['schema'] == TOOL_SCHEMA,
+          'site tool receipt is of another generation: ' + str(tool['schema']))
+    require(tool['backend'] == 'native', 'unsupported site tool receipt')
     require(re.fullmatch('[0-9a-f]{40}', tool['source_commit']), 'invalid tool source commit')
-    require(all(os.access(NATIVE / name, os.X_OK) for name in ('dawnc', 'site_source_inputs')),
-            'prepared native tools are not executable')
-    checks = {
-        'binary_sha256': file_sha(NATIVE / 'dawnc'),
+    require(os.access(NATIVE / 'dawnc', os.X_OK), 'prepared native tool is not executable')
+    bound = ('source_inputs_sha256', 'embedded_std_sha256', 'runtime_inputs_sha256',
+             'recipe_sha256')
+    # Receipt against itself first: preparation records these before building
+    # and recomputes them after, so a difference means an input moved while it
+    # ran and the receipt attests a tree that never existed.
+    require(tool['capture_before'] == {key: tool[key] for key in bound},
+            'tool inputs moved during preparation')
+    require(tool['binary_sha256'] == file_sha(NATIVE / 'dawnc'),
+            'prepared driver is not the one the receipt attests')
+    for key, value in {
         'source_inputs_sha256': source_state(tool['source_inputs']),
         'embedded_std_sha256': identity(tree_records(ROOT / 'std')),
         'runtime_inputs_sha256': identity(tree_records(ROOT / 'runtime/c')),
         'recipe_sha256': recipe_sha(),
-        'planner_binary_sha256': file_sha(NATIVE / 'site_source_inputs'),
-        'planner_inputs_sha256': source_state(tool['planner_inputs']),
-    }
-    for key, value in checks.items():
-        require(tool[key] == value, 'stale site tool receipt: ' + key)
-    require(tool['capture_before'] == {k: checks[k] for k in (
-        'source_inputs_sha256', 'planner_inputs_sha256', 'embedded_std_sha256',
-        'runtime_inputs_sha256', 'recipe_sha256')}, 'tool inputs moved during preparation')
+    }.items():
+        fresh(tool[key] == value, 'stale site tool receipt: ' + key)
     return tool
 
 
@@ -220,43 +254,43 @@ def prepare(jdk):
     NATIVE.mkdir(parents=True, exist_ok=True)
     try:
         check_tool()
-    except (OSError, ValueError, KeyError, TypeError):
+    except Stale:
         # Without a matching receipt a cache entry is not an attested compiler.
-        # Bootstrap here, never in build.sh or its children.
+        # Bootstrap here, never in build.sh or its children. Every other
+        # refusal reaches the caller: a prepared directory that contradicts
+        # itself is cleared by hand, not rebuilt over.
         (NATIVE / 'dawnc.stamp').unlink(missing_ok=True)
+        # The planner helper of the v1 receipt is no longer built or read;
+        # leaving it would keep a stale ELF in the one cached directory.
+        (NATIVE / 'site_source_inputs').unlink(missing_ok=True)
         env = dict(os.environ)
         # D12-3 owns native preparation; this bootstrap consumes the JAR plan.
         env['DAWN_SEED_CHAIN'] = 'jar'
         env.pop('DAWNC_BIN', None)
-        def bootstrap_plan(project):
-            return run([ROOT / 'bin/dawn', '__source-inputs', '--base', ROOT, project],
-                       env=env, capture_output=True, text=True).stdout
-        inputs = bootstrap_plan('selfhost')
-        planner_inputs = bootstrap_plan('site/source-inputs')
+        inputs = run([ROOT / 'bin/dawn', '__source-inputs', '--base', ROOT, 'selfhost'],
+                     env=env, capture_output=True, text=True).stdout
         capture = {
             'source_inputs_sha256': source_state(inputs),
-            'planner_inputs_sha256': source_state(planner_inputs),
             'embedded_std_sha256': identity(tree_records(ROOT / 'std')),
             'runtime_inputs_sha256': identity(tree_records(ROOT / 'runtime/c')),
             'recipe_sha256': recipe_sha(),
         }
         run(['bash', '-euc', '. site/dawnc.sh; site_dawnc'], env=env,
             stdout=subprocess.DEVNULL)
-        run([NATIVE / 'dawnc', 'build', 'site/source-inputs',
-             '-o', NATIVE / 'site_source_inputs'])
-        require(plan('selfhost') == inputs and plan('site/source-inputs') == planner_inputs,
+        # The driver this receipt attests must answer the plan the JAR driver
+        # of this same tree does. Independent of the oracle in
+        # scripts/site-dist-diff.sh, which covers every project; this one
+        # covers the manifest the receipt itself records.
+        require(plan('selfhost') == inputs,
                 'bootstrap and native SourcePlan manifests differ')
         tool = {
-            'schema': 'dawn-doc-tool-v1', 'backend': 'native',
+            'schema': TOOL_SCHEMA, 'backend': 'native',
             'binary_sha256': sha((NATIVE / 'dawnc').read_bytes()),
             'source_commit': commit(), 'source_inputs': inputs,
             'source_inputs_sha256': source_state(inputs),
             'embedded_std_sha256': identity(tree_records(ROOT / 'std')),
             'runtime_inputs_sha256': identity(tree_records(ROOT / 'runtime/c')),
             'recipe_sha256': recipe_sha(),
-            'planner_binary_sha256': sha((NATIVE / 'site_source_inputs').read_bytes()),
-            'planner_inputs': planner_inputs,
-            'planner_inputs_sha256': source_state(planner_inputs),
             'capture_before': capture,
         }
         write_json(TOOL, tool)

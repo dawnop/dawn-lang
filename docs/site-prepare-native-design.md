@@ -1,7 +1,8 @@
 # 站点 prepare 去 JVM 执行依赖（D12-3）
 
-> 状态：**current**。本文是 D12-3 的裁决与刀序。K0、K1 随本文交付；K2 至 K6 待实施，在它们落地前，
-> 现行 prepare 与消费行为仍以 [site-native-inputs-design.md](site-native-inputs-design.md) 为准。
+> 状态：**current**。本文是 D12-3 的裁决与刀序。K0、K1 随本文交付，K2 已落地；K3 至 K6 待实施，
+> 在它们落地前，这几刀覆盖的 prepare 与消费行为仍以
+> [site-native-inputs-design.md](site-native-inputs-design.md) 为准。
 
 ## 1. 问题与边界
 
@@ -97,7 +98,10 @@ a04933675（2026-11-16）随后删除了 harness 的观察，但未改回。[sit
   native helper、native `dawnc __source-inputs` 两个 producer 逐字节相等，并与 bundle 回执记录的
   `source_inputs` 相等；两次 native 查询之间输入移动按「输入移动」中止而不是报分歧。
   比较器 `site/source-plan-oracle.py` 每次先跑自测，证明篡改任一侧都会红。
-- **K2** 删除 `site/source-inputs/` 与 helper ELF，`plan()` 改为 `dawnc __source-inputs --base ROOT <project>`。
+- **K2（已落地）** 删除 `site/source-inputs/` 与 helper ELF，`plan()` 改为
+  `dawnc __source-inputs --base ROOT <project>`；oracle 的 producer 由两个减为一个 native 加 JVM。
+  冷 prepare 保留一句 JAR 计划等于 dawnc 计划，范围只是回执自己记录的那份 manifest；
+  跨全部项目的那份证据在 oracle 里。
 
 合同变化：helper 遇到 Planner 诊断时逐条打印后仍尝试序列化；CLI 的 `run_source_inputs` 直接失败退出，
 参数也从 `<repo> <project>` 改为 `--base <repo> <project-dir>`。CLI 更严，site 只会更早拒绝。
@@ -124,8 +128,8 @@ a04933675（2026-11-16）随后删除了 harness 的观察，但未改回。[sit
 
 | 刀 | tool 回执 | prepared 回执 | bundle 回执 | CI 缓存前缀 |
 |---|---|---|---|---|
-| 现行 | `dawn-doc-tool-v1` | `dawn-site-prepared-v1` | `dawn-doc-bundle-v1` | `site-native-v3` |
-| K2 | `dawn-doc-tool-v2`（去 planner 字段，producer 仍 JAR） | 不变 | 不变 | 不变 |
+| D12-3 之前 | `dawn-doc-tool-v1` | `dawn-site-prepared-v1` | `dawn-doc-bundle-v1` | `site-native-v3` |
+| K2（已落地） | `dawn-doc-tool-v2`（去 planner 字段，producer 仍 JAR） | 不变 | 不变 | 不变（键值因删除 planner 源而变一次） |
 | K3 | `dawn-doc-tool-v3`（native producer） | `dawn-site-prepared-v2` | 不变 | `site-native-v4` |
 
 `dawn-doc-tool-v3` 字段：

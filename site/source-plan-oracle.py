@@ -4,13 +4,14 @@
 The site's receipts bind input trees through the SourcePlan input manifest
 (`dawn-source-inputs-v1`), and until D12-3 the only comparison of a JVM and a
 native producer of that manifest on real projects was one line in the cold
-branch of `site/inputs.py prepare`. That branch is what D12-3 removes, and the
-native producers left behind (the `site_source_inputs` helper and the native
-driver's hidden `__source-inputs`) are compiled from the same
-compiler-plan source by the same dawnc, so their agreement with each other is
-not independent evidence. The JVM driver is, which is why this comparison
-lives in scripts/site-dist-diff.sh, the site's explicit JVM oracle, and not in
-production preparation (docs/site-prepare-native-design.md, section 3).
+branch of `site/inputs.py prepare`, over two projects. Production preparation
+is not where that evidence belongs: the comparison the site needs is over every
+project it documents, and the JVM driver is the only independent producer, so
+it lives in scripts/site-dist-diff.sh, the site's explicit JVM oracle
+(docs/site-prepare-native-design.md, section 3). The helper program this
+compared until K2 was compiled from the same compiler-plan source by the same
+dawnc as the driver's hidden `__source-inputs`, which is why deleting it costs
+no evidence.
 
 For each project: query the native producers, then the JVM, then the native
 producers again. A native answer that changed between its two queries means an
@@ -25,7 +26,7 @@ for its own reason.
 
     python3 site/source-plan-oracle.py selftest
     python3 site/source-plan-oracle.py compare --dawn bin/dawn --dawnc DAWNC \\
-        [--helper site/build/native/site_source_inputs] [--bundle RECEIPT] [PROJECT...]
+        [--bundle RECEIPT] [PROJECT...]
 """
 
 import argparse
@@ -50,7 +51,7 @@ class Differs(Exception):
 
 def default_projects(root):
     packages = sorted(p.parent.relative_to(root).as_posix() for p in (root / 'packages').glob('*/dawn.toml'))
-    return ['selfhost', 'site/source-inputs', 'site', *packages]
+    return ['selfhost', 'site', *packages]
 
 
 def run(argv, root, env):
@@ -61,16 +62,16 @@ def run(argv, root, env):
     return result.stdout
 
 
-def producers(dawn, dawnc, helper, root):
+def producers(dawn, dawnc, root):
     env = dict(os.environ)
     # JVM SourcePlan oracle; this leg must never follow the native default.
     env['DAWN_SEED_CHAIN'] = 'jar'
     native_env = dict(os.environ)
     jvm = ('JVM dawn', lambda project: run([dawn, '__source-inputs', '--base', root, project], root, env))
+    # A list because the rule is every native producer, not one: the site has
+    # had two, and the comparison does not change when it has one.
     native = [('native dawnc', lambda project: run([dawnc, '__source-inputs', '--base', root, project],
                                                    root, native_env))]
-    if helper is not None:
-        native.append(('native site_source_inputs', lambda project: run([helper, root, project], root, native_env)))
     return jvm, native
 
 
@@ -131,20 +132,18 @@ def selftest():
             return path
         dawn = stand_in('dawn', 'ORACLE_JVM')
         dawnc = stand_in('dawnc', 'ORACLE_DAWNC')
-        helper = stand_in('helper', 'ORACLE_HELPER')
         cases = {
             'agreement': ({}, {}, None),
             'tampered JVM answer': ({'ORACLE_JVM': tampered}, {}, Differs),
             'tampered native dawnc answer': ({'ORACLE_DAWNC': tampered}, {}, Differs),
-            'tampered helper answer': ({'ORACLE_HELPER': tampered}, {}, Differs),
             'tampered bundle record': ({}, {'app': tampered}, Differs),
             'input moved between queries': ({'ORACLE_DAWNC_SECOND': tampered}, {}, Moved),
             # Every producer agrees on these, so only the failure check can refuse them.
             'producers agree on a non-manifest': (
-                {'ORACLE_JVM': 'not a manifest\n', 'ORACLE_DAWNC': 'not a manifest\n',
-                 'ORACLE_HELPER': 'not a manifest\n'}, {'app': 'not a manifest\n'}, Differs),
+                {'ORACLE_JVM': 'not a manifest\n', 'ORACLE_DAWNC': 'not a manifest\n'},
+                {'app': 'not a manifest\n'}, Differs),
             'producers agree but exit nonzero': (
-                {'ORACLE_JVM_EXIT': '3', 'ORACLE_DAWNC_EXIT': '3', 'ORACLE_HELPER_EXIT': '3'}, {}, Differs),
+                {'ORACLE_JVM_EXIT': '3', 'ORACLE_DAWNC_EXIT': '3'}, {}, Differs),
         }
         passed = 0
         saved = dict(os.environ)
@@ -152,14 +151,13 @@ def selftest():
             for label, (variables, record, expected) in cases.items():
                 for count in work.glob('*.count'):
                     count.unlink()
-                os.environ.update({'ORACLE_JVM': manifest, 'ORACLE_DAWNC': manifest,
-                                   'ORACLE_HELPER': manifest})
-                for side in ('ORACLE_JVM', 'ORACLE_DAWNC', 'ORACLE_HELPER'):
+                os.environ.update({'ORACLE_JVM': manifest, 'ORACLE_DAWNC': manifest})
+                for side in ('ORACLE_JVM', 'ORACLE_DAWNC'):
                     os.environ.pop(side + '_SECOND', None)
                     os.environ.pop(side + '_EXIT', None)
                 os.environ.update(variables)
                 recorded = {'app': manifest, **record}
-                jvm, native = producers(dawn, dawnc, helper, work)
+                jvm, native = producers(dawn, dawnc, work)
                 try:
                     compare(['app'], jvm, native, recorded)
                 except (Differs, Moved) as error:
@@ -182,7 +180,6 @@ def main():
     cmp = sub.add_parser('compare')
     cmp.add_argument('--dawn', type=Path, required=True, help='the launcher whose jar chain is the reference')
     cmp.add_argument('--dawnc', type=Path, required=True, help='the prepared native driver')
-    cmp.add_argument('--helper', type=Path, help='the site_source_inputs helper, while it exists')
     cmp.add_argument('--bundle', type=Path, help='the documentation bundle receipt to hold to the JVM')
     cmp.add_argument('projects', nargs='*')
     args = parser.parse_args()
@@ -190,8 +187,7 @@ def main():
         selftest()
         return 0
     projects = args.projects or default_projects(ROOT)
-    jvm, native = producers(args.dawn.absolute(), args.dawnc.absolute(),
-                            args.helper.absolute() if args.helper else None, ROOT)
+    jvm, native = producers(args.dawn.absolute(), args.dawnc.absolute(), ROOT)
     try:
         count = compare(projects, jvm, native, bundle_records(args.bundle))
     except Moved as error:
