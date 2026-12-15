@@ -4,6 +4,9 @@
 Producer fixtures inject failures before publication. Consumer fixtures start
 from accepted byte identities and must name the broken identity rather than
 silently accepting a cache or an empty document. Neither tests compiler semantics.
+The no-Java detector's own controls run here too: this is the site job's
+per-push entry for input contracts, and a detector that is only exercised when
+someone remembers to run it is not a contract (docs/site-prepare-native-design.md).
 """
 import copy
 import importlib.util
@@ -18,6 +21,10 @@ import zipfile
 spec = importlib.util.spec_from_file_location('site_inputs', Path(__file__).with_name('inputs.py'))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+trace_spec = importlib.util.spec_from_file_location(
+    'site_no_java_trace', Path(__file__).with_name('no-java-trace.py'))
+no_java = importlib.util.module_from_spec(trace_spec)
+trace_spec.loader.exec_module(no_java)
 
 
 def metadata_producer_controls():
@@ -155,6 +162,7 @@ def metadata_producer_controls():
 
 
 def main():
+    no_java.selftest()
     metadata_producer_controls()
     original = m.ROOT
     with tempfile.TemporaryDirectory(prefix='site-input-controls-') as work:
