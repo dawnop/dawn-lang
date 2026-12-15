@@ -203,6 +203,12 @@ Playground 页都带着本次构建写进去的全部指纹资产名，Playgroun
 `/api/lsp` 的 WebSocket 握手：站点 Origin 必须拿到 101、正确的 `Sec-WebSocket-Accept` 与
 `dawn-lsp-v1` 子协议，外来 Origin 必须被拒。
 
+2026-12-15 补：Cloudflare 对 urllib 默认的 `Python-urllib/3.x` User-Agent 回 403，换成普通的
+自定义名字即回 200（用 v0.107.0 对线上站点实测）。所以 `play-live-check.py` 的全部请求（含
+WebSocket 握手）都带 `User-Agent: dawn-play-live-check`，`site-cdn.py` 的清理与回读都带
+`dawn-site-deploy`；两者的自测在本机服务器上读出请求头，断言非空且不含 `Python-urllib`，
+去掉设置的变异体都会转红。
+
 离线覆盖：`scripts/site-cdn.py --self-test`（计划、分批、凭据负控、对本机模拟 API 的清理与
 回读，含 `success=false`、403、非 JSON、第二批失败、429 与错误文本里带 token 的脱敏），
 `play-live-check.py --self-test` 一并运行它，外加 CORS 规则与对本机模拟网关的握手负控；

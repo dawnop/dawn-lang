@@ -97,6 +97,14 @@ DEFAULT_PLAY_ORIGIN = f"https://play.{_SITE_HOST}"
 OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler({}), urllib.request.HTTPRedirectHandler()
 )
+# Every request names this client. The site sits behind Cloudflare, which
+# answers urllib's default `Python-urllib/3.x` with 403 while a plain custom
+# name gets 200 (observed 2026-12-15 against the live site), so the default
+# would turn every static and page check red for a reason that is not the
+# deployment's. addheaders replaces urllib's default; a Request that sets
+# its own User-Agent still wins.
+USER_AGENT = "dawn-play-live-check"
+OPENER.addheaders = [("User-Agent", USER_AGENT)]
 
 # The compiler version discriminant: a minimal pair differing only in how the
 # lambda is spelled. `fn(c) =>` is the form retired in v0.43.0, which 0.8.0
@@ -514,7 +522,8 @@ def lsp_handshake(api_origin, origin, timeout=15):
             f"GET /api/lsp HTTP/1.1\r\nHost: {u.netloc}\r\n"
             "Upgrade: websocket\r\nConnection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-            f"Sec-WebSocket-Protocol: {LSP_PROTOCOL}\r\nOrigin: {origin}\r\n\r\n"
+            f"Sec-WebSocket-Protocol: {LSP_PROTOCOL}\r\nOrigin: {origin}\r\n"
+            f"User-Agent: {USER_AGENT}\r\n\r\n"
         ).encode())
         data = b""
         while b"\r\n\r\n" not in data and len(data) < 16384:
@@ -718,6 +727,85 @@ def self_test_page_cors_lsp():
     return failed
 
 
+def self_test_user_agent():
+    """What the live checks send as User-Agent, read by a local server."""
+    import http.server
+    import io
+    from contextlib import redirect_stdout
+
+    seen = []
+
+    class Echo(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def _answer(self):
+            seen.append(self.headers.get("User-Agent"))
+            n = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(n)
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = _answer
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        get(base + "/health")
+        get_full(base + "/page", headers={"Origin": "https://site.example.test"})
+        post_json(base, "run", {"code": ""}, timeout=10)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # The raw WebSocket handshake writes its own request line and headers.
+    raw = []
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen()
+
+    def one():
+        conn, _ = lsock.accept()
+        with conn:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            raw.append(data.decode("latin-1"))
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+
+    threading.Thread(target=one, daemon=True).start()
+    try:
+        with redirect_stdout(io.StringIO()):
+            lsp_handshake(f"http://127.0.0.1:{lsock.getsockname()[1]}", "https://site.example.test")
+    finally:
+        lsock.close()
+    for line in (raw[0] if raw else "").split("\r\n"):
+        name, _, value = line.partition(":")
+        if name.strip().lower() == "user-agent":
+            seen.append(value.strip())
+            break
+    else:
+        seen.append(None)
+
+    failed = 0
+    for label, ua in zip(("GET", "GET with headers", "POST", "WebSocket handshake"), seen):
+        ok = bool(ua) and "python-urllib" not in ua.lower()
+        print(f"  ok   {label} sends a non-default User-Agent" if ok
+              else f"FAIL   {label} sends a non-default User-Agent (got {ua!r})")
+        failed += not ok
+    if len(seen) != 4:
+        print(f"FAIL   every request reached the local server ({len(seen)} of 4)")
+        failed += 1
+    return failed
+
+
 def self_test_site_cdn():
     """scripts/site-cdn.py's own cases: the deploy's purge and read-back."""
     path = ROOT / "scripts" / "site-cdn.py"
@@ -876,6 +964,7 @@ def self_test():
             print(f"  ok   {label}")
     failed += self_test_page()
     failed += self_test_page_cors_lsp()
+    failed += self_test_user_agent()
     failed += self_test_site_cdn()
     failed += self_test_flash_miss()
     print(f"\nself-test: {failed} failed")
