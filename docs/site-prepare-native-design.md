@@ -1,6 +1,6 @@
 # 站点 prepare 去 JVM 执行依赖（D12-3）
 
-> 状态：**current**。本文是 D12-3 的裁决与刀序。K0、K1 随本文交付，K2 已落地；K3 至 K6 待实施，
+> 状态：**current**。本文是 D12-3 的裁决与刀序。K0、K1 随本文交付，K2、K4 已落地；K3、K5、K6 待实施，
 > 在它们落地前，这几刀覆盖的 prepare 与消费行为仍以
 > [site-native-inputs-design.md](site-native-inputs-design.md) 为准。
 
@@ -17,7 +17,7 @@
 |---|---|---|
 | `site/inputs.py` `prepare()` 冷分支 | 设 `DAWN_SEED_CHAIN=jar`，两次 `bin/dawn __source-inputs`（selfhost 与 `site/source-inputs`），再经 `site/dawnc.sh` 用 `bin/dawn __emitc` 生成 dawnc 的 C 并编译 | 是，三次 JAR CLI |
 | `site/inputs.py` 热分支 | 回执有效时只核字节与 metadata | 否 |
-| `site/build.sh` → `site/gpu-map/record.py` | `run_harness` 以 jar 选链执行 `bin/dawn run site/gpu-map/harness` | **是，每次 build** |
+| `site/build.sh` → `site/gpu-map/record.py` | ~~`run_harness` 以 jar 选链执行 `bin/dawn run site/gpu-map/harness`~~ K4 起经 `site_prog` 原生构建并执行 harness | 否（K4 之前是，每次 build） |
 | `site/cache-keys.sh`、独立 `npm run build/dev/test`、单跑 `record.py` | 无 `DAWNC_BIN` 时经 `site_dawnc_stamp` 调 `DAWN_PRINT_STAMP=1 bin/dawn`（jar），stamp 不符时走 `__emitc` 重建 | JAR 缓存冷或 stamp 不符时是 |
 | `scripts/site-dist-diff.sh` | 显式 JVM oracle：JVM 文档、JVM 渲染器逐字节对照 | 是，有意保留 |
 
@@ -193,8 +193,10 @@ v1 的 `dawnc.stamp` 不再被任何代码读取；旧 CI 缓存因前缀变化�
 
 依赖：D0 → K0 → K1 → K2 → K3 → K5 → K6；K4 只依赖 K0，与 K3 同改 `site/build.sh` 时串行合并。
 
-K4 的前置是实测 a04933675 之后 C 后端能否编译 harness。能则恢复 `site_prog` 构建；不能则把 map 一致性门
-移到 CI 的独立显式 JVM 步骤，生成器继续只读已提交的 `flash_attn.map`，`build.sh` 不再自检 map，并在本文记账。
+K4 的前置是实测 a04933675 之后 C 后端能否编译 harness。**实测能**（2026-12-15，本机）：同一份生成源码
+`dawnc build` 退出 0、冷建 56.0 s，运行 0.64 s，标准输出与 `bin/dawn run` 的 JVM 运行逐字节相同。
+所以按「能」的那一支恢复 `site_prog` 构建，map 一致性门留在 `build.sh` 内。备用那一支（移到独立 JVM 步骤）
+未启用。落地后的实测：`record.py` 冷 52.4 s（含 harness 冷建）、热 0.37 s；被它取代的 JVM 运行热态 4.96 s。
 
 ### 7.1 K0 检测器
 
@@ -208,7 +210,8 @@ K4 的前置是实测 a04933675 之后 C 后端能否编译 harness。能则恢�
 GitHub `ubuntu-24.04` 镜像的软件清单（`actions/runner-images` 的 `Ubuntu2404-Readme.md`）不含 `strace`，
 本批又不改 workflow，所以每推送 CI 的自测只证明哨兵层与规则函数有效，追踪层控制在缺 `strace` 时明确输出
 SKIP 行；有 `strace` 的本机与资格运行必须全部执行。全量冷热矩阵（冷 prepare 需一次 launcher 冷建，
-#1003 留存本机冷测 187.9 s）不进每推送 CI。K3、K4 落地后，把对应场景从「已知红」改为硬断言。
+#1003 留存本机冷测 187.9 s）不进每推送 CI。K4 已落地，`gpu-map` 与 `build` 两格已从「已知红」改为硬断言；
+K3 落地后同样处理冷 prepare 那一格。
 
 ## 8. CI 墙钟影响
 

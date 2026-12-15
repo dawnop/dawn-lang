@@ -30,10 +30,11 @@ sentinel and strace's -f must each be load-bearing (switched off one at a
 time, a positive control escapes). A detector that cannot go red proves
 nothing about a green.
 
-Scenarios record what the current tree is expected to do. Two are red until
-K4 moves the gpu-map harness off the JVM; `scenario` reports a known red as
-such and fails if the outcome changes in either direction, so the day K3 or K4
-lands the expectation has to be flipped to a hard assertion in the same change.
+Scenarios record what the current tree is expected to do. K4 moved the gpu-map
+harness off the JVM, so every scenario here is now an assertion that no Java
+runs; `scenario` fails if the outcome changes in either direction, which is how
+a return to the JVM is refused and how the next knife is made to state its
+effect in the same change.
 
     python3 site/no-java-trace.py selftest
     python3 site/no-java-trace.py observe [--trace auto|require|off] [--no-sentinel] -- CMD...
@@ -401,8 +402,10 @@ def prepared_dawnc():
 # name: (argv, needs DAWNC_BIN from the prepared site, expected outcome, the knife that flips it)
 SCENARIOS = {
     'prepare-hot': (['site/prepare.sh'], False, 'clean', None),
-    'gpu-map': ([sys.executable, 'site/gpu-map/record.py'], True, 'java', 'K4'),
-    'build': (['site/build.sh'], False, 'java', 'K4'),
+    # K4 built the gpu-map harness natively; both of these are assertions now,
+    # and a return to the JVM fails them without --strict.
+    'gpu-map': ([sys.executable, 'site/gpu-map/record.py'], True, 'clean', None),
+    'build': (['site/build.sh'], False, 'clean', None),
 }
 
 
