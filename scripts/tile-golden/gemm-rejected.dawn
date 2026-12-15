@@ -4,6 +4,14 @@
 # output buffer's format are refused where the factory is called, before any
 # recording or assembler. `kernels` is scripts/tile-golden's kernels.dawn,
 # which run.sh copies beside this file as a module.
+#
+# `f32_input` is the one call here that must NOT be refused. It was a refusal
+# until N1b added `impl GemmElem[F32]`, and the expected file still pins the
+# exact error list, so a regression that lost the impl would add its two
+# "no such impl" lines back and go red. Keeping an accepted call beside the
+# refused ones is also what stops this item from passing by refusing
+# everything. The F32 refusals N1b does own live in f32gemm-rejected.dawn,
+# where TF32 is the format the factory deliberately has no impl for.
 use std/narrow.{F32, BF16}
 use std/dtype.{F64}
 use tileir/dev.{Dev, Tile}

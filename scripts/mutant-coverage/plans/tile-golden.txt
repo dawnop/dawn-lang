@@ -5,8 +5,8 @@
 #     --costs <this file> --head-start 1:14.9541 --head-start 11:53.4073
 # rather than editing by hand; shard.sh refuses a plan that names an item
 # twice or one the matrix does not carry.
-# Costs from: tile-golden.txt, new-item estimates (15s kernel, 38.9s mutation, 8s rejection)
-# Load per shard (seconds, head start included): 582 / 583 / 587 / 587 / 585 / 585 / 587 / 588 / 582 / 582 / 585 / 582 / 586 / 586 / 588 / 583 / 588 / 585 / 585 / 582
+# Costs from: tile-golden.txt
+# Load per shard (seconds, head start included): 597 / 599 / 602 / 602 / 600 / 600 / 602 / 603 / 597 / 598 / 600 / 597 / 601 / 601 / 603 / 598 / 603 / 600 / 600 / 598
 harness=tile-golden
 shards=20
 dot_f16 3 14.86
@@ -23,7 +23,7 @@ seg_scan 19 14.91
 compact 16 14.69
 sort_rank 5 14.82
 histogram 11 14.90
-scatter_perm 4 13.99
+scatter_perm 3 13.99
 f16_ops 9 15.23
 matmul_f16 8 15.18
 lora_base 2 15.41
@@ -38,8 +38,8 @@ silu 16 14.58
 lora_hidden 15 15.26
 mse 4 14.87
 argmax 20 15.23
-lin_attn_out 3 14.39
-cas_swap 3 14.22
+lin_attn_out 4 14.39
+cas_swap 4 14.22
 conv2d 10 14.85
 reduce_sum 7 14.38
 softmax 18 14.92
@@ -47,11 +47,11 @@ linrec 7 13.97
 vadd_tail 2 15.14
 xattn_scores 11 15.16
 matmul 19 31.83
-xattn_context 3 14.50
+xattn_context 4 14.50
 ppo_loss 7 14.86
 monte_carlo 15 14.86
 jacobi 10 15.17
-rms_norm 4 14.49
+rms_norm 3 14.49
 dot 17 14.69
 vadd_bf16 5 15.13
 elemops 9 15.51
@@ -113,7 +113,7 @@ cce_row 13 14.40
 cce_mean 8 14.70
 apsp_step 20 15.49
 mha_scores 12 14.75
-dequant 4 14.40
+dequant 3 14.40
 attn_alibi 16 14.96
 subarray_sum2d 9 15.07
 attn_sinks 8 14.37
@@ -248,23 +248,37 @@ gemm_f16_m_tail 18 15.00
 gemm_f16_n_tail 19 15.00
 gemm_f16_k_tail 11 15.00
 gemm_f16_short_k 12 15.00
+gemm_f32 15 15.19
+gemm_f32_sm90 17 15.19
+gemm_f32_sm100 8 15.19
+gemm_scale_f32 16 15.19
+gemm_bias_relu_f32 9 15.19
+gemm_f32_tail 10 15.19
+gemm_f32_tail_sm90 20 15.19
+gemm_f32_tail_sm100 18 15.19
+gemm_scale_f32_tail 19 15.19
+gemm_bias_relu_f32_tail 11 15.19
+gemm_f32_m_tail 12 15.19
+gemm_f32_n_tail 2 15.19
+gemm_f32_k_tail 1 15.19
+gemm_f32_short_k 6 15.19
 gemm_bf16 2 15.00
 gemm_bf16_sm90 1 15.00
 gemm_bf16_sm100 6 15.00
 gemm_scale_bf16 5 15.00
 gemm_bias_relu_bf16 13 15.00
 gemm_bias_relu_bf16_sm100 14 15.00
-matmul_tail 15 15.19
-matmul_f16_tail 17 15.19
-matmul_f16_tail_sm90 8 15.19
-matmul_f16_tail_sm100 16 15.19
-matmul_i8_tail_sm100 9 15.19
-gemm_bf16_tail 10 15.19
-gemm_bf16_tail_sm90 20 15.19
-gemm_bf16_tail_sm100 18 15.19
-gemm_scale_bf16_tail 19 15.19
-gemm_bias_relu_bf16_tail 11 15.19
-gemm_bias_relu_bf16_tail_sm100 12 15.19
+matmul_tail 5 15.19
+matmul_f16_tail 13 15.19
+matmul_f16_tail_sm90 14 15.19
+matmul_f16_tail_sm100 4 15.19
+matmul_i8_tail_sm100 3 15.19
+gemm_bf16_tail 7 15.19
+gemm_bf16_tail_sm90 15 15.19
+gemm_bf16_tail_sm100 17 15.19
+gemm_scale_bf16_tail 8 15.19
+gemm_bias_relu_bf16_tail 16 15.19
+gemm_bias_relu_bf16_tail_sm100 9 15.19
 scalar_scale 13 14.73
 scalar_len 2 15.21
 scalar_loop 5 14.89
@@ -275,7 +289,7 @@ entry6_project3 16 15.53
 read_layout_g3 1 15.41
 read_layout_g1 12 15.15
 read_layout_mqa 8 14.86
-read_repeat 2 15.19
+read_repeat 10 15.19
 read_mask 2 14.66
 dtype_e5m3 20 14.14
 mmaf_scaled_e5m3 17 15.55
@@ -288,10 +302,10 @@ bitwise_i32 15 14.79
 bitwise_i64 13 14.01
 bitwise_mask 17 14.79
 shift_i8 7 14.81
-shift_i16 3 13.99
+shift_i16 4 13.99
 shift_i32 12 14.31
 shift_i64 12 14.10
-staged_unit 4 14.20
+staged_unit 3 14.20
 staged_value 16 15.08
 staged_nested 3 14.64
 staged_one 11 14.54
@@ -430,6 +444,7 @@ flash-demo-last-kv 10 38.91
 flash-demo-no-rescale 18 38.89
 f16gemm-type-rejections 10 8.00
 gemm-type-rejections 20 8.00
+f32gemm-type-rejections 20 15.19
 f16gemm-acc-f16 9 38.90
 f16gemm-k-floor 8 38.90
 f16gemm-bias-after-convert 7 38.90
@@ -438,6 +453,11 @@ f16gemm-scale-dropped 3 38.90
 f16gemm-no-pad 4 38.90
 f16gemm-out-roundup 5 38.90
 f16gemm-bias-short 16 38.90
+f32gemm-narrow-a 18 15.19
+f32gemm-narrow-b 19 15.19
+f32gemm-narrow-both 11 15.19
+f32gemm-carry-narrowed 12 15.19
+f32gemm-carry-zeroed 2 15.19
 gemm-bias-after-convert 17 38.90
 gemm-relu-before-bias 15 38.90
 gemm-scale-dropped 14 38.90

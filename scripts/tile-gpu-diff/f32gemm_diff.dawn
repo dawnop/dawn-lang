@@ -1,0 +1,491 @@
+# Independent F32 GEMM host consumer: typed buffers, entries and launches on
+# the real device. The plan's tiles arrive from the recorder's receipt instead
+# of being copied into this file. f16gemm_diff.dawn hand-writes them per
+# architecture, and that is the hazard R1 named: a factory edit and a host edit
+# then become two separate chances to get the same table right.
+#
+# The contract under test is "no low precision input substitution": the F32 bit
+# patterns uploaded here are the numbers that get multiplied. Four witness
+# corpora make that falsifiable at zero tolerance.
+#   witness-a / witness-b  two-term witnesses. One operand holds 1 + 2^-12 and
+#       -1 on the witness K positions, the other holds exactly representable
+#       ones, so the answer is exactly 2^-12. TF32 and F16 carry a 2^-10 ulp at
+#       1.0 and BF16 a 2^-7 one, so nearest-even narrowing of the sensitive
+#       side turns 1 + 2^-12 into 1.0 and collapses the answer to 0. The
+#       witness positions are 0, tk-1, tk and K-1 taken from the receipt, so
+#       one pair always straddles a K block boundary: a carried accumulator
+#       that is narrowed or dropped shows up here too.
+#   single-a / single-b    one-term witnesses. The other operand is one-hot, so
+#       each result is a single product of 1 + 2^-23, the smallest F32 above
+#       1.0. With no addition at all the accumulator has to keep bit 23 of the
+#       significand verbatim.
+# Two dense exact lattices follow. The sensitive side draws from
+# {-4097, -4095, 4095, 4097} / 4096 and the other from {-1, 0, 1}, so every
+# partial sum is N / 4096 with |N| <= 4097 * 299 = 1225003 < 2^24: every
+# reduction order is exact and the F64 reference IS the answer, with no
+# dependence on the plan's K blocking. Only one side ever uses the 4096
+# denominator, because 4097^2 = 16785409 > 2^24 would stop being exact. The
+# scale (3/8, numerator <= 3675009) and bias (multiples of 1/32768 with
+# |b| <= 255, numerator <= 9800279) epilogues run on that lattice for the same
+# reason, and the bias tier's single nearest-even conversion to BF16 is redone
+# independently on the host.
+#
+# The general corpus is the only tolerance tier. Its envelope is
+# E = 4 * gamma(2K) * S + gamma64(K) * S with u = 2^-24, computed per lane from
+# the host's own absolute-value condition sum, and the factor 4 is this
+# project's engineering margin rather than any vendor accuracy guarantee. It is
+# fixed here, before any device ran; N1a's 0.001 belongs to its F16 regression
+# corpus and is never reused. Device answers never widen it.
+#
+# Every input buffer, the bias row included, ends in +inf poison, and the
+# poison length is computed from the receipt's own tiles rather than inherited:
+# dropping PadZero lets A be read over ceil(m/tm)*tm by ceil(k/tk)*tk and B
+# over ceil(k/tk)*tk by ceil(n/tn)*tn, whose worst case over these six shapes
+# is 73841 elements on the 256x128x64 plan, well past f16gemm_diff.dawn's
+# static 65536. Every output keeps 512 sentinel rows, which covers the largest
+# rounded-up output any of these plans can write (256x128 over a 64x64 shape
+# needs 448 rows of 64, and 512x256 over 301x203 needs 345 rows of 203), and
+# the whole buffer is checked lane by lane.
+use std/io
+use std/gpu
+use std/gpu.{Axis, Free, Gpu, DeviceBuffer, Entry3, Entry4}
+use std/narrow
+use std/narrow.{F32, BF16}
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+
+const SENT_ROWS: Int = 512
+const POISON_FLOOR: Int = 131072
+const EPS12: Float = 0.000244140625
+const EPS23: Float = 0.00000011920928955078125
+const ALPHA: Float = 0.375
+const OUT_SENTINEL: Float = -12345.0
+const BIAS_SENTINEL: Float = -1024.0
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("f32gemm corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn imin(a: Int, b: Int) -> Int = if a < b { a } else { b }
+fn round_up(x: Int, t: Int) -> Int = (x + t - 1) / t * t
+fn pow2_at_least(n: Int) -> Int = list.fold(range(0, 40), 1, (v, _i) => if v >= n { v } else { v * 2 })
+fn signum(positive: Bool) -> Float = if positive { 1.0 } else { -1.0 }
+
+fn shapes() -> List[(Int, Int, Int)] = [(256, 256, 256), (301, 256, 256), (256, 203, 256), (256, 256, 299), (301, 203, 299), (64, 64, 17)]
+fn matrix(rows: Int, cols: Int, f: fn(Int, Int) -> Float) -> List[Float] = list.map(range(0, rows * cols), x => f(x / cols, x % cols))
+
+# The K positions every witness corpus places its terms on: the first column,
+# the last column of the first K block, the first column of the second one and
+# the last live column. A plan whose tk covers K collapses the middle two.
+fn witness_ks(k: Int, tk: Int) -> List[Int] = {
+  let raw = [0, imin(tk - 1, k - 1), imin(tk, k - 1), k - 1]
+  let empty: List[Int] = []
+  list.fold(raw, empty, (acc, p) => if list.contains(acc, p) { acc } else { acc ++ [p] })
+}
+
+# ---- the corpora ----
+
+fn sens_vals() -> List[Float] = [-1.00024414062500, -0.99975585937500, 0.99975585937500, 1.00024414062500]
+fn sens_a(i: Int, k: Int) -> Float = sens_vals()[(i * 131 + k * 73 + (i * k) % 17 * 29 + (i + k) % 7 * 13) % 4]
+fn sens_b(k: Int, j: Int) -> Float = sens_vals()[(k * 137 + j * 79 + (k * j) % 17 * 31 + (k + j) % 7 * 11) % 4]
+fn unit_a(i: Int, k: Int) -> Float = to_float((i * 41 + k * 59 + (i * k) % 23 * 13 + (i * 5 + k) % 7) % 3 - 1)
+fn unit_b(k: Int, j: Int) -> Float = to_float((k * 37 + j * 53 + (k * j) % 19 * 11 + (k * 3 + j) % 7) % 3 - 1)
+fn bias_of(j: Int) -> Float = signum(j % 2 == 0) * to_float(131 + (j * 43 + 17) % 125) / 32768.0
+
+fn witness_a(i: Int, p: Int, ws: List[Int]) -> Float = {
+  let w = ws[i % len(ws)]
+  let c = ws[(i + 1) % len(ws)]
+  if p == w { 1.0 + EPS12 } else if p == c { -1.0 } else { 0.0 }
+}
+fn witness_b(p: Int, j: Int, ws: List[Int]) -> Float = {
+  let w = ws[j % len(ws)]
+  let c = ws[(j + 1) % len(ws)]
+  if p == w { 1.0 + EPS12 } else if p == c { -1.0 } else { 0.0 }
+}
+fn witness_ones(p: Int, ws: List[Int]) -> Float = if list.contains(ws, p) { 1.0 } else { 0.0 }
+
+fn single_value(i: Int, p: Int) -> Float = signum((i + p) % 2 == 0) * (1.0 + EPS23)
+fn single_hot_b(p: Int, j: Int, ws: List[Int]) -> Float = if p == ws[j % len(ws)] { signum(j % 2 == 0) } else { 0.0 }
+fn single_hot_a(i: Int, p: Int, ws: List[Int]) -> Float = if p == ws[i % len(ws)] { signum(i % 2 == 0) } else { 0.0 }
+
+# The general corpus mixes same-sign accumulation, severe cancellation,
+# powers of two and values whose lowest F32 significand bits are set. It is
+# rounded to F32 at generation so the host reference reads exactly the bit
+# patterns the device is given; that is not a narrowing of the contract.
+fn pow2_scales() -> List[Float] = [0.0625, 0.25, 1.0, 4.0, 16.0]
+fn a_general(i: Int, k: Int) -> Float = {
+  let base = math.sin(to_float(i * 257 + k * 13 + 1))
+  let reg = i % 4
+  if reg == 0 {
+    narrow.round_f32(0.5 + math.abs(base) * 1.25)
+  } else if reg == 1 {
+    narrow.round_f32(signum(k % 2 == 0) * (1.0 + 0.001 * base))
+  } else if reg == 2 {
+    narrow.round_f32(pow2_scales()[(i + k) % 5] * (1.0 + 0.37 * base))
+  } else {
+    narrow.round_f32(signum((i + k) % 2 == 0) * (1.0 + 0.25 * math.abs(base) + to_float(1 + (i * 7 + k * 11) % 15) * EPS23))
+  }
+}
+fn b_general(k: Int, j: Int) -> Float = {
+  let base = math.cos(to_float(k * 131 + j * 7 + 3))
+  if j % 3 == 0 {
+    narrow.round_f32(0.5 + math.abs(base) * 0.75)
+  } else if j % 3 == 1 {
+    narrow.round_f32(pow2_scales()[(k * 3 + j) % 5] * (0.5 + 0.43 * base))
+  } else {
+    narrow.round_f32(signum((k + j) % 2 == 0) * (0.75 + 0.5 * math.abs(base) + to_float(1 + (k * 5 + j * 13) % 15) * EPS23))
+  }
+}
+
+# This reference knows no factory plan and no device accumulation order.
+fn reference(m: Int, n: Int, k: Int, a: List[Float], b: List[Float]) -> List[Float] =
+  list.map(range(0, m * n), x => list.fold(range(0, k), 0.0, (s, p) => s + a[x / n * k + p] * b[p * n + x % n]))
+
+# The absolute-value condition sum the general envelope is built from. It is a
+# second pass rather than a pair carried through one, because a tuple per inner
+# step costs more than reading the operands twice.
+fn condition(m: Int, n: Int, k: Int, a: List[Float], b: List[Float]) -> List[Float] =
+  list.map(range(0, m * n), x => list.fold(range(0, k), 0.0, (s, p) => s + math.abs(a[x / n * k + p] * b[p * n + x % n])))
+
+# Exactness of the lattice tiers is checked as the arithmetic fact it is: the
+# value is an integer multiple of 1/den and that integer stays inside 2^24, so
+# it is an F32 number whatever order the device summed it in. This is both the
+# proof written in the design document and far cheaper than rounding each lane.
+fn dyadic_exact(xs: List[Float], den: Float) -> Bool =
+  list.all(xs, x => {
+    let scaled = x * den
+    math.abs(scaled) < 16777216.0 && scaled == math.round_even(scaled)
+  })
+
+# Every control operand is drawn from {-1, 0, 1}, the values no float format
+# this file mentions disturbs; membership is a comparison, not a rounding.
+fn control_exact(xs: List[Float]) -> Bool = list.all(xs, x => x == 0.0 || x == 1.0 || x == -1.0)
+
+# ---- device plumbing ----
+
+fn upload(xs: List[Float], poison: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.f32(x)))?
+  Ok(b)
+}
+fn out_f32(m: Int, n: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, (m + SENT_ROWS) * n)?
+  gpu.copy_from_host(b, list.map(fill((m + SENT_ROWS) * n, OUT_SENTINEL), x => narrow.f32(x)))?
+  Ok(b)
+}
+fn download(b: DeviceBuffer[F32]) -> Result[List[Float], ForeignError] !Gpu = {
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+}
+
+# One verdict over the WHOLE buffer: the live matrix against its independent
+# answer, and the sentinel rows against the value they were written with. An
+# empty `env` means the scalar bound applies to every live lane.
+fn judge(name: String, m: Int, n: Int, got: List[Float], want_c: List[Float], tol: Float,
+  env: List[Float], sentinel: Float) -> (Bool, String, Bool) = {
+  let want = want_c ++ fill(SENT_ROWS * n, sentinel)
+  require(len(got) == len(want), "${name} readback length")
+  let use_env = len(env) > 0
+  require(not use_env || len(env) == m * n, "${name} envelope length")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  var ratio = 0.0
+  var shown = 0.0
+  for i in range(0, len(want)) {
+    let finite = got[i] == got[i] && got[i] != INFINITY && got[i] != 0.0 - INFINITY
+    let err = math.abs(got[i] - want[i])
+    let bound = if i >= m * n { 0.0 } else if use_env { env[i] } else { tol }
+    if not finite || err > bound {
+      bad = bad + 1
+      if i >= m * n { over = over + 1 }
+      if i < m * n && i % n == n - 1 { last = last + 1 }
+    }
+    if not finite { nonfinite = nonfinite + 1 }
+    if finite && i < m * n {
+      worst = math.max(worst, err)
+      shown = math.max(shown, bound)
+      if bound > 0.0 { ratio = math.max(ratio, err / bound) }
+    }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=${shown} max-ratio=${ratio}", not use_env)
+}
+
+fn exact_case(e: Entry3[F32, F32, F32], m: Int, n: Int, poison: Int, a: List[Float], b: List[Float],
+  want: List[Float], name: String) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let da = upload(a, poison)?
+  let db = upload(b, poison)?
+  let o = out_f32(m, n)?
+  gpu.launch_entry3(e, gpu.buffer_arg(da), gpu.buffer_arg(db), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = download(o)?
+  let empty: List[Float] = []
+  let verdict = judge(name, m, n, got, want, 0.0, empty, OUT_SENTINEL)
+  gpu.free(da)?
+  gpu.free(db)?
+  gpu.free(o)?
+  Ok(verdict)
+}
+
+fn scale_case(e: Entry4[F32, F32, F32, F32], m: Int, n: Int, poison: Int, a: List[Float], b: List[Float],
+  want: List[Float], name: String) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let da = upload(a, poison)?
+  let db = upload(b, poison)?
+  let o = out_f32(m, n)?
+  gpu.launch_entry4(e, gpu.buffer_arg(da), gpu.buffer_arg(db), gpu.scalar_arg(narrow.f32(ALPHA)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = download(o)?
+  let empty: List[Float] = []
+  let verdict = judge(name, m, n, got, want, 0.0, empty, OUT_SENTINEL)
+  gpu.free(da)?
+  gpu.free(db)?
+  gpu.free(o)?
+  Ok(verdict)
+}
+
+fn bias_case(e: Entry4[F32, F32, F32, BF16], m: Int, n: Int, poison: Int, a: List[Float], b: List[Float],
+  biases: List[Float], want: List[Float], name: String) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let da = upload(a, poison)?
+  let db = upload(b, poison)?
+  let dbias: DeviceBuffer[F32] = gpu.alloc(F32, n + poison)?
+  gpu.copy_from_host(dbias, list.map(biases ++ fill(poison, INFINITY), x => narrow.f32(x)))?
+  let o: DeviceBuffer[BF16] = gpu.alloc(BF16, (m + SENT_ROWS) * n)?
+  gpu.copy_from_host(o, list.map(fill((m + SENT_ROWS) * n, BIAS_SENTINEL), x => narrow.bf16(x)))?
+  gpu.launch_entry4(e, gpu.buffer_arg(da), gpu.buffer_arg(db), gpu.buffer_arg(dbias), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = list.map(gpu.copy_to_host(o)?, x => narrow.to_f64(x))
+  let empty: List[Float] = []
+  let verdict = judge(name, m, n, got, want, 0.0, empty, BIAS_SENTINEL)
+  gpu.free(da)?
+  gpu.free(db)?
+  gpu.free(dbias)?
+  gpu.free(o)?
+  Ok(verdict)
+}
+
+fn general_case(e: Entry3[F32, F32, F32], m: Int, n: Int, poison: Int, a: List[Float], b: List[Float],
+  want: List[Float], env: List[Float], name: String) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let da = upload(a, poison)?
+  let db = upload(b, poison)?
+  let o = out_f32(m, n)?
+  gpu.launch_entry3(e, gpu.buffer_arg(da), gpu.buffer_arg(db), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = download(o)?
+  let verdict = judge(name, m, n, got, want, 0.0, env, OUT_SENTINEL)
+  gpu.free(da)?
+  gpu.free(db)?
+  gpu.free(o)?
+  Ok(verdict)
+}
+
+# ---- one shape ----
+
+fn run_shape(q: Int, tiles: (Int, Int, Int), poison: Int) -> Result[List[(Bool, String, Bool)], ForeignError] !Gpu = {
+  let (m, n, k) = shapes()[q]
+  let (tm, tn, tk) = tiles
+  let ws = witness_ks(k, tk)
+  require(len(ws) >= 2, "shape ${q} needs at least two witness K positions")
+  let ai = gpu.arg_in([m, k], [tm, tk], [Axis(0), Free])
+  let bi = gpu.arg_in([k, n], [tk, tn], [Free, Axis(1)])
+  let co = gpu.arg_out([m, n], [tm, tn])
+  let plain: Entry3[F32, F32, F32] = gpu.entry3("f32gemm_${q}_identity", ai, bi, co, [])
+  let scaled: Entry4[F32, F32, F32, F32] = gpu.entry4("f32gemm_${q}_scale", ai, bi, gpu.arg_scalar(), co, [])
+  let fused: Entry4[F32, F32, F32, BF16] = gpu.entry4("f32gemm_${q}_bias", ai, bi,
+    gpu.arg_in([1, n], [1, tn], [Free, Axis(1)]), co, [])
+  let prefix = "f32gemm shape=${q} ${m}x${n}x${k}"
+
+  # The two-term and one-term witnesses: closed-form answers, independent of
+  # any summation order. A sampled F64 fold re-derives them from the matrices
+  # actually uploaded, so a construction mistake cannot pass as an answer.
+  let wa_a = matrix(m, k, (i, p) => witness_a(i, p, ws))
+  let wa_b = matrix(k, n, (p, _j) => witness_ones(p, ws))
+  let wb_a = matrix(m, k, (_i, p) => witness_ones(p, ws))
+  let wb_b = matrix(k, n, (p, j) => witness_b(p, j, ws))
+  let sa_a = matrix(m, k, single_value)
+  let sa_b = matrix(k, n, (p, j) => single_hot_b(p, j, ws))
+  let sb_a = matrix(m, k, (i, p) => single_hot_a(i, p, ws))
+  let sb_b = matrix(k, n, single_value)
+  let two_term = fill(m * n, EPS12)
+  let sa_want = list.map(range(0, m * n), x => {
+    let j = x % n
+    single_value(x / n, ws[j % len(ws)]) * signum(j % 2 == 0)
+  })
+  let sb_want = list.map(range(0, m * n), x => {
+    let i = x / n
+    signum(i % 2 == 0) * single_value(ws[i % len(ws)], x % n)
+  })
+  let sample = (a: List[Float], b: List[Float], want: List[Float], why: String) => {
+    let rows = list.map(range(0, imin(m, 8)), r => r * (m / imin(m, 8)))
+    let cols = list.map(range(0, imin(n, 8)), c => c * (n / imin(n, 8)))
+    for i in rows {
+      for j in cols {
+        let s = list.fold(range(0, k), 0.0, (acc, p) => acc + a[i * k + p] * b[p * n + j])
+        require(s == want[i * n + j], "shape ${q} ${why} closed form at ${i},${j}: fold ${s}")
+      }
+    }
+  }
+  sample(wa_a, wa_b, two_term, "witness-a")
+  sample(wb_a, wb_b, two_term, "witness-b")
+  sample(sa_a, sa_b, sa_want, "single-a")
+  sample(sb_a, sb_b, sb_want, "single-b")
+  require(narrow.round_tf32(1.0 + EPS12) == 1.0 && narrow.round_f16(1.0 + EPS12) == 1.0 && narrow.round_bf16(1.0 + EPS12) == 1.0,
+    "shape ${q} two-term witness survives narrowing")
+  require(narrow.round_tf32(1.0 + EPS23) == 1.0 && narrow.round_f16(1.0 + EPS23) == 1.0 && narrow.round_bf16(1.0 + EPS23) == 1.0,
+    "shape ${q} one-term witness survives narrowing")
+  require(narrow.round_tf32(1.0 + EPS12) * 1.0 - 1.0 * 1.0 == 0.0, "shape ${q} narrowed two-term answer is not zero")
+  require(list.all([0.0, 1.0, -1.0], x => narrow.round_tf32(x) == x && narrow.round_f16(x) == x && narrow.round_bf16(x) == x),
+    "the control value set must survive every narrowing")
+  require(control_exact(wa_b) && control_exact(wb_a), "shape ${q} witness controls must stay in the control value set")
+  require(control_exact(sa_b) && control_exact(sb_a), "shape ${q} one-hot controls must stay in the control value set")
+
+  # The dense exact lattices, and the epilogues over the A-sensitive one.
+  let la_a = matrix(m, k, sens_a)
+  let la_b = matrix(k, n, unit_b)
+  let lb_a = matrix(m, k, unit_a)
+  let lb_b = matrix(k, n, sens_b)
+  let la = reference(m, n, k, la_a, la_b)
+  let lb = reference(m, n, k, lb_a, lb_b)
+  let biases = list.map(range(0, n), bias_of)
+  let bias_want = list.map(range(0, m * n), x => narrow.round_bf16(math.max(la[x] + biases[x % n], 0.0)))
+  # The epilogue faults only have to be separable, so the three wrong orders
+  # are built over a bounded prefix of lanes rather than the whole matrix.
+  let probe = imin(m * n, 8192)
+  let differs = (f: fn(Int) -> Float) => list.fold(range(0, probe), 0, (s, x) => s + if f(x) != bias_want[x] { 1 } else { 0 })
+  require(differs(x => narrow.round_bf16(math.max(narrow.round_bf16(la[x]) + narrow.round_bf16(biases[x % n]), 0.0))) > 0,
+    "shape ${q} early BF16 conversion is indistinguishable")
+  require(differs(x => narrow.round_bf16(math.max(la[x], 0.0) + biases[x % n])) > 0,
+    "shape ${q} ReLU before bias is indistinguishable")
+  require(differs(x => narrow.round_bf16(math.max(la[x], 0.0))) > 0,
+    "shape ${q} a missing bias is indistinguishable")
+  require(list.any(range(0, m), i => bias_want[i * n + n - 1] != narrow.round_bf16(math.max(la[i * n + n - 1], 0.0))),
+    "shape ${q} last bias column unused")
+  require(dyadic_exact(la, 4096.0) && dyadic_exact(lb, 4096.0),
+    "shape ${q} lattice sums must be F32 exact in any order")
+  require(dyadic_exact(biases, 32768.0), "shape ${q} bias row must be a multiple of 1/32768")
+  require(list.any(la_a, x => narrow.round_tf32(x) != x && narrow.round_f16(x) != x && narrow.round_bf16(x) != x),
+    "shape ${q} lattice A needs values no low precision format holds")
+  require(list.any(lb_b, x => narrow.round_tf32(x) != x && narrow.round_f16(x) != x && narrow.round_bf16(x) != x),
+    "shape ${q} lattice B needs values no low precision format holds")
+  require(control_exact(la_b) && control_exact(lb_a),
+    "shape ${q} lattice controls must stay in the control value set")
+  # A carried sum that is narrowed has to be visible: the first K block's own
+  # partial sums already leave the TF32 grid.
+  let kb = imin(tk, k)
+  let partials = list.map(range(0, imin(m, 8)), i =>
+      list.fold(range(0, kb), 0.0, (s, p) => s + la_a[i * k + p] * la_b[p * n]))
+  require(list.any(partials, s => narrow.round_tf32(s) != s), "shape ${q} carried sum narrowing is invisible")
+  let scale_want = list.map(la, x => x * ALPHA)
+  require(dyadic_exact(scale_want, 32768.0), "shape ${q} scaled lattice must stay F32 exact")
+  require(dyadic_exact(list.map(range(0, probe), x => la[x] + biases[x % n]), 32768.0),
+    "shape ${q} biased lattice must stay F32 exact")
+
+  # The general corpus and its pre-registered envelope.
+  let ga = matrix(m, k, a_general)
+  let gb = matrix(k, n, b_general)
+  let g_want = reference(m, n, k, ga, gb)
+  let g_cond = condition(m, n, k, ga, gb)
+  let u32 = math.ldexp(1.0, -24)
+  let u64 = math.ldexp(1.0, -53)
+  let kf = to_float(k)
+  let g2k = (2.0 * kf * u32) / (1.0 - 2.0 * kf * u32)
+  let gk64 = (kf * u64) / (1.0 - kf * u64)
+  let g_env = list.map(g_cond, s => (4.0 * g2k + gk64) * s)
+  require(list.any(ga, x => narrow.round_tf32(x) != x && narrow.round_f16(x) != x && narrow.round_bf16(x) != x),
+    "shape ${q} general A needs values no low precision format holds")
+  require(list.any(gb, x => narrow.round_tf32(x) != x && narrow.round_f16(x) != x && narrow.round_bf16(x) != x),
+    "shape ${q} general B needs values no low precision format holds")
+  require(list.all(g_env, e => e > 0.0), "shape ${q} general envelope must be positive")
+
+  var lines: List[(Bool, String, Bool)] = []
+  lines = lines ++ [exact_case(plain, m, n, poison, wa_a, wa_b, two_term, "${prefix} witness-a")?]
+  lines = lines ++ [exact_case(plain, m, n, poison, wb_a, wb_b, two_term, "${prefix} witness-b")?]
+  lines = lines ++ [exact_case(plain, m, n, poison, sa_a, sa_b, sa_want, "${prefix} single-a")?]
+  lines = lines ++ [exact_case(plain, m, n, poison, sb_a, sb_b, sb_want, "${prefix} single-b")?]
+  lines = lines ++ [exact_case(plain, m, n, poison, la_a, la_b, la, "${prefix} lattice-a")?]
+  lines = lines ++ [exact_case(plain, m, n, poison, lb_a, lb_b, lb, "${prefix} lattice-b")?]
+  lines = lines ++ [scale_case(scaled, m, n, poison, la_a, la_b, scale_want, "${prefix} scale")?]
+  lines = lines ++ [bias_case(fused, m, n, poison, la_a, la_b, biases, bias_want, "${prefix} bias")?]
+  lines = lines ++ [general_case(plain, m, n, poison, ga, gb, g_want, g_env, "${prefix} general")?]
+  Ok(lines)
+}
+
+fn read_cubin(path: String) -> Bytes !io =
+  match io.with_fs_real(() => io.read_bytes(path)) {
+    Ok(b) -> b
+    Err(e) -> panic("f32gemm_diff: cannot read ${path}: ${e.message}")
+  }
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("f32gemm_diff: not a number: ${s}")
+}
+
+fn suffix_name(g: Int) -> String = ["identity", "scale", "bias"][g % 3]
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  # One architecture name, then one (cubin, tm, tn, tk) group per recorded
+  # kernel. Both the count and the tiles come from the recorder: this file
+  # derives the expected group count from its own shape table instead, so a
+  # factory that records a different set makes the two derivations disagree.
+  if len(ps) < 1 || (len(ps) - 1) % 4 != 0 {
+    io.eprintln("usage: f32gemm_diff <arch> then, per kernel, <cubin> <tm> <tn> <tk>")
+    io.exit(2)
+  }
+  let groups = (len(ps) - 1) / 4
+  if groups != len(shapes()) * 3 {
+    io.eprintln("f32gemm_diff: receipt names ${groups} kernels, the host corpus expects ${len(shapes()) * 3}")
+    io.exit(2)
+  }
+  var kernels: Map[String, Bytes] = map.empty()
+  var tiles: List[(Int, Int, Int)] = []
+  for g in range(0, groups) {
+    let name = "f32gemm_${g / 3}_${suffix_name(g)}"
+    kernels = map.insert(kernels, name, read_cubin(ps[1 + g * 4]))
+    tiles = tiles ++ [(int_arg(ps[2 + g * 4]), int_arg(ps[3 + g * 4]), int_arg(ps[4 + g * 4]))]
+  }
+  let ts = tiles
+  # Every entry of one shape comes from one plan, so its three groups must
+  # carry one triple; a recorder that drifts between them is a bug, not a
+  # launch parameter.
+  for q in range(0, len(shapes())) {
+    require(ts[q * 3] == ts[q * 3 + 1] && ts[q * 3] == ts[q * 3 + 2],
+      "shape ${q} entries disagree about the plan's tiles")
+  }
+  # Poison is the largest out-of-allocation read a lost PadZero could make,
+  # over every shape and both operands, rounded up to a power of two.
+  let need = list.fold(range(0, len(shapes())), 0, (acc, q) => {
+    let (m, n, k) = shapes()[q]
+    let (tm, tn, tk) = ts[q * 3]
+    let ea = round_up(m, tm) * round_up(k, tk) - m * k
+    let eb = round_up(k, tk) * round_up(n, tn) - k * n
+    let ec = round_up(n, tn) - n
+    let most = if ea > eb { ea } else { eb }
+    let here = if most > ec { most } else { ec }
+    if here > acc { here } else { acc }
+  })
+  let poison = pow2_at_least(if need > POISON_FLOOR { need } else { POISON_FLOOR })
+  let result: Result[List[(Bool, String, Bool)], ForeignError] = gpu.with_gpu_real(kernels, () => {
+    var lines: List[(Bool, String, Bool)] = []
+    for q in range(0, len(shapes())) { lines = lines ++ run_shape(q, ts[q * 3], poison)? }
+    Ok(lines)
+  })
+  let lines = match result {
+    Ok(v) -> v
+    Err(e) -> panic("f32gemm device refused: ${e}")
+  }
+  println("  arch ${ps[0]} poison=${poison} sentinel-rows=${SENT_ROWS}")
+  var failures = 0
+  var exact = 0
+  var tolerance = 0
+  for (ok, line, is_exact) in lines {
+    println("${if ok { "PASS" } else { "FAIL" }} ${line}")
+    if not ok { failures = failures + 1 }
+    if is_exact { exact = exact + 1 } else { tolerance = tolerance + 1 }
+  }
+  println("tiers exact=${exact} tolerance=${tolerance}")
+  println("tile-gpu-diff: ${if failures == 0 { "pass" } else { "fail" }}")
+  if failures != 0 { io.exit(1) }
+})

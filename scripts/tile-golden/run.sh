@@ -565,6 +565,7 @@ kernels=(
   matmul_sm90 matmul_sm100
   matmul_f16_sm90 matmul_f16_sm100 matmul_i8_sm90 matmul_i8_sm100
   gemm_f16 gemm_f16_sm90 gemm_f16_sm100 gemm_scale_f16 gemm_bias_relu_f16 gemm_f16_tail gemm_f16_tail_sm90 gemm_f16_tail_sm100 gemm_scale_f16_tail gemm_bias_relu_f16_tail gemm_f16_m_tail gemm_f16_n_tail gemm_f16_k_tail gemm_f16_short_k
+  gemm_f32 gemm_f32_sm90 gemm_f32_sm100 gemm_scale_f32 gemm_bias_relu_f32 gemm_f32_tail gemm_f32_tail_sm90 gemm_f32_tail_sm100 gemm_scale_f32_tail gemm_bias_relu_f32_tail gemm_f32_m_tail gemm_f32_n_tail gemm_f32_k_tail gemm_f32_short_k
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -734,8 +735,9 @@ mutants=(
   flash-output-f64 flash-output-one-f64 flash-output-bf16
   flash-exp-swapped flash-exp-ftz-dropped flash-div-exact flash-div-ftz-dropped flash-l-rounded flash-p-unrounded
   flash-demo-scale-constant flash-demo-last-kv flash-demo-no-rescale
-  f16gemm-type-rejections gemm-type-rejections
+  f16gemm-type-rejections gemm-type-rejections f32gemm-type-rejections
   f16gemm-acc-f16 f16gemm-k-floor f16gemm-bias-after-convert f16gemm-relu-before-bias f16gemm-scale-dropped f16gemm-no-pad f16gemm-out-roundup f16gemm-bias-short
+  f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-narrowed f32gemm-carry-zeroed
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -1061,9 +1063,9 @@ check_global_syms_symbols() { # cubin
 # between.
 kernel_arch() { # kernel
   case "$1" in
-    gemm_f16_sm100|gemm_f16_tail_sm100|flash_bf16_tail_sm100_d64|flash_bf16_tail_sm100_d128|gemm_bf16_sm100|gemm_bias_relu_bf16_sm100|gemm_bf16_tail_sm100|gemm_bias_relu_bf16_tail_sm100|matmul_f16_tail_sm100|matmul_i8_tail_sm100|matmul_f16_sm100|matmul_i8_sm100|matmul_sm100|flash_bf16_sm100_d64|flash_bf16_sm100_d128|dtype_e4m3|dtype_e5m2|dtype_e8m0|e8m0_source|dtype_e2m1|mmaf_scaled_e4m3|mmaf_scaled_e5m2|mmaf_scaled_fp4_e8m0_v16|mmaf_scaled_fp4_e8m0_v32|mmaf_scaled_fp4_e4m3_v16|mmaf_scaled_e5m2_acc|mmaf_scaled_fp4_e8m0_v16_acc) echo sm_100 ;;
+    gemm_f32_sm100|gemm_f32_tail_sm100|gemm_f16_sm100|gemm_f16_tail_sm100|flash_bf16_tail_sm100_d64|flash_bf16_tail_sm100_d128|gemm_bf16_sm100|gemm_bias_relu_bf16_sm100|gemm_bf16_tail_sm100|gemm_bias_relu_bf16_tail_sm100|matmul_f16_tail_sm100|matmul_i8_tail_sm100|matmul_f16_sm100|matmul_i8_sm100|matmul_sm100|flash_bf16_sm100_d64|flash_bf16_sm100_d128|dtype_e4m3|dtype_e5m2|dtype_e8m0|e8m0_source|dtype_e2m1|mmaf_scaled_e4m3|mmaf_scaled_e5m2|mmaf_scaled_fp4_e8m0_v16|mmaf_scaled_fp4_e8m0_v32|mmaf_scaled_fp4_e4m3_v16|mmaf_scaled_e5m2_acc|mmaf_scaled_fp4_e8m0_v16_acc) echo sm_100 ;;
     dtype_e5m3|mmaf_scaled_e5m3|mmaf_scaled_fp4_e5m3_v32) echo sm_107 ;;
-    gemm_f16_sm90|gemm_f16_tail_sm90|flash_bf16_tail_sm90_d64|flash_bf16_tail_sm90_d128|gemm_bf16_sm90|gemm_bf16_tail_sm90|matmul_f16_tail_sm90|matmul_f16_sm90|matmul_i8_sm90|matmul_sm90|flash_bf16_sm90_d64|flash_bf16_sm90_d128) echo sm_90 ;;
+    gemm_f32_sm90|gemm_f32_tail_sm90|gemm_f16_sm90|gemm_f16_tail_sm90|flash_bf16_tail_sm90_d64|flash_bf16_tail_sm90_d128|gemm_bf16_sm90|gemm_bf16_tail_sm90|matmul_f16_tail_sm90|matmul_f16_sm90|matmul_i8_sm90|matmul_sm90|flash_bf16_sm90_d64|flash_bf16_sm90_d128) echo sm_90 ;;
     view_atomic_bf16) echo sm_89 ;;
     *) echo "$gpu_name" ;;
   esac
@@ -3558,6 +3560,23 @@ if run_item gemm-type-rejections; then
   echo "PASS  gemm factory: unsupported input formats, wrong accumulator, wrong output and wrong operand lists refused"
 fi
 
+if run_item f32gemm-type-rejections; then
+  # F32 GEMM refuses TF32 input format (no GemmElem[TF32] impl) and mismatched
+  # accumulator or output epilogue types at check time.
+  project "$work/f32gemm-rejected" "$root/packages/tileir"
+  mv "$work/f32gemm-rejected/src/main.dawn" "$work/f32gemm-rejected/src/kernels.dawn"
+  cp "$here/f32gemm-rejected.dawn" "$work/f32gemm-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/f32gemm-rejected" > "$work/f32gemm-rejected.out" 2>&1; then
+    fail "f32gemm-type-rejections: invalid F32 GEMM formats or epilogues were accepted"
+  fi
+  sed -n '/^error:/p' "$work/f32gemm-rejected.out" > "$work/f32gemm-rejected.errors"
+  cmp -s "$here/f32gemm-rejected.expected" "$work/f32gemm-rejected.errors" || {
+    diff -u "$here/f32gemm-rejected.expected" "$work/f32gemm-rejected.errors" >&2 || true
+    fail "f32gemm-type-rejections: the expected checker refusals changed"
+  }
+  echo "PASS  f32gemm factory: TF32 input and mismatched epilogue types refused"
+fi
+
 # These GEMM faults are legal recordings with wrong numbers. The goldens must
 # move on both backends; tile-gpu-diff's gemm family runs the cubins and holds
 # the independent reference against them.
@@ -3599,6 +3618,22 @@ if run_item f16gemm-out-roundup; then
 fi
 if run_item f16gemm-bias-short; then
   gemm_mutant f16gemm-bias-short gemm_bias_relu_f16_tail
+fi
+
+if run_item f32gemm-narrow-a; then
+  gemm_mutant f32gemm-narrow-a gemm_f32_tail
+fi
+if run_item f32gemm-narrow-b; then
+  gemm_mutant f32gemm-narrow-b gemm_f32_tail
+fi
+if run_item f32gemm-narrow-both; then
+  gemm_mutant f32gemm-narrow-both gemm_f32_tail
+fi
+if run_item f32gemm-carry-narrowed; then
+  gemm_mutant f32gemm-carry-narrowed gemm_f32_tail
+fi
+if run_item f32gemm-carry-zeroed; then
+  gemm_mutant f32gemm-carry-zeroed gemm_f32_tail
 fi
 
 if run_item gemm-bias-after-convert; then

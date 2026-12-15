@@ -1,0 +1,14 @@
+# F32 inputs select F32 accumulation through the associated type, and the
+# factory intentionally offers no TF32 GEMM impl. These calls must fail in the
+# checker, before recording or assembling any program.
+use std/narrow.{F16, F32, TF32}
+use tileir/dev.{Dev, Tile}
+use kernels.{Generic, gemm_record, mm_shape}
+
+fn keep_f16(acc: Tile[F16]) -> Tile[F16] !Dev = acc
+fn keep_f32(acc: Tile[F32]) -> Tile[F32] !Dev = acc
+fn keep_tf32(acc: Tile[TF32]) -> Tile[TF32] !Dev = acc
+
+pub fn no_tf32_gemm() -> Unit = { let _p = gemm_record("g", TF32, F32, Generic, mm_shape(), keep_f32) }
+pub fn wrong_f16_epilogue() -> Unit = { let _p = gemm_record("g", F32, F32, Generic, mm_shape(), keep_f16) }
+pub fn wrong_tf32_output() -> Unit = { let _p = gemm_record("g", F32, TF32, Generic, mm_shape(), keep_tf32) }
