@@ -3274,6 +3274,148 @@ cat "$work/f16gemm.out"
   { cat "$work/f16gemm.err" >&2; fail "f16gemm independent reference disagreed"; }
 echo "PASS  f16gemm: typed host launches, exact lattice and fixed general tolerance on $gpu_name"
 
+# F32-input / F32-accumulator GEMM (N1b). The contract is that the uploaded F32
+# bit patterns are the numbers multiplied: no operand and no carried sum is
+# quietly replaced by a TF32, F16 or BF16 one. The witness corpora of
+# f32gemm_diff.dawn make that falsifiable at zero tolerance, so the faults below
+# run first and each one has to turn a NAMED oracle red while leaving a control
+# green. Unlike the f16 family, this one never writes the plan's tiles down: the
+# recorder prints `tiles <kernel> <tm> <tn> <tk>` with the values the factory
+# actually selected and the host derives its own expected group count, so the
+# two sides disagree rather than agreeing on a stale constant.
+f32gemm_record() { # output directory; fills f32gemm_args
+  local out="$1" k count
+  mkdir -p "$out"
+  "$root/bin/dawn" run "$asm_proj" -- --f32gemm-record "$gpu_name" "$out" > "$out/record.out" 2> "$out/record.err" ||
+    { cat "$out/record.err" >&2; fail "f32gemm recording failed"; }
+  count="$(sed -n 's/^kernels //p' "$out/record.out" | tail -n 1)"
+  [ -n "$count" ] || fail "f32gemm recording reported no kernel count"
+  f32gemm_args=()
+  for k in $(sed -n 's/^tiles \([^ ]*\) .*/\1/p' "$out/record.out"); do
+    assemble_golden "$k" "$out/$k.tilebc" "$out/$k.cubin"
+    f32gemm_args+=("$out/$k.cubin" $(sed -n "s/^tiles $k //p" "$out/record.out"))
+  done
+  [ "${#f32gemm_args[@]}" = "$((4 * count))" ] ||
+    fail "f32gemm recording named tiles for $((${#f32gemm_args[@]} / 4)) of the $count kernels it recorded"
+}
+build_native "$root/std" "$work/f32gemm.bin" "$here/f32gemm_diff.dawn"
+f32_tail4='f32gemm shape=4 301x203x299'
+f32_whole0='f32gemm shape=0 256x256x256'
+f32_short5='f32gemm shape=5 64x64x17'
+for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-narrowed f32gemm-carry-zeroed \
+  f16gemm-k-floor f16gemm-no-pad f16gemm-out-roundup f16gemm-scale-dropped f16gemm-bias-after-convert \
+  f16gemm-relu-before-bias f16gemm-bias-short; do
+  variant="$work/f32-$m-tree"
+  mkdir -p "$variant/scripts/tile-golden"
+  cp "$golden/kernels.dawn" "$variant/scripts/tile-golden/kernels.dawn"
+  python3 "$golden/mutate.py" "$m" "$variant"
+  cp "$variant/scripts/tile-golden/kernels.dawn" "$asm_proj/src/main.dawn"
+  f32gemm_record "$work/f32-$m-out"
+  cp "$golden/kernels.dawn" "$asm_proj/src/main.dawn"
+  rc=0
+  device "$work/f32gemm.bin" "$gpu_name" "${f32gemm_args[@]}" > "$work/f32-$m-out/device.out" 2> "$work/f32-$m-out/device.err" || rc=$?
+  cat "$work/f32-$m-out/device.out"
+  [ "$rc" != 0 ] && [ "$(verdict_of "$work/f32-$m-out/device.out")" = fail ] ||
+    { cat "$work/f32-$m-out/device.err" >&2; fail "$m did not fail numerically on the F32 corpus"; }
+  # An operand narrowed on one side must leave the other side's witnesses
+  # alone: that is what separates "the inputs lost bits" from "the answer is
+  # wrong somehow". narrow-both has no green control and says so.
+  case "$m" in
+    f32gemm-narrow-a)
+      reds=("$f32_tail4 witness-a" "$f32_tail4 single-a" "$f32_tail4 lattice-a")
+      greens=("$f32_tail4 witness-b" "$f32_tail4 single-b" "$f32_tail4 lattice-b") ;;
+    f32gemm-narrow-b)
+      reds=("$f32_tail4 witness-b" "$f32_tail4 single-b" "$f32_tail4 lattice-b")
+      greens=("$f32_tail4 witness-a" "$f32_tail4 single-a" "$f32_tail4 lattice-a") ;;
+    f32gemm-narrow-both)
+      reds=("$f32_tail4 witness-a" "$f32_tail4 witness-b" "$f32_tail4 single-a" "$f32_tail4 single-b" "$f32_tail4 lattice-a" "$f32_tail4 lattice-b")
+      greens=() ;;
+    f32gemm-carry-narrowed|f32gemm-carry-zeroed)
+      reds=("$f32_tail4 lattice-a" "$f32_tail4 lattice-b")
+      greens=("$f32_short5 lattice-a" "$f32_short5 lattice-b") ;;
+    f16gemm-k-floor)
+      reds=("$f32_tail4 lattice-a"); greens=("$f32_whole0 lattice-a") ;;
+    f16gemm-scale-dropped)
+      reds=("$f32_tail4 scale"); greens=("$f32_tail4 bias" "$f32_tail4 lattice-a") ;;
+    f16gemm-no-pad)
+      reds=(); greens=("$f32_tail4 lattice-a") ;;
+    *)
+      reds=("$f32_tail4 bias"); greens=("$f32_tail4 lattice-a") ;;
+  esac
+  for want in "${reds[@]}"; do
+    grep -q "^FAIL $want " "$work/f32-$m-out/device.out" || fail "$m missed $want"
+  done
+  for want in "${greens[@]}"; do
+    grep -q "^PASS $want " "$work/f32-$m-out/device.out" || fail "$m broke $want"
+  done
+  # A lost PadZero is confined to the recordings it was removed from, and the
+  # F32 plans make that the sharper claim. Only `gemm_record_with`'s two
+  # operands lose their padding, so every `trace3` identity tier must stay
+  # green on EVERY shape while at least one `trace4` tier goes red. Measured
+  # on 13.5.37: with tk halved for 4-byte operands the unmasked overrun at
+  # 301x203x299 answers lane for lane like the padded read, and the shape whose
+  # operands are a single partial tile (64x64x17, where A is read up to
+  # (256-1)*17+64 = 4399 against 1088 live elements) is the one that reaches
+  # poison. Naming a shape here would therefore be pinning this plan's
+  # geometry, not the fault, so the structural claim is what is asserted and
+  # the per-shape counts go in the report.
+  if [ "$m" = f16gemm-no-pad ]; then
+    grep -Eq '^FAIL f32gemm shape=[0-9]+ [0-9x]+ (scale|bias) ' "$work/f32-$m-out/device.out" ||
+      fail "$m left both padded-operand entries green on the F32 corpus"
+    ! grep -Eq '^FAIL f32gemm shape=[0-9]+ [0-9x]+ (witness-a|witness-b|single-a|single-b|lattice-a|lattice-b|general) ' \
+      "$work/f32-$m-out/device.out" ||
+      fail "$m reached an entry whose padding it never removed"
+  fi
+  # An output extent rounded up to the tile writes exactly the lanes between
+  # the live matrix and the rounded one, so the sentinels it covers are
+  # countable from the plan the recorder reported: no number is written here.
+  if [ "$m" = f16gemm-out-roundup ]; then
+    python3 - "$work/f32-$m-out/device.out" "$work/f32-$m-out/record.out" <<'PYROUNDUP'
+import re, sys
+text = open(sys.argv[1]).read()
+tiles = dict((n, tuple(int(v) for v in rest.split()))
+             for n, rest in re.findall(r'^tiles (\S+) (.*)$', open(sys.argv[2]).read(), re.M))
+for q, (m, n) in enumerate([(256, 256), (301, 256), (256, 203), (256, 256), (301, 203), (64, 64)]):
+    tm, tn, _tk = tiles[f'f32gemm_{q}_bias']
+    over = -(-m // tm) * tm * (-(-n // tn) * tn) - m * n
+    # A shape the plan's tiles already cover exactly has nothing to round up,
+    # so its answer must be unchanged rather than merely red.
+    if over == 0:
+        if not re.search(rf'^PASS f32gemm shape={q} .* bias ', text, re.M):
+            raise SystemExit(f'out-roundup moved shape {q}, which its tiles cover exactly')
+        continue
+    match = re.search(rf'^FAIL f32gemm shape={q} .* bias .* sentinel=(\d+) ', text, re.M)
+    if not match or int(match[1]) != over:
+        raise SystemExit(f'out-roundup must cover {over} sentinel lanes at shape {q}')
+PYROUNDUP
+  fi
+  if [ "$m" = f16gemm-bias-short ]; then
+    python3 - "$work/f32-$m-out/device.out" <<'PYORACLE'
+import re, sys
+text = open(sys.argv[1]).read()
+for q, m in [(0,256),(1,301),(2,256),(3,256),(4,301),(5,64)]:
+    match = re.search(rf'^FAIL f32gemm shape={q} .* bias different=(\d+) sentinel=0 last-column=(\d+) nonfinite=0 ', text, re.M)
+    if not match or not 0 < int(match[1]) == int(match[2]) <= m:
+        raise SystemExit('bias-short must change only the final column')
+PYORACLE
+  fi
+  echo "PASS  mutant: $m (legal F32 GEMM cubins rejected by ${reds[0]:-a padded-operand entry})"
+done
+f32gemm_record "$work/f32gemm"
+rc=0
+device "$work/f32gemm.bin" "$gpu_name" "${f32gemm_args[@]}" > "$work/f32gemm.out" 2> "$work/f32gemm.err" || rc=$?
+cat "$work/f32gemm.out"
+[ "$rc" = 0 ] && [ "$(verdict_of "$work/f32gemm.out")" = pass ] ||
+  { cat "$work/f32gemm.err" >&2; fail "f32gemm independent reference disagreed"; }
+# The whole knife in one assertion: on the shape that is a multiple of no
+# tile, each of the four F32-only witnesses answers with zero differing lanes
+# AND a maximum error of exactly zero. "Within a bound" is not the claim.
+for want in witness-a witness-b single-a single-b; do
+  grep -Eq "^PASS f32gemm shape=4 301x203x299 $want different=0 .* max-error=0\.0 " "$work/f32gemm.out" ||
+    fail "f32gemm: $want must be exact, not merely within a bound"
+done
+echo "PASS  f32gemm: F32 operands kept all 24 significand bits through the MMA on $gpu_name"
+
 # ---- mutants: a copy of std with one anchor rewritten in std/gpu.dawn
 if command -v md5sum > /dev/null 2>&1; then
   digest() { md5sum "$1" | cut -d' ' -f1; }
@@ -6721,7 +6863,7 @@ dirty="$(git status --porcelain -- packages/tileir packages/tileref std/gpu.dawn
   scripts/tile-gpu-diff/hint_diff.dawn \
   scripts/tile-gpu-diff/alloca_diff.dawn scripts/tile-gpu-diff/view_diff.dawn \
   scripts/tile-gpu-diff/dyn_diff.dawn scripts/tile-gpu-diff/gsview_diff.dawn scripts/tile-gpu-diff/scalar_diff.dawn scripts/tile-gpu-diff/entry6_diff.dawn scripts/tile-gpu-diff/read_layout_diff.dawn \
-  scripts/tile-gpu-diff/seq_diff.dawn scripts/tile-gpu-diff/flash_output_diff.dawn scripts/tile-gpu-diff/gemm_diff.dawn scripts/tile-gpu-diff/f16gemm_diff.dawn scripts/tile-gpu-diff/tail_diff.dawn scripts/tile-gpu-diff/mmtail_diff.dawn scripts/tile-gpu-diff/fatail_diff.dawn scripts/tile-gpu-diff/arch_diff.dawn \
+  scripts/tile-gpu-diff/seq_diff.dawn scripts/tile-gpu-diff/flash_output_diff.dawn scripts/tile-gpu-diff/gemm_diff.dawn scripts/tile-gpu-diff/f16gemm_diff.dawn scripts/tile-gpu-diff/f32gemm_diff.dawn scripts/tile-gpu-diff/tail_diff.dawn scripts/tile-gpu-diff/mmtail_diff.dawn scripts/tile-gpu-diff/fatail_diff.dawn scripts/tile-gpu-diff/arch_diff.dawn \
   scripts/tile-gpu-diff/rounding.dawn scripts/tile-gpu-diff/rounding_cases.py \
   scripts/tile-gpu-diff/mutate.py scripts/tile-gpu-diff/inputs.py scripts/tile-gpu-diff/fold_verdict.sh)"
 [ -z "$dirty" ] ||
@@ -6743,6 +6885,7 @@ summary="$summary bitwise:$(sed -n 's/^tiers //p' "$work/bitwise.out" | tail -n 
 summary="$summary shift:$(sed -n 's/^tiers //p' "$work/shift.out" | tail -n 1)"
 summary="$summary staged:$(sed -n 's/^tiers //p' "$work/staged.out" | tail -n 1)"
 summary="$summary f16gemm:$(sed -n 's/^tiers //p' "$work/f16gemm.out" | tail -n 1)"
+summary="$summary f32gemm:$(sed -n 's/^tiers //p' "$work/f32gemm.out" | tail -n 1)"
 summary="$summary gemm:$(sed -n 's/^tiers //p' "$work/gemm.out" | tail -n 1)"
 summary="$summary tail:$(sed -n 's/^tiers //p' "$work/tail.out" | tail -n 1)"
 summary="$summary mmtail:$(sed -n 's/^tiers //p' "$work/mmtail.out" | tail -n 1)"
