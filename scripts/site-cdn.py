@@ -70,6 +70,8 @@ RETRY_429 = 5
 RETRY_AFTER_CAP = 60
 TIMEOUT = 30
 MANIFEST = ".dawn-manifest"
+# Cloudflare answers urllib's default `Python-urllib/3.x` with 403 on the
+# proxied site (observed 2026-12-15), so every request names this client.
 USER_AGENT = "dawn-site-deploy"
 
 ZONE_RE = re.compile(r"[0-9a-f]{32}")
@@ -365,6 +367,7 @@ class _Mock(http.server.BaseHTTPRequestHandler):
     script = []      # purge replies, consumed in order: (status, headers, body)
     seen = []        # (path, headers, json body) of each POST
     pages = {}       # GET path -> (status, body)
+    agents = []      # User-Agent of each GET
 
     def log_message(self, *_):
         pass
@@ -376,6 +379,7 @@ class _Mock(http.server.BaseHTTPRequestHandler):
         self._reply(status, headers, body)
 
     def do_GET(self):
+        _Mock.agents.append(self.headers.get("User-Agent"))
         status, body = _Mock.pages.get(self.path, (404, b"not found"))
         self._reply(status, {}, body)
 
@@ -525,6 +529,7 @@ def self_test(log=print):
               and [len(s[2]["files"]) for s in _Mock.seen] == [100, 50],
               "each request carries the zone path, the bearer token and at most 100 files")
         check(token not in text and zone not in text, "a successful purge prints neither value")
+        check(hdr.get("User-Agent") == USER_AGENT, "the purge request names this client, not Python-urllib")
         leak = {"success": False, "errors": [{"code": 10000, "message": f"bad token {token} zone {zone}"}]}
         for label, script in (
             ("success=false", [(200, {}, leak)]),
@@ -570,7 +575,10 @@ def self_test(log=print):
             except Failure:
                 return False
 
+        _Mock.agents = []
         check(ver(dict(live)), "the public origin serving this build verifies")
+        check(bool(_Mock.agents) and all(a == USER_AGENT for a in _Mock.agents),
+              "every read-back request names this client, not Python-urllib")
         stale = dict(live, **{"/zh/playground.html": (200, page.replace(a2, a1).encode())})
         check(not ver(stale), "a page that still names the old asset fails verify")
         wrong = dict(live, **{"/playground.html": (200, page.replace(play, "https://other.test").encode())})
