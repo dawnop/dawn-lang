@@ -59,9 +59,6 @@ import contextlib
 import hashlib
 import io
 import os
-
-# JVM CLI regression oracle; keep this consumer independent of the default chain.
-os.environ["DAWN_SEED_CHAIN"] = "jar"
 import re
 import subprocess
 import sys
@@ -279,17 +276,33 @@ HARNESS_DIR = ROOT / "site" / "gpu-map" / "harness"
 def run_harness(src: str) -> str:
     # The harness is a project of its own (site/gpu-map/harness: dawn.toml is
     # committed, src/main.dawn is written here from kernels.dawn and ignored by
-    # git) and runs on the JVM, because the recording runs the kernel. Keep the
-    # original function text and line count: runtime Loc values independently
-    # verify parser spans. Remove the generated source after use so it is not a
-    # second formatting input to the site.
+    # git), and the recording runs the kernel, so it has to be compiled and
+    # executed. Both happen natively: it is listed in site/native-progs.txt, so
+    # site_prog builds it once with dawnc into the one directory the site's CI
+    # cache holds and later builds run the binary. It ran on the JVM between
+    # 9e73933f7 and here because the C backend could not compile it observed;
+    # a04933675 removed the observation, which is what made this possible, and
+    # a build of the site now starts no JVM at all
+    # (docs/site-prepare-native-design.md, section 7).
+    #
+    # Keep the original function text and line count: runtime Loc values
+    # independently verify parser spans. The generated source is removed after
+    # the build so it is not a second formatting input to the site; site_prog
+    # hashes it while it is there, and harness/inputs.txt names what it is
+    # generated from, since it is absent when CI computes its cache key.
     (HARNESS_DIR / "src").mkdir(parents=True, exist_ok=True)
     main = HARNESS_DIR / "src" / "main.dawn"
     main.write_text(harness_source(src), encoding="utf-8")
     try:
-        r = subprocess.run([str(ROOT / "bin" / "dawn"), "run", str(HARNESS_DIR)], capture_output=True, text=True, cwd=ROOT)
+        r = subprocess.run(["bash", "-c", ". site/dawnc.sh && site_prog gpu_map_harness"],
+                           capture_output=True, text=True, cwd=ROOT,
+                           env={**os.environ, "DAWNC_BIN": dawnc()})
     finally:
         main.unlink(missing_ok=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        fail("the harness did not build:\n" + (r.stderr or r.stdout)[-2000:])
+    exe = ROOT / r.stdout.strip().splitlines()[-1]
+    r = subprocess.run([str(exe)], capture_output=True, text=True, cwd=ROOT)
     if r.returncode != 0:
         fail("the harness did not run:\n" + (r.stderr or r.stdout)[-2000:])
     return r.stdout
@@ -651,11 +664,14 @@ def parse_nodes(dump: str):
 
 
 def record(*, source_path: Path = KERNELS, recording: str | None = None,
-           compiler: str | None = None) -> str:
+           compiler: str | None = None, compiler_env: dict | None = None) -> str:
+    """compiler_env goes with compiler: a caller that hands this a launcher
+    hands it the environment that launcher needs, since a chain selection
+    around the call site would not reach here (D12-3 K4, PR 1061)."""
     src = source_path.read_text(encoding="utf-8")
     ran = run_harness(src) if recording is None else recording
     p = subprocess.run([compiler or dawnc(), "parse", str(source_path)],
-                       capture_output=True, text=True, cwd=ROOT)
+                       capture_output=True, text=True, cwd=ROOT, env=compiler_env)
     if p.returncode != 0:
         fail("`dawnc parse` failed:\n" + (p.stderr or p.stdout)[-2000:])
     fixed_factory(p.stdout)
@@ -733,9 +749,17 @@ def call_origin_control() -> None:
     Both programs really compile and run. The parser and strict pairing stay
     unchanged; only their source path and already-executed recording differ.
     JVM projects avoid a second cold native site build in this docs control.
+    This is the one Java execution left in this file, and no build reaches it:
+    only `--check-call-origin` does, which is why the chain is selected for the
+    two runs rather than for the whole process (D12-3 K4).
     """
     started = time.monotonic()
     compiler = str(ROOT / "bin" / "dawn")
+    # Every launch below is this one, and all of them are JVM: the harness runs
+    # of both variants and the parse of each variant's copied source. The
+    # selection is here rather than in the process environment so that a build,
+    # which never reaches this control, starts no JVM at all.
+    jvm = dict(os.environ, DAWN_SEED_CHAIN="jar")
     source = KERNELS.read_text(encoding="utf-8")
     products = []
     counts = []
@@ -752,7 +776,7 @@ def call_origin_control() -> None:
             (project / "src/main.dawn").write_text(
                 harness_source(text, with_bytecode=True), encoding="utf-8")
             ran = subprocess.run([compiler, "run", str(project)], cwd=ROOT,
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, env=jvm)
             if ran.returncode != 0:
                 fail(f"{variant} must compile and record successfully:\n" + ran.stderr[-4000:])
             mlir = ran.stdout.split("@@ir\n", 1)[1].split("@@end\n", 1)[0]
@@ -769,7 +793,8 @@ def call_origin_control() -> None:
             errors = io.StringIO()
             try:
                 with contextlib.redirect_stderr(errors):
-                    mapped = record(source_path=copied, recording=ran.stdout, compiler=compiler)
+                    mapped = record(source_path=copied, recording=ran.stdout,
+                                    compiler=compiler, compiler_env=jvm)
             except SystemExit as error:
                 diagnostic = errors.getvalue()
                 if (variant != "deleted" or error.code != 1
