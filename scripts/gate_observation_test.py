@@ -145,6 +145,24 @@ def selftest():
     require(got["records"][0]["classification"] == "cancelled_unexecuted" and
             got["records"][0]["D"] is None and not got["attempts"][0]["full"],
             "cancellation without execution is not successful zero seconds")
+    # R4 / C12 / C13: unexecuted cancelled job with -1s API placeholder skew vs -3s and executed -1s.
+    skewed_unexec = job(start=10, end=9, conclusion="cancelled")
+    skewed_unexec["steps"] = []
+    got = rebuild(fixture([skewed_unexec]))
+    require(got["records"][0]["classification"] == "cancelled_unexecuted" and
+            not got["records"][0]["errors"] and not got["data_quality_errors"],
+            "unexecuted cancelled job with -1s clock skew stays cancelled_unexecuted")
+    beyond_tol = job(start=10, end=7, conclusion="cancelled")
+    beyond_tol["steps"] = []
+    got = rebuild(fixture([beyond_tol]))
+    require(got["records"][0]["classification"] == "data_quality_error" and
+            "negative_duration" in got["records"][0]["errors"],
+            "negative control: unexecuted cancelled job with -3s skew remains data_quality_error")
+    executed_neg = job(start=10, end=9, conclusion="cancelled")
+    got = rebuild(fixture([executed_neg]))
+    require(got["records"][0]["classification"] == "data_quality_error" and
+            "negative_duration" in got["records"][0]["errors"],
+            "negative control: executed cancelled job with -1s skew remains data_quality_error")
     require(rebuild(fixture([job(conclusion="cancelled")]))["records"][0]["D"] == 100,
             "negative control: executed cancellation keeps its resource cost")
     failed = rebuild(fixture([job(conclusion="failure")]))

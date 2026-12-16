@@ -109,6 +109,11 @@ def classify(job, run, cutoff, seen):
                    for step in job.get("steps", []))
     if conclusion == "skipped":
         return "skipped", errors, None, None
+    # A job cancelled before any step started has no execution to time. Its
+    # placeholder timestamps may disagree by the API's one-second rounding.
+    if (conclusion == "cancelled" and not job.get("steps") and duration is not None and
+            -CLOCK_TOLERANCE <= duration <= 0 and end is not None and end <= cutoff):
+        return "cancelled_unexecuted", errors, None, None
     if duration is not None and duration < 0:
         errors.append("negative_duration")
     if not errors and (end is None or end > cutoff):

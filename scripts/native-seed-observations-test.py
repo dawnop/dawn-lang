@@ -638,6 +638,21 @@ class ReaderControls(unittest.TestCase):
         self.assertNotIn('Waiting for a runner', got['failure_logs']['99'])
         self.assertEqual(got['failure_step_logs'], {})
 
+    def test_unexecuted_cancelled_job_small_negative_skew_does_not_block_zero(self):
+        # R4b: a cancelled attempt with a bound failed step and a -1s unexecuted cancelled job signs zero.
+        raw, review, _ = self._combined_failure_fixture()
+        entry = raw['raw_attempts'][-1]
+        entry['run']['conclusion'] = 'cancelled'
+        unexec = entry['jobs_pages'][0]['jobs'][-2]
+        unexec['conclusion'] = 'cancelled'
+        unexec['steps'] = []
+        started = datetime.fromisoformat(unexec['started_at'])
+        unexec['completed_at'] = (started - timedelta(seconds=1)).isoformat()
+        got = self.read(raw, reviews=[review])
+        self.assertEqual(got['unresolved_attempts'], [])
+        self.assertEqual(got['native_attributed_failures'], 0)
+        self.assertEqual(got['successful_main_pushes'], 10)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
