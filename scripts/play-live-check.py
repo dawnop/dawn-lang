@@ -641,6 +641,11 @@ def self_test_page():
     return failed
 
 
+def _corrupt_ws_accept(accept):
+    """Return a Sec-WebSocket-Accept value guaranteed to differ from ``accept``."""
+    return ("y" if accept.startswith("x") else "x") + accept[1:]
+
+
 def self_test_page_cors_lsp():
     """The CORS rule, and the handshake check against a local mock gateway."""
     import io
@@ -687,7 +692,7 @@ def self_test_page_cors_lsp():
                     key = head.get("sec-websocket-key", "")
                     accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
                     if mode == "bad-accept":
-                        accept = "x" + accept[1:]
+                        accept = _corrupt_ws_accept(accept)
                     proto = "" if mode == "no-protocol" else f"Sec-WebSocket-Protocol: {LSP_PROTOCOL}\r\n"
                     conn.sendall((f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                                   f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
@@ -719,6 +724,8 @@ def self_test_page_cors_lsp():
             srv.close()
         return result.passed, result.failed
 
+    check(_corrupt_ws_accept("x" + "A" * 27) != "x" + "A" * 27, "bad-accept mutates an x-prefixed token")
+    check(_corrupt_ws_accept("A" * 28) != "A" * 28, "bad-accept mutates a non-x-prefixed token")
     check(run("good") == (2, 0), "a gateway that upgrades the site and refuses others passes both")
     check(run("good", open_to_all=True) == (1, 1), "a gateway that upgrades a foreign Origin fails")
     check(run("bad-accept") == (1, 1), "a wrong Sec-WebSocket-Accept fails")
