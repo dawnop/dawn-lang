@@ -179,7 +179,7 @@ PR 运行是子集，见下文协议段），否则拒绝这个 tag（此前的�
 不新增为公开下载。pre1 跨 job 留存完整 receipt 90 天，并由 producer 核验实际 builder/CC；pre2 需报告热启动；
 pre3 需全量调用表、双链同树对拍与离线部署预检，ci/tile 全部 completed/success；
 P3 若编译输入变化须重新资格，新窗口数据不足不发正式 tag。
-部署仍按 tag 先 Playground 后 site，保留 `DAWN_WASM_CC`；站点 prepare 去 JVM 属 P4 后的 D12-3。
+部署仍按 tag 先 Playground 后 site，保留 `DAWN_WASM_CC`；站点 prepare 去 JVM 已由 D12-3 落地（K3 起工具来自 native-seed launcher，见 [site-prepare-native-design.md](site-prepare-native-design.md) §11）。
 
 ### 链条表（早期 JAR 信任根）
 

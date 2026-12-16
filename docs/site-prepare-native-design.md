@@ -1,7 +1,8 @@
 # 站点 prepare 去 JVM 执行依赖（D12-3）
 
-> 状态：**current**。本文是 D12-3 的裁决与刀序。K0、K1 随本文交付，K2、K4 已落地；K3、K5、K6 待实施，
-> 在它们落地前，这几刀覆盖的 prepare 与消费行为仍以
+> 状态：**current**。本文是 D12-3 的裁决与刀序。K0 至 K6 已全部落地：K3 把 prepare 的工具来源换成
+> native-seed launcher 的冷产加 site 内容键副本，K5 把 cache key 与单独入口的 stamp 换成 native 构建闭包身份，
+> K6 回填文档并留下四格资格实测（见 §11）。prepare 与消费的现行行为以本文与
 > [site-native-inputs-design.md](site-native-inputs-design.md) 为准。
 
 ## 1. 问题与边界
@@ -211,7 +212,7 @@ GitHub `ubuntu-24.04` 镜像的软件清单（`actions/runner-images` 的 `Ubunt
 本批又不改 workflow，所以每推送 CI 的自测只证明哨兵层与规则函数有效，追踪层控制在缺 `strace` 时明确输出
 SKIP 行；有 `strace` 的本机与资格运行必须全部执行。全量冷热矩阵（冷 prepare 需一次 launcher 冷建，
 #1003 留存本机冷测 187.9 s）不进每推送 CI。K4 已落地，`gpu-map` 与 `build` 两格已从「已知红」改为硬断言；
-K3 落地后同样处理冷 prepare 那一格。
+K3 落地后冷 prepare 那一格同样改为硬断言（`prepare-cold` 场景），K5 又加入 `cache-keys` 场景。
 
 ## 8. CI 墙钟影响
 
@@ -259,3 +260,74 @@ K1 新增的 JVM 查询待实测后写入其 PR。
 9. **不重写 `site_prog_key` 的依赖遍历**：只换 stamp 来源，统一到 SourcePlan 是另一个主题。
 10. **不自动修复损坏的 site 缓存**：与 launcher 合同一致，显式清理后冷建。
 11. **K0 不把 `strace` 装进每推送 CI**：本批不改 workflow 形态；追踪层由本机与资格运行承担，CI 守住哨兵层与规则函数。
+
+## 11. 落地记录与资格实测（K3、K5、K6）
+
+交付为同一个 PR 的三个提交：K3 native producer 与 tool v3，K5 cache key 与单独入口去 JAR stamp，
+K6 本节与文档回填。提交哈希以合并后的 main 为准（rebase 合并会重写哈希）。本批不改 `BUILDER_FILES`、
+`selfhost/`、`compiler-plan/`、`std/`、`runtime/c/`、`launcher.py`、`native-seed-chain.py`、`bin/dawn`，
+compilation 身份不变，无需重新资格。
+
+### 11.1 与 §5、§6 的差异和实现中钉死的细节
+
+1. `recipe` 字段存的是各文件 `path`、`size`、`sha256` 的记录列表（不是单个摘要），`capture_before` 另含这份记录的摘要。
+2. 回执必须是规范 JSON（排序键、紧凑分隔、末尾换行），字段集合必须与 §5 完全相同，多一个或少一个都算损坏。
+3. 控制记录之外的任何过期都冷建，包括 `recipe` 变化与 `development_cc` 变化；只有控制记录变化而 compilation、recipe、
+   `development_cc` 都不变时，prepare 先用 `probe-binary` 核副本字节与 build ID，再原地重写回执的 `controls`，不冷建。
+4. `tools/` 下只允许内容键目录，每个目录恰好四个常规文件（`dawnc`、`chain-receipt.json`、`generation.json`、
+   `committed.json`），出现多余、缺失、符号链接或字节变化都是损坏，错误信息附带唯一的修复步骤：删除
+   `site/build/native/tools` 与 `site/build/native/dawnc.tool.json` 后重跑 prepare。损坏永不回退 JAR。
+5. 失败的冷建 staging 目录保留供诊断，不参与选择，下一次持锁的 prepare 清扫。
+6. native 的 `contract.canonical` 在 JSON 字节末尾追加换行，回执里的 `compilation_sha256` 与
+   `compilation_without_toolchain_sha256` 取自这份字节。验证时重算必须用同一口径（`inputs.native_identity`）。
+   第一次真实冷 prepare 就是因为这里用了不带换行的口径而在最后一步失败，自测用同一个错误口径造夹具所以没有发现；
+   修复后夹具改用 native 口径，并留下首次失败的日志作为证据。
+7. `scripts/seed-consumers-test.py` 里关于 `site_dawnc_stamp` 的旧探针不再成立：K5 之后它不调用 `bin/dawn`，改为在真实树上证明
+   `DAWN_SEED_CHAIN=jar` 与 PATH 上冒充 launcher 的程序都不改变 stamp。
+8. CI：`site` 作业的 checkout 改为完整历史（冷建要配对种子的历史提交，与 `native-seed-push` 同因），
+   缓存前缀 `site-native-v3` 改 `v4`，作业 claim 由 380 s 提到 665 s（`push-total` 41020 s 改 41305 s，
+   提交正文带 `Gate-Budget` 声明）。步骤文本没有变化，steps lock 无需重录。
+
+### 11.2 K3 与 K5 的先红与转绿
+
+| 项 | 验证 | 结果 |
+|---|---|---|
+| 回执夹具 | `inputs-selftest.py` 36 项控制，每项断言拒绝的类别，以及 prepare 是否走到冷路径 | 全部通过 |
+| 过期与损坏分开 | 5 项过期（无回执、旧 schema、未知 schema、闭包移动、recipe 移动）断言走到冷路径；14 项损坏（缺字段、多字段、非 JSON、重复键、非规范、`capture_before` 不符、controls 与 seed 不符、驱动被换、不可执行、多文件、缺文件、符号链接、文件被改、tools 下多余条目）断言不冷建 | 通过 |
+| 控制记录单独过期 | 夹具断言 prepare 不冷建，`compilation` 与 `binary` 不变，只重写 `controls` | 通过 |
+| 并发 | 独占持锁者持 5 s，等待者在其释放的同一毫秒取得；共享锁等待者同样在独占释放时取得 | `site/build/.prepare.lock` 独占与共享均互斥 |
+| 被杀 prepare 的遗留 | 手工构造 `.tool-staging-*` 遗留，再跑 prepare | 被清扫，回执仍通过 |
+| K0 冷 prepare 格 | 父提交上 `prepare-cold` 场景记为已知红 | 改为硬断言，真实 `strace -f` 下 0 Java |
+| K5 stamp | 恢复旧 stamp 后新探针失败（stamp 不是裸摘要），`cache-keys.sh` 881 次 execve | 新 stamp 下探针通过，221 次 execve，涉及的程序只有 awk、bash、cut、dirname、find、git、grep、python3、sha256sum、sort、xargs |
+| 单独入口 | 无回执时 `npm run build` 以非零退出并提示 `run site/prepare.sh first` | 有回执时 `npm run gen-builtins` 14 次 exec、`record.py` 28 次 exec，均 0 Java |
+
+没有留下专门夹具的两项如实记录：冷建期间输入移动由 launcher 自身的 live 重扫拒绝（早期实现的一次冷建中被意外触发，
+报 `source changed during build; native launch refused, no fallback to jar`），新实现在冷建后还会复查
+`capture_before`，但这一复查没有单独夹具；revoked seed 与 `DAWN_SEED`、`DAWN_NATIVE_SEED*` 覆盖的拒绝
+在早期实现上实测过，新实现的 `capture --full` 与 `build-tool` 保留了同样的检查，本批最终树上未重放。
+
+### 11.3 四格资格（本机，真实 `strace -f -e trace=execve,execveat`，全部 0 Java）
+
+| 工具 | metadata | 墙钟 | exec 数 | 说明 |
+|---|---|---|---|---|
+| 冷（launcher 与 site 副本都冷） | 热 | 7 分 19.7 秒（首次 7 分 4.7 秒，因摘要缺陷失败于最后一步） | 1041 | 峰值驻留 1.08 GB |
+| 热 | 热 | 41.95 秒（追踪下），2.3 秒（不追踪） | 134 | `check` 0.59 s，`capture` 0.43 s，`capture --full` 1.40 s |
+| 热 | 冷 | 42.3 秒（追踪下） | 134 | 提取结果与此前逐字节相同 |
+| 冷（launcher generation 已热，只重做 site 副本） | 冷 | 83.1 秒（追踪下） | 380 | 提取结果与此前逐字节相同 |
+
+追踪的开销很大：同一热路径不追踪 2.3 秒、追踪 42 秒，所以追踪下的墙钟只用于对比格与格，不能当作 CI 耗时。
+冷格 7 分 19.7 秒也含追踪开销，#1003 的不追踪本机冷测是 187.9 s；CI runner 上的真实 miss 成本仍待观测，
+§8 的 665 s 仍是计划值。
+
+断网（`unshare -rn`，网络不可达）：
+
+| 情形 | 结果 |
+|---|---|
+| `.dawn/native-seeds` 已预置，launcher 缓存被移走（真冷建） | 成功，462.1 秒，1059 次 exec，0 Java，generation key 与联网时相同 |
+| 未预置 | 35 秒内以 `seed-fetch: cannot download the locked seed ... no fallback to jar` 失败，没有 Java，也没有改用旁边的 JAR 种子 |
+
+损坏不回退（真实运行）：驱动追加一个字节、工具目录多一个文件、回执被截断，三种都以非零退出并给出唯一修复步骤，
+驱动仍保持损坏（没有被重建覆盖），没有 Java 执行；按提示清理后恢复。
+
+五个场景在最终树上全部通过：`prepare-hot` 134 次 exec、`prepare-cold` 380 次（launcher 已热）、`gpu-map` 28 次、
+`cache-keys` 96 次、`build` 1698 次，`selftest` 46 项控制。原始输出留在交付报告的证据目录。

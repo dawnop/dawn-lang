@@ -678,8 +678,8 @@ P3 接 `check --base` 时同时补 P2 已确认约 +8.5 s 的实际增量，不�
 
 | 入口 | 必须显式选择及最终消费 | pre3 验收 |
 |---|---|---|
-| `site/dawnc.sh` 的 `site_dawnc_stamp`、`site_dawnc` | `DAWN_PRINT_STAMP` 与 `__emitc` 引导固定 jar；其产出的同树 native 工具仍直接执行 ELF | stamp 与 emit 同链；同树生成器对拍；不以下载旧 S 替代当前编译器 |
-| `site/inputs.py prepare` 的两个 `bootstrap_plan` 与调用 `site_dawnc` 的子进程 | 引导 SourcePlan 与工具构建显式 jar；已制备 native SourcePlan/工具按既有 receipt 直接运行 | bootstrap/native plan 一致，tool/data 收据不串链；D12-3 再迁 prepare |
+| `site/dawnc.sh` 的 `site_dawnc_stamp`、`site_dawnc` | `DAWN_PRINT_STAMP` 与 `__emitc` 引导固定 jar；其产出的同树 native 工具仍直接执行 ELF（D12-3 K3、K5 之后此行已退役：`site_dawnc` 不再构建，stamp 取 native 构建闭包身份，不再经 `bin/dawn`） | stamp 与 emit 同链；同树生成器对拍；不以下载旧 S 替代当前编译器 |
+| `site/inputs.py prepare` 的两个 `bootstrap_plan` 与调用 `site_dawnc` 的子进程 | 引导 SourcePlan 与工具构建显式 jar；已制备 native SourcePlan/工具按既有 receipt 直接运行（D12-3 K2、K3 之后此行已退役：prepare 经 native-seed launcher 冷产，SourcePlan 由已制备驱动自答） | bootstrap/native plan 一致，tool/data 收据不串链；D12-3 再迁 prepare |
 | `playground/deploy/redeploy.sh` 工具链构建、`PLAY_TOOLCHAIN_ID`、JAR/bin 复制 | `--version`、JAR 生成及版本解析显式 jar；无源码 shell 启动环境显式 jar；native compiler/runner 分别执行同 tag 已验证 B/runner ELF | 离线 deployment preflight 核 JAR 存在且新鲜、JAR/B/runner 各自完整身份；不用同一个 sed 解释两种版本串 |
 | `scripts/release-native.sh` 默认 `DAWN_JVM`、`version -m` 与协议包 JAR reference | 默认启动器调用显式 jar；`--jar` 仍直接执行指定 JAR；产出 ELF 用于 push 对拍/夹具，不当正式 native-chain B | JVM 发射与 native ELF 比 C；局部双链接检查保留，夹具不冒充资格 |
 | gates 的 `.github/actions/dawn-toolchain/action.yml` 准备调用及其调用者 | 依赖 JAR 的准备显式 jar；native 覆盖的准备显式 native，不能由 action 隐式替所有 job 猜链 | `build=false` 的 oracle 自建路径也核；缓存类型和实际冷建成本入账 |
