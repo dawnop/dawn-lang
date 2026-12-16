@@ -420,7 +420,7 @@ name: gates
 # lowered, not left to stand.
 #
 # run-pole: 950s (the worst figure any job's budget line may claim)
-# push-total: 41020s (the most this file's `3x` claims may add up to)
+# push-total: 41305s (the most this file's `3x` claims may add up to)
 on:
   workflow_call:
     # Passed by ci.yml. Inside a called workflow the github context is the
@@ -3948,9 +3948,23 @@ jobs:
     # worst 366s over 46 main push samples of this job's current shape,
     # claim = min(950, ceil5(1.04 x max(P99, median x 1.503))) = 380s (was 635s).
     # budget: 3x 380s P99 rule over 46 main push runs, 2026-11-14 .. 2026-11-25
-    timeout-minutes: 19
+    # 2026-12-16: K3 (docs/site-prepare-native-design.md) replaces the ~35s
+    # JVM cache-miss build with a native-seed launcher cold generation; the
+    # cache key prefix also moves (site-native-v3 -> v4), so the next push is
+    # an unconditional miss. Section 8's own estimate is +155 to +270s on a
+    # miss, pushing an about-545-to-665s claim; no run of this shape exists
+    # yet, so this is a planning value at the upper end, to be restated once
+    # the first seven days of main samples exist. 380s to 665s (+285s).
+    # budget: 3x 665s planning value, docs/site-prepare-native-design.md section 8
+    timeout-minutes: 34
     steps:
       - uses: actions/checkout@v4
+        with:
+          # site/prepare.sh's cold path (K3) calls the native-seed launcher,
+          # same as native-seed-push below: a cold generation pairs std and
+          # runtime/c against the seed's historical commit, which a shallow
+          # checkout does not have.
+          fetch-depth: 0
 
       # site/build.sh builds the Playground editor bundle, so CI needs npm.
       # This job is the only one that builds the site, so it is the only one
@@ -3984,7 +3998,10 @@ jobs:
       # the newest older cache is restored by prefix and the script rebuilds
       # whatever its own stored key no longer matches, so a stale restore can
       # only cost time. A program added to site/native-progs.txt is covered with
-      # no change here. Bump the `v2` in both places to force a full rebuild.
+      # no change here. Bump the `v4` in both places to force a full rebuild
+      # (K3 moved to v4: the cached directory's shape changed, the binary
+      # moving from a fixed site/build/native/dawnc to a tool receipt plus a
+      # content-addressed site/build/native/tools/<key>/dawnc).
       - name: site native cache key
         id: sitekeys
         run: ./site/cache-keys.sh | tee -a "${GITHUB_OUTPUT:-/dev/null}"
@@ -3992,8 +4009,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: site/build/native
-          key: site-native-v3-${{ steps.sitekeys.outputs.native }}
-          restore-keys: site-native-v3-
+          key: site-native-v4-${{ steps.sitekeys.outputs.native }}
+          restore-keys: site-native-v4-
 
       # Bootstrap and raw JDK extraction are separate from site consumption.
       # Receipts bind the cached binaries to the current SourcePlan inputs.

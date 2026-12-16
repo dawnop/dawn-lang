@@ -114,8 +114,21 @@ export PLAY_UNSAFE_LOCAL=1
 # wrapper that logs the subcommand each call was made with, which is how the
 # cases tell "dawnc answered" from "the JVM compiler answered".
 # C requests are strictly native, so this contract always supplies a real
-# compiler. Reuse the same source-stamped recipe as the frontend build.
-DAWNC_REAL=$(cd "$ROOT" && DAWNC_BIN="${PLAY_TEST_DAWNC:-}" bash -euc '. site/dawnc.sh; site_dawnc')
+# compiler. Without PLAY_TEST_DAWNC it is this tree's, built here with the JVM
+# toolchain exactly as the runner below is (the C text, then the shared compile
+# and link). The site's prepared native tool is the site's own product and a
+# JVM consumer must not depend on it: it needs site/prepare.sh and the native
+# seed, which this job neither runs nor fetches.
+DAWNC_DIR=""
+if [ -n "${PLAY_TEST_DAWNC:-}" ]; then
+  DAWNC_REAL=$PLAY_TEST_DAWNC
+else
+  DAWNC_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dawn-play-dawnc.XXXXXX")
+  "$DAWN_BIN" __emitc "$ROOT/selfhost/src/nmain.dawn" --split "$DAWNC_DIR/c" >"$DAWNC_DIR/build.log" 2>&1 &&
+    "$ROOT/scripts/cc-units.sh" -o "$DAWNC_DIR/dawnc" "$DAWNC_DIR/c" >>"$DAWNC_DIR/build.log" 2>&1 ||
+    { echo "FAIL: cannot build dawnc"; tail -n 20 "$DAWNC_DIR/build.log"; rm -rf "${DAWNC_DIR:?}"; exit 1; }
+  DAWNC_REAL=$DAWNC_DIR/dawnc
+fi
 case "$DAWNC_REAL" in /*) ;; *) DAWNC_REAL="$ROOT/$DAWNC_REAL" ;; esac
 NATIVE_DIR=""
 want_ver=$("$DAWN_BIN" --version 2>/dev/null | sed -n 's/^dawn \([0-9][0-9.]*\) .*/\1/p' | tail -n 1)
@@ -156,7 +169,7 @@ LOG=$(mktemp "${TMPDIR:-/tmp}/dawn-play-test.XXXXXX")
 # Guards keep a failed kill from turning into the script's exit status (dash:
 # set -e applies inside an EXIT trap). The log is kept on failure only.
 # `kill -TERM -PGID`, not `kill -- -PGID`: dash's builtin rejects the latter.
-trap 'kill -TERM "-$SRV" 2>/dev/null || true; rm -rf "${WORK:?}" "${WORK:?}.cases" "${WORK:?}.bin" "${WORK:?}.answers" "${WORK:?}.samples" "${WORK:?}.badsamples"; rm -f "${WORK:?}.canary"; { [ -z "$NATIVE_DIR" ] || rm -rf "$NATIVE_DIR"; }; { [ -z "${SRV2:-}" ] || kill -TERM "-$SRV2" 2>/dev/null || true; }; [ "${fail:-1}" = "0" ] && rm -f "$LOG" || echo "runner log: $LOG"; true' EXIT
+trap 'kill -TERM "-$SRV" 2>/dev/null || true; { [ -z "$DAWNC_DIR" ] || rm -rf "${DAWNC_DIR:?}"; }; rm -rf "${WORK:?}" "${WORK:?}.cases" "${WORK:?}.bin" "${WORK:?}.answers" "${WORK:?}.samples" "${WORK:?}.badsamples"; rm -f "${WORK:?}.canary"; { [ -z "$NATIVE_DIR" ] || rm -rf "$NATIVE_DIR"; }; { [ -z "${SRV2:-}" ] || kill -TERM "-$SRV2" 2>/dev/null || true; }; [ "${fail:-1}" = "0" ] && rm -f "$LOG" || echo "runner log: $LOG"; true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP

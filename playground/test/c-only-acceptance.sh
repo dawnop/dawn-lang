@@ -21,7 +21,17 @@ export DAWN_BIN="$ROOT/bin/dawn"
 export PLAY_JAVAP="$ROOT/playground/test/javap-no-perf.sh" PLAY_JAVA="$ROOT/playground/test/java-no-perf.sh"
 PLAY_TOOLCHAIN_ID=$("$DAWN_BIN" --version | tail -n 1 | sed -e 's/^dawn //' -e 's/ (selfhost)//')
 export PLAY_TOOLCHAIN_ID
-DAWNC=$(DAWNC_BIN="${PLAY_TEST_DAWNC:-${DAWNC_BIN:-}}" bash -euc '. site/dawnc.sh; site_dawnc')
+# This tree's dawnc, built with the JVM toolchain (the C text, then the shared
+# compile and link) unless one is named. The site's prepared native tool is the
+# site's own product and needs site/prepare.sh, which this job does not run.
+DAWNC=${PLAY_TEST_DAWNC:-${DAWNC_BIN:-}}
+if [ -z "$DAWNC" ]; then
+  mkdir -p "$W/dawnc-c"
+  { "$DAWN_BIN" __emitc "$ROOT/selfhost/src/nmain.dawn" --split "$W/dawnc-c" &&
+      "$ROOT/scripts/cc-units.sh" -o "$W/dawnc" "$W/dawnc-c"; } >"$W/dawnc-build.log" 2>&1 ||
+    { echo "FAIL: cannot build dawnc" >&2; tail -n 20 "$W/dawnc-build.log" >&2; exit 1; }
+  DAWNC=$W/dawnc
+fi
 case "$DAWNC" in /*) ;; *) DAWNC="$ROOT/$DAWNC";; esac
 export DAWNC_BIN="$DAWNC"
 "$DAWNC" build playground -o "$W/dawn-play"
