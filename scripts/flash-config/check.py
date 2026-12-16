@@ -57,9 +57,15 @@ def parse_manifest(output):
             continue
         header, ir = block.split("\n", 1)
         fields = header.split("\t")
-        if fields[0] != "BEGIN" or fields[1] not in ("flash", "matmul"):
+        if fields[0] != "BEGIN" or fields[1] not in ("flash", "matmul", "gemm"):
             raise ValueError("invalid config manifest header")
         family, arch, dtype = fields[1:4]
+        if family == "gemm":
+            acc, out, epilogue = fields[4:7]
+            tm, tn, tk = map(int, fields[7:10])
+            records.append(dict(key=(family, arch, dtype), config=dict(tm=tm, tn=tn, tk=tk), hints=fields[-1], ir=ir,
+                                acc=acc, out=out, epilogue=epilogue))
+            continue
         if family == "flash":
             d, bh, bq, bk = map(int, fields[4:8])
             cfg = dict(bq=bq, bk=bk)
@@ -112,7 +118,7 @@ def wiring(record):
     else:
         dtype = key[2]
         q, n, k = cfg['tm'], cfg['tn'], cfg['tk']
-        acc = 'i32' if dtype == 'i8' else dtype
+        acc = record['acc'] if key[0] == 'gemm' else 'i32' if dtype == 'i8' else dtype
         shapes = [(q, k), (k, n), (q, n)]
         mma = f': tile<{q}x{k}x{dtype}>, tile<{k}x{n}x{dtype}>, tile<{q}x{n}x{acc}>'
     if any(f'tile=({a}x{b})' not in ir for a, b in shapes) or mma not in ir:
@@ -453,6 +459,187 @@ def matmul_self_test(records, ledger, data, dtype='f64'):
     print(f'PASS {dtype} matmul controls: evidence, tile, time, compiler and measured grid')
 
 
+# ---- the GEMM plan tables (docs/gpu-n2-gemm-plan-design.md) ----
+#
+# `gemm-measurements.json` (schema 2) holds one cell per (card, dtype): the
+# plan the table runs, the plan it had before N2, the decision, and for a
+# measured cell the confirmation numbers that decision rests on. The checker
+# reads text only. It never times anything and never decides a plan; it holds
+# the table, the recorded IR and the evidence to one another, and holds an
+# adoption to the thresholds the preregistration fixed before the first sample.
+GEMM_DTYPES = ('bf16', 'f16', 'f32')
+GEMM_CARDS = ('sm_86', 'sm_90', 'sm_100')
+GEMM_BASELINE = {
+    ('sm_90', 'bf16'): (128, 128, 64, None, None), ('sm_90', 'f16'): (128, 128, 64, None, None),
+    ('sm_90', 'f32'): (128, 128, 32, None, None),
+    ('sm_100', 'bf16'): (256, 128, 128, None, 2), ('sm_100', 'f16'): (256, 128, 128, None, 2),
+    ('sm_100', 'f32'): (256, 128, 64, None, 2),
+}
+GEMM_GENERIC = (64, 64, 32, None, None)
+GEMM_S4 = (4097, 4095)
+HEX64 = re.compile(r'^[0-9a-f]{64}$')
+
+
+def gemm_baseline(arch, dtype):
+    return GEMM_BASELINE.get((arch, dtype), GEMM_GENERIC)
+
+
+def gemm_plan_tuple(plan):
+    return (plan['tm'], plan['tn'], plan['tk'], plan['occupancy'], plan['cga'])
+
+
+def gemm_hints(arch, plan):
+    return expected_hints(arch, dict(occupancy=plan[3], cga=plan[4]))
+
+
+def check_gemm(records, data):
+    problems = []
+    if data.get('schema') != 2 or data.get('phase') not in ('preregistered', 'measured'):
+        return ['gemm evidence has an unknown schema or phase']
+    measured = data['phase'] == 'measured'
+    if data.get('tileiras') != '13.5.37':
+        problems.append('gemm evidence names another tileiras')
+    if not re.fullmatch(r'[0-9a-f]{40}', data.get('prereg_commit', '')):
+        problems.append('gemm evidence does not name its preregistration commit')
+    cells = data['cells']
+    keys = sorted((c['arch'], c['dtype']) for c in cells)
+    if keys != sorted((a, d) for a in GEMM_CARDS for d in GEMM_DTYPES):
+        problems.append('gemm evidence has a missing or duplicate (card, dtype) cell')
+    by = {(c['arch'], c['dtype']): c for c in cells}
+    blas = data.get('cublas', {})
+    if measured and (blas.get('allow_tf32') is not False or blas.get('allow_bf16_reduced_precision_reduction') is not False or
+                     blas.get('allow_fp16_reduced_precision_reduction') is not False or blas.get('fp32_emulation') != 'off'):
+        problems.append('the cuBLAS comparator was not held to the same numeric contract')
+    if records is not None:
+        actual = {r['key']: r for r in records if r['key'][0] == 'gemm'}
+        if set(actual) != {('gemm', a, d) for a in ARCHES for d in GEMM_DTYPES}:
+            problems.append('gemm selector manifest has missing or duplicate domain cases')
+        for key, item in actual.items():
+            _, arch, dtype = key
+            cell = by.get((arch, dtype))
+            want = gemm_plan_tuple(cell['plan']) if cell else gemm_baseline(arch, dtype)
+            got = (item['config']['tm'], item['config']['tn'], item['config']['tk'])
+            if got != want[:3] or item['hints'] != gemm_hints(arch, want):
+                problems.append(f"{key}: actual gemm plan differs from its evidence")
+            if (item['acc'], item['out'], item['epilogue']) != ('f32', 'f32', 'identity'):
+                problems.append(f"{key}: gemm accumulator, output or epilogue label differs")
+            problems += wiring(item)
+            if cell and measured and cell.get('ir_sha256') != hashlib.sha256(item['ir'].encode()).hexdigest():
+                problems.append(f"{key}: recorded IR differs from the IR its evidence names")
+    seen_hash = {}
+    for c in cells:
+        arch, dtype = c['arch'], c['dtype']
+        tag = f'gemm {arch} {dtype}'
+        base = gemm_baseline(arch, dtype)
+        if gemm_plan_tuple(c['baseline']) != base:
+            problems.append(f'{tag}: the recorded baseline is not the plan before N2')
+        plan = gemm_plan_tuple(c['plan'])
+        adopted = plan != base
+        if c['decision'] not in ('kept', 'adopted', 'no_decision', 'unmeasured'):
+            problems.append(f'{tag}: unknown decision')
+        if (c['decision'] == 'adopted') != adopted:
+            problems.append(f'{tag}: the decision disagrees with whether the plan moved')
+        if c['arch'] != 'sm_86' and adopted and c['plan']['tm'] <= 0:
+            problems.append(f'{tag}: invalid adopted plan')
+        if not measured:
+            if c['decision'] != 'unmeasured' or adopted:
+                problems.append(f'{tag}: a preregistered cell may not claim a measurement')
+            continue
+        if c['decision'] == 'unmeasured':
+            problems.append(f'{tag}: a measured table has an unmeasured cell')
+            continue
+        grid = [-(-GEMM_S4[0] // plan[0]), -(-GEMM_S4[1] // plan[1])]
+        if c.get('grid_s4') != grid:
+            problems.append(f'{tag}: the recorded S4 grid is not the ceiling division of the plan')
+        fp = c.get('fingerprint', {})
+        if dtype == 'f32':
+            if fp.get('tf32_mma') is not False or fp.get('f32_inputs_widened') is not False:
+                problems.append(f'{tag}: an f32 plan shows a low precision tensor core path')
+        elif fp.get('tensor_core_mma') is not True:
+            problems.append(f'{tag}: a 16-bit plan shows no tensor core MMA')
+        if c.get('resources', {}).get('local_size_bytes') != 0:
+            problems.append(f'{tag}: the chosen plan spills to local memory')
+        digest = c.get('cubin_sha256', '')
+        if not HEX64.match(digest) or seen_hash.setdefault(digest, plan) != plan:
+            problems.append(f'{tag}: the cubin hash is malformed or shared with another plan')
+        conf = c.get('confirm', {})
+        if c['decision'] == 'no_decision':
+            continue
+        if conf.get('rounds', 0) < 7 or conf.get('process') != 'fresh':
+            problems.append(f'{tag}: the confirmation did not run seven rounds in a fresh process')
+        if adopted:
+            if not (conf['geomean_speedup'] >= 1.05 and conf['ci95_lower'] > 1.0 and
+                    conf['worst_cell_slowdown_ci95_upper'] <= 1.03 and conf['gain_over_3_mad'] is True):
+                problems.append(f'{tag}: the adoption does not meet the preregistered thresholds')
+    return problems
+
+
+def gemm_fixture(records):
+    """A complete measured table built from the plans, for the controls only."""
+    cells = []
+    for i, (arch, dtype) in enumerate((a, d) for a in GEMM_CARDS for d in GEMM_DTYPES):
+        base = gemm_baseline(arch, dtype)
+        plan = dict(tm=base[0], tn=base[1], tk=base[2], occupancy=base[3], cga=base[4])
+        item = next((r for r in records or [] if r['key'] == ('gemm', arch, dtype)), None)
+        cells.append(dict(
+            arch=arch, dtype=dtype, decision='kept', plan=plan, baseline=dict(plan),
+            ir_sha256=hashlib.sha256(item['ir'].encode()).hexdigest() if item else '0' * 64,
+            cubin_sha256=hashlib.sha256(f'{arch}{dtype}'.encode()).hexdigest(),
+            grid_s4=[-(-GEMM_S4[0] // plan['tm']), -(-GEMM_S4[1] // plan['tn'])],
+            fingerprint=dict(tensor_core_mma=True) if dtype != 'f32' else dict(tf32_mma=False, f32_inputs_widened=False),
+            resources=dict(local_size_bytes=0),
+            confirm=dict(rounds=7, process='fresh', geomean_speedup=1.0, ci95_lower=1.0,
+                         worst_cell_slowdown_ci95_upper=1.0, gain_over_3_mad=False)))
+    return dict(schema=2, phase='measured', tileiras='13.5.37', prereg_commit='a' * 40, cells=cells,
+                cublas=dict(allow_tf32=False, allow_bf16_reduced_precision_reduction=False,
+                            allow_fp16_reduced_precision_reduction=False, fp32_emulation='off'))
+
+
+def gemm_self_test(records, data):
+    fixture = gemm_fixture(records)
+    assert not check_gemm(records, fixture), check_gemm(records, fixture)
+
+    def red(label, mutate, need_records=False):
+        if need_records and records is None:
+            return
+        changed = copy.deepcopy(fixture)
+        recs = copy.deepcopy(records)
+        mutate(changed, recs)
+        assert check_gemm(recs, changed), f'{label} stayed green'
+
+    cell = lambda d, arch, dtype: next(c for c in d['cells'] if (c['arch'], c['dtype']) == (arch, dtype))
+    rec = lambda rs, arch, dtype: next(r for r in rs if r['key'] == ('gemm', arch, dtype))
+    red('a missing gemm row', lambda d, rs: d['cells'].pop())
+    red('f16 and bf16 evidence swapped', lambda d, rs: (cell(d, 'sm_90', 'bf16').__setitem__('ir_sha256', cell(d, 'sm_90', 'f16')['ir_sha256']),
+                                                          cell(d, 'sm_90', 'f16').__setitem__('ir_sha256', cell(d, 'sm_90', 'bf16')['ir_sha256'])), True)
+    red('a mislabeled accumulator', lambda d, rs: rec(rs, 'sm_90', 'bf16').__setitem__('acc', 'f16'), True)
+    red('a changed tile with old evidence', lambda d, rs: rec(rs, 'sm_90', 'bf16')['config'].__setitem__('tk', 128), True)
+    red('only the manifest changed', lambda d, rs: rec(rs, 'sm_100', 'f32')['config'].__setitem__('tm', 128), True)
+    red('only the evidence changed', lambda d, rs: cell(d, 'sm_100', 'f32')['plan'].__setitem__('tm', 128))
+    red('only the IR changed', lambda d, rs: rec(rs, 'sm_90', 'f16').__setitem__('ir', rec(rs, 'sm_90', 'f16')['ir'].replace('mmaf', 'mmaf ', 1)), True)
+    red('a malformed cubin hash', lambda d, rs: cell(d, 'sm_90', 'bf16').__setitem__('cubin_sha256', 'zz'))
+    red('a shared cubin hash', lambda d, rs: cell(d, 'sm_90', 'f16').__setitem__('cubin_sha256', cell(d, 'sm_90', 'bf16')['cubin_sha256']) or
+        cell(d, 'sm_90', 'f16')['plan'].__setitem__('tk', 32) or cell(d, 'sm_90', 'f16').__setitem__('decision', 'adopted'))
+    red('a floor division in the host grid', lambda d, rs: cell(d, 'sm_90', 'bf16').__setitem__('grid_s4', [4097 // 128, 4095 // 128]))
+    red('tf32 injected under an f32 label', lambda d, rs: cell(d, 'sm_90', 'f32')['fingerprint'].__setitem__('tf32_mma', True))
+    red('a 16-bit plan without a tensor core', lambda d, rs: cell(d, 'sm_90', 'bf16')['fingerprint'].__setitem__('tensor_core_mma', False))
+    red('a spilling plan', lambda d, rs: cell(d, 'sm_90', 'bf16')['resources'].__setitem__('local_size_bytes', 8))
+    red('another toolchain', lambda d, rs: d.__setitem__('tileiras', '13.4.92'))
+    red('a comparator with tf32 on', lambda d, rs: d['cublas'].__setitem__('allow_tf32', True))
+
+    def adopt(d, rs):
+        c = cell(d, 'sm_90', 'bf16')
+        c['plan'].update(tm=64, tn=64, tk=32)
+        c['decision'] = 'adopted'
+        c['grid_s4'] = [-(-GEMM_S4[0] // 64), -(-GEMM_S4[1] // 64)]
+        c['confirm'].update(geomean_speedup=1.04, ci95_lower=1.01, worst_cell_slowdown_ci95_upper=1.0, gain_over_3_mad=True)
+    red('an adoption below the preregistered speedup', adopt)
+    red('a preregistered table claiming a measurement', lambda d, rs: d.__setitem__('phase', 'preregistered'))
+    red('an unmeasured cell in a measured table', lambda d, rs: cell(d, 'sm_90', 'bf16').__setitem__('decision', 'unmeasured'))
+    print('PASS gemm evidence controls: missing row, swapped or mislabeled dtype, stale tile, manifest-only, evidence-only, IR-only, '
+          'cubin hash, floor grid, tf32 label, spill, toolchain, comparator and threshold refusals')
+
+
 def check_output_migration(data, ledger):
     """Keep A2 evidence separate from the historical configuration search."""
     problems = []
@@ -509,7 +696,8 @@ def main():
     data = json.loads(LEDGER.with_name("measurements.json").read_text())
     display = (ROOT / "scripts/flash-config/p4c-display.tsv").read_text()
     output = json.loads(LEDGER.with_name("a2-output.json").read_text())
-    problems = (check(records, ledger) + check_measurements(data, ledger, display) +
+    gemm_data = json.loads(LEDGER.with_name("gemm-measurements.json").read_text())
+    problems = (check(records, ledger) + check_measurements(data, ledger, display) + check_gemm(records, gemm_data) +
                 check_matmul(records, ledger['matmul'], data['matmul']) +
                 check_matmul(records, ledger['matmul'], data['matmul_f16'], 'f16') +
                 check_matmul(records, ledger['matmul'], data['matmul_i8'], 'i8') +
@@ -527,6 +715,7 @@ def main():
         assert any('byte contract' in p for p in check_output_migration(changed_output, ledger)), 'old output width stayed green'
         print('PASS A2 evidence controls: missing case and old output width rejected')
         self_test(records, ledger)
+        gemm_self_test(records, gemm_data)
         matmul_self_test(records, ledger['matmul'], data['matmul'])
         for dtype in ['f16', 'i8']:
             matmul_self_test(records, ledger['matmul'], data['matmul_' + dtype], dtype)
