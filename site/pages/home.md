@@ -278,4 +278,4 @@ any platform · JVM backend · std inside
 
 ## install-foot
 
-[Latest release](https://github.com/dawnop/dawn-lang/releases/latest) · [Tutorial, chapter 1](tutorial/01.html) · [Specification](spec.html) · [Examples](examples/index.html)
+[Latest release](https://github.com/dawnlang-org/dawn-lang/releases/latest) · [Tutorial, chapter 1](tutorial/01.html) · [Specification](spec.html) · [Examples](examples/index.html)

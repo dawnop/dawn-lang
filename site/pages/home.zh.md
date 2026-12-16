@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of site/pages/home.md @ 050f6c34a698ed45 -->
+<!-- doc-check: translation-of site/pages/home.md @ 118dd7840d964685 -->
 
 # 首页文案 —— 中文译本
 
@@ -266,4 +266,4 @@ kernel
 
 ## install-foot
 
-[最新 release](https://github.com/dawnop/dawn-lang/releases/latest) · [教程第 1 章](zh/tutorial/01.html) · [规范](zh/spec.html) · [示例](zh/examples/index.html)
+[最新 release](https://github.com/dawnlang-org/dawn-lang/releases/latest) · [教程第 1 章](zh/tutorial/01.html) · [规范](zh/spec.html) · [示例](zh/examples/index.html)

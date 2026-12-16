@@ -1,6 +1,6 @@
 # Dawn for VS Code
 
-Language support for [Dawn](https://github.com/dawnop/dawn-lang): a small,
+Language support for [Dawn](https://github.com/dawnlang-org/dawn-lang): a small,
 elegant functional language with immutable data, algebraic data types with
 exhaustive pattern matching, and effects written into the type signature.
 
@@ -21,7 +21,7 @@ reports all of its errors instead of stopping at the first one.
 This extension is a client. It does not carry a compiler, so install the Dawn
 toolchain and make sure `dawn` is on the PATH VS Code sees. The two shortest
 routes, with release checksums and native installation verification, are in
-the [project README](https://github.com/dawnop/dawn-lang#install).
+the [project README](https://github.com/dawnlang-org/dawn-lang#install).
 
 If `dawn` is not on VS Code's PATH, set **Dawn: Lsp Path** (`dawn.lspPath`) in
 settings to the absolute path of the executable. The extension runs
@@ -89,7 +89,7 @@ have no setting yet.
 ## Building it yourself
 
 The extension source is in
-[`editors/vscode`](https://github.com/dawnop/dawn-lang/tree/main/editors/vscode).
+[`editors/vscode`](https://github.com/dawnlang-org/dawn-lang/tree/main/editors/vscode).
 `npm ci && npm test` runs the TextMate scope contract, which asserts the grammar
 against a corpus using VS Code's own TextMate engine, the semantic token
 contract, which checks the manifest's declarations against the server's legend,

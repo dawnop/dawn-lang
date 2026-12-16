@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ dd884b9f74c31c29 -->
+<!-- doc-check: translation-of docs/spec.md @ 897778d8788ec09f -->
 
 # Dawn Language Specification
 
@@ -4414,7 +4414,7 @@ sqlite = "org.xerial:sqlite-jdbc:3.36.0.3"      # exact coordinates; no SNAPSHOT
 web = "../packages/web"
 
 [deps.json]                                     # or a remote archive (zip / tar.gz)
-url = "https://github.com/dawnop/dawn-lang/archive/refs/tags/v0.7.0.zip"
+url = "https://github.com/dawnlang-org/dawn-lang/archive/refs/tags/v0.7.0.zip"
 version = "1.0.0"                               # strict x.y.z; version solving = MVS
 hash = "d1:<sha256>"                            # content hash of the unpacked file tree
 subdir = "packages/json"                        # package root inside the archive (optional)

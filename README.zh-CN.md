@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of README.md @ 5eb3881d614eac47 -->
+<!-- doc-check: translation-of README.md @ 2ab9d5d87b5d02ff -->
 
 <p align="center">
   <a href="https://dawnlang.org">
@@ -20,13 +20,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dawnop/dawn-lang/actions/workflows/ci.yml"><img
-    src="https://img.shields.io/github/actions/workflow/status/dawnop/dawn-lang/ci.yml?branch=main&amp;label=CI"
+  <a href="https://github.com/dawnlang-org/dawn-lang/actions/workflows/ci.yml"><img
+    src="https://img.shields.io/github/actions/workflow/status/dawnlang-org/dawn-lang/ci.yml?branch=main&amp;label=CI"
     alt="CI"></a>
-  <a href="https://github.com/dawnop/dawn-lang/releases"><img
-    src="https://img.shields.io/github/v/release/dawnop/dawn-lang" alt="Latest release"></a>
+  <a href="https://github.com/dawnlang-org/dawn-lang/releases"><img
+    src="https://img.shields.io/github/v/release/dawnlang-org/dawn-lang" alt="Latest release"></a>
   <a href="LICENSE"><img
-    src="https://img.shields.io/github/license/dawnop/dawn-lang" alt="License"></a>
+    src="https://img.shields.io/github/license/dawnlang-org/dawn-lang" alt="License"></a>
   <a href="https://dawnlang.org"><img
     src="https://img.shields.io/badge/website-dawnlang.org-4F46E5" alt="Website"></a>
   <a href="https://dawnlang.org/playground.html"><img
@@ -117,9 +117,9 @@ case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) ;;
   *) printf '%s\n' 'Unsupported platform: native requires Linux x86_64.' >&2; exit 1 ;;
 esac
-release=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/dawnop/dawn-lang/releases/latest)
+release=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/dawnlang-org/dawn-lang/releases/latest)
 tag=${release##*/}  # 也可以写死某个 tag，例如 v0.104.0。
-base=https://github.com/dawnop/dawn-lang/releases/download/$tag
+base=https://github.com/dawnlang-org/dawn-lang/releases/download/$tag
 curl -fsSLO $base/dawnc-linux-x86_64
 curl -fsSLO $base/dawnc-linux-x86_64.sha256
 curl -fsSLO $base/dawn-toolchain.json
@@ -141,9 +141,9 @@ dawn run hello.dawn
 JVM 工具链（JDK 21+）内嵌 `std`，保留 `use java`，有 Java 的地方就能跑：
 
 ```bash
-release=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/dawnop/dawn-lang/releases/latest)
+release=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/dawnlang-org/dawn-lang/releases/latest)
 tag=${release##*/}  # 也可以写死某个 tag，例如 v0.104.0。
-base=https://github.com/dawnop/dawn-lang/releases/download/$tag
+base=https://github.com/dawnlang-org/dawn-lang/releases/download/$tag
 curl -fsSLO $base/dawn-selfhost.jar
 curl -fsSLO $base/dawn-selfhost.jar.sha256
 sha256sum -c dawn-selfhost.jar.sha256      # macOS: shasum -a 256 -c
