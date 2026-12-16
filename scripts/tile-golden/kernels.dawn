@@ -9,8 +9,9 @@
 use std/list
 use std/bytes.{to_hex}
 use std/str
+use std/fmt
 use std/loc
-use std/io.{with_fs_real, write_bytes, write_file}
+use std/io.{with_fs_real, write_bytes, write_file, read_file}
 use std/gpu.{Axis, Free, Grouped, I4, ScalarDtype}
 use std/dtype.{F64, I64, Dtype, dtype_name}
 use std/int/i8.{I8}
@@ -7354,6 +7355,70 @@ fn gemm_records(arch: Arch, dir: String) -> Unit !io = {
   }
 }
 
+# The offline plan search (docs/gpu-n2-gemm-plan-design.md) records every
+# candidate through the real factory with an explicit `plan = Some(...)`, so a
+# timed cubin is the one the table would run if it chose that plan. One spec
+# line per candidate:
+#   <name> <bf16|f16|f32> <identity|scale|bias> <M> <N> <K> <tm> <tn> <tk> <occ|-> <cga|->
+# A candidate the recording policy or a domain check refuses is reported as
+# `refused <name> <reason>`; a recorded one as `tiles <name> <tm> <tn> <tk>`.
+fn cand_int(s: String, what: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("gemm candidates: ${what} is not a number: ${s}")
+}
+
+fn cand_opt(s: String, what: String) -> Option[Int] = if s == "-" { None } else { Some(cand_int(s, what)) }
+
+fn cand_plan(arch: Arch, tm: Int, tn: Int, tk: Int, occ: Option[Int], cga: Option[Int]) -> MmPlan = MmPlan {
+  tiles = MmTiles { tm = tm, tn = tn, tk = tk },
+  hints = match (occ, cga) {
+    (None, None) -> []
+    _ -> [for_arch(arch_name(arch), entry_hints(occupancy = occ, num_cta_in_cga = cga))]
+  }
+}
+
+fn cand_prog(name: String, dtype: String, epi: String, arch: Arch, shape: MmShape, plan: MmPlan) -> TileProg = {
+  let some = Some(plan)
+  let bias = gemm_bias_arg(shape, plan.tiles.tn)
+  match (dtype, epi) {
+    ("bf16", "identity") -> gemm_record(name, BF16, F32, arch, shape, gemm_identity, plan = some)
+    ("bf16", "scale") -> gemm_record_with(name, BF16, Scalar(F32), F32, arch, shape, gemm_scale, plan = some)
+    ("bf16", "bias") -> gemm_record_with(name, BF16, bias, BF16, arch, shape, gemm_bias_relu, plan = some)
+    ("f16", "identity") -> gemm_record(name, F16, F32, arch, shape, gemm_identity, plan = some)
+    ("f16", "scale") -> gemm_record_with(name, F16, Scalar(F32), F32, arch, shape, gemm_scale, plan = some)
+    ("f16", "bias") -> gemm_record_with(name, F16, bias, BF16, arch, shape, gemm_bias_relu, plan = some)
+    ("f32", "identity") -> gemm_record(name, F32, F32, arch, shape, gemm_identity, plan = some)
+    ("f32", "scale") -> gemm_record_with(name, F32, Scalar(F32), F32, arch, shape, gemm_scale, plan = some)
+    ("f32", "bias") -> gemm_record_with(name, F32, bias, BF16, arch, shape, gemm_bias_relu, plan = some)
+    _ -> panic("gemm candidates: unknown dtype and epilogue ${dtype} ${epi}")
+  }
+}
+
+fn gemm_candidate_records(arch: Arch, spec: String, dir: String) -> Unit !io = {
+  let text = match with_fs_real(() => read_file(spec)) {
+    Ok(t) -> t
+    Err(e) -> panic("gemm candidates: cannot read ${spec}: ${e.message}")
+  }
+  for line in str.split(text, "\n") {
+    if str.trim(line) != "" && not str.starts_with(line, "#") {
+      let f = str.split(str.trim(line), " ")
+      if len(f) != 11 { panic("gemm candidates: a spec line has ${len(f)} fields, not 11: ${line}") }
+      let shape = MmShape { m = cand_int(f[3], "M"), n = cand_int(f[4], "N"), k = cand_int(f[5], "K") }
+      let plan = cand_plan(arch, cand_int(f[6], "tm"), cand_int(f[7], "tn"), cand_int(f[8], "tk"), cand_opt(f[9], "occupancy"), cand_opt(f[10], "cga"))
+      match catch_panic(() => cand_prog(f[0], f[1], f[2], arch, shape, plan)) {
+        Ok(p) -> {
+          match with_fs_real(() => write_bytes("${dir}/${f[0]}.tilebc", encode(p))) {
+            Ok(_) -> ()
+            Err(e) -> panic("gemm candidates: cannot write ${f[0]}: ${e}")
+          }
+          println("tiles ${f[0]} ${plan.tiles.tm} ${plan.tiles.tn} ${plan.tiles.tk}")
+        }
+        Err(e) -> println("refused ${f[0]} ${str.replace(e.message, "\n", " ")}")
+      }
+    }
+  }
+}
+
 # Extra device samples use the actual factory and the architecture's selected
 # configuration. They are not additional golden entries or tuning candidates.
 fn flash_output_records(arch: Arch, dir: String) -> Unit !io = {
@@ -7514,6 +7579,15 @@ fn matmul_manifest[D: MmElem](dt: Dtype[D], arch: Arch) -> Unit !io = {
   println("END")
 }
 
+fn gemm_manifest[D: GemmElem](dt: Dtype[D], arch: Arch) -> Unit !io = {
+  let plan = gemm_plan(dt, arch)
+  let p = gemm_record("gemm_manifest", dt, gemm_acc(dt), arch, mm_shape(), acc => acc)
+  if p != gemm_record("gemm_manifest", dt, gemm_acc(dt), arch, mm_shape(), acc => acc) { panic("gemm manifest: trace_twice differs") }
+  println("BEGIN\tgemm\t${arch_name(arch)}\t${dtype_name(dt)}\t${dtype_name(gemm_acc(dt))}\t${dtype_name(gemm_acc(dt))}\tidentity\t${plan.tiles.tm}\t${plan.tiles.tn}\t${plan.tiles.tk}\t${hint_manifest(plan.hints)}")
+  print(render(p))
+  println("END")
+}
+
 fn config_manifest() -> Unit !io = {
   for arch in [Sm90, Sm100, Generic, Sm86, Sm120] {
     for d in [32, 64, 128, 256] {
@@ -7525,6 +7599,9 @@ fn config_manifest() -> Unit !io = {
     matmul_manifest(F64, arch)
     matmul_manifest(F16, arch)
     matmul_manifest(I8, arch)
+    gemm_manifest(BF16, arch)
+    gemm_manifest(F16, arch)
+    gemm_manifest(F32, arch)
   }
 }
 
@@ -8086,6 +8163,7 @@ pub fn main() -> Unit !io = match args() {
   }
   ["--flash-output-record", arch, dir] -> flash_output_records(arch_from_name(arch), dir)
   ["--gemm-record", arch, dir] -> gemm_records(arch_from_name(arch), dir)
+  ["--gemm-candidates", arch, spec, dir] -> gemm_candidate_records(arch_from_name(arch), spec, dir)
   ["--tail-record", dir] -> tail_records(dir)
   ["--staged-token-checks"] -> {
     staged_token_checks()
