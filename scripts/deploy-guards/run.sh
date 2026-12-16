@@ -298,6 +298,7 @@ c_s_upload_order() {
 }
 c_s_read_fails()     { mkrepo site; deploy site SSH_FAIL='find . -type f'; refused 'could not read /var/www/dawnlang/dist' '^rsync'; }
 c_cdn_self_test()    { python3 -B "$root/scripts/site-cdn.py" --self-test >"$OUT" 2>&1; }
+c_canary_self_test() { python3 -B "$root/playground/deploy/canary-check.py" --self-test >"$OUT" 2>&1; }
 
 c_p_commit_unset()   { mkrepo play; GOODNATIVE; deploy play -u DAWN_DEPLOY_COMMIT; refused 'DAWN_DEPLOY_COMMIT must be the full 40-hex' "$NOSHIP"; }
 c_p_commit_other()   { mkrepo play; GOODNATIVE; deploy play DAWN_DEPLOY_COMMIT=$OTHER; refused 'is not the requested commit' "$NOSHIP"; }

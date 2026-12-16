@@ -35,11 +35,18 @@ put behind the socket until this passes.
    either way.
 3. The latency gate, the two binaries interleaved so a slow moment of the host
    hits both: on `/run` hello and `/check` hello, `--slow-requests` (20) each,
-   spaced out so the production sandbox is not loaded, the candidate's p95 is
-   at most SLOW_RATIO (1.15) x the previous one's + SLOW_SLACK_MS (100) ms.
-   These are the numbers the K4 gate held native to JVM with, measured on the
-   production host: /run is about 3.0 s and /check about 1.2 s, and 20
-   samples carry about 100 ms of noise at p95.
+   spaced out so the production sandbox is not loaded, every timed response must
+   match its successful JSON contract (failing immediately on timeout or error
+   payloads instead of recording them as latency samples), and the candidate's
+   p95 must stay within both the relative limit SLOW_RATIO (1.15) x the previous
+   one's + SLOW_SLACK_MS (100) ms and an explicit absolute ceiling
+   (RUN_CEILING_MS = 10000 ms for /run, CHECK_CEILING_MS = 6000 ms for /check,
+   both well below the sandbox RuntimeMaxSec=15 wall in
+   playground/sandbox/run-sandboxed.sh so two arms hitting the timeout wall can
+   never pass by agreeing with each other). These are the numbers the K4 gate
+   held native to JVM with, measured on the production host: /run is about
+   3.0 s and /check about 1.2 s, and 20 samples carry about 100 ms of noise at
+   p95.
 
 Without a previous binary (a first install) 2 and 3 are skipped and say so.
 
@@ -94,14 +101,26 @@ def no_server_path(d):
     return not any(p in text for p in SERVER_PATHS)
 
 
+def health_ok(st, d, tc):
+    return st == "200" and d.get("ok") is True and (d.get("version"), d.get("build")) == tc
+
+
+def run_hello_ok(st, d, _tc=None):
+    return (st == "200" and d.get("ok") is True and d.get("phase") == "run"
+            and d.get("exit") == 0 and d.get("output") == "hello\n"
+            and d.get("truncated") is not True)
+
+
+def check_hello_ok(st, d, _tc=None):
+    return (st == "200" and d.get("ok") is True and d.get("phase") == "check"
+            and not d.get("output") and not d.get("diagnostics"))
+
+
 # name, method, path, body, the program's text (None: the body names none),
 # expectation on (status, parsed body, toolchain (version, build))
 CASES = [
-    ("health", "GET", "/health", None, None,
-     lambda st, d, tc: st == "200" and d.get("ok") is True and (d.get("version"), d.get("build")) == tc),
-    ("run ok", "POST", "/run", j(HELLO), HELLO,
-     lambda st, d, tc: st == "200" and d.get("ok") is True and d.get("phase") == "run"
-     and d.get("exit") == 0 and d.get("output") == "hello\n"),
+    ("health", "GET", "/health", None, None, health_ok),
+    ("run ok", "POST", "/run", j(HELLO), HELLO, run_hello_ok),
     ("run compile error", "POST", "/run", j("pub fn main() -> Unit !io = nope\n"), "pub fn main() -> Unit !io = nope\n",
      lambda st, d, tc: st == "200" and d.get("ok") is False and d.get("phase") == "compile"
      and "prog.dawn" in d.get("output", "") and no_server_path(d)),
@@ -109,8 +128,7 @@ CASES = [
      'pub fn main() -> Unit !io = { println("x")\n panic("boom") }\n',
      lambda st, d, tc: st == "200" and d.get("phase") == "run" and d.get("exit") == 1
      and d.get("output", "").startswith("x\n") and "panic: boom" in d.get("output", "") and no_server_path(d)),
-    ("check ok", "POST", "/check", j(HELLO), HELLO,
-     lambda st, d, tc: st == "200" and d.get("ok") is True and d.get("phase") == "check"),
+    ("check ok", "POST", "/check", j(HELLO), HELLO, check_hello_ok),
     ("check error", "POST", "/check", j("pub fn main() -> Unit !io = nope\n"), "pub fn main() -> Unit !io = nope\n",
      lambda st, d, tc: st == "200" and d.get("ok") is False and d.get("phase") == "compile"
      and "prog.dawn" in d.get("output", "") and no_server_path(d)),
@@ -168,14 +186,19 @@ def p95(samples):
 
 
 # Thresholds. See the header for the measurements behind them.
-SLOW_RATIO = 1.15        # candidate p95 vs previous p95 on /run and /check
-SLOW_SLACK_MS = 100.0    # absolute allowance on top: p95 of 20 samples is noisy
+SLOW_RATIO = 1.15         # candidate p95 vs previous p95 on /run and /check
+SLOW_SLACK_MS = 100.0     # absolute allowance on top: p95 of 20 samples is noisy
+SANDBOX_RUNTIME_MS = 15000.0  # RuntimeMaxSec=15 in playground/sandbox/run-sandboxed.sh
+RUN_CEILING_MS = 10000.0  # /run hello p95 absolute ceiling (>3x ~3.0 s, 5 s under sandbox wall)
+CHECK_CEILING_MS = 6000.0  # /check hello p95 absolute ceiling (~5x ~1.2 s, 9 s under sandbox wall)
 HEALTH_CEILING_MS = 25.0  # /health p95 through the socket, absolute (3x the measured 7.9 ms)
 SLOW_REQUESTS = 20
-SLOW_SPACING_S = 1.0     # pause between request pairs on the slow endpoints
+SLOW_SPACING_S = 1.0      # pause between request pairs on the slow endpoints
 
 
-def gate_ok(candidate_p95, previous_p95, ratio=SLOW_RATIO, slack_ms=SLOW_SLACK_MS):
+def gate_ok(candidate_p95, previous_p95, ratio=SLOW_RATIO, slack_ms=SLOW_SLACK_MS, ceiling_ms=None):
+    if ceiling_ms is not None and candidate_p95 > ceiling_ms:
+        return False
     return candidate_p95 <= ratio * previous_p95 + slack_ms
 
 
@@ -248,12 +271,14 @@ def over_unix(sock_path):
     return go
 
 
-def timed(call, method, path, body):
+def timed(call, method, path, body, expect=None):
     t0 = time.perf_counter()
-    code, _ = split(call(method, path, body)[0])
+    code, raw_body = split(call(method, path, body)[0])
     ms = (time.perf_counter() - t0) * 1000
     if code != "200":
         raise RuntimeError(f"{path} answered {code}")
+    if expect is not None and not expect(code, parsed(raw_body)):
+        raise RuntimeError(f"{path} answered unexpected payload: {normalize(raw_body)[:200]}")
     return ms
 
 
@@ -322,18 +347,39 @@ def pre_swap(a):
         if differ and not a.accept_diff:
             bad += 1
         n = a.slow_requests
-        for name, path in (("/run hello", "/run"), ("/check hello", "/check")):
+        slow_specs = (
+            ("/run hello", "/run", run_hello_ok, RUN_CEILING_MS),
+            ("/check hello", "/check", check_hello_ok, CHECK_CEILING_MS),
+        )
+        for name, path, expect, ceiling_ms in slow_specs:
             pt, ct = [], []
+            sample_failed = False
             for i in range(n):
-                pt.append(timed(prev, "POST", path, j(HELLO)))
-                ct.append(timed(cand, "POST", path, j(HELLO)))
+                try:
+                    pt.append(timed(prev, "POST", path, j(HELLO), expect=expect))
+                except RuntimeError as exc:
+                    print(f"  FAIL {name} (previous sample {i + 1}/{n}): {exc}")
+                    sample_failed = True
+                    bad += 1
+                    break
+                try:
+                    ct.append(timed(cand, "POST", path, j(HELLO), expect=expect))
+                except RuntimeError as exc:
+                    print(f"  FAIL {name} (candidate sample {i + 1}/{n}): {exc}")
+                    sample_failed = True
+                    bad += 1
+                    break
                 if a.slow_spacing and i + 1 < n:
                     time.sleep(a.slow_spacing)
+            if sample_failed:
+                continue
             pp, cp = p95(pt), p95(ct)
-            limit = SLOW_RATIO * pp + SLOW_SLACK_MS
-            ok = gate_ok(cp, pp)
+            rel_limit = SLOW_RATIO * pp + SLOW_SLACK_MS
+            limit = min(rel_limit, ceiling_ms)
+            ok = gate_ok(cp, pp, ceiling_ms=ceiling_ms)
             print(f"{name} over {n} requests each: previous p95 {pp:.0f} ms, candidate p95 {cp:.0f} ms "
-                  f"(limit {SLOW_RATIO:g} x previous + {SLOW_SLACK_MS:g} = {limit:.0f} ms)")
+                  f"(limit min({SLOW_RATIO:g} x previous + {SLOW_SLACK_MS:g} = {rel_limit:.0f}, "
+                  f"ceiling {ceiling_ms:g}) = {limit:.0f} ms)")
             print(f"  {'ok  ' if ok else 'FAIL'} candidate {path} p95 within the limit")
             bad += 0 if ok else 1
     return 1 if bad else 0
@@ -348,7 +394,8 @@ def live(a):
     ok = st == "200" and d.get("ok") is True and (d.get("version"), d.get("build")) == tc
     print(f"  {'ok  ' if ok else 'FAIL'} /health through {a.socket}: {st} {normalize(body)[:120]}")
     bad += 0 if ok else 1
-    ts = [timed(call, "GET", "/health", None) for _ in range(a.health_requests)]
+    ts = [timed(call, "GET", "/health", None, expect=lambda s, body_d: health_ok(s, body_d, tc))
+          for _ in range(a.health_requests)]
     hp = p95(ts)
     ok = ceiling_ok(hp)
     print(f"/health over {a.health_requests} new connections: p95 {hp:.2f} ms (ceiling {HEALTH_CEILING_MS:g} ms)")
@@ -391,12 +438,58 @@ def self_test():
     assert p95(list(range(1, 101))) == 95
     assert p95([5]) == 5
     assert p95([3, 1, 2]) == 3
-    # ratio gate: limit = 1.15 x previous + 100 ms
-    assert gate_ok(3194, 3257) and gate_ok(1349, 1267)  # the K4 measurements: both pass
+    # ratio gate: limit = 1.15 x previous + 100 ms, capped by absolute ceiling below RuntimeMaxSec=15
+    assert CHECK_CEILING_MS <= RUN_CEILING_MS < SANDBOX_RUNTIME_MS
+    assert gate_ok(3194, 3257, ceiling_ms=RUN_CEILING_MS)
+    assert gate_ok(1349, 1267, ceiling_ms=CHECK_CEILING_MS)  # the K4 measurements: both pass
     assert gate_ok(1.15 * 1000 + 100, 1000) and not gate_ok(1.15 * 1000 + 100.5, 1000)
     assert gate_ok(100, 0) and not gate_ok(100.1, 0)
     assert not gate_ok(2000, 1267)  # a real regression fails
+    # dual-arm timeout wall: two degraded arms at 15.5 s must fail the absolute ceiling
+    assert not gate_ok(15500, 15500, ceiling_ms=RUN_CEILING_MS)
+    assert not gate_ok(15500, 15500, ceiling_ms=CHECK_CEILING_MS)
+    assert gate_ok(RUN_CEILING_MS, RUN_CEILING_MS, ceiling_ms=RUN_CEILING_MS)
+    assert not gate_ok(RUN_CEILING_MS + 1, RUN_CEILING_MS + 1, ceiling_ms=RUN_CEILING_MS)
+    assert gate_ok(CHECK_CEILING_MS, CHECK_CEILING_MS, ceiling_ms=CHECK_CEILING_MS)
+    assert not gate_ok(CHECK_CEILING_MS + 1, CHECK_CEILING_MS + 1, ceiling_ms=CHECK_CEILING_MS)
     assert ceiling_ok(7.9) and ceiling_ok(25.0) and not ceiling_ok(25.01)
+
+    # timed() payload validation controls: HTTP 200 timeout/error payloads must raise immediately
+    def fake_http(payload, status="200 OK"):
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+        return lambda *a: (f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n".encode() + raw, "")
+
+    assert timed(fake_http({"ok": True, "phase": "run", "exit": 0, "output": "hello\n", "truncated": False, "ms": 1}),
+                 "POST", "/run", j(HELLO), expect=run_hello_ok) >= 0.0
+    assert timed(fake_http({"ok": True, "phase": "check", "ms": 1}),
+                 "POST", "/check", j(HELLO), expect=check_hello_ok) >= 0.0
+    for bad_run in (
+        {"ok": False, "phase": "timeout", "output": "timed out"},
+        {"ok": False, "phase": "compile", "output": "prog.dawn:1: error"},
+        {"ok": False, "phase": "error", "output": "internal error"},
+        {"ok": True, "phase": "run", "exit": 0, "output": "wrong\n"},
+        {"ok": True, "phase": "run", "exit": 0, "output": "hello\n", "truncated": True},
+        b"not json",
+    ):
+        try:
+            timed(fake_http(bad_run), "POST", "/run", j(HELLO), expect=run_hello_ok)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"timed(/run) accepted bad payload: {bad_run!r}")
+    for bad_check in (
+        {"ok": False, "phase": "timeout", "output": "timed out"},
+        {"ok": False, "phase": "compile", "output": "prog.dawn:1: error"},
+        {"ok": True, "phase": "check", "output": "unexpected diagnostic"},
+        {"ok": True, "phase": "check", "diagnostics": ["err"]},
+        b"not json",
+    ):
+        try:
+            timed(fake_http(bad_check), "POST", "/check", j(HELLO), expect=check_hello_ok)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"timed(/check) accepted bad payload: {bad_check!r}")
     assert normalize(b'{"ok":true,"ms":12,"x":1}') == normalize(b'{"ok":true,"ms":9,"x":1}')
     assert normalize(b'{"ok":true,"ms":1,"x":1}') != normalize(b'{"ok":true,"ms":1,"x":2}')
     assert split(b"HTTP/1.1 429 Too Many Requests\r\nA: b\r\n\r\nbody") == ("429", b"body")
@@ -425,13 +518,129 @@ def self_test():
     assert access_line_ok("200 GET /health toolchain=0.94.0/b1:96af8ed9c5f2\n", "GET", "/health", "200", tc, None)
     assert access_line_ok("413 (unreadable request)\n", "POST", "/run", "413", tc, None)
     # the candidate's environment never carries a store, whatever the unit says
-    import tempfile
+    import contextlib, io, tempfile
     with tempfile.NamedTemporaryFile("w", suffix=".service") as f:
         f.write("[Service]\nEnvironment=PLAY_ANSWERS=/opt/dawn/playground/answers\nEnvironment=PLAY_JDK=/x\n")
         f.flush()
         args = argparse.Namespace(unit=f.name, inherit_env=False, set=[], toolchain_id="0.94.0 b1:96af8ed9c5f2")
         env, _ = candidate_env(args)
     assert env["PLAY_ANSWERS"] == "" and env["PLAY_JDK"] == "/x" and env["PLAY_TOOLCHAIN_ID"] == args.toolchain_id, env
+
+    # end-to-end pre_swap() negative controls: HTTP 200 timeout payloads and dual-arm ceiling breaches
+    stub_source = '''#!{py}
+import hashlib, json, os, sys, time
+raw = sys.stdin.buffer.read()
+head, _, body = raw.partition(b"\\r\\n\\r\\n")
+req = head.split(b"\\r\\n")[0].decode("latin-1").split(" ")
+method, path = req[0], req[1]
+ver, bld = os.environ["PLAY_TOOLCHAIN_ID"].split()
+mode = os.environ.get("STUB_MODE", "ok")
+cnt_path = os.environ["STUB_COUNT"]
+delay_ms = float(os.environ.get("STUB_DELAY_MS", "0"))
+def respond(status, payload, sha="-", target=""):
+    raw_out = json.dumps(payload).encode("utf-8")
+    sys.stdout.buffer.write(f"HTTP/1.1 {{status}}\\r\\nContent-Type: application/json\\r\\n\\r\\n".encode() + raw_out)
+    code_num = status.split()[0]
+    if method == "POST" and path in ("/run", "/check", "/compile"):
+        extra = f" src_sha256={{sha}}" + (f" target={{target}}" if target else "")
+    else:
+        extra = ""
+    sys.stderr.write(f"{{code_num}} {{method}} {{path}} toolchain={{ver}}/{{bld}}{{extra}}\\n")
+if method == "GET" and path == "/health":
+    respond("200 OK", {{"ok": True, "version": ver, "build": bld}})
+elif method == "GET" and path == "/nope":
+    respond("404 Not Found", {{"ok": False, "phase": "error", "output": "not found"}})
+elif method == "GET" and path == "/run":
+    respond("405 Method Not Allowed", {{"ok": False, "phase": "error", "output": "method not allowed"}})
+elif len(body) > 65536:
+    respond("413 Payload Too Large", {{"ok": False, "phase": "error", "output": "too large"}})
+else:
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        respond("400 Bad Request", {{"ok": False, "phase": "error", "output": "invalid UTF-8"}})
+        sys.exit(0)
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        respond("400 Bad Request", {{"ok": False, "phase": "error", "output": "bad json"}})
+        sys.exit(0)
+    src = obj.get("code", "")
+    sha = hashlib.sha256(src.encode("utf-8")).hexdigest()
+    target = obj.get("target", "")
+    if path == "/compile":
+        respond("200 OK", {{"ok": True, "phase": "compile-view", "target": target, "build": bld, "output": "ok"}}, sha, target)
+    elif "nope" in src:
+        respond("200 OK", {{"ok": False, "phase": "compile", "output": "prog.dawn:1: error"}}, sha)
+    elif "panic" in src:
+        respond("200 OK", {{"ok": True, "phase": "run", "exit": 1, "output": "x\\npanic: boom\\n"}}, sha)
+    else:
+        with open(cnt_path, "a+") as cf:
+            cf.seek(0)
+            seen = [ln.strip() for ln in cf if ln.strip()]
+            k = sum(1 for ln in seen if ln == path)
+            cf.write(path + "\\n")
+        # First two calls (cand + prev) are the CASES check; k >= 2 is the timed loop.
+        if k >= 2 and delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+        if k >= 2 and mode == "timeout-run" and path == "/run":
+            respond("200 OK", {{"ok": False, "phase": "timeout", "output": "timed out"}}, sha)
+        elif k >= 2 and mode == "timeout-check" and path == "/check":
+            respond("200 OK", {{"ok": False, "phase": "timeout", "output": "timed out"}}, sha)
+        elif path == "/run":
+            respond("200 OK", {{"ok": True, "phase": "run", "exit": 0, "output": "hello\\n", "truncated": False, "ms": 1}}, sha)
+        else:
+            respond("200 OK", {{"ok": True, "phase": "check", "ms": 1}}, sha)
+'''.format(py=sys.executable)
+
+    with tempfile.TemporaryDirectory() as d:
+        unit_file = os.path.join(d, "play.service")
+        with open(unit_file, "w", encoding="utf-8") as uf:
+            uf.write("[Service]\nEnvironment=PLAY_ANSWERS=\n")
+        stub = os.path.join(d, "stub-runner")
+        with open(stub, "w", encoding="utf-8") as sf:
+            sf.write(stub_source)
+        os.chmod(stub, 0o755)
+
+        def run_pre_swap(mode, delay_ms=0.0):
+            cnt = os.path.join(d, f"cnt-{mode}-{delay_ms}")
+            if os.path.exists(cnt):
+                os.unlink(cnt)
+            ns = argparse.Namespace(
+                candidate=stub, previous=stub, unit=unit_file,
+                toolchain_id="0.94.0 b1:96af8ed9c5f2", accept_diff=False,
+                inherit_env=True, set=[f"STUB_MODE={mode}", f"STUB_COUNT={cnt}", f"STUB_DELAY_MS={delay_ms}"],
+                slow_requests=2, slow_spacing=0.0,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = pre_swap(ns)
+            calls = open(cnt).read().splitlines() if os.path.exists(cnt) else []
+            return rc, buf.getvalue(), calls
+
+        rc, out, _ = run_pre_swap("ok")
+        assert rc == 0, out
+
+        # HTTP 200 timeout payload in timed /run loop fails immediately without taking sample 2
+        rc, out, calls = run_pre_swap("timeout-run")
+        assert rc == 1 and "unexpected payload" in out, out
+        # 2 calls in CASES (cand + prev) + 1 failing timed sample (prev sample 1) = 3 /run calls total
+        assert calls.count("/run") == 3, (calls, out)
+
+        # HTTP 200 timeout payload in timed /check loop fails immediately without taking sample 2
+        rc, out, calls = run_pre_swap("timeout-check")
+        assert rc == 1 and "unexpected payload" in out, out
+        assert calls.count("/check") == 3, (calls, out)
+
+        # Dual-arm ceiling breach: both arms return valid hello at identical latency above ceiling
+        saved_ceiling = RUN_CEILING_MS
+        try:
+            globals()["RUN_CEILING_MS"] = 20.0
+            rc, out, _ = run_pre_swap("ok", delay_ms=50.0)
+        finally:
+            globals()["RUN_CEILING_MS"] = saved_ceiling
+        assert rc == 1 and "FAIL candidate /run p95 within the limit" in out, out
+
     print("canary-check self-test ok")
     return 0
 
