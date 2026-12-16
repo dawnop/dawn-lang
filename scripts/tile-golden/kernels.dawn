@@ -7342,6 +7342,7 @@ fn flash_policy_check(name: String, p: TileProg, bf16: Bool) -> Unit = {
 # The GEMM family's cubins come from the same factory and the architecture's
 # selected plan, under the names tile-gpu-diff's gemm family launches.
 fn gemm_records(arch: Arch, dir: String) -> Unit !io = {
+  let c = gemm_plan(BF16, arch).tiles
   for p in [gemm_bf16("gemm_bf16", arch, mm_shape()),
     gemm_bf16_scale("gemm_scale_bf16", arch, mm_shape()),
     gemm_bf16_bias_relu("gemm_bias_relu_bf16", arch, mm_shape())] {
@@ -7349,6 +7350,7 @@ fn gemm_records(arch: Arch, dir: String) -> Unit !io = {
       Ok(_) -> ()
       Err(e) -> panic("gemm: cannot write ${p.name}: ${e}")
     }
+    println("tiles ${p.name} ${c.tm} ${c.tn} ${c.tk}")
   }
 }
 
@@ -7990,6 +7992,7 @@ fn fatail_records(arch: Arch, dir: String) -> Unit !io = {
 # Record the actual per-architecture factory plans for the typed host runner.
 fn f16gemm_records(arch: Arch, dir: String) -> Unit !io = {
   let shapes = f16gemm_shapes()
+  let c = gemm_plan(F16, arch).tiles
   for i in range(0, len(shapes)) {
     let shape = shapes[i]
     for p in [gemm_f16("f16gemm_${i}_identity", arch, shape),
@@ -7999,6 +8002,7 @@ fn f16gemm_records(arch: Arch, dir: String) -> Unit !io = {
         Ok(_) -> ()
         Err(e) -> panic("f16gemm: cannot write ${p.name}: ${e}")
       }
+      println("tiles ${p.name} ${c.tm} ${c.tn} ${c.tk}")
     }
   }
 }

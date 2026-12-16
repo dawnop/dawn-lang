@@ -3008,7 +3008,7 @@ for k in gemm_bf16 gemm_scale_bf16 gemm_bias_relu_bf16; do
 done
 build_native "$root/std" "$work/gemm.bin" "$here/gemm_diff.dawn"
 rc=0
-device "$work/gemm.bin" "$gpu_name" "$work/gemm/gemm_bf16.cubin" "$work/gemm/gemm_scale_bf16.cubin" "$work/gemm/gemm_bias_relu_bf16.cubin" > "$work/gemm.out" 2> "$work/gemm.err" || rc=$?
+device "$work/gemm.bin" "$gpu_name" "$work/gemm/record.out" "$work/gemm/gemm_bf16.cubin" "$work/gemm/gemm_scale_bf16.cubin" "$work/gemm/gemm_bias_relu_bf16.cubin" > "$work/gemm.out" 2> "$work/gemm.err" || rc=$?
 cat "$work/gemm.out"
 gemm_result="$(verdict_of "$work/gemm.out")"
 [ "$rc" = 0 ] && [ "$gemm_result" = pass ] ||
@@ -3029,7 +3029,7 @@ for m in gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped; do
     assemble_golden "$k" "$work/$m-out/$k.tilebc" "$work/$m-out/$k.cubin"
   done
   rc=0
-  device "$work/gemm.bin" "$gpu_name" "$work/$m-out/gemm_bf16.cubin" "$work/$m-out/gemm_scale_bf16.cubin" "$work/$m-out/gemm_bias_relu_bf16.cubin" > "$work/$m-out/device.out" 2> "$work/$m-out/device.err" || rc=$?
+  device "$work/gemm.bin" "$gpu_name" "$work/$m-out/record.out" "$work/$m-out/gemm_bf16.cubin" "$work/$m-out/gemm_scale_bf16.cubin" "$work/$m-out/gemm_bias_relu_bf16.cubin" > "$work/$m-out/device.out" 2> "$work/$m-out/device.err" || rc=$?
   [ "$rc" != 0 ] || fail "$m stayed green"
   case "$m" in
     gemm-scale-dropped) oracle='scale exact: lane' ;;

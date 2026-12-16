@@ -2,7 +2,7 @@
 # three epilogues scripts/tile-golden records (identity, launch-time scale,
 # bias plus relu converted to bf16).
 #
-#   gemm_diff <arch> <gemm_bf16.cubin> <gemm_scale_bf16.cubin> <gemm_bias_relu_bf16.cubin>
+#   gemm_diff <arch> <tiles-receipt> <gemm_bf16.cubin> <gemm_scale_bf16.cubin> <gemm_bias_relu_bf16.cubin>
 #
 # Two corpora, and they claim different things.
 #
@@ -34,6 +34,8 @@ use std/narrow.{F32, BF16}
 use std/list
 use std/map
 use std/math
+use std/str
+use std/fmt
 
 const M: Int = 256
 const N: Int = 256
@@ -41,10 +43,34 @@ const K: Int = 256
 
 fn require(ok: Bool, why: String) -> Unit = if not ok { panic("G14-1 gemm ${why}") }
 
-# The tiles each architecture's plan selects (scripts/tile-golden gemm_plan).
-fn tm_of(arch: String) -> Int = if arch == "sm_100" { 256 } else if arch == "sm_90" { 128 } else { 64 }
-fn tn_of(arch: String) -> Int = if arch == "sm_90" || arch == "sm_100" { 128 } else { 64 }
-fn tk_of(arch: String) -> Int = if arch == "sm_100" { 128 } else if arch == "sm_90" { 64 } else { 32 }
+# The tiles come from the recorder's receipt (`tiles <name> <tm> <tn> <tk>`
+# lines on its stdout), never from a copy of the plan table: a table edited in
+# kernels.dawn cannot leave this file launching the wrong grid.
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("G14-1 gemm: not a number in the tiles receipt: ${s}")
+}
+
+fn receipt_tiles(path: String) -> (Int, Int, Int) !io = {
+  let text = match io.with_fs_real(() => io.read_file(path)) {
+    Ok(t) -> t
+    Err(e) -> panic("G14-1 gemm: cannot read the tiles receipt ${path}: ${e.message}")
+  }
+  var found: List[(Int, Int, Int)] = []
+  var names: List[String] = []
+  for line in str.split(text, "\n") {
+    if str.starts_with(line, "tiles ") {
+      let f = str.split(line, " ")
+      require(len(f) == 5, "malformed tiles line: ${line}")
+      names = names ++ [f[1]]
+      found = found ++ [(int_arg(f[2]), int_arg(f[3]), int_arg(f[4]))]
+    }
+  }
+  require(names == ["gemm_bf16", "gemm_scale_bf16", "gemm_bias_relu_bf16"],
+    "the receipt names ${names}, the host launches gemm_bf16, gemm_scale_bf16 and gemm_bias_relu_bf16")
+  require(found[0] == found[1] && found[0] == found[2], "the three entries disagree about the plan's tiles")
+  found[0]
+}
 
 fn mix(i: Int, k: Int) -> Int = (i * 31 + k * 17 + (i * k) % 7 * 5) % 96 - 48
 
@@ -102,11 +128,9 @@ fn close(name: String, got: List[Float], want: List[Float], tol: Float) -> Unit 
   }
 }
 
-fn run_all(arch: String) -> Result[List[String], ForeignError] !Gpu = {
+fn run_all(arch: String, tiles: (Int, Int, Int)) -> Result[List[String], ForeignError] !Gpu = {
   var report: List[String] = []
-  let tm = tm_of(arch)
-  let tn = tn_of(arch)
-  let tk = tk_of(arch)
+  let (tm, tn, tk) = tiles
   let ae = matrix(M, K, a_exact)
   let be = matrix(K, N, b_exact)
   let acc = reference(ae, be)
@@ -175,13 +199,14 @@ fn run_all(arch: String) -> Result[List[String], ForeignError] !Gpu = {
 
 pub fn main() -> Unit !io = {
   let ps = args()
-  if len(ps) != 4 { panic("usage: gemm_diff <arch> <gemm_bf16.cubin> <gemm_scale_bf16.cubin> <gemm_bias_relu_bf16.cubin>") }
+  if len(ps) != 5 { panic("usage: gemm_diff <arch> <tiles-receipt> <gemm_bf16.cubin> <gemm_scale_bf16.cubin> <gemm_bias_relu_bf16.cubin>") }
   let read = (path: String) => match io.with_fs_real(() => io.read_bytes(path)) {
     Ok(b) -> b
     Err(e) -> panic("G14-1 gemm read cubin: ${e}")
   }
-  let kernels = map.from([("gemm_bf16", read(ps[1])), ("gemm_scale_bf16", read(ps[2])), ("gemm_bias_relu_bf16", read(ps[3]))])
-  let r = gpu.with_gpu_real(kernels, () => run_all(ps[0]))
+  let kernels = map.from([("gemm_bf16", read(ps[2])), ("gemm_scale_bf16", read(ps[3])), ("gemm_bias_relu_bf16", read(ps[4]))])
+  let tiles = receipt_tiles(ps[1])
+  let r = gpu.with_gpu_real(kernels, () => run_all(ps[0], tiles))
   match r {
     Ok(lines) -> {
       for l in lines { println(l) }
