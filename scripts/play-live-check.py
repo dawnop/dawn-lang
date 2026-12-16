@@ -233,6 +233,33 @@ def page_play_origin(html, page_url):
     return f"{u.scheme}://{u.netloc}"
 
 
+def page_play_origins(html, page_url):
+    """The multi-endpoint origins in `data-endpoints`, or [] when absent.
+
+    Attribute order on the mount `<div>` does not matter; each space-separated
+    run URL is resolved against `page_url` into its `scheme://netloc` origin.
+    """
+    m = re.search(
+        r'<div[^>]*\bid="dawn-playground"[^>]*\bdata-endpoints="([^"]*)"', html
+    ) or re.search(
+        r'<div[^>]*\bdata-endpoints="([^"]*)"[^>]*\bid="dawn-playground"', html
+    )
+    if not m:
+        return []
+    origins = []
+    for item in m.group(1).split():
+        u = urllib.parse.urlsplit(urllib.parse.urljoin(page_url, item))
+        origins.append(f"{u.scheme}://{u.netloc}")
+    return origins
+
+
+def parse_expect_origins(raw):
+    """Parse comma-separated PLAY_EXPECT_ORIGINS into bare origins."""
+    if not raw or not raw.strip():
+        return []
+    return [part.strip().rstrip("/") for part in raw.split(",") if part.strip()]
+
+
 def tree_version():
     """The `VERSION` constant of the local tree's compiler, e.g. "0.81.0"."""
     text = VERSION_DAWN.read_text()
@@ -577,7 +604,62 @@ def check_lsp(expect, base, r, attempts=3, pause=2.0):
             f"{expect}/api/lsp refuses a foreign Origin", detail)
 
 
-def check_page(base, expect, r, page_file=None):
+def check_page_origins(base, html, page_url, expect_origins, r):
+    """Verify multi-endpoint `data-endpoints`, per-node health/CORS, and matching builds."""
+    got = page_play_origins(html, page_url)
+    r.check(
+        len(got) == len(expect_origins) and set(got) == set(expect_origins),
+        f"playground page lists expected multi-endpoint origins ({', '.join(expect_origins)})",
+        f"page lists {got!r}, expected {expect_origins!r}",
+    )
+    want_version = tree_version()
+    builds = {}
+    for origin in expect_origins:
+        status, body, _, hdrs = get_full(
+            f"{origin}/api/health", headers={"Origin": base}
+        )
+        r.check(status == 200, f"{origin}/api/health -> 200", f"got {status}")
+        allow = hdrs.get("Access-Control-Allow-Origin")
+        needed, cors_ok = cors_verdict(base, origin, allow)
+        if needed:
+            r.check(
+                cors_ok,
+                f"{origin}/api/health allows the site origin by CORS",
+                f"Access-Control-Allow-Origin is {allow!r}, want {base!r}",
+            )
+        try:
+            health = json.loads(body)
+        except ValueError:
+            health = None
+        if not isinstance(health, dict):
+            health = {}
+        version = health.get("version")
+        build = health.get("build")
+        shaped = (
+            status == 200
+            and health.get("ok") is True
+            and isinstance(version, str)
+            and version == want_version
+            and isinstance(build, str)
+            and re.fullmatch(r"b1:[0-9a-f]{12}", build) is not None
+        )
+        r.check(
+            shaped,
+            f"{origin}/api/health reports VERSION ({want_version}) and a valid build digest",
+            f"status={status} version={version!r} build={build!r}",
+        )
+        if shaped:
+            builds[origin] = build
+    if len(builds) == len(expect_origins) and len(expect_origins) >= 2:
+        unique = sorted(set(builds.values()))
+        r.check(
+            len(unique) == 1,
+            f"all multi-endpoint nodes share one build digest ({unique[0]})",
+            f"divergent builds across nodes: {builds!r}",
+        )
+
+
+def check_page(base, expect, r, page_file=None, expect_origins=None):
     """What the live playground page points at, and that target is healthy."""
     page_url = base + "/playground.html"
     print(f"== page: {page_url} -> {expect} ==")
@@ -610,20 +692,38 @@ def check_page(base, expect, r, page_file=None):
     else:
         print(f"  note the API is the page's own origin: no CORS asked (header is {allow!r})")
     check_lsp(expect, base, r)
+    if expect_origins:
+        check_page_origins(base, html, page_url, expect_origins, r)
 
 
 def self_test_page():
-    """page_play_origin offline: the incident's page and the right one."""
+    """page_play_origin and page_play_origins offline, plus multi-node build parity."""
+    import io
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+
     base = "https://site.example.test"
     page = base + "/playground.html"
     good = '<div id="dawn-playground" data-endpoint="https://play.example.test/api/run"></div>'
     bad = '<div id="dawn-playground" data-endpoint="/api/run"></div>'
     flipped = '<div data-endpoint="https://play.example.test/api/run" id="dawn-playground"></div>'
+    multi = (
+        '<div id="dawn-playground" data-endpoint="https://play.example.test/api/run" '
+        'data-endpoints="https://cn.example.test/api/run https://jp.example.test/api/run" '
+        'data-version="0.107.0"></div>'
+    )
+    multi_before = (
+        '<div data-endpoints="https://cn.example.test/api/run https://jp.example.test/api/run" '
+        'id="dawn-playground" data-endpoint="https://play.example.test/api/run"></div>'
+    )
     cases = (
         ("absolute endpoint gives its origin", good, "https://play.example.test"),
         ("attribute order does not matter", flipped, "https://play.example.test"),
         ("relative endpoint (the incident) resolves to the site", bad, base),
         ("no mount gives None", "<p>hi</p>", None),
+        # L3: data-endpoints written before data-endpoint must not be misread as data-endpoint.
+        ("data-endpoints before data-endpoint does not fool page_play_origin",
+         multi_before, "https://play.example.test"),
     )
     failed = 0
     for label, html, want in cases:
@@ -638,6 +738,50 @@ def self_test_page():
     else:
         failed += 1
         print("FAIL   the incident page differs from the expected origin")
+
+    # L1: page_play_origins parses two items, is attribute-order independent, and returns [] when absent.
+    multi_cases = (
+        ("page_play_origins parses two origins", multi,
+         ["https://cn.example.test", "https://jp.example.test"]),
+        ("page_play_origins is attribute-order independent", multi_before,
+         ["https://cn.example.test", "https://jp.example.test"]),
+        ("page_play_origins returns [] when absent", good, []),
+    )
+    for label, html, want in multi_cases:
+        if page_play_origins(html, page) == want:
+            print(f"  ok   {label}")
+        else:
+            failed += 1
+            print(f"FAIL   {label}")
+
+    # L2: multi-node health check passes on matching builds and turns red on divergent builds.
+    ver = tree_version()
+    origins = ["https://cn.example.test", "https://jp.example.test"]
+
+    def run_multi(builds_by_origin):
+        def fake_get_full(url, timeout=30, headers=None):
+            for origin, b in builds_by_origin.items():
+                if url == f"{origin}/api/health":
+                    payload = json.dumps({"ok": True, "version": ver, "build": b}).encode()
+                    return 200, payload, url, {"Access-Control-Allow-Origin": base}
+            return 404, b"", url, {}
+
+        res = Results()
+        with patch(__name__ + ".get_full", fake_get_full), redirect_stdout(io.StringIO()):
+            check_page_origins(base, multi, page, origins, res)
+        return res.passed, res.failed
+
+    same = run_multi({"https://cn.example.test": "b1:0123456789ab", "https://jp.example.test": "b1:0123456789ab"})
+    diff = run_multi({"https://cn.example.test": "b1:0123456789ab", "https://jp.example.test": "b1:fedcba987654"})
+    for label, ok in (
+        ("multi-node check passes when builds match", same[1] == 0 and same[0] >= 8),
+        ("multi-node check fails when node builds diverge", diff[1] == 1),
+    ):
+        if ok:
+            print(f"  ok   {label}")
+        else:
+            failed += 1
+            print(f"FAIL   {label}")
     return failed
 
 
@@ -1005,6 +1149,7 @@ def main():
 
     base = os.environ.get("PLAY_BASE_URL", DEFAULT_BASE).rstrip("/")
     expect = os.environ.get("PLAY_EXPECT_ORIGIN", DEFAULT_PLAY_ORIGIN).rstrip("/")
+    expect_origins = parse_expect_origins(os.environ.get("PLAY_EXPECT_ORIGINS", ""))
     api = base if args.runner_only else f"{expect}/api"
     api = os.environ.get("PLAY_API_URL", api).rstrip("/")
     if not args.runner_only and not api.startswith(expect + "/"):
@@ -1012,7 +1157,7 @@ def main():
 
     r = Results()
     if args.page_file or args.page_only:
-        check_page(base, expect, r, args.page_file)
+        check_page(base, expect, r, args.page_file, expect_origins)
         print(f"\n{r.passed} passed, {r.failed} failed")
         return 1 if r.failed else 0
 
@@ -1020,7 +1165,7 @@ def main():
     check_runner(api, r, 0.0 if args.runner_only else RUN_PACE_SECS)
     if not args.runner_only:
         check_site(base, r)
-        check_page(base, expect, r)
+        check_page(base, expect, r, expect_origins=expect_origins)
 
     print(f"\n{r.passed} passed, {r.failed} failed")
     return 1 if r.failed else 0

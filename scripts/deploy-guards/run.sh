@@ -133,9 +133,23 @@ for name in counter todo search; do
   esac
 done
 o="$DAWN_SITE_PLAY_ORIGIN"
-echo "<div data-endpoint=\"$o/api/run\"></div>" >site/dist/playground.html
+extra=""
+if [ -n "${DAWN_SITE_PLAY_ORIGINS:-}" ]; then
+  eps=""
+  rest="${DAWN_SITE_PLAY_ORIGINS},"
+  while [ -n "$rest" ]; do
+    p="${rest%%,*}"; rest="${rest#*,}"
+    p="$(printf '%s' "$p" | tr -d ' ')"
+    eps="${eps:+${eps} }${p}/api/run"
+  done
+  ver="9.9.9"
+  [ "$BUILD_MODE" = badendpoints ] && eps="https://wrong.example.test/api/run"
+  [ "$BUILD_MODE" = badversion ] && ver="0.0.0"
+  extra=" data-endpoints=\"$eps\" data-version=\"$ver\""
+fi
+echo "<div data-endpoint=\"$o/api/run\"$extra></div>" >site/dist/playground.html
 if [ "$BUILD_MODE" = badpage ]; then o=https://elsewhere.test; fi
-echo "<div data-endpoint=\"$o/api/run\"></div>" >site/dist/zh/playground.html
+echo "<div data-endpoint=\"$o/api/run\"$extra></div>" >site/dist/zh/playground.html
 SH
   chmod +x "$R/bin/dawn" "$R/site/build.sh"
   git -C "$R" init -q
@@ -203,6 +217,13 @@ c_s_no_user()        { mkrepo site; deploy site -u DEPLOY_USER; refused 'set DEP
 c_s_origin_unset()   { mkrepo site; deploy site -u DAWN_SITE_PLAY_ORIGIN; refused 'DAWN_SITE_PLAY_ORIGIN is unset or empty' "$NOBUILD"; }
 c_s_origin_empty()   { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGIN=; refused 'DAWN_SITE_PLAY_ORIGIN is unset or empty' "$NOBUILD"; }
 c_s_origin_path()    { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGIN=https://play.example.test/; refused 'not an origin' "$NOBUILD"; }
+c_s_origins_bad()    { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGINS='https://a.example.test/api,https://b.example.test'; refused 'DAWN_SITE_PLAY_ORIGINS item .* is not an origin' "$NOBUILD"; }
+c_s_origins_empty()  { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGINS='https://a.example.test,'; refused 'contains an empty item' "$NOBUILD"; }
+c_s_origins_dup()    { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGINS='https://a.example.test,https://a.example.test'; refused 'contains duplicate origin' "$NOBUILD"; }
+c_s_origins_count()  { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGINS='https://a.example.test'; refused 'must name 2 to 4 origins' "$NOBUILD"; }
+c_s_origins_page()   { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGINS='https://a.example.test,https://b.example.test' BUILD_MODE=badendpoints; refused 'does not carry data-endpoints=' "$NOSHIP"; }
+c_s_origins_ver()    { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGINS='https://a.example.test,https://b.example.test' BUILD_MODE=badversion; refused 'does not carry data-version=' "$NOSHIP"; }
+c_s_origins_green()  { mkrepo site; deploy site DAWN_SITE_PLAY_ORIGINS='https://a.example.test, https://b.example.test'; shipped; }
 c_s_wasm_missing()   { mkrepo site; deploy site BUILD_MODE=missing; refused 'tea-todo.wasm is missing' "$NOSHIP"; }
 c_s_wasm_placeholder() { mkrepo site; deploy site BUILD_MODE=placeholder; refused 'tea/search.wasm is not wasm' "$NOSHIP"; }
 c_s_wasm_stale() {
@@ -594,6 +615,12 @@ mutant_for() {
     c_s_no_user|c_p_no_user) echo '${DEPLOY_USER:?set DEPLOY_USER to the server login name}=>${DEPLOY_USER:-u}' ;;
     c_s_origin_unset|c_s_origin_empty) echo 'if [ -z "$play_origin" ]; then=>if false; then' ;;
     c_s_origin_path) echo "if ! printf '%s' \"\$play_origin\" | grep -Eq=>if false; then : | grep -Eq" ;;
+    c_s_origins_bad) echo "if ! printf '%s' \"\$item\" | grep -Eq=>if false; then : | grep -Eq" ;;
+    c_s_origins_empty) echo 'if [ -z "$item" ]; then=>if false; then' ;;
+    c_s_origins_dup) echo '      *" $item "*)=>      __never__)' ;;
+    c_s_origins_count) echo 'if [ "$play_origin_count" -lt 2 ] || [ "$play_origin_count" -gt 4 ]; then=>if false; then' ;;
+    c_s_origins_page) echo 'if ! grep -qF "data-endpoints=\"$want_play_endpoints\"" "$page" 2>/dev/null; then=>if false; then' ;;
+    c_s_origins_ver) echo 'if [ -n "$want_play_version" ] && ! grep -qF "data-version=\"$want_play_version\"" "$page" 2>/dev/null; then=>if false; then' ;;
     c_s_wasm_missing) echo 'if [ ! -f "$f" ]; then=>if false; then' ;;
     c_s_wasm_placeholder) echo 'elif ! is_wasm "$f"; then=>elif false; then' ;;
     c_s_wasm_stale) echo '[ ! "$f" -nt "$stamp" ]=>false' ;;
