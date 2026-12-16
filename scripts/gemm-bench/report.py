@@ -275,8 +275,10 @@ def clock_report(log_text):
     """SM clock summary line printed by the cluster runner: (avg, lock) or None."""
     import re
     lock = re.search(r"lock clocks at (\d+)MHz", log_text)
-    avg = re.search(r"SM avg (\d+)", log_text)
-    return (int(avg.group(1)), int(lock.group(1))) if lock and avg else None
+    avg = re.search(r"SM avg (\d+)\s+min (\d+)\s+max (\d+)", log_text)
+    if not (lock and avg):
+        return None
+    return dict(lock=int(lock.group(1)), avg=int(avg.group(1)), min=int(avg.group(2)), max=int(avg.group(3)))
 
 
 def cmd_n4(args):
@@ -321,7 +323,7 @@ def cmd_n4(args):
                         blocks=blocks_n, blocks_over_sm=blocks_n / sm[card],
                         E=(2 * m * n * k / (t_def * 1e-6) / peak[card]) if t_def else None, E_ref=e_ref)
             if label in ("D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"):
-                best = None
+                best, allc = None, []
                 for s in n4["split_values"]:
                     slab = blocks.get(("bf16", "T", f"{label}.s{s}", "identity"))
                     red = aux["reduction_us"].get(f"{label}.s{s}")
@@ -345,8 +347,10 @@ def cmd_n4(args):
                     cand = dict(s=s, t_slab_us=t_slab, slab_cand=sc, t_red_us=t_red, bytes=bytes_b, t_sk_us=t_sk,
                                 g=t_exp / t_sk, g_lower=math.exp(boot_ci([math.log(x) for x in per])[0]) if per else None,
                                 workspace=s * m * n * 4, ab_bytes=(m * k + k * n) * 2)
+                    allc.append(cand)
                     if best is None or cand["t_sk_us"] < best["t_sk_us"]:
                         best = cand
+                cell["splits"] = allc
                 cell["best_split"] = best
                 cell["G_sk"] = best["g"] if best else None
             cells[label] = cell
@@ -369,12 +373,25 @@ def cmd_n4(args):
     g3 = any(all(report["cards"][c]["cells"][x].get("t_blas_us") and
                  report["cards"][c]["cells"][x]["t_exp_us"] / report["cards"][c]["cells"][x]["t_blas_us"] >= n4["G3"]["min_Texp_over_Tblas"]
                  and report["cards"][c]["cells"][x]["cublas_k_decomposition"] for x in g2_cells) and g2_cells for c in both)
-    g4 = bool(g2_cells) and all(
+    def clock_ok(c):
+        # Per-sample data is not archived by the runner. If even the fastest busy sample is below 95%
+        # of the lock, every sample is, and the clause fails for certain; otherwise the average stands in.
+        k = report["cards"][c]["clock"]
+        return bool(k) and k["max"] >= 0.95 * k["lock"] and k["avg"] >= 0.95 * k["lock"]
+    g4_clock = all(clock_ok(c) for c in both)
+    g4_launch = bool(g2_cells) and all(
         report["cards"][c]["cells"][x]["t_def_us"] >= n4["G4"]["T_def_min_us"]
         and report["cards"][c]["delta_launch_us"] is not None
         and report["cards"][c]["delta_launch_us"] <= n4["G4"]["launch_fraction_max"] * report["cards"][c]["cells"][x]["t_def_us"]
         for c in both for x in g2_cells)
+    g4 = g4_launch and g4_clock
     clock_note = {c: report["cards"][c]["clock"] for c in both}
+    # Sensitivity only, never the verdict: the preregistered G2 asks for the minimising s <= s_max.
+    # This variant asks for any s <= s_max reaching the thresholds.
+    def any_small(c, x):
+        return any(sp["g"] >= n4["G2"]["G_sk_min"] and (sp["g_lower"] or 0) >= n4["G2"]["paired_ci95_lower_min"]
+                   and sp["s"] <= n4["G2"]["s_max"] for sp in report["cards"][c]["cells"][x].get("splits", []))
+    g2_alt_cells = [x for x in g1_cells if all(any_small(c, x) for c in both)]
     v1 = len(both) == 2 and all(
         all((report["cards"][c]["cells"][x].get("G_sk") or 0) < 1.2 for x in ["D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"] if x in report["cards"][c]["cells"])
         for c in both)
@@ -391,7 +408,7 @@ def cmd_n4(args):
             b = report["cards"][c]["cells"].get(x, {}).get("best_split")
             if b and b["g"] >= 1.5 and b["s"] == 32 and b["workspace"] > b["ab_bytes"]:
                 v4 = True
-    report["criteria"] = dict(G1=g1, G1_cells=g1_cells, G2=g2, G2_cells=g2_cells, G3=g3, G4=g4, G4_clock=clock_note,
+    report["criteria"] = dict(G1=g1, G1_cells=g1_cells, G2=g2, G2_cells=g2_cells, G2_sensitivity_any_s_cells=g2_alt_cells, G3=g3, G4=g4, G4_launch_and_short_kernel=g4_launch, G4_clock_clause=g4_clock, G4_clock=clock_note,
                               V1=v1, V2=v2, V3=v3, V4=v4)
     vetoed = v1 or v2 or v3 or v4
     go = g1 and g2 and g3 and g4
