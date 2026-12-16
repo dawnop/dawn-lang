@@ -6,6 +6,8 @@
 > 2026-12-14 更新：站点迁到 `dawnlang.org`，页面前面的缓存换成 Cloudflare（也缓存 HTML），
 > Playground 可以部署在多台机器上。第一至七节按原日期保留，描述的是七牛时期的前提；
 > 现行拓扑、五个端点、部署顺序与缓存清理见第八节。
+> 2026-12-16 更新：前端多端点 `/api/health` 竞速选优与运行期故障切换见
+> [play-multi-endpoint-design.md](play-multi-endpoint-design.md)。
 
 ## 一、问题
 
