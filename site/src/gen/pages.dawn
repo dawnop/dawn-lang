@@ -497,6 +497,69 @@ test "each language's document lands in its own place" {
 test "with no play origin the endpoint stays relative" {
   assert play_endpoint("") == Ok("/api/run")
   assert play_mount("/api/run") == `<div id="dawn-playground" data-endpoint="/api/run"></div>`
+  assert play_mount_for("", "", "0.107.0") == Ok(play_mount("/api/run"))
+  assert play_mount_for("https://play.example.test", "", "0.107.0")
+    == Ok(play_mount("https://play.example.test/api/run"))
+}
+
+## Multi-endpoint configuration adds data-endpoints (space-separated run URLs)
+## and optional data-version in fixed attribute order, and stops the build on
+## invalid, duplicate, out-of-range, or relative-primary inputs.
+test "multi-endpoint play origins validate and format the mount" {
+  assert play_endpoints_of("https://play.example.test", "") == Ok([])
+  assert play_endpoints_of(
+    "https://play.example.test",
+    "https://cn.example.test, https://jp.example.test",
+  ) == Ok(["https://cn.example.test/api/run", "https://jp.example.test/api/run"])
+  assert play_mount_for(
+    "https://play.example.test",
+    "https://cn.example.test, https://jp.example.test",
+    "0.107.0",
+  ) == Ok(`<div id="dawn-playground" data-endpoint="https://play.example.test/api/run" data-endpoints="https://cn.example.test/api/run https://jp.example.test/api/run" data-version="0.107.0"></div>`)
+  assert play_mount_for(
+    "https://play.example.test",
+    "https://cn.example.test, https://jp.example.test",
+    "",
+  ) == Ok(`<div id="dawn-playground" data-endpoint="https://play.example.test/api/run" data-endpoints="https://cn.example.test/api/run https://jp.example.test/api/run"></div>`)
+  # Primary need not be in the raced list, and up to four origins are allowed.
+  assert play_endpoints_of(
+    "https://play.example.test",
+    "https://a.example.test,https://b.example.test,https://c.example.test,https://d.example.test",
+  ) == Ok([
+    "https://a.example.test/api/run",
+    "https://b.example.test/api/run",
+    "https://c.example.test/api/run",
+    "https://d.example.test/api/run",
+  ])
+  # Reject empty primary, single origin, five origins, duplicates, empty items,
+  # origins with paths, and invalid version attributes.
+  for bad in [
+    ("", "https://a.example.test,https://b.example.test", "requires DAWN_SITE_PLAY_ORIGIN"),
+    ("https://play.example.test", "https://a.example.test", "2 to 4"),
+    (
+      "https://play.example.test",
+      "https://a.example.test,https://b.example.test,https://c.example.test,https://d.example.test,https://e.example.test",
+      "2 to 4",
+    ),
+    ("https://play.example.test", "https://a.example.test, https://a.example.test", "duplicate"),
+    ("https://play.example.test", "https://a.example.test, ", "empty item"),
+    ("https://play.example.test", " ", "empty item"),
+    ("https://play.example.test", "https://a.example.test/api,https://b.example.test", "not an origin"),
+  ] {
+    let (primary, raw, want) = bad
+    match play_endpoints_of(primary, raw) {
+      Ok(es) -> panic("accepted (${primary}, ${raw}) as ${to_string(len(es))} endpoints")
+      Err(e) -> { assert str.contains(e, want) }
+    }
+  }
+  match play_mount_for(
+    "https://play.example.test",
+    "https://a.example.test,https://b.example.test",
+    "0.107.0\"bad",
+  ) {
+    Ok(m) -> panic("accepted bad version as ${m}")
+    Err(e) -> { assert str.contains(e, "DAWN_SITE_VERSION") }
+  }
 }
 
 ## Set, the endpoint is absolute on that origin, and anything that is not a
@@ -592,6 +655,124 @@ pub fn play_run_endpoint() -> String !Env =
 pub fn play_mount(endpoint: String) -> String =
   `<div id="dawn-playground" data-endpoint="` ++ endpoint ++ `"></div>`
 
+## Comma-separated bare origins the Playground browser bundle races on
+## `/api/health` (DAWN_SITE_PLAY_ORIGINS, docs/play-multi-endpoint-design.md).
+## Empty leaves the mount point byte for byte identical to single-endpoint builds.
+pub fn play_origins() -> String !Env = unwrap_or(getenv("DAWN_SITE_PLAY_ORIGINS"), "")
+
+## Validate DAWN_SITE_VERSION before writing it to `data-version` without HTML
+## escaping: an empty value omits the attribute (the browser treats that as no
+## version preference), while non-empty values are held to safe version characters.
+fn play_version_attr(version: String) -> Result[String, String] = {
+  if version == "" {
+    Ok("")
+  } else {
+    var ok = true
+    for ch in code_points(version) {
+      let valid = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+        || ch == '.' || ch == '+' || ch == '-'
+      if not valid {
+        ok = false
+      }
+    }
+    if ok {
+      Ok(` data-version="` ++ version ++ `"`)
+    } else {
+      Err("DAWN_SITE_VERSION is \"${version}\", not a valid data-version value")
+    }
+  }
+}
+
+## Parse and validate DAWN_SITE_PLAY_ORIGINS into per-node `/api/run` URLs.
+##
+## Multi-endpoint racing requires an explicit primary origin (relative `/api/run`
+## has no multi-region fallback), 2 to 4 distinct bare origins (1 is just a
+## single endpoint; >4 would expand probe fan-out), and rejects duplicates
+## explicitly instead of deduplicating silently. Each entry stays a `/api/run`
+## URL so the frontend continues deriving all five endpoints from one URL.
+pub fn play_endpoints_of(primary: String, raw: String) -> Result[List[String], String] = {
+  if raw == "" {
+    Ok([])
+  } else if primary == "" {
+    Err("DAWN_SITE_PLAY_ORIGINS requires DAWN_SITE_PLAY_ORIGIN to be set")
+  } else {
+    var out: List[String] = []
+    var err: Option[String] = None
+    for part in str.split(raw, ",") {
+      if err == None {
+        let item = str.trim(part)
+        if item == "" {
+          err = Some("DAWN_SITE_PLAY_ORIGINS contains an empty item")
+        } else {
+          match play_endpoint(item) {
+            Err(_) -> {
+              err = Some("DAWN_SITE_PLAY_ORIGINS item \"${item}\" is not an origin: want "
+                  ++ "http(s)://host[:port] with no path and no trailing slash")
+            }
+            Ok(ep) -> {
+              var dup = false
+              for seen in out {
+                if seen == ep {
+                  dup = true
+                }
+              }
+              if dup {
+                err = Some("DAWN_SITE_PLAY_ORIGINS contains duplicate origin \"${item}\"")
+              } else {
+                out = out ++ [ep]
+              }
+            }
+          }
+        }
+      }
+    }
+    match err {
+      Some(e) -> Err(e)
+      None -> {
+        let n = len(out)
+        if n < 2 || n > 4 {
+          Err("DAWN_SITE_PLAY_ORIGINS must name 2 to 4 origins, got ${to_string(n)}")
+        } else {
+          Ok(out)
+        }
+      }
+    }
+  }
+}
+
+## Format the Playground mount element from primary origin, optional comma-separated
+## racing origins, and build version. When `raw_origins` is empty, returns the exact
+## `play_mount` output so default builds stay byte for byte unchanged.
+pub fn play_mount_for(primary: String, raw_origins: String, version: String) -> Result[String, String] =
+  match play_endpoint(primary) {
+    Err(e) -> Err(e)
+    Ok(endpoint) ->
+      match play_endpoints_of(primary, raw_origins) {
+        Err(e) -> Err(e)
+        Ok(endpoints) ->
+          if len(endpoints) == 0 {
+            Ok(play_mount(endpoint))
+          } else {
+            match play_version_attr(version) {
+              Err(e) -> Err(e)
+              Ok(ver_attr) ->
+                Ok(`<div id="dawn-playground" data-endpoint="` ++ endpoint
+                    ++ `" data-endpoints="` ++ join(endpoints, " ") ++ `"` ++ ver_attr ++ `></div>`)
+            }
+          }
+      }
+  }
+
+## play_mount_for for this build, stopping the build when any Playground origin
+## or version setting is invalid.
+pub fn play_mount_env() -> String !Env = {
+  let (version, _) = build_stamp()
+  match play_mount_for(play_origin(), play_origins(), version) {
+    Ok(m) -> m
+    Err(e) -> panic("Playground endpoint: ${e}")
+  }
+}
+
 ## The Playground, in one language. The page itself has no prose at all -- the
 ## body is a mount point and everything a reader sees inside it is drawn by the
 ## editor bundle, whose own strings are English on both sides. So the twin is
@@ -599,17 +780,16 @@ pub fn play_mount(endpoint: String) -> String =
 ## reason it is paired. Translating the editor is a job in site/play-ui and has
 ## nothing to do with this generator.
 ##
-## `endpoint` is play_run_endpoint's answer, relative or absolute.
-pub fn gen_playground(out: String, a: Assets, lang: Lang, endpoint: String) -> Unit !Fs !io = {
+## `mount` is play_mount_env's pre-validated mount element HTML.
+pub fn gen_playground(out: String, a: Assets, lang: Lang, mount: String) -> Unit !Fs !io = {
   let (dst, root) =
     match lang {
       En -> ("${out}/playground.html", ".")
       Zh -> ("${out}/zh/playground.html", "..")
     }
   # full-width IDE page: the editor frame IS the page (no heading, no reading
-  # column, nothing in the band but the nav) — .dp-page/.dp-ide layout comes
+  # column, nothing in the band but the nav) - .dp-page/.dp-ide layout comes
   # with the editor bundle's css
-  let mount = play_mount(endpoint)
   let mount_body = `<main class="dp-page">` ++ "\n" ++ mount ++ "\n</main>"
   # the editor bundle (built from site/play-ui, copied into assets by build.sh);
   # one copy, reached from wherever the page sits

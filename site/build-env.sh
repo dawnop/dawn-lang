@@ -10,3 +10,4 @@ if [ -z "${DAWN_SITE_COMMIT:-}" ] && git rev-parse --git-dir >/dev/null 2>&1; th
 fi
 export DAWN_SITE_VERSION DAWN_SITE_COMMIT="${DAWN_SITE_COMMIT:-}"
 export DAWN_SITE_PLAY_ORIGIN="${DAWN_SITE_PLAY_ORIGIN:-}"
+export DAWN_SITE_PLAY_ORIGINS="${DAWN_SITE_PLAY_ORIGINS:-}"

@@ -131,6 +131,42 @@ if ! printf '%s' "$play_origin" | grep -Eq '^https?://[A-Za-z0-9.:-]+$'; then
   exit 1
 fi
 
+play_origins="${DAWN_SITE_PLAY_ORIGINS:-}"
+want_play_endpoints=""
+if [ -n "$play_origins" ]; then
+  # Parse comma-separated bare origins without dropping trailing empty items.
+  play_origin_count=0
+  seen_play_origins=" "
+  rest_origins="${play_origins},"
+  while [ -n "$rest_origins" ]; do
+    item="${rest_origins%%,*}"
+    rest_origins="${rest_origins#*,}"
+    item="${item#"${item%%[![:space:]]*}"}"
+    item="${item%"${item##*[![:space:]]}"}"
+    if [ -z "$item" ]; then
+      echo "refusing to deploy: DAWN_SITE_PLAY_ORIGINS contains an empty item." >&2
+      exit 1
+    fi
+    if ! printf '%s' "$item" | grep -Eq '^https?://[A-Za-z0-9.:-]+$'; then
+      echo "refusing to deploy: DAWN_SITE_PLAY_ORIGINS item \"$item\" is not an origin." >&2
+      echo "  Want comma-separated http(s)://host[:port] with no path and no trailing slash." >&2
+      exit 1
+    fi
+    case "$seen_play_origins" in
+      *" $item "*)
+        echo "refusing to deploy: DAWN_SITE_PLAY_ORIGINS contains duplicate origin \"$item\"." >&2
+        exit 1 ;;
+    esac
+    seen_play_origins="${seen_play_origins}${item} "
+    play_origin_count=$((play_origin_count + 1))
+    want_play_endpoints="${want_play_endpoints:+${want_play_endpoints} }${item}/api/run"
+  done
+  if [ "$play_origin_count" -lt 2 ] || [ "$play_origin_count" -gt 4 ]; then
+    echo "refusing to deploy: DAWN_SITE_PLAY_ORIGINS must name 2 to 4 origins (got $play_origin_count)." >&2
+    exit 1
+  fi
+fi
+
 # The qiniu helper lives on the server; check it is there before building
 # rather than after the files are live.
 if [ "$site_cdn" = qiniu ]; then
@@ -183,6 +219,19 @@ for page in site/dist/playground.html site/dist/zh/playground.html; do
     exit 1
   fi
 done
+if [ -n "$play_origins" ]; then
+  want_play_version="$(sed -n 's/^pub const VERSION: String = "\(.*\)"$/\1/p' selfhost/src/version.dawn)"
+  for page in site/dist/playground.html site/dist/zh/playground.html; do
+    if ! grep -qF "data-endpoints=\"$want_play_endpoints\"" "$page" 2>/dev/null; then
+      echo "refusing to deploy: $page does not carry data-endpoints=\"$want_play_endpoints\"." >&2
+      exit 1
+    fi
+    if [ -n "$want_play_version" ] && ! grep -qF "data-version=\"$want_play_version\"" "$page" 2>/dev/null; then
+      echo "refusing to deploy: $page does not carry data-version=\"$want_play_version\"." >&2
+      exit 1
+    fi
+  done
+fi
 
 # Rollback point, as in playground/deploy/redeploy.sh: the live site tree is
 # copied to $BACKUP_DIR/.prev-<live version>-<UTC stamp>-site, newest 3 kept
