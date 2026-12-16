@@ -112,6 +112,5 @@ owner 是**建出变异体读出来的**，不是预测的；`matrix.txt` 是那
 * **格式化。** `dawn fmt` 对这两种形式零改动，而那是 `front/fmt.dawn` 里一个具名
   内联 test 钉住的——包括单行、多行、尾逗号、嵌套与幂等性。
 * **`[{ None }, Some(1)]`**（裸块元素）。它今天被拒绝，落地前就被拒绝，理由是
-  `needs_expected` 没有 `EBlock` 臂。见 `checker.dawn` 的 `if_body_value`：那里
-  只剥了 `if` body 这一处，因为给 `needs_expected` 加一条通用臂会重排全仓每个实参
-  与每个 match 臂的两轮顺序。那是另一笔账。
+  `needs_expected` 没有 `EBlock` 臂。见 `checker.dawn` 的 `value_needs_expected`：那里
+  只剥了条件元素与分支体这一处，因为给 `needs_expected` 加一条通用臂会重排全仓每个实参的两轮顺序。那是另一笔账。

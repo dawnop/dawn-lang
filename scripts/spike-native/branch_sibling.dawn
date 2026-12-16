@@ -1,0 +1,156 @@
+# Sibling branch typing (spec §4.6 and §5) on both backends, with ASan and
+# leak checking.
+#
+# Every binding under test omits its outer type annotation so that typing
+# depends on the unified `branch_waits` sibling rule rather than a top-down
+# expectation. Keeping source-order evaluation and capture/effect boundaries
+# intact when the checker inspects branches in reverse order is verified by
+# the stateful `!io` branch case (`t_cap`).
+
+pub type Tree[T] = Leaf | Node(val: T, left: Tree[T], right: Tree[T])
+
+fn tree_sum(t: Tree[Int]) -> Int =
+  match t {
+    Leaf -> 0
+    Node(v, l, r) -> v + tree_sum(l) + tree_sum(r)
+  }
+
+fn show_opt(o: Option[Int]) -> String =
+  match o {
+    Some(n) -> "Some(${n})"
+    None -> "None"
+  }
+
+fn show_res(r: Result[Int, String]) -> String =
+  match r {
+    Ok(n) -> "Ok(${n})"
+    Err(e) -> "Err(${e})"
+  }
+
+fn describe[T](x: Option[T]) -> String =
+  match x {
+    Some(_) -> "some"
+    None -> "none"
+  }
+
+fn parse_pos(s: String) -> Result[Int, String] =
+  if s == "42" { Ok(42) } else { Err("bad:${s}") }
+
+fn t1(flag: Bool, now: Int) -> String = {
+  let e = if flag { None } else { Some(now + 1) }
+  show_opt(e)
+}
+
+fn t2(flag: Bool, now: Int) -> String = {
+  let e = if flag { Some(now + 1) } else { None }
+  show_opt(e)
+}
+
+fn t3(k: Int) -> String = {
+  let a = if k == 0 { None } else if k == 1 { Some(10) } else { Some(20) }
+  let b = if k == 0 { Some(10) } else if k == 1 { None } else { Some(20) }
+  let c = if k == 0 { Some(10) } else if k == 1 { Some(20) } else { None }
+  let d = if k == 0 { None } else if k == 1 { None } else { Some(30) }
+  "${show_opt(a)}|${show_opt(b)}|${show_opt(c)}|${show_opt(d)}"
+}
+
+fn t4(flag: Bool, now: Int) -> String = {
+  let e = if flag {
+    let bump = now + 5
+    let _ = bump
+    None
+  } else {
+    Some(now + 1)
+  }
+  show_opt(e)
+}
+
+fn t5(a: Bool, b: Bool) -> String = {
+  let e = if a {
+    if b { None } else { None }
+  } else {
+    Some(9)
+  }
+  show_opt(e)
+}
+
+fn t6(k: Int, flag: Bool) -> String = {
+  let m1 = match k {
+    0 -> { None }
+    _ -> Some(k)
+  }
+  let m2 = match k {
+    0 -> { if flag { None } else { None } }
+    _ -> Some(k + 10)
+  }
+  "${show_opt(m1)}|${show_opt(m2)}"
+}
+
+fn t7(k: Int) -> String = {
+  let m = match k {
+    0 -> None
+    1 -> Some(7)
+    _ -> None
+  }
+  show_opt(m)
+}
+
+fn t8(flag: Bool) -> String = {
+  let a = if flag { [] } else { [1, 2] }
+  let b = if flag { [3, 4, 5] } else { [] }
+  "${len(a)}:${to_string(a)}|${len(b)}:${to_string(b)}"
+}
+
+fn t9(flag: Bool) -> String = {
+  let a = if flag { Leaf } else { Node(val = 3, left = Leaf, right = Leaf) }
+  let b = if flag { Node(val = 4, left = Leaf, right = Leaf) } else { Leaf }
+  "${tree_sum(a)}|${tree_sum(b)}"
+}
+
+fn t10(flag: Bool) -> String =
+  describe(if flag { None } else { Some(42) })
+
+fn t11(flag: Bool, s: String) -> String = {
+  let r = if flag { parse_pos(s) } else { Ok(1) }
+  show_res(r)
+}
+
+fn t12(flag: Bool, k: Int, x: Float) -> String = {
+  let a = if flag { 0 } else { x }
+  let b = match k {
+    0 -> 0
+    _ -> x
+  }
+  "${a}|${b}"
+}
+
+fn t_cap(flag: Bool) -> String !io = {
+  let base = 10
+  var count = 1
+  let e = if flag {
+    let f = (d: Int) => base + d
+    count = count + f(2)
+    println("  cap-branch count=${count}")
+    None
+  } else {
+    Some(count + 100)
+  }
+  "${show_opt(e)} count=${count}"
+}
+
+pub fn main() -> Unit !io = {
+  println("t1: ${t1(true, 10)} / ${t1(false, 10)}")
+  println("t2: ${t2(true, 10)} / ${t2(false, 10)}")
+  println("t3: ${t3(0)} ; ${t3(1)} ; ${t3(2)}")
+  println("t4: ${t4(true, 10)} / ${t4(false, 10)}")
+  println("t5: ${t5(true, true)} / ${t5(true, false)} / ${t5(false, true)}")
+  println("t6: ${t6(0, true)} ; ${t6(2, false)}")
+  println("t7: ${t7(0)} / ${t7(1)} / ${t7(2)}")
+  println("t8: ${t8(true)} ; ${t8(false)}")
+  println("t9: ${t9(true)} ; ${t9(false)}")
+  println("t10: ${t10(true)} / ${t10(false)}")
+  println("t11: ${t11(true, "42")} / ${t11(true, "no")} / ${t11(false, "no")}")
+  println("t12: ${t12(true, 0, 2.5)} ; ${t12(false, 1, 2.5)}")
+  println("t_cap true: ${t_cap(true)}")
+  println("t_cap false: ${t_cap(false)}")
+}

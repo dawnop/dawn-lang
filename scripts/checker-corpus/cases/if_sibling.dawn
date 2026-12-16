@@ -1,0 +1,33 @@
+# checker.dawn: sibling branch inference negative cases for `if` (spec §4.6).
+fn parse_pos(s: String) -> Result[Int, String] =
+  if s == "1" { Ok(1) } else { Err("bad") }
+
+pub fn n1_both_none(c: Bool) -> Int = {
+  let x = if c { None } else { None }
+  1
+}
+
+pub fn n2_ok_vs_err(c: Bool) -> Int = {
+  let x = if c { Ok(1) } else { Err("e") }
+  1
+}
+
+pub fn n3_none_vs_panic(c: Bool) -> Int = {
+  let x = if c { None } else { panic("x") }
+  1
+}
+
+pub fn n4_ok_before_ready(c: Bool, s: String) -> Int = {
+  let x = if c { Ok(1) } else { parse_pos(s) }
+  1
+}
+
+pub fn n5_mismatched_some(c: Bool) -> Int = {
+  let x = if c { Some(2) } else { Some(1.5) }
+  1
+}
+
+pub fn n6_none_vs_undefined(c: Bool) -> Int = {
+  let x = if c { None } else { undefined_var }
+  1
+}
