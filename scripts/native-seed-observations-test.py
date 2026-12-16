@@ -482,6 +482,162 @@ class ReaderControls(unittest.TestCase):
         self.assertEqual(got['successful_main_pushes'], 10)
         self.assertIn('partial_execution_without_window', got['ledger'][0]['reasons'])
 
+    def _combined_failure_fixture(self, *, fail_step_name='Run fail-check', fail_header='fail-check',
+                                  error_marker='##[error]Process completed with exit code 1.',
+                                  extra_after_error=None, extra_before_error=None,
+                                  shift_fail_start=0):
+        from native_seed.observation import digest
+        raw = history(count=11)
+        for idx, item in enumerate(raw['raw_attempts']):
+            j = item['jobs_pages'][0]['jobs'][-1]
+            b = datetime.fromisoformat(j['started_at'])
+            is_last = idx == len(raw['raw_attempts']) - 1
+            shift = shift_fail_start if is_last else 0
+
+            def mk(sec, base=b):
+                return (base + timedelta(seconds=sec)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+            j['steps'] = [
+                {'number': 1, 'name': 'Set up job', 'conclusion': 'success',
+                 'started_at': mk(0), 'completed_at': mk(1)},
+                {'number': 2, 'name': 'Run actions/checkout@v4', 'conclusion': 'success',
+                 'started_at': mk(1), 'completed_at': mk(5)},
+                {'number': 3, 'name': 'Run ./.github/actions/dawn-toolchain', 'conclusion': 'success',
+                 'started_at': mk(5), 'completed_at': mk(20)},
+                {'number': 4, 'name': fail_step_name, 'conclusion': 'failure' if is_last else 'success',
+                 'started_at': mk(20 + shift), 'completed_at': mk(40 + max(0, shift))},
+                {'number': 5, 'name': 'Trailing step', 'conclusion': 'skipped' if is_last else 'success',
+                 'started_at': None if is_last else mk(40), 'completed_at': None if is_last else mk(41)},
+                {'number': 6, 'name': 'Post Run actions/checkout@v4', 'conclusion': 'success',
+                 'started_at': mk(41 + max(0, shift)), 'completed_at': mk(42 + max(0, shift))},
+                {'number': 7, 'name': 'Complete job', 'conclusion': 'success',
+                 'started_at': mk(42 + max(0, shift)), 'completed_at': mk(43 + max(0, shift))},
+            ]
+            if shift > 0:
+                j['completed_at'] = mk(45 + shift)
+        entry = raw['raw_attempts'][-1]
+        entry['run']['conclusion'] = 'failure'
+        row = entry['jobs_pages'][0]['jobs'][-1]
+        row['conclusion'] = 'failure'
+        base = datetime.fromisoformat(row['started_at'])
+
+        def log_ts(sec):
+            return (base + timedelta(seconds=sec)).strftime('%Y-%m-%dT%H:%M:%S.1234567Z')
+
+        lines = [
+            f'{log_ts(0)} Complete job name: {row["name"]}',
+            f'{log_ts(0)} Image: ubuntu-24.04',
+            f'{log_ts(0)} Version: 20261101.360.1',
+            f'{log_ts(1)} ##[group]Run actions/checkout@v4',
+            f'{log_ts(2)} OK: 115 release protocol assertions',
+            f'{log_ts(5)} ##[group]Run ./.github/actions/dawn-toolchain',
+            f'{log_ts(6)} ##[start-action display=cache;id=a1]',
+            f'{log_ts(7)} ##[group]Run actions/cache@v4',
+            f'{log_ts(8)} ##[end-action id=a1]',
+        ]
+        if extra_before_error:
+            lines.append(f'{log_ts(10)} {extra_before_error}')
+        seg_start = len(lines)
+        lines.extend([
+            f'{log_ts(20)} ##[group]Run {fail_header}',
+            f'{log_ts(25)} AssertionError: fixture still uses fixed build sleeps',
+            f'{log_ts(35)} {error_marker}',
+        ])
+        if extra_after_error:
+            lines.append(f'{log_ts(36)} {extra_after_error}')
+        seg_end = len(lines)
+        lines.extend([
+            f'{log_ts(40)} Post job cleanup.',
+            f'{log_ts(41)} post cleanup line',
+            f'{log_ts(42)} Cleaning up orphan processes',
+        ])
+        combined = '\n'.join(lines)
+        segment = '\n'.join(lines[seg_start:seg_end])
+        step = row['steps'][3]
+        entry['failure_logs'] = {str(row['id']): combined}
+        entry['failure_step_logs'] = {}
+        review = dict(
+            run=entry['run']['id'], attempt=1, job=row['id'], step=step['number'],
+            classification='non_native_failure', reason='unrelated fixture timing failure',
+            evidence='AssertionError: fixture still uses fixed build sleeps',
+            step_sha256=digest(step), archive_sha256='b' * 64,
+            step_log_sha256=hashlib.sha256(segment.encode()).hexdigest(),
+        )
+        return raw, review, [seg_start + 1, seg_end]
+
+    def test_combined_job_log_binds_failed_step_segment(self):
+        # R2: combined job log derives the failed step segment and binds a review.
+        raw, review, expected_lines = self._combined_failure_fixture()
+        got = self.read(raw, reviews=[review])
+        self.assertEqual(got['ledger'][-1]['classification'], 'non_native_failure')
+        self.assertEqual(got['native_attributed_failures'], 0)
+        self.assertEqual(got['successful_main_pushes'], 10)
+        failed = got['ledger'][-1]['failed_steps'][0]
+        self.assertEqual(failed['step_log_source'], 'job-log-segment')
+        self.assertEqual(failed['step_log_lines'], expected_lines)
+
+    def test_combined_log_rejects_evidence_from_previous_step(self):
+        # C6: evidence copied from an earlier step in the same job is rejected.
+        raw, review, _ = self._combined_failure_fixture()
+        review['evidence'] = 'OK: 115 release protocol assertions'
+        with self.assertRaises(ValueError):
+            self.read(raw, reviews=[review])
+
+    def test_combined_log_rejects_forged_step_header_after_error(self):
+        # C7: an extra top-level ##[group]Run header breaks header-count reconciliation.
+        raw, review, _ = self._combined_failure_fixture(extra_after_error='##[group]Run forged')
+        ledger = self.read(raw)['ledger'][-1]
+        self.assertIsNone(ledger['failed_steps'][0]['step_log_sha256'])
+        with self.assertRaises(ValueError):
+            self.read(raw, reviews=[review])
+
+    def test_combined_log_rejects_unbalanced_action_brackets(self):
+        # C8: an unclosed ##[start-action rejects segment derivation.
+        raw, review, _ = self._combined_failure_fixture(extra_before_error='##[start-action display=x;id=y]')
+        with self.assertRaises(ValueError):
+            self.read(raw, reviews=[review])
+
+    def test_combined_log_rejects_segment_without_error_line(self):
+        # C9: a derived segment without ##[error] cannot bind a review.
+        raw, review, _ = self._combined_failure_fixture(error_marker='##[notice]Process completed with exit code 1.')
+        with self.assertRaises(ValueError):
+            self.read(raw, reviews=[review])
+
+    def test_combined_log_rejects_header_timestamp_mismatch(self):
+        # C10: a step whose API started_at disagrees with the log header timestamp is rejected.
+        raw, review, _ = self._combined_failure_fixture(shift_fail_start=90)
+        with self.assertRaises(ValueError):
+            self.read(raw, reviews=[review])
+
+    def test_combined_log_rejects_unnamed_step_label_mismatch(self):
+        # C11: an unnamed step (`Run x`) whose header says `Run y` is rejected.
+        raw, review, _ = self._combined_failure_fixture(fail_step_name='Run x', fail_header='y')
+        with self.assertRaises(ValueError):
+            self.read(raw, reviews=[review])
+
+    def test_combined_archive_layout_keeps_job_log_without_system_txt(self):
+        # New archive layout: top-level <N>_<job>.txt + <job>/system.txt.
+        import importlib.util
+        import io
+        from pathlib import Path
+        import zipfile
+        spec = importlib.util.spec_from_file_location(
+            'native_reader_cli', Path(__file__).resolve().parents[1] / 'scripts/native-seed-observations.py')
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        combined = '2026-12-09T19:30:00Z Complete job name: test / other\n2026-12-09T19:31:00Z ##[error]boom\n'
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('1_test _ other.txt', combined)
+            z.writestr('test _ other/system.txt', 'Waiting for a runner to pick up this job...\n')
+        got = cli.archive_records(archive.getvalue(), [{
+            'id': 99, 'name': 'test / other', 'conclusion': 'failure',
+            'steps': [{'number': 2, 'name': 'Run check', 'conclusion': 'failure'}],
+        }])
+        self.assertEqual(got['failure_logs']['99'], combined)
+        self.assertNotIn('Waiting for a runner', got['failure_logs']['99'])
+        self.assertEqual(got['failure_step_logs'], {})
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

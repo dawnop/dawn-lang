@@ -5,9 +5,10 @@ checked before attribution, and unknowns are deliberately not the number zero.
 Windows are chronological segments; returning to an old shape never joins them.
 """
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import re
 
 from gate_observation_data import rebuild, pages_check, job_name, instant
 
@@ -20,6 +21,63 @@ WATCHED = {
     'prev-diff-native': ('the native release artifact',),
     'prev-diff-native-2': ('the native release artifact',),
 }
+
+
+STAMP = r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z) '
+HEADER = re.compile('^' + STAMP + r'##\[group\]Run (.*)$')
+OPEN_ACTION = re.compile('^' + STAMP + r'##\[start-action ')
+CLOSE_ACTION = re.compile('^' + STAMP + r'##\[end-action ')
+TAIL = re.compile('^' + STAMP + r'(Post job cleanup\.|Cleaning up orphan processes)$')
+SYNTHETIC = ('Set up job', 'Complete job')
+
+
+def step_segments(text, steps):
+    """Derive {step_number: (segment_text, [start_line, end_line])} from a combined job log.
+
+    Returns None unless action brackets balance, no top-level header follows the
+    post/cleanup tail, header count and order match the API's executed main
+    steps, every header timestamp fits its step bounds, and unnamed `Run ...`
+    step labels match verbatim.
+    """
+    lines = text.split('\n')
+    heads, depth, tail = [], 0, None
+    for index, line in enumerate(lines):
+        if OPEN_ACTION.match(line):
+            depth += 1
+        elif CLOSE_ACTION.match(line):
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0:
+            head = HEADER.match(line)
+            if head:
+                if tail is not None:
+                    return None
+                heads.append((index, head[1], head[2]))
+            elif heads and tail is None and TAIL.match(line):
+                tail = index
+    if depth:
+        return None
+    main = [s for s in steps if s['name'] not in SYNTHETIC and not s['name'].startswith('Post ')
+            and s.get('conclusion') not in ('skipped', None)]
+    if len(main) != len(heads) or [s['number'] for s in main] != sorted(s['number'] for s in main):
+        return None
+    bounds = [h[0] for h in heads] + [tail if tail is not None else len(lines)]
+    out = {}
+    for k, (step, (index, stamp, label)) in enumerate(zip(main, heads)):
+        started, completed = step.get('started_at'), step.get('completed_at')
+        if not started or not completed:
+            return None
+        at = datetime.fromisoformat(stamp[:19] + '+00:00')
+        start = datetime.fromisoformat(started.replace('Z', '+00:00'))
+        end = datetime.fromisoformat(completed.replace('Z', '+00:00'))
+        if not start - timedelta(seconds=1) <= at <= end + timedelta(seconds=2):
+            return None
+        if step['name'].startswith('Run ') and step['name'][4:] != label:
+            return None
+        stop = bounds[k + 1]
+        out[str(step['number'])] = ('\n'.join(lines[index:stop]), [index + 1, stop])
+    return out
 
 
 def compatible(partial, full, unstarted):
@@ -136,10 +194,19 @@ def readiness(raw, *, reviews=None, pair_audit=None):
                     continue
                 review_key = (rid, attempt, job['id'], step.get('number'))
                 step_log = entry.get('failure_step_logs', {}).get(str(job['id']), {}).get(str(step.get('number')))
+                if step_log is None and str(job['id']) in entry.get('failure_logs', {}):
+                    segments = step_segments(entry['failure_logs'][str(job['id'])], job.get('steps', [])) or {}
+                    derived = segments.get(str(step.get('number')))
+                    if derived is not None and '##[error]' in derived[0]:
+                        text, span = derived
+                        step_log = {'text': text, 'sha256': hashlib.sha256(text.encode()).hexdigest(),
+                                    'source': 'job-log-segment', 'lines': span}
                 evidence = {'run': rid, 'attempt': attempt, 'job': job['id'], 'step': step.get('number'),
                             'job_name': job['name'], 'step_name': step['name'],
                             'step_sha256': digest(step), 'archive_sha256': entry.get('image_archive_sha256'),
-                            'step_log_sha256': step_log['sha256'] if step_log else None}
+                            'step_log_sha256': step_log['sha256'] if step_log else None,
+                            'step_log_source': (step_log.get('source', 'archive-step-file') if step_log else None),
+                            'step_log_lines': step_log.get('lines') if step_log else None}
                 review = reviewed.get(review_key)
                 if review:
                     if (review.get('step_sha256') != evidence['step_sha256'] or

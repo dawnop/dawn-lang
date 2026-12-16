@@ -1249,7 +1249,9 @@ distinct original main push 才增加成功数。rerun 全部保留而不新增�
 取消单列、不计成功；其它失败保留。无法定位的失败或基础设施事故为 unknown，不能自动签非 native。
 外部人工归因必须逐失败 step 绑定 run/attempt/job/step、原日志摘要与说明；未知不能签零。`--reviews` 接收仓外 JSON 数组：从台账的 `failed_steps` 复制
 run/attempt/job/step、step_sha256、archive_sha256、step_log_sha256，再加 classification
-（native_failure 或 non_native_failure）、reason 和该失败 step 日志中的原文 evidence；缺独立 step 日志仍拒绝。
+（native_failure 或 non_native_failure）、reason 和该失败 step 日志中的原文 evidence；逐 step 归档文件优先，
+否则读取时从已留存的合并 job 日志按结构切分（要求 action 括号平衡、尾界后无顶层头、头数量与编号顺序匹配 API 主 step、
+头部时间戳与未命名 step label 一致且段内含 `##[error]`），任一对账失败仍拒绝绑定。该绑定防的是错绑 run/attempt/job/step/日志或摘自别处的 evidence，与日志中的 `NATIVE_PUSH_OBSERVATION` marker 共用日志文本信任基，不假定防御 workflow 自行伪造日志结构，而多出的顶层头或失衡括号会令对账失败并拒绝绑定。
 窗口内 sm_90 context 故障也须逐 step 定位并留该轮失败，配对任一失败或 native 归因失败回交裁定。
 
 形态键包括 compilation、seed/配对树、预期 job/run-text 摘要与实际 steps 集合、selector/lock 语义、
@@ -1270,7 +1272,7 @@ initial 后仍禁止正式 tag。本刀不新增自动发布开关。
 
 不把旧 light fixture/JAR 发射产物称为真实 S 观测，不自动重试失败凑数，不用 nightly/PR/dispatch
 补 main push。读者不写 lock、Git ref、issue 或 status。负控先红覆盖失败遗漏、rerun、取消、未知 image、
-形态切换、零 push 日及未知归因。首轮托管校准的 native job 为 [307 秒](https://github.com/dawnop/dawn-lang/actions/runs/46653026304/job/142662681016)，
+形态切换、零 push 日、未知归因、部分执行兼容与越界差异、合并日志结构切分及伪造头/失衡括号/缺错误行/时钟与标签不符拒绝。首轮托管校准的 native job 为 [307 秒](https://github.com/dawnop/dawn-lang/actions/runs/46653026304/job/142662681016)，
 其实际历史种子路径明确为 calibration，不计放行样本。随后完整形态的 native job 为 [435 秒](https://github.com/dawnop/dawn-lang/actions/runs/46660757826/job/142689652088)。
 最终按较慢这轮的小样本 P99 规则给出 `ceil5(1.04 × 1.503 × 435)=680` 秒 planning claim；新增自测本机合计 0.56 秒、预留 5 秒。
 push-total 40335→41020 秒，只计本刀新增 685 job-s，实际整轮 D/W/Q/S 另见交付证据；
