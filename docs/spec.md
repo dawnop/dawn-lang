@@ -1226,6 +1226,13 @@ let area = {
   `..base` 在语法上只能写在最前，也最先求值。二元运算符从左到右（`&&`/`||` 短路照旧）。
   此前构造器按**声明序**求值、C 后端把实参顺序留给 C（gcc 从右到左）——两者都已按本条修正，
   两后端对拍钉住（`scripts/spike-native/named_args.dawn`、`eval_order.dawn`）。
+- **`&&` 与 `||` 短路求值**：`a && b` 先求值 `a`，当 `a` 为 `false` 时结果直接为 `false`，
+  不求值 `b`；`a || b` 先求值 `a`，当 `a` 为 `true` 时结果直接为 `true`，不求值 `b`。
+  右操作数被跳过时，其中的任何效果（IO、状态修改、panic）与控制流（包括后缀 `?` 带来的提前返回
+  `Err`/`None`，见 §8.1）都不会发生：例如 `false && boom()?` 求值为 `Ok(false)`，
+  `true || boom()?` 求值为 `Ok(true)`（`Option` 同理，分别得到 `Some(false)` 与 `Some(true)`）。
+  只有当左操作数未决定结果、右操作数实际被求值时，其中的 `?` 才会正常传播 `Err`/`None`。
+  两后端对拍钉住（`scripts/spike-native/short_circuit_try.dawn`）。
 - 按位 `& ^ \|` 与移位在具体 Int 上保留原生操作，不查 impl；泛型实例化到 Int 才使用字典槽。
   其余主体由左侧选对应 trait 见证。`& | ^` 右参期望为左参类型；移位先归约所选 impl 的 Amount，
   再以它检查右参。主体缺 impl 先于右参类型不符报错；右参错误明确列出所需 Amount。
@@ -2844,6 +2851,9 @@ fn parse_config(path: String) -> Result[Config, String] !io = {
   没有自动错误类型转换）。
 - `?` 是 `Option`/`Result` 的**表达式级传播简写**：它把当前表达式的 `None`/`Err`
   分支传播为当前函数的返回。`return`、`break`、`continue` 是独立的显式 jump，不属于这套简写。
+- `?` 只在包含它的子表达式实际被求值时触发提前返回。在 `&&` 与 `||` 短路跳过的右操作数里，
+  `?` 不会求值，也不会提前返回 `Err`/`None`（见 §4.3，例如 `false && boom()?` 得到 `Ok(false)`，
+  `true || boom()?` 得到 `Ok(true)`，`Option` 同样跳过而不返回 `None`）。
 
 **跨错误类型：写个本地 helper，别等语言给。** `?` 要求 `E` 一致，所以返回
 `Result[_, HttpError]` 的函数不能直接 `?` 一个 `Result[_, String]`。解法是

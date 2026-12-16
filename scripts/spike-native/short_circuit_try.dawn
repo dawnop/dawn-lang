@@ -1,0 +1,99 @@
+# Short-circuiting `&&` and `||` must skip both effects and `?` propagation
+# in the unevaluated right operand, while still propagating `Err`/`None` when
+# the right operand is actually evaluated (spec §4.3, §8.1, issue #1071).
+#
+# Run on both JVM and native backends (and ASan) via scripts/spike-native/run.sh.
+use std/io
+
+fn boom_res(tag: String) -> Result[Bool, String] !io = {
+  io.println("eval " ++ tag)
+  Err("boom:" ++ tag)
+}
+
+fn ok_res(tag: String, v: Bool) -> Result[Bool, String] !io = {
+  io.println("eval " ++ tag)
+  Ok(v)
+}
+
+fn boom_opt(tag: String) -> Option[Bool] !io = {
+  io.println("eval " ++ tag)
+  None
+}
+
+fn some_opt(tag: String, v: Bool) -> Option[Bool] !io = {
+  io.println("eval " ++ tag)
+  Some(v)
+}
+
+fn res_and(left: Bool, tag: String) -> Result[Bool, String] !io = Ok(left && boom_res(tag)?)
+
+fn res_or(left: Bool, tag: String) -> Result[Bool, String] !io = Ok(left || boom_res(tag)?)
+
+fn res_and_ok(left: Bool, tag: String, right: Bool) -> Result[Bool, String] !io =
+  Ok(left && ok_res(tag, right)?)
+
+fn res_or_ok(left: Bool, tag: String, right: Bool) -> Result[Bool, String] !io =
+  Ok(left || ok_res(tag, right)?)
+
+fn opt_and(left: Bool, tag: String) -> Option[Bool] !io = Some(left && boom_opt(tag)?)
+
+fn opt_or(left: Bool, tag: String) -> Option[Bool] !io = Some(left || boom_opt(tag)?)
+
+fn opt_and_some(left: Bool, tag: String, right: Bool) -> Option[Bool] !io =
+  Some(left && some_opt(tag, right)?)
+
+fn opt_or_some(left: Bool, tag: String, right: Bool) -> Option[Bool] !io =
+  Some(left || some_opt(tag, right)?)
+
+fn show_res(r: Result[Bool, String]) -> String =
+  match r {
+    Ok(b) -> "Ok(" ++ to_string(b) ++ ")"
+    Err(e) -> "Err(" ++ e ++ ")"
+  }
+
+fn show_opt(o: Option[Bool]) -> String =
+  match o {
+    Some(b) -> "Some(" ++ to_string(b) ++ ")"
+    None -> "None"
+  }
+
+# Mirror the real-world guard pattern from issue #1071: a non-empty token check
+# guarding a fallible lookup that must not run when the token is absent.
+fn token_matches(tok: String) -> Result[Bool, String] !io = {
+  io.println("query " ++ tok)
+  if tok == "bad" {
+    Err("db-error")
+  } else {
+    Ok(tok == "good")
+  }
+}
+
+fn check_token(tok: String) -> Result[Bool, String] !io =
+  Ok(tok != "" && token_matches(tok)?)
+
+pub fn main() -> Unit !io = {
+  # Result: skipped RHS does not run side effects or propagate Err.
+  io.println("res_and_skip=" ++ show_res(res_and(false, "res-and-skip")))
+  io.println("res_or_skip=" ++ show_res(res_or(true, "res-or-skip")))
+
+  # Result: evaluated RHS runs side effects and propagates Err or unwraps Ok.
+  io.println("res_and_eval_err=" ++ show_res(res_and(true, "res-and-eval-err")))
+  io.println("res_or_eval_err=" ++ show_res(res_or(false, "res-or-eval-err")))
+  io.println("res_and_eval_ok=" ++ show_res(res_and_ok(true, "res-and-eval-ok", true)))
+  io.println("res_or_eval_ok=" ++ show_res(res_or_ok(false, "res-or-eval-ok", false)))
+
+  # Option: skipped RHS does not run side effects or propagate None.
+  io.println("opt_and_skip=" ++ show_opt(opt_and(false, "opt-and-skip")))
+  io.println("opt_or_skip=" ++ show_opt(opt_or(true, "opt-or-skip")))
+
+  # Option: evaluated RHS runs side effects and propagates None or unwraps Some.
+  io.println("opt_and_eval_none=" ++ show_opt(opt_and(true, "opt-and-eval-none")))
+  io.println("opt_or_eval_none=" ++ show_opt(opt_or(false, "opt-or-eval-none")))
+  io.println("opt_and_eval_some=" ++ show_opt(opt_and_some(true, "opt-and-eval-some", true)))
+  io.println("opt_or_eval_some=" ++ show_opt(opt_or_some(false, "opt-or-eval-some", true)))
+
+  # Guarded fallible lookup pattern: absent token skips the query completely.
+  io.println("tok_empty=" ++ show_res(check_token("")))
+  io.println("tok_bad=" ++ show_res(check_token("bad")))
+  io.println("tok_good=" ++ show_res(check_token("good")))
+}

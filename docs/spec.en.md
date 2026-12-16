@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ fd1c9c3415132d9d -->
+<!-- doc-check: translation-of docs/spec.md @ 0ab40e0ecc8efbaa -->
 
 # Dawn Language Specification
 
@@ -1541,6 +1541,15 @@ From lowest to highest:
   **declaration order** and the C backend left argument order to C (gcc goes right to left)
   — both are fixed to this rule, pinned by the two-backend differential
   (`scripts/spike-native/named_args.dawn`, `eval_order.dawn`).
+- **`&&` and `||` short-circuit**: `a && b` evaluates `a` first and yields `false` without
+  evaluating `b` when `a` is `false`; `a || b` evaluates `a` first and yields `true` without
+  evaluating `b` when `a` is `true`. When the right operand is skipped, no effect inside it
+  (IO, state updates, panics) and no control flow inside it (including an early `Err`/`None`
+  return from postfix `?`, see §8.1) takes place: for example `false && boom()?` evaluates to
+  `Ok(false)` and `true || boom()?` evaluates to `Ok(true)` (and `Some(false)` / `Some(true)`
+  for `Option`). Early return from `?` in the right operand happens only when the left operand
+  does not decide the result and the right operand is actually evaluated. Pinned on both
+  backends by `scripts/spike-native/short_circuit_try.dawn`.
 - Bitwise `& ^ \|` and shifts keep concrete Int operations native, without impl lookup;
   generic instantiation at Int uses dictionary slots. Other subjects select the matching
   witness from the left operand. Homogeneous bitwise operators expect the left type on the
@@ -3567,6 +3576,10 @@ fn parse_config(path: String) -> Result[Config, String] !io = {
 - `?` is the **expression-level propagation shorthand** for `Option`/`Result`: it propagates the
   current expression's `None`/`Err` branch as the current function's return. `return`, `break`, and
   `continue` are separate explicit jumps, not part of this shorthand.
+- `?` triggers an early return only when the subexpression containing it is actually evaluated.
+  In the unevaluated right operand of a short-circuiting `&&` or `||`, `?` is skipped and does
+  not return `Err`/`None` (see §4.3; for example `false && boom()?` yields `Ok(false)` and
+  `true || boom()?` yields `Ok(true)`, and the same holds for `Option`).
 
 **Across error types: write a local helper, don't wait for the language to give you one.**
 `?` requires `E` to agree, so a function returning `Result[_, HttpError]` cannot `?` a
