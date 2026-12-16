@@ -1,0 +1,126 @@
+{
+  "schema": 1,
+  "name": "gpu-n2-gemm-plan-reconciliation",
+  "toolchain": {"tileiras": "13.5.37", "bytecode": "13.4"},
+  "cards": {
+    "sm_90": {"sm_count": 132, "peak_tc_f32acc_tflops": 989.0, "peak_fp32_tflops": 67.0, "mem_bw_gbs": 4800.0},
+    "sm_100": {"sm_count": 148, "peak_tc_f32acc_tflops": 2250.0, "peak_fp32_tflops": 75.0, "mem_bw_gbs": 8000.0},
+    "sm_86": {"sm_count": 68, "peak_tc_f32acc_tflops": 59.5, "peak_fp32_tflops": 29.8, "mem_bw_gbs": 760.0}
+  },
+  "peaks_note": "Normalisation only. No adoption decision reads a peak. Memory bandwidth is replaced by a measured device copy bandwidth when the card is measured.",
+  "shapes": {
+    "select": {
+      "S1": [2048, 2048, 2048],
+      "S2": [4096, 4096, 4096],
+      "S3": [8192, 256, 4096],
+      "S4": [4097, 4095, 4093]
+    },
+    "validate": {
+      "H1": [1024, 1024, 1024],
+      "H2": [301, 203, 299],
+      "H3": [2048, 8192, 2048]
+    },
+    "diagnose": {
+      "D1": [128, 128, 8192],
+      "D2": [128, 128, 65536],
+      "D3": [256, 256, 8192],
+      "D4": [256, 256, 65536],
+      "D5": [512, 512, 8192],
+      "D6": [512, 512, 65536],
+      "D7": [16, 4096, 4096],
+      "D8": [64, 2048, 16384]
+    }
+  },
+  "epilogues": ["identity_f32", "bias_relu_bf16"],
+  "dtypes": ["bf16", "f16", "f32"],
+  "candidates": {
+    "bf16_f16_sm90_sm100": {
+      "tiles": [[32, 32, 32], [64, 64, 32], [64, 128, 32], [128, 64, 64], [128, 128, 32], [128, 128, 64], [128, 128, 128]],
+      "occupancy": [null, 2],
+      "cga": [null],
+      "extra": [
+        {"tiles": [[256, 128, 128]], "occupancy": [null, 2], "cga": 2},
+        {"tiles": [[128, 128, 64]], "occupancy": [null, 2], "cga": 2}
+      ]
+    },
+    "bf16_f16_sm86": {
+      "tiles": [[32, 32, 32], [64, 64, 32], [64, 128, 32], [128, 64, 64], [128, 128, 32], [128, 128, 64], [64, 64, 64], [128, 256, 32]],
+      "occupancy": [null, 2],
+      "cga": [null]
+    },
+    "f32_all": {
+      "tiles": [[32, 32, 32], [64, 64, 16], [64, 64, 32], [64, 128, 16], [128, 64, 16], [128, 128, 16], [128, 128, 32]],
+      "occupancy": [null, 2],
+      "cga": [null],
+      "sm100_extra": [
+        {"tiles": [[256, 128, 64], [128, 128, 32]], "occupancy": [null], "cga": 2}
+      ]
+    },
+    "policy": "Every candidate first passes recording_policy; refusals are recorded with their reason. A compile, resource or correctness failure is recorded with its reason. No candidate is added after the first measurement."
+  },
+  "timing": {
+    "select_rounds": 5,
+    "confirm_rounds": 7,
+    "confirm_in_fresh_process": true,
+    "warmup_min": 10,
+    "max_samples_per_cell_round": 40,
+    "cold_l2": {"flush_bytes_multiple_of_l2": 2, "flush_outside_event_interval": true},
+    "data": {"distribution": "uniform[-1,1) rounded to dtype", "seed": 20261216, "zero_or_lattice_forbidden": true},
+    "candidate_order": "reshuffled every round from a fixed seed",
+    "baseline_bracketing": "current plan measured before and after every shape block",
+    "drift_limit": 0.03,
+    "max_extra_rounds_on_drift": 2,
+    "short_kernel_us": 20,
+    "short_kernel_rule": "report only; never selects and never enters an N4 criterion",
+    "clock_sampling_ms": 50,
+    "same_device_buffers_for_all_variants": true,
+    "post_timing_output_recheck": true
+  },
+  "cublas": {
+    "allow_tf32": false,
+    "allow_bf16_reduced_precision_reduction": false,
+    "allow_fp16_reduced_precision_reduction": false,
+    "fp32_emulation": "off",
+    "fp32_path": "native SGEMM only",
+    "record_kernel_names": true
+  },
+  "selection": {
+    "rule": "per (arch, dtype): minimise the worst slowdown against the fastest candidate of each of the eight S cells, break ties by the equal-weight geometric mean, keep the runner-up",
+    "bf16_and_f16_selected_separately": true
+  },
+  "adoption": {
+    "A1_geomean_speedup_min": 1.05,
+    "A2_paired_ci95_lower_gt": 1.0,
+    "A3_single_cell_slowdown_ci95_upper_max": 1.03,
+    "A3_cells": ["S1", "S2", "S3", "S4", "H1", "H3"],
+    "A4_gain_over_paired_mad_multiple": 3.0,
+    "A5": "C set green, fingerprint passes, LOCAL_SIZE_BYTES == 0",
+    "A6": "sm_86 adoption only adds an explicit Sm86 arm; Generic is untouched",
+    "A7": "a cell that fails keeps its plan and is recorded as measured and kept"
+  },
+  "n4": {
+    "dtype_primary": "bf16",
+    "split_values": [2, 4, 8, 16, 32],
+    "G1": {"cells": ["D1", "D2", "D3", "D4", "D5", "D6"], "min_cells": 3, "E_over_Eref_max": 0.25, "blocks_over_sm_max": 0.5, "cards": ["sm_90", "sm_100"]},
+    "G2": {"G_sk_min": 1.5, "paired_ci95_lower_min": 1.3, "s_max": 16},
+    "G3": {"min_Texp_over_Tblas": 2.0, "cublas_uses_k_decomposition": true, "min_cards": 1},
+    "G4": {"T_def_min_us": 20, "launch_fraction_max": 0.1, "clock_below_95pct_max_fraction": 0.1},
+    "G5": "scheduling condition: at least one named consumer shape; absent means reached but not scheduled",
+    "V1": "G_sk < 1.2 on all of D1..D8 on both cards",
+    "V2": "Texp/Tblas <= 1.25 on at least 5 of D1..D6 on both cards",
+    "V3": "Texp/Tblas >= 2 shapes where cuBLAS does not use K decomposition on both cards",
+    "V4": "G_sk >= 1.5 needs s = 32 and workspace s*M*N*4 exceeds the bytes of A plus B",
+    "sm_86": "reported only, never a part of G or V"
+  },
+  "stop": {
+    "T1": "preregistration commit later than the first timing sample voids the batch",
+    "T2": "tileiras is not 13.5.37 or the driver does not match its toolchain file",
+    "T3": "the baseline plan fails the C set",
+    "T4": "two extra rounds still disturbed: that cell is no-decision",
+    "T5": "an F32 candidate shows a TF32 tensor core MMA, or a BF16/F16 candidate shows none",
+    "T6": "budget: remote cards 120 min each, local card 150 min; no grid extension",
+    "T7": "needing tileir, hint ranges, worker warps, recording_policy, PadZero or the toolchain stops the run",
+    "T8": "golden change set differs from the frozen list, or inputs drift while recording ledgers",
+    "T9": "a threshold judged unreasonable stops the run for a report; no threshold changes mid-measurement"
+  }
+}
