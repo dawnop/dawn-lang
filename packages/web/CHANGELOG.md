@@ -1,5 +1,17 @@
 # web changelog
 
+## 9.1.0
+
+Added, nothing removed or changed for a caller of 9.0:
+
+- **`web/middleware.CorsConfig`**, **`default_cors_config(origins)`** and
+  **`with_cors_config(cfg, next)`**: declare app-specific
+  `Access-Control-Allow-Headers`, `Access-Control-Allow-Methods` and
+  `Access-Control-Expose-Headers`. Invalid header names or methods panic when
+  the middleware is assembled; entries are trimmed and deduplicated, and empty
+  lists omit their header. `with_cors(origins, next)` keeps its exact signature
+  and produces byte-identical responses.
+
 ## 9.0.0
 
 - **Breaking:** the package identity is `web9`. `text`, `json_response`, `raw`,

@@ -16,7 +16,7 @@ use std/str
 use std/bytes
 use std/list
 use std/map
-use types.{Request, Response, HttpError, Handler, RouteMeta, Text, with_header, text, header, http_error, response_status, response_headers, response_body, same_body, log_request}
+use types.{Request, Response, HttpError, Handler, RouteMeta, Text, with_header, text, header, http_error, response_status, response_headers, response_body, same_body, log_request, valid_header_name, valid_header_value, escape_field}
 
 ## One access-log line per request: method, path, status, wall time. The
 ## path is the raw one, still percent-encoded, so a request cannot write a
@@ -115,24 +115,60 @@ pub fn with_body_limit(limit: Int, next: Handler) -> Handler =
 # it matters most. An `HttpError` carries its own headers (they ride onto the
 # rendered response, web/types.error_response), so the stamp is the same
 # list on both branches.
+## Configuration for `with_cors_config`. Start from `default_cors_config(origins)`
+## and spread only the fields to override:
+##   let base = default_cors_config("https://app.example")
+##   let cfg = CorsConfig { ..base, allow_headers = base.allow_headers ++ ["X-Drop-Token"] }
+pub type CorsConfig = {
+  origins: String,
+  allow_methods: List[String],
+  allow_headers: List[String],
+  expose_headers: List[String],
+}
+
+## The default CORS policy for `origins` (comma-separated allow-list):
+## `GET, POST, PUT, DELETE, OPTIONS`, `Authorization, Content-Type`, and no
+## exposed response headers. Passing this to `with_cors_config` produces
+## responses byte-identical to `with_cors(origins, next)`.
+pub fn default_cors_config(origins: String) -> CorsConfig =
+  CorsConfig {
+    origins = origins,
+    allow_methods = ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers = ["Authorization", "Content-Type"],
+    expose_headers = [],
+  }
+
 ## CORS: answer a browser preflight directly, and stamp Access-Control-* on
-## every other answer — the error ones included, or the browser will not let
-## the page read them. Only a real preflight is answered here; any other
-## OPTIONS is an ordinary request and reaches the application's routes.
+## every other answer, including error responses, so the browser lets the page
+## read them. Only a real preflight is answered here; any other OPTIONS is an
+## ordinary request and reaches the application's routes.
 pub fn with_cors(origins: String, next: Handler) -> Handler =
+  with_cors_config(default_cors_config(origins), next)
+
+## CORS with explicit methods, request headers, and exposed headers.
+## Invalid header names or methods panic here when the middleware is assembled
+## rather than on the first request, matching `with_body_limit`. Header names
+## are trimmed and deduplicated case-insensitively while preserving first
+## spelling; empty lists omit their corresponding Access-Control-* header.
+pub fn with_cors_config(cfg: CorsConfig, next: Handler) -> Handler = {
+  let allowed_origins = cors_list(cfg.origins)
+  let allow_methods = cors_method_list(cfg.allow_methods)
+  let allow_headers = cors_header_list("allow_headers", cfg.allow_headers)
+  let expose_headers = cors_header_list("expose_headers", cfg.expose_headers)
   req => {
-    let origin = pick_origin(req, cors_list(origins))
+    let origin = pick_origin(req, allowed_origins)
     if route_has_tag(req, "no-cors") {
       next(req)
     } else if is_preflight(req) {
-      Ok(cors_headers(origin, text(204, "")))
+      Ok(cors_headers(origin, allow_methods, allow_headers, expose_headers, text(204, "")))
     } else {
       match next(req) {
-        Ok(r) -> Ok(cors_headers(origin, r))
-        Err(e) -> Err(cors_error_headers(origin, e))
+        Ok(r) -> Ok(cors_headers(origin, allow_methods, allow_headers, expose_headers, r))
+        Err(e) -> Err(cors_error_headers(origin, allow_methods, allow_headers, expose_headers, e))
       }
     }
   }
+}
 
 # A CORS preflight is an OPTIONS carrying *both* Origin and
 # Access-Control-Request-Method — the two headers the Fetch standard says a
@@ -150,6 +186,53 @@ fn is_preflight(req: Request) -> Bool =
   header(req, "access-control-request-method") != None
 
 fn cors_list(csv: String) -> List[String] = filter(map(str.split(csv, ","), s => str.trim(s)), s => s != "")
+
+fn is_upper_token(s: String) -> Bool = {
+  if not valid_header_name(s) {
+    return false
+  }
+  for c in code_points(s) {
+    if c >= 'a' && c <= 'z' {
+      return false
+    }
+  }
+  true
+}
+
+fn cors_method_list(items: List[String]) -> Option[String] = {
+  var kept: List[String] = []
+  for raw in items {
+    # Reject CR/LF and other control characters before trimming so str.trim
+    # cannot silently launder a trailing newline into a valid method token.
+    let m = str.trim(raw)
+    if not valid_header_value(raw) || not is_upper_token(m) {
+      panic("with_cors_config: allow_methods contains invalid HTTP method `" ++ escape_field(raw) ++ "`")
+    }
+    if list.find(kept, x => x == m) == None {
+      kept = kept ++ [m]
+    }
+  }
+  if len(kept) == 0 { None } else { Some(join(kept, ", ")) }
+}
+
+fn cors_header_list(field: String, items: List[String]) -> Option[String] = {
+  var kept: List[String] = []
+  var seen: List[String] = []
+  for raw in items {
+    # Reject CR/LF and other control characters before trimming so str.trim
+    # cannot silently launder a trailing newline into a valid header token.
+    let name = str.trim(raw)
+    if not valid_header_value(raw) || not valid_header_name(name) {
+      panic("with_cors_config: ${field} contains invalid header name `" ++ escape_field(raw) ++ "`")
+    }
+    let lower = str.to_lower(name)
+    if list.find(seen, x => x == lower) == None {
+      seen = seen ++ [lower]
+      kept = kept ++ [name]
+    }
+  }
+  if len(kept) == 0 { None } else { Some(join(kept, ", ")) }
+}
 
 # The allow-listed Origin to echo, or None.
 #
@@ -172,21 +255,45 @@ fn pick_origin(req: Request, allowed: List[String]) -> Option[String] =
 # "no CORS headers" is itself an Origin-dependent answer.
 #
 # One list, so the success and error branches cannot drift apart.
-fn cors_pairs(origin: Option[String]) -> List[(String, String)] = {
+fn cors_pairs(
+  origin: Option[String],
+  allow_methods: Option[String],
+  allow_headers: Option[String],
+  expose_headers: Option[String],
+) -> List[(String, String)] = {
   let varied = [("Vary", "Origin")]
   match origin {
     None -> varied
-    Some(o) -> varied ++ [
-      ("Access-Control-Allow-Origin", o),
-      ("Access-Control-Allow-Credentials", "true"),
-      ("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"),
-      ("Access-Control-Allow-Headers", "Authorization, Content-Type"),
-    ]
+    Some(o) -> {
+      var hs = varied ++ [
+        ("Access-Control-Allow-Origin", o),
+        ("Access-Control-Allow-Credentials", "true"),
+      ]
+      match allow_methods {
+        Some(m) -> { hs = hs ++ [("Access-Control-Allow-Methods", m)] }
+        None -> ()
+      }
+      match allow_headers {
+        Some(h) -> { hs = hs ++ [("Access-Control-Allow-Headers", h)] }
+        None -> ()
+      }
+      match expose_headers {
+        Some(e) -> { hs = hs ++ [("Access-Control-Expose-Headers", e)] }
+        None -> ()
+      }
+      hs
+    }
   }
 }
 
-fn cors_headers(origin: Option[String], r: Response) -> Response =
-  fold(cors_pairs(origin), r, (acc, h) => {
+fn cors_headers(
+  origin: Option[String],
+  allow_methods: Option[String],
+  allow_headers: Option[String],
+  expose_headers: Option[String],
+  r: Response,
+) -> Response =
+  fold(cors_pairs(origin, allow_methods, allow_headers, expose_headers), r, (acc, h) => {
     let (k, v) = h
     with_header(acc, k, v)
   })
@@ -194,8 +301,14 @@ fn cors_headers(origin: Option[String], r: Response) -> Response =
 # The same stamp on the error branch. `HttpError.headers` is rendered onto the
 # response by web/types.error_response, through the same sanitizing
 # with_header the Ok branch goes through.
-fn cors_error_headers(origin: Option[String], e: HttpError) -> HttpError =
-  HttpError { ..e, headers = e.headers ++ cors_pairs(origin) }
+fn cors_error_headers(
+  origin: Option[String],
+  allow_methods: Option[String],
+  allow_headers: Option[String],
+  expose_headers: Option[String],
+  e: HttpError,
+) -> HttpError =
+  HttpError { ..e, headers = e.headers ++ cors_pairs(origin, allow_methods, allow_headers, expose_headers) }
 
 # A bare request with the given method and headers; the fields these middleware
 # never read stay empty.
@@ -424,4 +537,168 @@ test "an encoded line break in the path stays one access-log line" {
   # escaped rather than written
   let odd = Request { ..req, raw_path = "/a\nb" }
   assert access_line(odd, 200, 0) == "GET /a\\nb -> 200 (0ms)"
+}
+
+test "with_cors matches default_cors_config byte for byte" {
+  let plain = with_cors("https://a.example", ok_handler)
+  let configured = with_cors_config(default_cors_config("https://a.example"), ok_handler)
+  let pre_req = req_of("OPTIONS", map.from([
+    ("origin", ["https://a.example"]),
+    ("access-control-request-method", ["DELETE"]),
+    ("access-control-request-headers", ["X-Drop-Token"]),
+  ]))
+  match (plain(pre_req), configured(pre_req)) {
+    (Ok(r1), Ok(r2)) -> {
+      assert response_status(r1) == 204
+      assert response_status(r2) == 204
+      assert response_headers(r1) == [
+        ("Vary", "Origin"),
+        ("Access-Control-Allow-Origin", "https://a.example"),
+        ("Access-Control-Allow-Credentials", "true"),
+        ("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"),
+        ("Access-Control-Allow-Headers", "Authorization, Content-Type"),
+      ]
+      assert response_headers(r1) == response_headers(r2)
+    }
+    _ -> { assert false }
+  }
+  let get_req = req_of("GET", map.from([("origin", ["https://a.example"])]))
+  match (plain(get_req), configured(get_req)) {
+    (Ok(r1), Ok(r2)) -> { assert response_headers(r1) == response_headers(r2) }
+    _ -> { assert false }
+  }
+}
+
+test "with_cors_config allows configured custom request headers and never echoes unconfigured ones" {
+  let base = default_cors_config("https://a.example")
+  let cfg = CorsConfig {
+    ..base,
+    allow_headers = base.allow_headers ++ ["X-Drop-Token", "X-Net-Token", "X-Paste-Delete-Token"],
+    expose_headers = ["X-Request-Id", "ETag"],
+  }
+  let app = with_cors_config(cfg, ok_handler)
+  # Preflight requesting an allowed custom header receives the configured list.
+  let allowed_pre = app(req_of("OPTIONS", map.from([
+    ("origin", ["https://a.example"]),
+    ("access-control-request-method", ["DELETE"]),
+    ("access-control-request-headers", ["X-Paste-Delete-Token"]),
+  ])))
+  match allowed_pre {
+    Ok(r) -> {
+      assert response_status(r) == 204
+      assert list.find(response_headers(r), h => h == (
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, X-Drop-Token, X-Net-Token, X-Paste-Delete-Token",
+      )) != None
+      assert list.find(response_headers(r), h => h == (
+        "Access-Control-Expose-Headers",
+        "X-Request-Id, ETag",
+      )) != None
+    }
+    Err(_) -> { assert false }
+  }
+  # Preflight requesting an unconfigured header does not get it echoed back.
+  let unconfigured_pre = app(req_of("OPTIONS", map.from([
+    ("origin", ["https://a.example"]),
+    ("access-control-request-method", ["DELETE"]),
+    ("access-control-request-headers", ["X-Forbidden-Header"]),
+  ])))
+  match unconfigured_pre {
+    Ok(r) -> {
+      assert response_status(r) == 204
+      let hdr = list.find(response_headers(r), h => {
+        let (k, _) = h
+        k == "Access-Control-Allow-Headers"
+      })
+      match hdr {
+        Some((_, v)) -> {
+          assert not str.contains(v, "X-Forbidden-Header")
+          assert str.contains(v, "X-Drop-Token")
+        }
+        None -> { assert false }
+      }
+    }
+    Err(_) -> { assert false }
+  }
+  # Normal Ok and Err responses both carry the configured headers and exposed headers.
+  let req = req_of("GET", map.from([("origin", ["https://a.example"])]))
+  match app(req) {
+    Ok(r) -> {
+      assert list.find(response_headers(r), h => h == (
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, X-Drop-Token, X-Net-Token, X-Paste-Delete-Token",
+      )) != None
+      assert list.find(response_headers(r), h => h == ("Access-Control-Expose-Headers", "X-Request-Id, ETag")) != None
+    }
+    Err(_) -> { assert false }
+  }
+  let err_app = with_cors_config(cfg, failing_handler)
+  match err_app(req) {
+    Ok(_) -> { assert false }
+    Err(e) -> {
+      assert list.find(e.headers, h => h == (
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, X-Drop-Token, X-Net-Token, X-Paste-Delete-Token",
+      )) != None
+      assert list.find(e.headers, h => h == ("Access-Control-Expose-Headers", "X-Request-Id, ETag")) != None
+    }
+  }
+}
+
+test "with_cors_config trims, deduplicates, omits empty lists, and rejects invalid tokens at build time" {
+  let dedup_cfg = CorsConfig {
+    origins = "https://a.example",
+    allow_methods = [" GET ", "PATCH", "GET"],
+    allow_headers = [" Authorization ", "Content-Type", "authorization", " X-Drop-Token ", "x-drop-token"],
+    expose_headers = [" X-Total ", "x-total", "ETag"],
+  }
+  let app = with_cors_config(dedup_cfg, ok_handler)
+  match app(req_of("GET", map.from([("origin", ["https://a.example"])]))) {
+    Ok(r) -> {
+      assert response_headers(r) == [
+        ("Vary", "Origin"),
+        ("Access-Control-Allow-Origin", "https://a.example"),
+        ("Access-Control-Allow-Credentials", "true"),
+        ("Access-Control-Allow-Methods", "GET, PATCH"),
+        ("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Drop-Token"),
+        ("Access-Control-Expose-Headers", "X-Total, ETag"),
+      ]
+    }
+    Err(_) -> { assert false }
+  }
+  # Empty lists omit their corresponding Access-Control-* headers cleanly.
+  let empty_cfg = CorsConfig {
+    origins = "https://a.example",
+    allow_methods = [],
+    allow_headers = [],
+    expose_headers = [],
+  }
+  match with_cors_config(empty_cfg, ok_handler)(req_of("GET", map.from([("origin", ["https://a.example"])]))) {
+    Ok(r) -> {
+      assert response_headers(r) == [
+        ("Vary", "Origin"),
+        ("Access-Control-Allow-Origin", "https://a.example"),
+        ("Access-Control-Allow-Credentials", "true"),
+      ]
+    }
+    Err(_) -> { assert false }
+  }
+  # Invalid header names and methods panic immediately when building the middleware.
+  let base = default_cors_config("https://a.example")
+  for bad_h in ["", "   ", "X-Bad: val", "X-Bad\r\nInject", "X-Bad\r\n", "X Bad", "A, B"] {
+    match catch_panic(() => with_cors_config(CorsConfig { ..base, allow_headers = [bad_h] }, ok_handler)) {
+      Ok(_) -> { assert false }
+      Err(m) -> { assert str.contains(m.message, "allow_headers") }
+    }
+  }
+  match catch_panic(() => with_cors_config(CorsConfig { ..base, expose_headers = ["X-Bad\nLine"] }, ok_handler)) {
+    Ok(_) -> { assert false }
+    Err(m) -> { assert str.contains(m.message, "expose_headers") }
+  }
+  for bad_m in ["", "get", "GET\r\n", "G E T"] {
+    match catch_panic(() => with_cors_config(CorsConfig { ..base, allow_methods = [bad_m] }, ok_handler)) {
+      Ok(_) -> { assert false }
+      Err(m) -> { assert str.contains(m.message, "allow_methods") }
+    }
+  }
 }
