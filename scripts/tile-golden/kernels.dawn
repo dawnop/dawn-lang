@@ -621,11 +621,13 @@ pub trait GemmElem[D] {
   fn gemm_mma(a: Tile[D], b: Tile[D], acc: Tile[D.Acc]) -> Tile[D.Acc] !Dev
 }
 
-# Plans are unmeasured: they are the f16 matmul's measured cells (docs
-# tile-backend-design.md, P4-e), whose operand tiles are the same, with the
-# f32 accumulator the only difference. The filter of `recording_policy` holds
-# them, and tile-gpu-diff's gemm family runs each on its card; no timing is
-# claimed for them.
+# The 16-bit plans were measured against their candidate grids on all three
+# cards (docs gpu-n2-gemm-plan-design.md, scripts/flash-config/gemm-measurements.json)
+# and kept: no candidate beat them by the adoption thresholds. They are the f16
+# matmul's cells (docs tile-backend-design.md, P4-e), whose operand tiles are
+# the same, with the f32 accumulator the only difference. The filter of
+# `recording_policy` holds them, and tile-gpu-diff's gemm family runs each on
+# its card.
 impl GemmElem[BF16] {
   type Acc = F32
   fn gemm_acc(dt: Dtype[BF16]) -> Dtype[F32] = F32
@@ -639,7 +641,8 @@ impl GemmElem[BF16] {
 }
 
 # F16 inputs share the accumulator contract and epilogues, not the old
-# F16-to-F16 matmul body. These plans remain unmeasured GEMM defaults.
+# F16-to-F16 matmul body. Their plans are the BF16 ones, measured and kept
+# alongside them.
 impl GemmElem[F16] {
   type Acc = F32
   fn gemm_acc(dt: Dtype[F16]) -> Dtype[F32] = F32
@@ -649,17 +652,20 @@ impl GemmElem[F16] {
 }
 
 # F32 inputs retain all 24 significand bits with F32 accumulation (no low
-# precision narrowing). Because F32 elements are 4 bytes (twice F16/BF16),
-# sm_90 and sm_100 halve tk to match operand tile byte footprint while keeping
-# the tm x tn F32 accumulator tile unchanged; Generic/sm_86 keeps 64x64x32,
-# which mm_plan(F64, _) already runs with 8-byte elements. These plans are
-# unmeasured conservative defaults.
+# precision narrowing). tileiras lowers them to FFMA on every card, not to a
+# tensor core, so the register file and not the operand byte footprint bounds
+# the tile: the earlier sm_90 128x128x32 and sm_100 256x128x64 plans spilled to local
+# memory (3 KB and 6.7 KB per thread) and ran 1.5 and 2.3 times slower than
+# the plans below, which are the minimax winners of the measured grids
+# with no local memory. The Generic plan is unmeasured and unchanged, and the
+# Sm86 arm exists only because sm_86 was measured and adopted.
 impl GemmElem[F32] {
   type Acc = F32
   fn gemm_acc(dt: Dtype[F32]) -> Dtype[F32] = F32
   fn gemm_plan(dt: Dtype[F32], arch: Arch) -> MmPlan = match arch {
-    Sm90 -> MmPlan { tiles = MmTiles { tm = 128, tn = 128, tk = 32 }, hints = [] }
-    Sm100 -> MmPlan { tiles = MmTiles { tm = 256, tn = 128, tk = 64 }, hints = [for_arch(arch_name(arch), entry_hints(num_cta_in_cga = Some(2)))] }
+    Sm90 -> MmPlan { tiles = MmTiles { tm = 64, tn = 64, tk = 16 }, hints = [for_arch(arch_name(arch), entry_hints(occupancy = Some(2)))] }
+    Sm100 -> MmPlan { tiles = MmTiles { tm = 64, tn = 64, tk = 16 }, hints = [] }
+    Sm86 -> MmPlan { tiles = MmTiles { tm = 64, tn = 128, tk = 16 }, hints = [] }
     _ -> MmPlan { tiles = MmTiles { tm = 64, tn = 64, tk = 32 }, hints = [] }
   }
   fn gemm_zero(dt: Dtype[F32], shape: List[Int]) -> Tile[F32] !Dev = full(shape, f32(0.0))

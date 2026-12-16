@@ -579,17 +579,25 @@ def gemm_fixture(records):
     cells = []
     for i, (arch, dtype) in enumerate((a, d) for a in GEMM_CARDS for d in GEMM_DTYPES):
         base = gemm_baseline(arch, dtype)
-        plan = dict(tm=base[0], tn=base[1], tk=base[2], occupancy=base[3], cga=base[4])
+        baseline = dict(tm=base[0], tn=base[1], tk=base[2], occupancy=base[3], cga=base[4])
         item = next((r for r in records or [] if r['key'] == ('gemm', arch, dtype)), None)
+        plan = dict(baseline)
+        if item:
+            # The fixture follows the recorded plan, so adopted cells stay adopted when the tables move.
+            plan.update(tm=item['config']['tm'], tn=item['config']['tn'], tk=item['config']['tk'], occupancy=None, cga=None)
+            for hint in filter(None, item['hints'].split(',')):
+                _, occ, cga, _ = hint.split(':')
+                plan.update(occupancy=None if occ == 'none' else int(occ), cga=None if cga == 'none' else int(cga))
+        moved = gemm_plan_tuple(plan) != base
         cells.append(dict(
-            arch=arch, dtype=dtype, decision='kept', plan=plan, baseline=dict(plan),
+            arch=arch, dtype=dtype, decision='adopted' if moved else 'kept', plan=plan, baseline=baseline,
             ir_sha256=hashlib.sha256(item['ir'].encode()).hexdigest() if item else '0' * 64,
             cubin_sha256=hashlib.sha256(f'{arch}{dtype}'.encode()).hexdigest(),
             grid_s4=[-(-GEMM_S4[0] // plan['tm']), -(-GEMM_S4[1] // plan['tn'])],
             fingerprint=dict(tensor_core_mma=True) if dtype != 'f32' else dict(tf32_mma=False, f32_inputs_widened=False),
             resources=dict(local_size_bytes=0),
-            confirm=dict(rounds=7, process='fresh', geomean_speedup=1.0, ci95_lower=1.0,
-                         worst_cell_slowdown_ci95_upper=1.0, gain_over_3_mad=False)))
+            confirm=dict(rounds=7, process='fresh', geomean_speedup=1.2 if moved else 1.0, ci95_lower=1.1 if moved else 1.0,
+                         worst_cell_slowdown_ci95_upper=1.0, gain_over_3_mad=moved)))
     return dict(schema=2, phase='measured', tileiras='13.5.37', prereg_commit='a' * 40, cells=cells,
                 cublas=dict(allow_tf32=False, allow_bf16_reduced_precision_reduction=False,
                             allow_fp16_reduced_precision_reduction=False, fp32_emulation='off'))
