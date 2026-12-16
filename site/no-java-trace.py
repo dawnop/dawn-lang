@@ -416,6 +416,10 @@ SCENARIOS = {
     # and a return to the JVM fails them without --strict.
     'gpu-map': ([sys.executable, 'site/gpu-map/record.py'], True, 'clean', None),
     'build': (['site/build.sh'], False, 'clean', None),
+    # Prints a CI cache key from the source tree alone, before any restore: its
+    # whole exec set must stay shell tools, python3 and git, never ./bin/dawn
+    # (D12-3 K5 retired the source stamp it used to ask the launcher for).
+    'cache-keys': (['bash', 'site/cache-keys.sh'], False, 'clean', None),
 }
 
 

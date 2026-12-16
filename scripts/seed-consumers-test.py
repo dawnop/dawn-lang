@@ -98,15 +98,18 @@ def check(root):
             assert good.returncode == 0 and good.stdout == 'jar oracle\n', (row['path'], good.stderr)
             assert bad.returncode == 42 and not bad.stdout, row['path'] + ': missing selection survived'
             count += 1
-        # Use the actual site helper, including its command substitution, with
-        # a native-default launcher. Cache hits must not bypass the stamp leg.
-        (work / 'bin').mkdir()
-        (work / 'bin/dawn').symlink_to(compiler)
-        (work / 'runtime/c').mkdir(parents=True)
-        (work / 'runtime/c/input').write_text('runtime')
+        # D12-3 K5 retired the JVM stamp site_dawnc_stamp used to take from
+        # ./bin/dawn. It now reads the native build closure identity alone, so a
+        # launcher that would answer "jar oracle" on PATH, or a forced
+        # DAWN_SEED_CHAIN=jar, must change nothing about it. The probe needs a
+        # real tree (native_tool.py reads real lock and source files), so it
+        # runs against root, not the isolated fixture directory.
         helper = root / 'site/dawnc.sh'
-        probe = run(['bash', '-euc', '. "$1"; site_dawnc_stamp', '_', str(helper)], env, cwd=work)
-        assert probe.returncode == 0 and probe.stdout.startswith('jar oracle/'), probe.stderr
+        probe = run(['bash', '-euc', '. "$1"; site_dawnc_stamp', '_', str(helper)], env, cwd=root)
+        assert probe.returncode == 0 and len(probe.stdout.strip()) == 64, probe.stderr
+        forced = run(['bash', '-euc', '. "$1"; site_dawnc_stamp', '_', str(helper)],
+                     dict(env, DAWN_SEED_CHAIN='jar'), cwd=root)
+        assert forced.stdout == probe.stdout, 'site stamp must not depend on DAWN_SEED_CHAIN'
     print(f'OK: {count} JVM consumer selections; {count} native-default removal controls; site stamp boundary')
 
 

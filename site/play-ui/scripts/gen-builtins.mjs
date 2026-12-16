@@ -1,7 +1,9 @@
 // Bake the selected native compiler's current builtins into the bundle for
 // prebuild/predev/pretest, including standalone npm runs. Reuse site_dawnc's
-// DAWNC_BIN override and HEAD cache, rather than trusting an unversioned JSON
-// file. Building dawnc itself may still use the JVM seed toolchain.
+// DAWNC_BIN override and the prepared native tool, rather than trusting an
+// unversioned JSON file or building anything here: site_dawnc fails with a
+// pointer to site/prepare.sh when nothing is prepared, and never falls back to
+// the JVM (D12-3 K5).
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'

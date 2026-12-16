@@ -36,19 +36,21 @@
 # Everything this file builds lives in one directory, so CI caches one path and a
 # program added to site/native-progs.txt needs no new cache step.
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
 site_native_dir=site/build/native
 site_native_progs=site/native-progs.txt
 
 # Messages go to stderr: stdout is the path, for `$(site_dawnc)`.
 
-# site_dawnc_stamp: what the self-built dawnc is keyed on (compiler source
-# stamp + runtime/c digest). Needs only ./bin/dawn, not the dawnc binary, so CI
-# can compute it before restoring its cache. Retired in D12-3 K5.
+# site_dawnc_stamp: what the prepared dawnc is keyed on. The same cheap,
+# build-free computation site/inputs.py's own freshness check uses
+# (site/native_tool.py capture): the native build closure identity from the
+# source tree and lock files alone, so no JVM and no ./bin/dawn (D12-3 K5).
+# Needs only python3 and git, so CI can compute it before restoring its cache.
+# It no longer moves on every change under selfhost/, only on one that reaches
+# the native build closure.
 site_dawnc_stamp() {
-  printf '%s/%s\n' "$(DAWN_PRINT_STAMP=1 ./bin/dawn)" "$(
-    find runtime/c -type f | sort | xargs cat | sha256sum | cut -d' ' -f1)"
+  python3 site/native_tool.py capture |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["compilation_without_toolchain_sha256"])'
 }
 
 site_dawnc() {
@@ -66,9 +68,9 @@ site_dawnc() {
 }
 
 # site_prog_key <project-dir>: a sha256 over exactly what `dawnc build` reads:
-#   - the dawnc stamp (compiler source + runtime/c), which also stands for std
-#     because std is embedded in the dawnc that compiles it (with DAWNC_BIN the
-#     binary's own hash stands in for it);
+#   - the dawnc stamp (the native build closure identity, which covers std and
+#     runtime/c because both are embedded in the dawnc that compiles it; with
+#     DAWNC_BIN the binary's own hash stands in for it);
 #   - every `*.dawn` and `dawn.toml` under the project directory and under each
 #     path dependency, transitively (`[deps]` entries of the form
 #     `name = "relative/path"` are followed; these projects have no java-deps
