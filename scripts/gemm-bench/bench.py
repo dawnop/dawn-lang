@@ -456,9 +456,59 @@ def cmd_time(bench, args):
     return 0
 
 
+def cmd_aux(bench, args):
+    """Quantities the split-K criterion needs besides the Dawn timings: copy bandwidth,
+    the reduction proxy, and the cost of a second dependent launch."""
+    t = bench.torch
+    timing = PREREG["timing"]
+    warm, cap, budget = timing["warmup_min"], timing["max_samples_per_cell_round"], args.budget_s
+    out = dict(arch=bench.arch, rounds=args.rounds)
+    size = 1 << 30
+    src = t.empty(size, dtype=t.uint8, device="cuda")
+    dst = t.empty(size, dtype=t.uint8, device="cuda")
+    src.fill_(3)
+    bw = []
+    for _ in range(args.rounds):
+        with t.cuda.stream(bench.stream):
+            us = stats(bench.sample(lambda: dst.copy_(src), warm, cap, budget))["median"]
+        bw.append(2 * size / (us * 1e-6) / 1e9)
+    out["copy_gbs"] = dict(per_round=bw, median=statistics.median(bw))
+    del src, dst
+    red = {}
+    for label, (m, n, _) in PREREG["shapes"]["diagnose"].items():
+        for sv in PREREG["n4"]["split_values"]:
+            x = (t.rand((sv, m, n), device="cuda", dtype=t.float32) * 2 - 1)
+            per = []
+            for _ in range(args.rounds):
+                with t.cuda.stream(bench.stream):
+                    per.append(stats(bench.sample(lambda: x.sum(0), warm, cap, budget))["median"])
+            red[f"{label}.s{sv}"] = dict(per_round=per, median=statistics.median(per))
+            del x
+    out["reduction_us"] = red
+    # Second-launch cost: the smallest usable program, launched once and twice back to back.
+    cands = [p for p in bench.programs.values() if p["group"] == "C" and p["dtype"] == "bf16"
+             and p["epi"] == "identity" and bench.usable(p["name"])]
+    if cands:
+        p = min(cands, key=lambda q: q["shape"][0] * q["shape"][1] * q["shape"][2])
+        m, n, k = p["shape"]
+        a, b, bias = bench.random("bf16", (m, k), SEED), bench.random("bf16", (k, n), SEED + 1), None
+        c, ptrs = bench.buffers(p, a, b, bias)
+        one, two = [], []
+        for _ in range(args.rounds):
+            with t.cuda.stream(bench.stream):
+                one.append(stats(bench.sample(lambda: bench.launch(p, ptrs), warm, cap, budget))["median"])
+                two.append(stats(bench.sample(lambda: (bench.launch(p, ptrs), bench.launch(p, ptrs)), warm, cap, budget))["median"])
+        out["launch"] = dict(program=p["name"], shape=p["shape"], one_us=one, two_us=two,
+                             delta_us=statistics.median(y - x for x, y in zip(one, two)))
+        bench.release([p["name"]])
+    (bench.out / f"aux-{args.tag}.json").write_text(json.dumps(out, indent=1) + "\n")
+    print(f"aux done: copy {out['copy_gbs']['median']:.0f} GB/s")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["assemble", "check", "time"])
+    ap.add_argument("command", choices=["assemble", "check", "time", "aux"])
     ap.add_argument("--arch", required=True)
     ap.add_argument("--plan", type=Path, required=True, help="directory written by plan.py")
     ap.add_argument("--out", type=Path, required=True)
@@ -477,7 +527,7 @@ def main():
         assemble(args.plan, args.out, args.arch, args.tileiras, args.jobs)
         return 0
     bench = Bench(args.arch, args.plan, args.out)
-    return dict(check=cmd_check, time=cmd_time)[args.command](bench, args)
+    return dict(check=cmd_check, time=cmd_time, aux=cmd_aux)[args.command](bench, args)
 
 
 if __name__ == "__main__":
