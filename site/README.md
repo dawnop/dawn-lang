@@ -222,8 +222,10 @@ Playground 补全表在 npm 的 prebuild/predev/pretest 中通过
 `site/dawnc.sh` 选择的 `dawnc doc --builtins` 每次重新生成。
 独立 npm 与整站构建共用入口，`DAWNC_BIN` 优先；不再读取旧的
 `site/build/builtins.json`。工具或 JSON 失败会停止构建，不回落 JVM。
-工具和数据的显式制备与消费分开：`site/prepare.sh` 自举当前源码的 native 工具，
-解包固定 JDK 21 class 数据，并写入独立身份收据。此阶段需要 JAVA_HOME；之后
+工具和数据的显式制备与消费分开：`site/prepare.sh` 通过 native-seed launcher 冷产当前源码的 native 工具
+（不启动 JVM），复制进 `site/build/native/tools/<key>/` 并独立复验；解包固定 JDK 21 class 数据只在 metadata
+缺失时需要 JAVA_HOME 或 `--jdk`，并写入独立身份收据。离线制备要求 `.dawn/native-seeds` 已预置，
+未预置会明确失败，不回退 JAR；回执或 tools 目录损坏同样拒绝并提示清理步骤。之后
 `site/build.sh` 只读已验证收据，不启动 Java，不读取 JVM stamp。所有十四包都由
 native doc 生成；web-jvm 显式传入原始元数据，没有 JVM 回退。部署前也先执行准备。
 收据、完整包清单与 fresh bundle 的边界见

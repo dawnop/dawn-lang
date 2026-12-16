@@ -44,7 +44,9 @@ SourcePlan 输入、包 manifest 身份、实际 argv 与全部输出；多余�
 
 617cccb4（#940）交付本消费边界。先运行 `site/prepare.sh`，再运行 `site/build.sh`；
 准备工具可以使用既有 JVM 自举，原始数据由 Python 解包固定 JDK，消费不运行 Java。
-工具收据（交付时 `dawn-doc-tool-v1`，D12-3 K2 起 `dawn-doc-tool-v2`）、独立准备收据与
+工具收据（交付时 `dawn-doc-tool-v1`，D12-3 K2 起 `dawn-doc-tool-v2`，K3 起 `dawn-doc-tool-v3`，
+工具由 native-seed launcher 冷产并复制进 `site/build/native/tools/<key>/`，见
+[prepare 去 JVM 执行](site-prepare-native-design.md) §11）、独立准备收据（K3 起 `dawn-site-prepared-v2`）与
 `dawn-doc-bundle-v1` 分别绑定工具、数据和本次
 全部输出，不把收据加入正常 doc JSON。完整清单和 manifest pin 由
 `site/java-metadata.lock.json` 审阅固定，web-jvm 的 `InputStream` 公开签名保留。
