@@ -26,7 +26,7 @@ TLS is terminated in front of it (nginx or similar).
 | `web/types` | `Request`, `Response` and its constructors, `HttpError`, `ErrorFormat`, `BodySource`, `DEFAULT_MAX_BODY` |
 | `web/source` | `bytes_source`, `file_source`: sequential sources using the pump's byte offset |
 | `web/router` | routes, `route_get` and friends, `tagged`, `body_limit`, `guarded`, and the dispatch a server runs (`dispatch_segs`, `validate_routes`, `Dispatch`) |
-| `web/middleware` | `with_logging`, `with_logging_to_stderr`, `with_cors`, `with_body_limit` |
+| `web/middleware` | `with_logging`, `with_logging_to_stderr`, `with_cors`, `with_cors_config`, `CorsConfig`, `default_cors_config`, `with_body_limit` |
 | `web/wire` | `parse_form`, `form_value`, `form_all`, and the path and query rules every server shares |
 | `web/exchange` | `serve_exchange`: one HTTP/1.1 request in, one response out, over a `Transport`; and the decisions every server makes after the parse |
 
@@ -225,6 +225,25 @@ request bytes itself before it exits.
 application's own route. Every other response is stamped with the
 `Access-Control-*` headers, error responses and the server's own early `400`
 and `413` included, unless the route is tagged `no-cors`.
+
+By default `with_cors` allows `GET, POST, PUT, DELETE, OPTIONS` and request
+headers `Authorization, Content-Type`. To allow app-specific request headers,
+custom methods, or exposed response headers, build a `CorsConfig` from
+`default_cors_config(origins)` and pass it to `with_cors_config`:
+
+```dawn
+let base = default_cors_config("https://app.example")
+let cors = CorsConfig {
+  ..base,
+  allow_headers = base.allow_headers ++ ["X-Drop-Token", "X-Net-Token"],
+  expose_headers = ["X-Request-Id"],
+}
+let mw = [next => with_cors_config(cors, next)]
+```
+
+Header names and HTTP methods are validated when the middleware is constructed
+(panicking on invalid tokens, matching `with_body_limit`), trimmed, and
+deduplicated. Empty lists omit their corresponding `Access-Control-*` header.
 
 ## Error wording
 
