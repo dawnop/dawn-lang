@@ -14,12 +14,54 @@ use std/float.{INFINITY}
 use std/list
 use std/map
 use std/math
+use std/str
+use std/fmt
 
 const SENT_ROWS: Int = 512
 const POISON: Int = 65536
 const GENERAL_TOL: Float = 0.001
 
 fn require(ok: Bool, why: String) -> Unit = if not ok { panic("f16gemm corpus: ${why}") }
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("f16gemm: not a number in the tiles receipt: ${s}")
+}
+
+# The tiles come from the recorder's receipt (`tiles <name> <tm> <tn> <tk>`
+# lines of record.out, beside the cubins), never from a copy of the plan
+# table. The host derives its own expected kernel names, so a recorder that
+# writes a different set makes the two disagree rather than agree on a stale
+# constant. Every entry of one shape comes from one plan, so its three lines
+# must carry one triple.
+fn receipt_tiles(dir: String) -> List[(Int, Int, Int)] !io = {
+  let text = match io.with_fs_real(() => io.read_file("${dir}/record.out")) {
+    Ok(t) -> t
+    Err(e) -> panic("f16gemm: cannot read the tiles receipt in ${dir}: ${e.message}")
+  }
+  var names: List[String] = []
+  var found: List[(Int, Int, Int)] = []
+  for line in str.split(text, "\n") {
+    if str.starts_with(line, "tiles ") {
+      let f = str.split(line, " ")
+      require(len(f) == 5, "malformed tiles line: ${line}")
+      names = names ++ [f[1]]
+      found = found ++ [(int_arg(f[2]), int_arg(f[3]), int_arg(f[4]))]
+    }
+  }
+  var want: List[String] = []
+  for q in range(0, len(shapes())) {
+    for suffix in ["identity", "scale", "bias"] { want = want ++ ["f16gemm_${q}_${suffix}"] }
+  }
+  require(names == want, "the receipt names ${len(names)} kernels, the host corpus expects ${len(want)}")
+  var per_shape: List[(Int, Int, Int)] = []
+  for q in range(0, len(shapes())) {
+    require(found[q * 3] == found[q * 3 + 1] && found[q * 3] == found[q * 3 + 2],
+      "shape ${q} entries disagree about the plan's tiles")
+    per_shape = per_shape ++ [found[q * 3]]
+  }
+  per_shape
+}
 fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
 fn shapes() -> List[(Int, Int, Int)] = [(256, 256, 256), (301, 256, 256), (256, 203, 256), (256, 256, 299), (301, 203, 299), (64, 64, 17)]
 fn matrix(rows: Int, cols: Int, f: fn(Int, Int) -> Float) -> List[Float] = list.map(range(0, rows * cols), x => f(x / cols, x % cols))
@@ -70,11 +112,9 @@ fn judge(name: String, m: Int, n: Int, got: List[Float], want_c: List[Float], se
   (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=${tol}")
 }
 
-fn run_shape(arch: String, q: Int) -> Result[List[(Bool, String)], ForeignError] !Gpu = {
+fn run_shape(arch: String, q: Int, tiles: (Int, Int, Int)) -> Result[List[(Bool, String)], ForeignError] !Gpu = {
   let (m, n, k) = shapes()[q]
-  let tm = if arch == "sm_100" { 256 } else if arch == "sm_90" { 128 } else { 64 }
-  let tn = if arch == "sm_100" || arch == "sm_90" { 128 } else { 64 }
-  let tk = if arch == "sm_100" { 128 } else if arch == "sm_90" { 64 } else { 32 }
+  let (tm, tn, tk) = tiles
   let ai = gpu.arg_in([m, k], [tm, tk], [Axis(0), Free])
   let bi = gpu.arg_in([k, n], [tk, tn], [Free, Axis(1)])
   let co = gpu.arg_out([m, n], [tm, tn])
@@ -146,6 +186,7 @@ fn run_shape(arch: String, q: Int) -> Result[List[(Bool, String)], ForeignError]
 pub fn main() -> Unit !io = io.with_exit_real(() => {
   let ps = args()
   if len(ps) != 2 { panic("usage: f16gemm_diff <arch> <cubin-directory>") }
+  let tiles = receipt_tiles(ps[1])
   var kernels: Map[String, Bytes] = map.empty()
   for q in range(0, len(shapes())) {
     for suffix in ["identity", "scale", "bias"] {
@@ -159,7 +200,7 @@ pub fn main() -> Unit !io = io.with_exit_real(() => {
   }
   let result: Result[List[(Bool, String)], ForeignError] = gpu.with_gpu_real(kernels, () => {
     var lines: List[(Bool, String)] = []
-    for q in range(0, len(shapes())) { lines = lines ++ run_shape(ps[0], q)? }
+    for q in range(0, len(shapes())) { lines = lines ++ run_shape(ps[0], q, tiles[q])? }
     Ok(lines)
   })
   let lines = match result {
