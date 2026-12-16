@@ -55,29 +55,28 @@ import repo_env  # scripts/repo_env.py, the reader of scripts/repo.env
 # is final and is not repeated.
 GH_ATTEMPTS = 3
 GH_RETRY_WAIT = 5  # seconds before the second try, doubled for the third
-GH_CALL_TIMEOUT = 30  # seconds for one subprocess, including log archives
-GH_TOTAL_TIMEOUT = 60  # seconds for one _gh operation, including backoff
+GH_CALL_TIMEOUT = 30  # seconds for one JSON subprocess or default call
+GH_TOTAL_TIMEOUT = 60  # seconds for one default _gh operation, including backoff
+GH_LOG_CALL_TIMEOUT = 120  # seconds for one release-reader log archive/job download
+GH_LOG_TOTAL_TIMEOUT = 375  # 3 * 120 + 5 + 10: three full log download attempts
 _TRANSIENT = (
     "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "Server Error",
     "connection reset", "timeout", "timed out", "EOF",
 )
 
 
-def _gh(args, *, binary=False):
+def _gh(args, *, binary=False, call_timeout=GH_CALL_TIMEOUT, total_timeout=GH_TOTAL_TIMEOUT):
     """Return stdout or fail within the retry deadline, recording each failure.
 
     Evidence goes to stderr, retained by the existing nightly output capture.
     Omit response bodies, headers and query values from public diagnostics.
+    Proxy variables are inherited from the environment as `gh` documents.
     """
     env = dict(os.environ)
-    for key in (
-        "https_proxy", "http_proxy", "all_proxy", "HTTPS_PROXY", "HTTP_PROXY"
-    ):
-        env.pop(key, None)
     endpoint = next((arg for arg in args if arg.startswith("repos/")), "[redacted]")
     if "?" in endpoint:
         endpoint = endpoint.split("?", 1)[0] + "?[redacted]"
-    deadline = time.monotonic() + GH_TOTAL_TIMEOUT
+    deadline = time.monotonic() + total_timeout
     error_class = "deadline_exceeded"
     attempt = 0
     for next_attempt in range(1, GH_ATTEMPTS + 1):
@@ -88,7 +87,7 @@ def _gh(args, *, binary=False):
         try:
             proc = subprocess.run(
                 args, capture_output=True, text=not binary, env=env, check=False,
-                timeout=min(GH_CALL_TIMEOUT, remaining),
+                timeout=min(call_timeout, remaining),
             )
         except subprocess.TimeoutExpired:
             error_class, transient = "timeout", True
@@ -118,7 +117,7 @@ def _gh(args, *, binary=False):
         time.sleep(wait)
     raise SystemExit(
         f"gh api {endpoint} failed after {attempt} attempt(s): {error_class} "
-        f"(retry limit {GH_ATTEMPTS}, total limit {GH_TOTAL_TIMEOUT}s; details redacted)"
+        f"(retry limit {GH_ATTEMPTS}, total limit {total_timeout}s; details redacted)"
     )
 
 
@@ -127,14 +126,14 @@ def gh_json(args):
     return json.loads(_gh(args))
 
 
-def gh_text(args):
+def gh_text(args, *, call_timeout=GH_CALL_TIMEOUT, total_timeout=GH_TOTAL_TIMEOUT):
     """Run `gh` and return its stdout."""
-    return _gh(args)
+    return _gh(args, call_timeout=call_timeout, total_timeout=total_timeout)
 
 
-def gh_bytes(args):
+def gh_bytes(args, *, call_timeout=GH_CALL_TIMEOUT, total_timeout=GH_TOTAL_TIMEOUT):
     """Read an attempt's log archive without decoding compressed bytes."""
-    return _gh(args, binary=True)
+    return _gh(args, binary=True, call_timeout=call_timeout, total_timeout=total_timeout)
 
 
 # Spelled from this file rather than as a join on the repository root, for
@@ -317,9 +316,11 @@ def read_pages(repo, endpoint, field, fetch=None):
 
 
 def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None,
-            *, steps_at=None, archive_reader=None, log_jobs=None, event=None):
+            *, steps_at=None, archive_reader=None, log_jobs=None, event=None, log_budget=None):
     """Read original runs, then every attempt's own detail and paged jobs."""
     from gate_observation_data import rebuild, classify, headers_from_archive
+    log_kwargs = ({} if log_budget is None
+                  else {"call_timeout": log_budget[0], "total_timeout": log_budget[1]})
     until = until or datetime.now(timezone.utc)
     # The API query spells a literal Z. Convert before formatting it, or an
     # offset-bearing bound silently enumerates a different creation window.
@@ -363,7 +364,7 @@ def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None,
                 try:
                     payload = gh_bytes([
                         "gh", "api", "--allow-escape-sequences",
-                        f"repos/{repo}/{endpoint}/logs"])
+                        f"repos/{repo}/{endpoint}/logs"], **log_kwargs)
                     headers = headers_from_archive(payload)
                     archive_sha = hashlib.sha256(payload).hexdigest()
                     if archive_reader is not None:
@@ -382,7 +383,7 @@ def collect(repo, branch, workflow, runs, since, allow_empty=False, until=None,
                         # The image identity is at the start of this raw log.
                         logs[str(job["id"])] = gh_text([
                             "gh", "api", "--allow-escape-sequences",
-                            f"repos/{repo}/actions/jobs/{job['id']}/logs"])[:16384]
+                            f"repos/{repo}/actions/jobs/{job['id']}/logs"], **log_kwargs)[:16384]
                     except SystemExit:
                         logs[str(job["id"])] = ""
             if extra.get("native_observation"):

@@ -30,11 +30,20 @@ job 时钟矛盾属于数据质量错误，保留原值并隔离，不修正为�
 main 窗口的 1377 次逐 job 日志请求挤占默认令牌配额，不改变工作流。
 
 Each `_gh` operation allows at most three subprocess attempts, with the existing
-5 and 10 second backoffs. Each subprocess has a 30 second timeout. A monotonic
-60 second deadline covers the whole operation, including backoff; a later
-attempt receives only the remaining time, and a backoff that would exhaust it
-ends the operation. These limits also apply to binary log archives. They bound
-one API operation, not the entire collection window.
+5 and 10 second backoffs. JSON API calls and the default nightly collector keep a
+30 second per-call timeout and a 60 second total deadline (including backoff): a
+later attempt receives only the remaining time, and a backoff that would exhaust it
+ends the operation. The release observation reader (`native-seed-observations.py`)
+passes a dedicated 120 second per-call / 375 second total budget (`3 * 120 + 5 + 10`,
+fitting three full attempts) for attempt log archives and per-job log fallbacks only;
+JSON calls and nightly runs keep 30 / 60 seconds unchanged. Proxy environment
+variables are inherited by `gh` according to its own documentation instead of being
+stripped, while redacted failure diagnostics still omit proxy URLs and stderr bodies.
+Measured archive downloads on a slower path (run `48380232779` attempt 1,
+1,060,404 bytes: 7.5 s with proxy vs 19.9 s direct; run `48378056776` attempt 1,
+318,704 bytes: 4.5 to 4.6 s with proxy vs 10.0 to 10.7 s direct) motivate the
+release-reader budget. These limits bound one API operation, not the entire
+collection window.
 
 Every failed attempt immediately emits a `gh failure: ` JSON record to stderr
 with `endpoint`, `attempt` (one based), `error_class` and `redacted: true`.

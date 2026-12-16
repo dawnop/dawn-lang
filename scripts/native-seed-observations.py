@@ -171,7 +171,8 @@ def main():
                     j['name'].rsplit(' / ', 1)[-1] == 'native-seed-push' for j in jobs)
             return collector.collect(args.repo, branch, workflow, 0, since, True, until,
                                      steps_at=ActionsOnlySteps(), archive_reader=archive_records,
-                                     log_jobs=needs_logs, event='push' if workflow == 'ci.yml' else None)
+                                     log_jobs=needs_logs, event='push' if workflow == 'ci.yml' else None,
+                                     log_budget=(collector.GH_LOG_CALL_TIMEOUT, collector.GH_LOG_TOTAL_TIMEOUT))
         raw = collect('ci.yml', 'main')
         raw['pair_reports'] = [collect(w, '') for w in ('release.yml', 'native-seed-qualify.yml')]
         write_output(destination.with_suffix('.raw.json'), raw)

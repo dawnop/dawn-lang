@@ -362,6 +362,29 @@ def selftest():
         require(len(calls) == 1 and not waits and failures()[0]["error_class"] == "os_error" and
                 "private-value" not in evidence.getvalue(),
                 "process launch failures are final and do not expose exception details")
+        # T3a: proxy variables pass through to gh and never leak into diagnostics.
+        proxy_url = "http://user:private-value@proxy.invalid:3128"
+        with patch.dict(collector.os.environ, {"HTTPS_PROXY": proxy_url}):
+            reset(bad_gateway, ok)
+            require(collector._gh(["gh", "api", endpoint]) == "response" and
+                    calls[0]["env"].get("HTTPS_PROXY") == proxy_url and
+                    "private-value" not in evidence.getvalue(),
+                    "proxy variables pass through to gh without appearing in diagnostics")
+        # T3b: dedicated log timeout budget fits all three full attempts (120 * 3 + 5 + 10 = 375).
+        long_expired = collector.subprocess.TimeoutExpired(
+            ["gh", "api", endpoint], 120, output=b"private-value", stderr=b"private-value")
+        reset((long_expired, None), (long_expired, None), (long_expired, None))
+        try:
+            collector._gh(["gh", "api", endpoint], binary=True, call_timeout=120, total_timeout=375)
+        except SystemExit as error:
+            require("375s" in str(error) and "private-value" not in str(error),
+                    "log timeout exhaustion reports the actual total limit with redacted details")
+        else:
+            require(False, "exhausted log timeout must fail")
+        require([c["timeout"] for c in calls] == [120, 120, 120] and waits == [5, 10] and
+                clock[0] == 375 and [r["error_class"] for r in failures()] == ["timeout"] * 3 and
+                "private-value" not in evidence.getvalue(),
+                "120s/375s log budget allows three full attempts with 5s and 10s backoff")
 
     def archive_bytes(entries):
         payload = io.BytesIO()
@@ -424,7 +447,7 @@ def selftest():
                 not batched["data_quality_errors"] and batched["attempts"][0]["W"] == 200,
                 "collector reads one archive for multiple jobs without per-job requests")
 
-        def unavailable(args):
+        def unavailable(args, **kwargs):
             raise SystemExit("archive not ready")
 
         collector.gh_bytes = unavailable
@@ -433,6 +456,42 @@ def selftest():
                 fallback["raw_attempts"][0]["image_archive_error"] == "archive not ready" and
                 not fallback["data_quality_errors"] and fallback["jobs"] == batched["jobs"],
                 "negative control: an unavailable archive falls back without changing measurements")
+
+        # T3d: log_budget applies only to attempt archive and per-job log fallback endpoints.
+        seen_budgets = []
+
+        def tracked_json(args):
+            seen_budgets.append(("json", (collector.GH_CALL_TIMEOUT, collector.GH_TOTAL_TIMEOUT)))
+            return json_fetch(args)
+
+        def tracked_bytes(args, **kwargs):
+            budget = (kwargs.get("call_timeout", collector.GH_CALL_TIMEOUT),
+                      kwargs.get("total_timeout", collector.GH_TOTAL_TIMEOUT))
+            seen_budgets.append(("archive", budget))
+            raise SystemExit("archive not ready")
+
+        def tracked_text(args, **kwargs):
+            budget = (kwargs.get("call_timeout", collector.GH_CALL_TIMEOUT),
+                      kwargs.get("total_timeout", collector.GH_TOTAL_TIMEOUT))
+            seen_budgets.append(("job_log", budget))
+            return by_id[args[-1].split("/")[-2]]
+
+        collector.gh_json = tracked_json
+        collector.gh_bytes = tracked_bytes
+        collector.gh_text = tracked_text
+        collector.collect("fixture", "main", "fixture.yml", 1,
+                          collector.parse_since(stamp(0)),
+                          until=collector.parse_since(stamp(100000)),
+                          log_budget=(collector.GH_LOG_CALL_TIMEOUT, collector.GH_LOG_TOTAL_TIMEOUT))
+        require(all(b == (120, 375) for kind, b in seen_budgets if kind in ("archive", "job_log")) and
+                any(kind == "archive" for kind, _ in seen_budgets) and
+                any(kind == "job_log" for kind, _ in seen_budgets) and
+                all(b == (30, 60) for kind, b in seen_budgets if kind == "json"),
+                "log_budget applies to attempt archive and job log fallbacks while JSON keeps 30s/60s")
+        seen_budgets.clear()
+        collect_fixture()
+        require(all(b == (30, 60) for _, b in seen_budgets),
+                "negative control: collect without log_budget keeps default 30s/60s everywhere")
     finally:
         collector.gh_json, collector.gh_bytes, collector.gh_text, collector.steps_reader = original_io
     pages = many["raw_attempts"][0]["jobs_pages"]
