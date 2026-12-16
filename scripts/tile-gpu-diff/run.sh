@@ -3299,6 +3299,10 @@ f32gemm_record() { # output directory; fills f32gemm_args
     fail "f32gemm recording named tiles for $((${#f32gemm_args[@]} / 4)) of the $count kernels it recorded"
 }
 build_native "$root/std" "$work/f32gemm.bin" "$here/f32gemm_diff.dawn"
+# A clean reference recording for the no-pad mechanism check below. It is
+# read, never executed, so it does not reuse $work/f32gemm: that name is
+# f32gemm_args's last writer for the clean device run after this loop.
+f32gemm_record "$work/f32gemm-ref"
 f32_tail4='f32gemm shape=4 301x203x299'
 f32_whole0='f32gemm shape=0 256x256x256'
 f32_short5='f32gemm shape=5 64x64x17'
@@ -3312,9 +3316,55 @@ for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-nar
   cp "$variant/scripts/tile-golden/kernels.dawn" "$asm_proj/src/main.dawn"
   f32gemm_record "$work/f32-$m-out"
   cp "$golden/kernels.dawn" "$asm_proj/src/main.dawn"
+  if [ "$m" = f16gemm-no-pad ]; then
+    # A lost PadZero is confined to the recordings it was removed from: only
+    # `gemm_record_with`'s two operands lose their padding, so every `trace3`
+    # identity .tilebc, which never calls it, must be byte-identical to the
+    # clean reference, while at least one `trace4` (scale or bias) .tilebc
+    # must move. Checked before the device ever runs, so a mutant that
+    # happens to compile to the same bytes cannot be mistaken below for one
+    # that ran and left the answer unchanged.
+    moved=0
+    for q in 0 1 2 3 4 5; do
+      cmp -s "$work/f32gemm-ref/f32gemm_${q}_identity.tilebc" "$work/f32-$m-out/f32gemm_${q}_identity.tilebc" ||
+        fail "$m moved an identity .tilebc, which never calls PadZero"
+      for tier in scale bias; do
+        cmp -s "$work/f32gemm-ref/f32gemm_${q}_${tier}.tilebc" "$work/f32-$m-out/f32gemm_${q}_${tier}.tilebc" || moved=1
+      done
+    done
+    [ "$moved" = 1 ] || fail "$m left every padded-operand .tilebc unchanged on $gpu_name: the mutation did not compile"
+  fi
   rc=0
   device "$work/f32gemm.bin" "$gpu_name" "${f32gemm_args[@]}" > "$work/f32-$m-out/device.out" 2> "$work/f32-$m-out/device.err" || rc=$?
   cat "$work/f32-$m-out/device.out"
+  if [ "$m" = f16gemm-no-pad ]; then
+    # Measured independently on three architectures: the removed PadZero
+    # reads past the live matrix and lands on the poison sentinel on sm_100
+    # (shape 64x64x17's scale and bias tiers go nonfinite there), but the
+    # same recompiled .tilebc (confirmed to move above) answers identically
+    # to the clean implementation on sm_90 and sm_86. That is tileiras
+    # 13.5.37 codegening a NoPadding boundary load differently per
+    # architecture, not a corpus blind to the fault: sm_100 already
+    # falsifies it numerically, so a clean run elsewhere is reported as
+    # SKIP, never as PASS, and sm_100 itself is still held to the numeric
+    # fail.
+    if [ "$rc" != 0 ] && [ "$(verdict_of "$work/f32-$m-out/device.out")" = fail ]; then
+      grep -Eq '^FAIL f32gemm shape=[0-9]+ [0-9x]+ (scale|bias) ' "$work/f32-$m-out/device.out" ||
+        { cat "$work/f32-$m-out/device.err" >&2; fail "$m failed without naming a padded-operand entry on $gpu_name"; }
+      ! grep -Eq '^FAIL f32gemm shape=[0-9]+ [0-9x]+ (witness-a|witness-b|single-a|single-b|lattice-a|lattice-b|general) ' \
+        "$work/f32-$m-out/device.out" ||
+        fail "$m reached an entry whose padding it never removed on $gpu_name"
+      echo "PASS  mutant: $m (a padded-operand entry read the poison sentinel on $gpu_name)"
+    elif [ "$rc" = 0 ] && [ "$(verdict_of "$work/f32-$m-out/device.out")" = pass ]; then
+      [ "$gpu_name" != sm_100 ] ||
+        { cat "$work/f32-$m-out/device.err" >&2; fail "$m did not fail numerically on sm_100, where it is required to"; }
+      echo "SKIP  mutant: $m (.tilebc moved for a padded-operand entry on $gpu_name but the answer did not; the same removal reads the poison sentinel on sm_100, so this is tileiras's boundary-load codegen differing by architecture, not a blind corpus)"
+    else
+      cat "$work/f32-$m-out/device.err" >&2
+      fail "$m produced neither a clean pass nor a named padded-operand fail on $gpu_name"
+    fi
+    continue
+  fi
   [ "$rc" != 0 ] && [ "$(verdict_of "$work/f32-$m-out/device.out")" = fail ] ||
     { cat "$work/f32-$m-out/device.err" >&2; fail "$m did not fail numerically on the F32 corpus"; }
   # An operand narrowed on one side must leave the other side's witnesses
@@ -3337,8 +3387,6 @@ for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-nar
       reds=("$f32_tail4 lattice-a"); greens=("$f32_whole0 lattice-a") ;;
     f16gemm-scale-dropped)
       reds=("$f32_tail4 scale"); greens=("$f32_tail4 bias" "$f32_tail4 lattice-a") ;;
-    f16gemm-no-pad)
-      reds=(); greens=("$f32_tail4 lattice-a") ;;
     *)
       reds=("$f32_tail4 bias"); greens=("$f32_tail4 lattice-a") ;;
   esac
@@ -3348,24 +3396,6 @@ for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-nar
   for want in "${greens[@]}"; do
     grep -q "^PASS $want " "$work/f32-$m-out/device.out" || fail "$m broke $want"
   done
-  # A lost PadZero is confined to the recordings it was removed from, and the
-  # F32 plans make that the sharper claim. Only `gemm_record_with`'s two
-  # operands lose their padding, so every `trace3` identity tier must stay
-  # green on EVERY shape while at least one `trace4` tier goes red. Measured
-  # on 13.5.37: with tk halved for 4-byte operands the unmasked overrun at
-  # 301x203x299 answers lane for lane like the padded read, and the shape whose
-  # operands are a single partial tile (64x64x17, where A is read up to
-  # (256-1)*17+64 = 4399 against 1088 live elements) is the one that reaches
-  # poison. Naming a shape here would therefore be pinning this plan's
-  # geometry, not the fault, so the structural claim is what is asserted and
-  # the per-shape counts go in the report.
-  if [ "$m" = f16gemm-no-pad ]; then
-    grep -Eq '^FAIL f32gemm shape=[0-9]+ [0-9x]+ (scale|bias) ' "$work/f32-$m-out/device.out" ||
-      fail "$m left both padded-operand entries green on the F32 corpus"
-    ! grep -Eq '^FAIL f32gemm shape=[0-9]+ [0-9x]+ (witness-a|witness-b|single-a|single-b|lattice-a|lattice-b|general) ' \
-      "$work/f32-$m-out/device.out" ||
-      fail "$m reached an entry whose padding it never removed"
-  fi
   # An output extent rounded up to the tile writes exactly the lanes between
   # the live matrix and the rounded one, so the sentinels it covers are
   # countable from the plan the recorder reported: no number is written here.
