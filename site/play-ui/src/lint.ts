@@ -17,6 +17,7 @@ import {
   type ViewUpdate,
 } from '@codemirror/view'
 import { lspDiagnostics, type DawnLspClient } from './lsp'
+import { isConnectionError, isConnectionHttpStatus } from './route'
 
 // Parse the compiler's report format:
 //   error: <message>
@@ -160,9 +161,10 @@ export function dawnLint(endpoint: string) {
 // tens of milliseconds, so the editor says it is checking instead of looking
 // as if the code were clean.
 export function dawnDiagnostics(
-  endpoint: string,
+  endpoint: string | (() => string),
   lsp: DawnLspClient,
   onChecking: (busy: boolean) => void = () => {},
+  onConnectionFailure?: () => void,
 ) {
   return ViewPlugin.fromClass(class {
     private timer: ReturnType<typeof setTimeout> | null = null
@@ -245,12 +247,17 @@ export function dawnDiagnostics(
       this.abort = abort
       onChecking(true)
       try {
-        const response = await fetch(endpoint, {
+        const url = typeof endpoint === 'function' ? endpoint() : endpoint
+        const response = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code: text }),
           signal: abort.signal,
         })
+        if (isConnectionHttpStatus(response.status)) {
+          onConnectionFailure?.()
+          return
+        }
         if (!response.ok || serial !== this.serial || lsp.status !== 'fallback') return
         const result = await response.json() as { ok?: boolean; phase?: string; output?: string }
         if (serial !== this.serial || lsp.status !== 'fallback') return
@@ -258,7 +265,8 @@ export function dawnDiagnostics(
           ? parseDawnDiagnostics(result.output ?? '', this.view.state.doc)
           : result.ok ? [] : null
         if (diagnostics != null) this.publish(diagnostics, text, serial)
-      } catch {
+      } catch (err) {
+        if (!abort.signal.aborted && isConnectionError(err)) onConnectionFailure?.()
         // Busy, network and abort failures deliberately preserve the last set.
       } finally {
         if (this.abort === abort) this.abort = null

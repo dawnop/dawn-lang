@@ -41,6 +41,8 @@ export const DAWN_LSP_URI = 'untitled:dawn-playground/prog.dawn'
 export const DAWN_LSP_PROTOCOL = 'dawn-lsp-v1'
 
 export type LspStatus = 'connecting' | 'ready' | 'fallback'
+export type LspGiveUpReason = 'handshake' | 'protocol-mismatch' | 'socket' | 'initialize'
+type AbandonKind = LspGiveUpReason | 'diagnostics-timeout' | 'wire-protocol' | 'stopped' | 'retarget'
 
 export interface LspPosition {
   line: number
@@ -180,7 +182,13 @@ export type LspSocketFactory = (url: string, protocol: string) => LspSocket
 
 const SOCKET_OPEN = 1
 const CONNECT_TIMEOUT_MS = 3000
-const INITIALIZE_TIMEOUT_MS = 3000
+// Warm-pool hits initialize in ~1 ms plus one RTT, but pool exhaustion or
+// rotation falls back to cold sandbox startup (~2.0 to 2.3 s median; 2840 ms
+// observed in the browser on 2026-12-13). With cross-region RTT that crosses
+// 3000 ms and would cause false failover cascades; 6000 ms covers cold start
+// plus cross-region latency with headroom while handshake and diagnostics
+// timeouts stay at 3000 ms (docs/play-multi-endpoint-design.md).
+export const INITIALIZE_TIMEOUT_MS = 6000
 const DIAGNOSTICS_TIMEOUT_MS = 3000
 // How long a connection must stay ready before it earns the reconnect budget
 // back. The budget is one jittered reconnect (docs/playground-lsp-design.md);
@@ -545,6 +553,7 @@ export class DawnLspClient {
   private transport: SocketTransport | null = null
   private connection = 0
   private stopped = false
+  private awaitingTarget = false
   private retryCount = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private connectTimer: ReturnType<typeof setTimeout> | null = null
@@ -564,9 +573,10 @@ export class DawnLspClient {
   private statusValue: LspStatus = 'fallback'
   private readonly statusListeners = new Set<(status: LspStatus) => void>()
   private readonly diagnosticsListeners = new Set<(event: LspDiagnosticsEvent) => void>()
+  private readonly giveUpListeners = new Set<(reason: LspGiveUpReason) => void>()
 
   constructor(
-    readonly url: string,
+    public url: string,
     socketFactory: LspSocketFactory = (target, protocol) => (
       new WebSocket(target, protocol) as unknown as LspSocket
     ),
@@ -626,10 +636,52 @@ export class DawnLspClient {
     return () => this.diagnosticsListeners.delete(listener)
   }
 
+  onGiveUp(listener: (reason: LspGiveUpReason) => void): () => void {
+    this.giveUpListeners.add(listener)
+    return () => this.giveUpListeners.delete(listener)
+  }
+
   start(initialText: string): void {
-    if (this.stopped || this.connection !== 0) return
+    if (this.stopped || this.connection !== 0 || this.awaitingTarget) return
     this.text = initialText
     this.generation = 1
+    this.connect()
+  }
+
+  // Multi-endpoint startup: enter `connecting` synchronously so dawnDiagnostics
+  // does not fire /api/check against an unchosen endpoint during the health race.
+  startWhen(target: Promise<string>, initialText: string): void {
+    if (this.stopped || this.connection !== 0 || this.awaitingTarget) return
+    this.text = initialText
+    this.generation = 1
+    this.awaitingTarget = true
+    this.setStatus('connecting')
+    target.then(
+      (nextUrl) => {
+        if (this.stopped || !this.awaitingTarget) return
+        this.awaitingTarget = false
+        this.url = nextUrl
+        this.connect()
+      },
+      () => {
+        if (this.stopped || !this.awaitingTarget) return
+        this.awaitingTarget = false
+        this.setStatus('fallback')
+      },
+    )
+  }
+
+  // Switch the live session to another endpoint after runtime failover,
+  // preserving the current buffer text and generation so didOpen sends it.
+  retarget(nextUrl: string): void {
+    if (this.stopped) return
+    this.awaitingTarget = false
+    if (this.reconnectTimer != null) clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = null
+    this.abandon(this.connection, new Error('LSP retargeted'), false, 'retarget')
+    this.url = nextUrl
+    this.retryCount = 0
+    this.readyAt = 0
     this.connect()
   }
 
@@ -643,9 +695,10 @@ export class DawnLspClient {
 
   stop(): void {
     this.stopped = true
+    this.awaitingTarget = false
     if (this.reconnectTimer != null) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
-    this.abandon(this.connection, new Error('LSP client stopped'), false)
+    this.abandon(this.connection, new Error('LSP client stopped'), false, 'stopped')
   }
 
   async completion(offset: number, timeoutMs = 750): Promise<LspCompletionItem[]> {
@@ -789,22 +842,22 @@ export class DawnLspClient {
     try {
       socket = this.socketFactory(this.url, DAWN_LSP_PROTOCOL)
     } catch (reason) {
-      this.abandon(connection, errorOf(reason), true)
+      this.abandon(connection, errorOf(reason), true, 'socket')
       return
     }
     this.socket = socket
     this.clearConnectTimer()
     this.connectTimer = setTimeout(() => {
-      this.abandon(connection, new Error('LSP WebSocket handshake timed out'), true)
+      this.abandon(connection, new Error('LSP WebSocket handshake timed out'), true, 'handshake')
     }, this.connectTimeoutMs)
     socket.onopen = () => {
       if (!this.isCurrent(connection, socket)) return
       this.clearConnectTimer()
       if (socket.protocol !== DAWN_LSP_PROTOCOL) {
-        this.abandon(connection, new Error('LSP subprotocol was not negotiated'), true)
+        this.abandon(connection, new Error('LSP subprotocol was not negotiated'), true, 'protocol-mismatch')
         return
       }
-      const transport = new SocketTransport(socket, (reason) => this.abandon(connection, reason, true))
+      const transport = new SocketTransport(socket, (reason) => this.abandon(connection, reason, true, 'socket'))
       this.transport = transport
       this.lsp.connect(transport)
       const initializing = this.lsp.initializing
@@ -818,17 +871,17 @@ export class DawnLspClient {
         this.setStatus('ready')
         this.sendLatestText()
       }).catch((reason) => {
-        this.abandon(connection, errorOf(reason), true)
+        this.abandon(connection, errorOf(reason), true, 'initialize')
       })
     }
     socket.onmessage = (event) => {
       if (this.isCurrent(connection, socket)) this.receive(connection, event.data)
     }
     socket.onerror = () => {
-      this.abandon(connection, new Error('LSP WebSocket failed'), true)
+      this.abandon(connection, new Error('LSP WebSocket failed'), true, 'socket')
     }
     socket.onclose = () => {
-      this.abandon(connection, new Error('LSP WebSocket closed'), true)
+      this.abandon(connection, new Error('LSP WebSocket closed'), true, 'socket')
     }
   }
 
@@ -836,7 +889,7 @@ export class DawnLspClient {
     return !this.stopped && connection === this.connection && socket === this.socket
   }
 
-  private abandon(connection: number, reason: Error, retry: boolean): void {
+  private abandon(connection: number, reason: Error, retry: boolean, kind: AbandonKind): void {
     if (connection !== this.connection) return
     const socket = this.socket
     this.socket = null
@@ -865,7 +918,7 @@ export class DawnLspClient {
     // even where the threshold itself is zero.
     const readyFor = this.readyAt === 0 ? -1 : Date.now() - this.readyAt
     this.readyAt = 0
-    this.setStatus('fallback')
+    if (kind !== 'retarget') this.setStatus('fallback')
     if (!retry || this.stopped) return
     // A connection that carried a whole session before dropping earns the
     // budget back; one that dropped sooner spends what is left of it.
@@ -873,12 +926,19 @@ export class DawnLspClient {
     if (this.retryCount < 1) {
       this.retryCount++
       this.reconnectTimer = setTimeout(() => this.connect(), this.reconnectDelay())
+    } else if (
+      kind === 'handshake' ||
+      kind === 'protocol-mismatch' ||
+      kind === 'socket' ||
+      kind === 'initialize'
+    ) {
+      for (const listener of this.giveUpListeners) listener(kind)
     }
   }
 
   /**
    * A request to the server, ended by this client's own deadline and by the
-   * connection ending: `LSPClient` times a request out at its fixed 3 s and
+   * connection ending: `LSPClient` times a request out at its fixed 6 s and
    * does not fail the ones in flight when the socket drops.
    */
   private requestRaw(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
@@ -903,19 +963,19 @@ export class DawnLspClient {
 
   private receive(connection: number, data: unknown): void {
     if (typeof data !== 'string') {
-      this.abandon(connection, new Error('LSP gateway sent a non-text message'), false)
+      this.abandon(connection, new Error('LSP gateway sent a non-text message'), false, 'wire-protocol')
       return
     }
     let value: unknown
     try {
       value = JSON.parse(data)
     } catch {
-      this.abandon(connection, new Error('LSP gateway sent malformed JSON'), false)
+      this.abandon(connection, new Error('LSP gateway sent malformed JSON'), false, 'wire-protocol')
       return
     }
     const message = asRecord(value)
     if (message == null || message.jsonrpc !== '2.0') {
-      this.abandon(connection, new Error('LSP gateway sent an invalid JSON-RPC message'), false)
+      this.abandon(connection, new Error('LSP gateway sent an invalid JSON-RPC message'), false, 'wire-protocol')
       return
     }
     this.transport?.deliver(data)
@@ -938,10 +998,10 @@ export class DawnLspClient {
       this.clearDiagnosticTimer()
       const connection = this.connection
       this.diagnosticTimer = setTimeout(() => {
-        this.abandon(connection, new Error('LSP diagnostics timed out'), false)
+        this.abandon(connection, new Error('LSP diagnostics timed out'), false, 'diagnostics-timeout')
       }, DIAGNOSTICS_TIMEOUT_MS)
     } catch (reason) {
-      this.abandon(this.connection, errorOf(reason), true)
+      this.abandon(this.connection, errorOf(reason), true, 'socket')
     }
   }
 

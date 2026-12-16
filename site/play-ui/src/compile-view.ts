@@ -42,6 +42,7 @@ import {
   type Target,
   type TileText,
 } from './compile-state'
+import { isConnectionError, isConnectionHttpStatus } from './route'
 
 // How long the editor must be quiet before an open pane recompiles.
 export const IDLE_MS = 1500
@@ -52,7 +53,7 @@ export const IDLE_MS = 1500
 export const HINT = 'Click a call in the source, or press Alt-Enter on it, to see what it wrote.'
 
 export interface PaneHost {
-  endpoint: string
+  endpoint: string | (() => string | Promise<string>)
   code(): string
   // the open tab changed (null: closed), for the URL and the toolbar
   opened(target: Target | null): void
@@ -60,6 +61,8 @@ export interface PaneHost {
   calls(calls: XCall[]): void
   // a call is picked (null: none), for the source's span
   picked(id: number | null): void
+  // optional runtime failover hook; returns true when switched to a new node
+  onConnectionFailure?: () => Promise<boolean>
 }
 
 // A listing with its call table, or (the Tile IR tab) the program's output,
@@ -318,13 +321,43 @@ export class ComparePane {
     this.root.classList.add('dp-busy')
     this.meta.textContent = 'Compiling…'
     let outcome: Outcome | null = null
-    try {
-      const res = await fetch(this.host.endpoint, {
+    const postCompile = async (): Promise<Response> => {
+      const url = typeof this.host.endpoint === 'function'
+        ? await this.host.endpoint()
+        : this.host.endpoint
+      return fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, target }),
         signal: ctl.signal,
       })
+    }
+    try {
+      let res: Response | null = null
+      let failed = false
+      try {
+        res = await postCompile()
+        if (isConnectionHttpStatus(res.status)) failed = true
+      } catch (e) {
+        if (ctl.signal.aborted) return
+        if (!isConnectionError(e)) throw e
+        failed = true
+      }
+      if (failed && this.host.onConnectionFailure) {
+        const switched = await this.host.onConnectionFailure()
+        if (ctl.signal.aborted || this.target !== target) return
+        // Manual Compile retries once on the replacement node; idle auto-compile
+        // does not retry and will use the new node on the next edit.
+        if (manual && switched) {
+          res = await postCompile()
+        }
+      }
+      if (res == null) {
+        if (ctl.signal.aborted) return
+        this.settle(ctl)
+        this.fail(NETWORK_MESSAGE)
+        return
+      }
       let body: unknown = null
       try {
         body = await res.json()

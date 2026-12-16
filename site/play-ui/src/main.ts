@@ -33,6 +33,8 @@ import { callMarks, pickCall, rangesOf, setCalls } from './call-marks'
 import { ComparePane } from './compile-view'
 import { sampleOfSearch, targetOfSearch, withView, type Target } from './compile-state'
 import { playEndpoints } from './endpoints'
+import { PlayRoute, parseEndpointList, versionBadgeTitle } from './route'
+import { runWithFailover, wireRouteToLsp } from './route-wiring'
 import { Splitter, applyBasis, defaultStore, type Axis, type Mode } from './panes'
 import { SAMPLES } from './samples'
 import { digest, resolveDraft, type Draft } from './draft'
@@ -115,10 +117,14 @@ interface RunResponse {
 function mount(root: HTMLElement) {
   // The service URL is the page's to say (gen/pages.play_endpoint), relative
   // or on another origin; the bundle has no default of its own to drift.
+  // Optional data-endpoints enables multi-endpoint /api/health racing and
+  // runtime failover (docs/play-multi-endpoint-design.md).
   const runUrl = root.dataset.endpoint
   if (!runUrl) throw new Error('#dawn-playground has no data-endpoint')
-  const endpoints = playEndpoints(runUrl, location.href)
-  const endpoint = endpoints.run
+  const primary = playEndpoints(runUrl, location.href)
+  const candidates = parseEndpointList(root.dataset.endpoints, location.href)
+  const pageVersion = root.dataset.version ?? ''
+  const route = new PlayRoute({ primary, candidates, expectedVersion: pageVersion })
 
   const ide = el('div', 'dp-ide')
 
@@ -149,7 +155,7 @@ function mount(root: HTMLElement) {
   stale.hidden = true
   const spacer = el('div', 'dp-spacer')
   const version = el('span', 'dp-version')
-  version.title = 'The compiler release the run service uses'
+  version.title = versionBadgeTitle(route.current.host, '', pageVersion)
   const viewBtn = el('button', 'dp-share dp-viewtoggle', 'Generated Code')
   viewBtn.type = 'button'
   viewBtn.title = 'Show the C and JVM code this program compiles to (and Tile IR for a tileir program); click a call to follow it'
@@ -214,7 +220,11 @@ function mount(root: HTMLElement) {
   // The tab last shown, which the toolbar button reopens.
   let lastTarget: Target = 'c'
   const pane = new ComparePane({
-    endpoint: endpoints.compile,
+    endpoint: async () => {
+      await route.ready
+      return route.endpoints.compile
+    },
+    onConnectionFailure: async () => (await route.fail('compile')) !== null,
     code: () => view.state.doc.toString(),
     opened: (t) => {
       if (t) lastTarget = t
@@ -349,9 +359,7 @@ function mount(root: HTMLElement) {
   }
   if (fromHash == null && current >= 0 && !draft) draftSrc = digest(SAMPLES[current].code)
   const baseline = () => (current >= 0 ? SAMPLES[current].code : scratch)
-  const checkEndpoint = endpoints.check
-  const healthEndpoint = endpoints.health
-  const lsp = new DawnLspClient(endpoints.lsp)
+  const lsp = new DawnLspClient(route.endpoints.lsp)
 
   function refreshChrome() {
     const name = current >= 0 ? SAMPLES[current].file : 'shared.dawn'
@@ -398,7 +406,12 @@ function mount(root: HTMLElement) {
         highlightActiveLineGutter(),
         highlightActiveLine(),
         dawn(documentedCompletionSource(lspCompletionSource(lsp, staticCompletions, dawnCompletions))),
-        dawnDiagnostics(checkEndpoint, lsp, (busy) => (checking.hidden = !busy)),
+        dawnDiagnostics(
+          () => route.endpoints.check,
+          lsp,
+          (busy) => (checking.hidden = !busy),
+          () => { void route.fail('check') },
+        ),
         lsp.extension(),
         lspHover(lsp),
         lspInlayHints(lsp),
@@ -441,7 +454,10 @@ function mount(root: HTMLElement) {
     parent: editorHost,
   })
   measureEditor = () => view.requestMeasure()
-  lsp.start(initialCode)
+  wireRouteToLsp(route, lsp, initialCode, (host, nodeVersion) => {
+    if (nodeVersion) version.textContent = `Dawn ${nodeVersion}`
+    version.title = versionBadgeTitle(host, nodeVersion, pageVersion)
+  })
   prefetchWhenOffline(lsp, loadBuiltins)
   refreshChrome()
   // A link that names a tab opens it, and opening compiles.
@@ -465,16 +481,6 @@ function mount(root: HTMLElement) {
     saveDraft({ file: current, code: view.state.doc.toString(), base: current >= 0 ? '' : scratch, src: current >= 0 ? draftSrc : '' })
   })
 
-  // ---- compiler version, from the run service's /health ----
-  fetch(healthEndpoint)
-    .then((res) => (res.ok ? res.json() : null))
-    .then((h: { version?: unknown } | null) => {
-      if (h && typeof h.version === 'string' && h.version) version.textContent = `Dawn ${h.version}`
-    })
-    .catch(() => {
-      // An older runner answers plain "ok", and an unreachable one says so on Run.
-    })
-
   const currentCode = () => view.state.doc.toString()
 
   // ---- run ----
@@ -489,11 +495,7 @@ function mount(root: HTMLElement) {
     output.textContent = 'Running…'
     location.replace('#' + encodeShare(currentCode()))
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: currentCode() }),
-      })
+      const res = await runWithFailover(route, currentCode())
       if (res.status === 429) {
         // /run and /compile share two permits: stop recompiling by itself
         pane.serviceBusy()
