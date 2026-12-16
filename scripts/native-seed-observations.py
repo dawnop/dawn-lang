@@ -61,9 +61,11 @@ def archive_records(payload, jobs):
                         parent = str(PurePosixPath(member.filename).parent)
                         if parent != '.':
                             folders[parent] = str(job['id'])
-    # The archive may contain separate setup and failing-step files rather
-    # than one combined job log. Bind their folder using the setup header,
-    # never infer a job identity from a sanitized filename.
+    # Legacy archives carry separate setup and failing-step files inside a job
+    # folder; current archives hold a top-level combined job log plus
+    # `<job>/system.txt` with no per-step files, so failed-step segments are
+    # derived at read time inside observation.py. Bind legacy folders using the
+    # setup header, never infer a job identity from a sanitized filename.
     for name, text in documents:
         job_id = folders.get(str(PurePosixPath(name).parent))
         if job_id is not None:
