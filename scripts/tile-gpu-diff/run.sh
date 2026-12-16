@@ -3305,7 +3305,7 @@ build_native "$root/std" "$work/f32gemm.bin" "$here/f32gemm_diff.dawn"
 f32gemm_record "$work/f32gemm-ref"
 f32_tail4='f32gemm shape=4 301x203x299'
 f32_whole0='f32gemm shape=0 256x256x256'
-f32_short5='f32gemm shape=5 64x64x17'
+f32_short6='f32gemm shape=6 64x64x13'
 for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-narrowed f32gemm-carry-zeroed \
   f16gemm-k-floor f16gemm-no-pad f16gemm-out-roundup f16gemm-scale-dropped f16gemm-bias-after-convert \
   f16gemm-relu-before-bias f16gemm-bias-short; do
@@ -3325,7 +3325,7 @@ for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-nar
     # happens to compile to the same bytes cannot be mistaken below for one
     # that ran and left the answer unchanged.
     moved=0
-    for q in 0 1 2 3 4 5; do
+    for q in 0 1 2 3 4 5 6; do
       cmp -s "$work/f32gemm-ref/f32gemm_${q}_identity.tilebc" "$work/f32-$m-out/f32gemm_${q}_identity.tilebc" ||
         fail "$m moved an identity .tilebc, which never calls PadZero"
       for tier in scale bias; do
@@ -3382,7 +3382,7 @@ for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-nar
       greens=() ;;
     f32gemm-carry-narrowed|f32gemm-carry-zeroed)
       reds=("$f32_tail4 lattice-a" "$f32_tail4 lattice-b")
-      greens=("$f32_short5 lattice-a" "$f32_short5 lattice-b") ;;
+      greens=("$f32_short6 lattice-a" "$f32_short6 lattice-b") ;;
     f16gemm-k-floor)
       reds=("$f32_tail4 lattice-a"); greens=("$f32_whole0 lattice-a") ;;
     f16gemm-scale-dropped)
@@ -3405,7 +3405,7 @@ import re, sys
 text = open(sys.argv[1]).read()
 tiles = dict((n, tuple(int(v) for v in rest.split()))
              for n, rest in re.findall(r'^tiles (\S+) (.*)$', open(sys.argv[2]).read(), re.M))
-for q, (m, n) in enumerate([(256, 256), (301, 256), (256, 203), (256, 256), (301, 203), (64, 64)]):
+for q, (m, n) in enumerate([(256, 256), (301, 256), (256, 203), (256, 256), (301, 203), (64, 64), (64, 64)]):
     tm, tn, _tk = tiles[f'f32gemm_{q}_bias']
     over = -(-m // tm) * tm * (-(-n // tn) * tn) - m * n
     # A shape the plan's tiles already cover exactly has nothing to round up,
