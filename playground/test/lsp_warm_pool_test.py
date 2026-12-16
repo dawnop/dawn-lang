@@ -250,6 +250,10 @@ def case_hit_is_fast_and_single_use(gateway):
 def case_dead_warm_child_falls_back_cold(gateway):
     warm = wait_for(gateway.warm_ready, 5, "no warm child")
     os.kill(warm, signal.SIGKILL)
+    # SIGKILL is asynchronous: wait until the kernel moves the child out of a
+    # live state (zombie or reaped) before connecting, so this case exercises
+    # pre-claim death rather than racing claim against signal delivery.
+    wait_for(lambda: not alive(warm), 5, "killed warm child did not exit")
     ws = gateway.connect()
     elapsed = timed_initialize(ws)
     first = first_pid_after(gateway, ())
@@ -508,9 +512,9 @@ def case_claim_checks_liveness(source):
             await until(lambda: pool.entries, 5, "no warm child")
             warm = pool.entries[0]
             os.kill(warm.proc.pid, signal.SIGKILL)
-            # Block the loop: the child is a zombie asyncio has not reaped,
-            # so returncode alone still says "running".
-            time.sleep(0.3)
+            # Block the loop synchronously until the child is an unreaped
+            # zombie, so returncode alone still says "running".
+            wait_for(lambda: not alive(warm.proc.pid), 5, "killed warm child did not exit")
             assert warm.proc.returncode is None
             claimed = pool.try_claim()
             assert claimed is None, "DEAD_WARM_CHILD_CLAIMED"
