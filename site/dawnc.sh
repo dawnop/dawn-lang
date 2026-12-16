@@ -8,14 +8,15 @@
 #   DAWNC_BIN=<path>   an explicit binary wins. It is what site/build.sh has
 #                      always honoured for the TEA reactors, and it is the
 #                      escape hatch for a machine that already has one built.
-#   built from HEAD    otherwise, selfhost/src/nmain.dawn is emitted to C and
-#                      compiled here, cached under site/build/ and keyed on the
-#                      compiler's recursive source stamp plus the C runtime the
-#                      link pulls in. The generator is part of this tree and is
-#                      compared byte for byte against the JVM backend of this
-#                      same tree (scripts/site-dist-diff.sh), so the binary
-#                      that runs it has to be this tree's compiler, not an
-#                      older one.
+#   the prepared tool  otherwise, `site/inputs.py check` resolves the binary
+#                      site/prepare.sh already built and independently
+#                      verified against the current build closure
+#                      (docs/site-prepare-native-design.md). This file no
+#                      longer builds anything itself: bootstrap belongs to
+#                      prepare alone, never to build.sh or a standalone caller
+#                      (section 2.3), so a checkout that has not been prepared
+#                      fails here with a pointer to site/prepare.sh rather than
+#                      building on demand.
 #   a release's        not used. `dawnc-linux-x86_64` of a release is the
 #   dawnc binary       compiler of that tag, which is one or more commits
 #                      behind HEAD while the generator, the language features it
@@ -24,11 +25,6 @@
 #                      the failure the seed protocol (docs/bootstrap.md) exists
 #                      to prevent. It would also have to be fetched, and the
 #                      deploy machine builds offline.
-#
-# Whether building dawnc from HEAD still goes through the JVM (bin/dawn
-# __emitc is the JVM driver) is a toolchain question, not the site's
-# (ruling-full-native 2026-10-20, item 1); this file only has to change where
-# that stops being true.
 #
 # The two keys below are the only definition of "is this binary still the one
 # this tree would build". Both the local cache (compare the key stored beside
@@ -49,7 +45,7 @@ site_native_progs=site/native-progs.txt
 
 # site_dawnc_stamp: what the self-built dawnc is keyed on (compiler source
 # stamp + runtime/c digest). Needs only ./bin/dawn, not the dawnc binary, so CI
-# can compute it before restoring its cache.
+# can compute it before restoring its cache. Retired in D12-3 K5.
 site_dawnc_stamp() {
   printf '%s/%s\n' "$(DAWN_PRINT_STAMP=1 ./bin/dawn)" "$(
     find runtime/c -type f | sort | xargs cat | sha256sum | cut -d' ' -f1)"
@@ -60,22 +56,13 @@ site_dawnc() {
     printf '%s\n' "$DAWNC_BIN"
     return 0
   fi
-  local out=$site_native_dir stamp work
-  mkdir -p "$out"
-  stamp="$(site_dawnc_stamp)"
-  if [ ! -x "$out/dawnc" ] || [ "$(cat "$out/dawnc.stamp" 2>/dev/null)" != "$stamp" ]; then
-    echo "  building the native driver from selfhost/src/nmain.dawn..." >&2
-    work="$(mktemp -d)"
-    # the units compile in parallel (scripts/cc-units.sh, docs/c-tu-split-design.md)
-    if ! { ./bin/dawn __emitc selfhost/src/nmain.dawn --split "$work/nmain" &&
-           scripts/cc-units.sh -o "$out/dawnc" "$work/nmain"; } >&2; then
-      rm -rf "$work"
-      return 1
-    fi
-    rm -rf "$work"
-    printf '%s\n' "$stamp" > "$out/dawnc.stamp"
-  fi
-  printf '%s\n' "$out/dawnc"
+  # Never builds (docs/site-prepare-native-design.md section 2.3): the prepared
+  # tool's own receipt is the only cache this reads, and bootstrap is prepare's
+  # job alone.
+  python3 site/inputs.py check || {
+    echo "  run site/prepare.sh first" >&2
+    return 1
+  }
 }
 
 # site_prog_key <project-dir>: a sha256 over exactly what `dawnc build` reads:

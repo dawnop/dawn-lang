@@ -169,35 +169,92 @@ def main():
         m.ROOT = Path(work)
         m.NATIVE = m.ROOT / 'site/build/native'
         m.TOOL = m.NATIVE / 'dawnc.tool.json'
+        m.PREPARE_LOCK = m.ROOT / 'site/build/.prepare.lock'
         m.PREPARED = m.ROOT / 'site/build/prepared.json'
         m.DATA = m.ROOT / 'site/build/java-metadata/manifest.json'
         m.LOCK = m.ROOT / 'site/java-metadata.lock.json'
         m.NATIVE.mkdir(parents=True)
         shutil.copytree(original / 'site/build/java-metadata', m.DATA.parent)
         shutil.copy(original / 'site/java-metadata.lock.json', m.LOCK)
-        for name in [*m.RECIPE, 'std/prelude.dawn', 'runtime/c/test.c',
-                     'app/dawn.toml', 'app/src/main.dawn', 'dep/dawn.toml',
-                     'dep/src/api.dawn']:
+        # app/dep and std are read back by source_state() and tree_records()
+        # once the bundle section below replaces plan() with a fixed manifest;
+        # native_tool.py's own file-content sensitivity is exercised against
+        # the real repository (docs/site-prepare-native-design.md section 7),
+        # not reproduced here as a second, mocked copy of that coverage.
+        for name in [*m.RECIPE, 'std/prelude.dawn', 'app/dawn.toml', 'app/src/main.dawn',
+                     'dep/dawn.toml', 'dep/src/api.dawn']:
             path = m.ROOT / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('fixture\n')
-        (m.NATIVE / 'dawnc').write_bytes(b'native fixture')
-        (m.NATIVE / 'dawnc').chmod(0o755)
+        # Only consumed later, once the bundle section replaces plan() with
+        # this fixed manifest: source_state() still parses and hashes it.
         records = sorted(['R\tF\tapp/dawn.toml', 'R\tO\tapp/dawn.lock',
                           'R\tT\tapp/src', 'R\tF\tdep/dawn.toml', 'R\tT\tdep/src'])
         manifest = 'dawn-source-inputs-v1\n' + '\n'.join(records) + '\n'
+
+        key = 'a' * 64
+        binary_dir = m.NATIVE / 'tools' / key
+        binary_dir.mkdir(parents=True)
+        artifacts = {'dawnc': b'native fixture', 'chain-receipt.json': b'chain fixture',
+                     'generation.json': b'generation fixture', 'committed.json': b'committed fixture'}
+        for name, body in artifacts.items():
+            (binary_dir / name).write_bytes(body)
+        (binary_dir / 'dawnc').chmod(0o755)
+        build_id = 'b1:' + 'c' * 64
+
+        compilation = {'schema': 2, 'kind': 'native-compilation-inputs', 'source_sha256': 'b' * 64,
+                       'transform_sha256': 'c' * 64,
+                       'seed': {'seed': {'sha256': '9' * 64}, 'std': {}, 'runtime': {}},
+                       'recipe_sha256': 'd' * 64, 'toolchain_sha256': 'e' * 64}
+        controls = {'lock_sha256': 'f' * 64, 'revoked_sha256': 'a' * 64,
+                    'history_sha256': 'b' * 64, 'seed_sha256': '9' * 64}
+
+        def without_toolchain(value):
+            return {k: v for k, v in value.items() if k != 'toolchain_sha256'}
+
         capture = {
-            'source_inputs_sha256': m.source_state(manifest),
-            'embedded_std_sha256': m.identity(m.tree_records(m.ROOT / 'std')),
-            'runtime_inputs_sha256': m.identity(m.tree_records(m.ROOT / 'runtime/c')),
-            'recipe_sha256': m.recipe_sha(),
+            'compilation': compilation, 'compilation_sha256': m.native_identity(compilation),
+            'compilation_without_toolchain_sha256': m.native_identity(without_toolchain(compilation)),
+            'controls': controls, 'development_cc': False,
         }
-        tool = dict(capture, schema=m.TOOL_SCHEMA, backend='native',
-                    source_commit='1' * 40, source_inputs=manifest,
-                    binary_sha256=m.sha((m.NATIVE / 'dawnc').read_bytes()),
-                    capture_before=capture)
+        live = dict(capture)
+
+        def fake_run_native_tool(*argv):
+            if argv == ('capture',):
+                return {'compilation_without_toolchain_sha256': live['compilation_without_toolchain_sha256'],
+                        'controls': live['controls']}
+            if argv == ('capture', '--full'):
+                return dict(live)
+            if len(argv) == 3 and argv[:2] == ('probe-binary', '--binary'):
+                return {'elf_sha256': m.sha(Path(argv[2]).read_bytes()), 'version': 'fixture',
+                        'source_version': 'fixture', 'build_id': build_id}
+            raise AssertionError('unexpected native_tool invocation: ' + repr(argv))
+
+        m.run_native_tool = fake_run_native_tool
+
+        def recompute(target, **changes):
+            updated = dict(target['compilation'], **changes)
+            target['compilation'] = updated
+            target['compilation_sha256'] = m.native_identity(updated)
+            target['compilation_without_toolchain_sha256'] = m.native_identity(without_toolchain(updated))
+
+        recipe = m.recipe_records()
+        tool = {
+            'schema': m.TOOL_SCHEMA, 'backend': 'native', 'producer': 'native-launcher-generation-copy',
+            'execution': {'development': True, 'development_cc': False},
+            'source_commit': '1' * 40,
+            'compilation': capture['compilation'], 'compilation_sha256': capture['compilation_sha256'],
+            'compilation_without_toolchain_sha256': capture['compilation_without_toolchain_sha256'],
+            'generation': {'key': key, 'generation_json_sha256': m.sha(artifacts['generation.json']),
+                           'committed_sha256': m.sha(artifacts['committed.json']),
+                           'chain_receipt_sha256': m.sha(artifacts['chain-receipt.json'])},
+            'binary': {'path': 'tools/' + key + '/dawnc',
+                       'elf_sha256': m.sha(artifacts['dawnc']), 'build_id': build_id},
+            'controls': capture['controls'], 'recipe': recipe,
+            'capture_before': m.capture_fields(capture, m.identity(recipe)),
+        }
         m.write_json(m.TOOL, tool)
-        prepared = {'schema': 'dawn-site-prepared-v1',
+        prepared = {'schema': m.PREPARED_SCHEMA,
                     'tool_identity_sha256': m.sha(m.TOOL.read_bytes()),
                     'java_manifest_sha256': m.sha(m.DATA.read_bytes()),
                     'java_lock_sha256': m.sha(m.LOCK.read_bytes())}
@@ -225,21 +282,38 @@ def main():
             refused(label, lambda: path.write_bytes(raw),
                     lambda: path.write_bytes(before) if before is not None else path.unlink(), expected)
 
-        mutate_file('compiler bytes', m.NATIVE / 'dawnc', b'old compiler',
+        mutate_file('compiler bytes', binary_dir / 'dawnc', b'old compiler',
                     'not the one the receipt attests')
-        refused('nonexecutable tool', lambda: (m.NATIVE / 'dawnc').chmod(0o644),
-                lambda: (m.NATIVE / 'dawnc').chmod(0o755), 'not executable')
-        mutate_file('source content', m.ROOT / 'app/src/main.dawn', b'changed', 'source_inputs')
-        mutate_file('new source', m.ROOT / 'app/src/new.dawn', b'new', 'source_inputs')
-        mutate_file('dependency source', m.ROOT / 'dep/src/api.dawn', b'changed', 'source_inputs')
-        mutate_file('missing root lock', m.ROOT / 'app/dawn.lock', b'lock', 'source_inputs')
-        mutate_file('missing dependency lock', m.ROOT / 'dep/dawn.lock', b'lock', 'source_inputs')
-        mutate_file('embedded std', m.ROOT / 'std/prelude.dawn', b'changed', 'embedded_std')
-        mutate_file('C runtime', m.ROOT / 'runtime/c/test.c', b'changed', 'runtime_inputs')
-        mutate_file('compiler recipe', m.ROOT / m.RECIPE[0], b'changed', 'recipe_sha256')
-        link = m.ROOT / 'app/src/link'
-        refused('source symlink', lambda: link.symlink_to(m.ROOT / 'dep/src/api.dawn'),
-                link.unlink, 'symbolic input')
+        refused('nonexecutable tool', lambda: (binary_dir / 'dawnc').chmod(0o644),
+                lambda: (binary_dir / 'dawnc').chmod(0o755), 'not executable')
+        mutate_file('compiler recipe', m.ROOT / m.RECIPE[0], b'changed', 'stale site tool receipt: recipe')
+
+        # Control records are the one staleness prepare repairs in place: no
+        # new seed or binary is named, so nothing is rebuilt.
+        def rebuild_forbidden(capture_before):
+            raise AssertionError('controls-only staleness rebuilt the tool')
+
+        live['controls'] = dict(controls, lock_sha256='0' * 64)
+        try:
+            try:
+                m.check_tool()
+            except m.Stale as error:
+                m.require('controls' in str(error), 'controls refresh: wrong diagnostic: ' + str(error))
+            else:
+                raise AssertionError('controls refresh: stale controls were accepted')
+            with patch.object(m, 'cold_build_tool', rebuild_forbidden):
+                m.prepare_tool()
+            refreshed = m.read_json(m.TOOL)
+            m.require(refreshed['controls'] == live['controls'], 'controls refresh: receipt not rewritten')
+            m.require(refreshed['compilation'] == tool['compilation'] and
+                      refreshed['binary'] == tool['binary'], 'controls refresh: tool was replaced')
+            m.check_tool()
+        finally:
+            live.clear()
+            live.update(capture)
+            m.write_json(m.TOOL, tool)
+        passed.append('stale controls refresh without rebuild')
+
         data = m.read_json(m.DATA)
         entry = data['classes'][0]
         class_path = m.DATA.parent / entry['path']
@@ -277,13 +351,14 @@ def main():
 
         # Expiry and corruption must not share an answer: preparation rebuilds
         # over the first and refuses the second, so each case states which it
-        # is and whether prepare() reached its cold path. The cold path is cut
-        # at its first command, since what it would build is not the question.
+        # is and whether prepare_tool() reached its cold path. The cold path
+        # is cut at its first command, since what it would build is not the
+        # question; run_native_tool is already the fixed fake throughout.
         class Rebuilt(Exception):
-            """prepare() decided this receipt was expired."""
+            """prepare_tool() decided this receipt was expired."""
 
-        def rebuild(*argv, **options):
-            raise Rebuilt(argv[0] if argv else 'cold')
+        def rebuild(capture_before):
+            raise Rebuilt(capture_before)
 
         tool_raw = m.TOOL.read_bytes()
 
@@ -295,13 +370,13 @@ def main():
                 except Exception as error:
                     m.require(isinstance(error, m.Stale) == expired,
                               label + ': wrong class: ' + repr(error))
-                    m.require(expected in str(error) or expected in repr(error),
+                    m.require(expected in str(error),
                               label + ': wrong diagnostic: ' + repr(error))
                 else:
                     raise AssertionError(label + ': mutation was accepted')
-                with patch.object(m, 'run', rebuild):
+                with patch.object(m, 'cold_build_tool', rebuild):
                     try:
-                        m.prepare(None)
+                        m.prepare_tool()
                     except Rebuilt:
                         m.require(expired, label + ': corruption was rebuilt over')
                     except Exception as error:
@@ -309,46 +384,82 @@ def main():
                     else:
                         raise AssertionError(label + ': prepare accepted the mutation')
             finally:
+                if m.TOOL.is_symlink():
+                    m.TOOL.unlink()
                 m.TOOL.write_bytes(tool_raw)
-                (m.NATIVE / 'dawnc').chmod(0o755)
+                live.clear()
+                live.update(capture)
                 if restore is not None:
                     restore()
             m.check_prepared()
             passed.append(label)
 
-        v1 = dict(tool, schema='dawn-doc-tool-v1', planner_inputs=manifest,
-                  planner_inputs_sha256=m.source_state(manifest),
-                  planner_binary_sha256=m.sha(b'planner fixture'))
+        def write_tool(**changes):
+            return lambda: m.write_json(m.TOOL, dict(tool, **changes))
+
+        def tool_without(name):
+            return lambda: m.write_json(m.TOOL, {k: v for k, v in tool.items() if k != name})
+
+        def restore_artifacts():
+            for entry in list(binary_dir.iterdir()):
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            for name, body in artifacts.items():
+                (binary_dir / name).write_bytes(body)
+            (binary_dir / 'dawnc').chmod(0o755)
+
+        recipe_file = m.ROOT / m.RECIPE[1]
+        recipe_before = recipe_file.read_bytes()
+
+        def link_artifact():
+            (binary_dir / 'committed.json').unlink()
+            (binary_dir / 'committed.json').symlink_to(binary_dir / 'generation.json')
+
         classified('no receipt', m.TOOL.unlink, True, 'no site tool receipt')
         classified('receipt of the previous generation',
-                   lambda: m.write_json(m.TOOL, v1), True, 'another generation')
-        classified('unknown receipt generation',
-                   lambda: m.write_json(m.TOOL, dict(tool, schema='dawn-doc-tool-v9')),
+                   lambda: m.write_json(m.TOOL, {'schema': 'dawn-doc-tool-v1',
+                                                 'planner_inputs_sha256': 'z' * 64}),
                    True, 'another generation')
-        source = m.ROOT / 'app/src/main.dawn'
-        source_raw = source.read_bytes()
-        classified('source input moved', lambda: source.write_bytes(b'changed\n'),
-                   True, 'stale site tool receipt: source_inputs_sha256',
-                   lambda: source.write_bytes(source_raw))
-        classified('missing receipt field',
-                   lambda: m.write_json(m.TOOL, {k: v for k, v in tool.items()
-                                                 if k != 'recipe_sha256'}),
-                   False, 'recipe_sha256')
-        classified('receipt is not JSON', lambda: m.TOOL.write_bytes(tool_raw[:-4]),
-                   False, 'JSON')
+        classified('unknown receipt generation', write_tool(schema='dawn-doc-tool-v9'),
+                   True, 'another generation')
+        classified('stale build closure', lambda: recompute(live, source_sha256='0' * 64), True,
+                   'stale site tool receipt: compilation_without_toolchain_sha256')
+        classified('stale producer recipe', lambda: recipe_file.write_bytes(b'changed\n'), True,
+                   'stale site tool receipt: recipe', lambda: recipe_file.write_bytes(recipe_before))
+        classified('missing receipt field', tool_without('recipe'), False, 'missing field(s): recipe')
+        classified('unexpected receipt field', write_tool(extra='x'), False, 'unexpected field(s): extra')
+        classified('receipt is not JSON', lambda: m.TOOL.write_bytes(tool_raw[:-4]), False, 'JSON')
         classified('duplicate receipt key',
                    lambda: m.TOOL.write_bytes(b'{"schema":"x","schema":"y"}'),
                    False, 'duplicate JSON key')
+        classified('receipt is not canonical',
+                   lambda: m.TOOL.write_bytes(json.dumps(tool, indent=2, sort_keys=True).encode() + b'\n'),
+                   False, 'not in canonical form')
         classified('capture disagrees with the receipt',
-                   lambda: m.write_json(m.TOOL, dict(
-                       tool, capture_before=dict(capture, recipe_sha256='0' * 64))),
+                   write_tool(capture_before=dict(tool['capture_before'],
+                                                  controls=dict(controls, lock_sha256='0' * 64))),
                    False, 'moved during preparation')
+        classified('controls disagree with the compilation seed',
+                   write_tool(controls=dict(controls, seed_sha256='0' * 64),
+                              capture_before=dict(tool['capture_before'],
+                                                  controls=dict(controls, seed_sha256='0' * 64))),
+                   False, 'controls seed disagrees')
         classified('receipt attests another driver',
-                   lambda: m.write_json(m.TOOL, dict(tool, binary_sha256='0' * 64)),
+                   write_tool(binary=dict(tool['binary'], elf_sha256='0' * 64)),
                    False, 'not the one the receipt attests')
-        classified('prepared driver is not executable',
-                   lambda: (m.NATIVE / 'dawnc').chmod(0o644),
-                   False, 'not executable')
+        classified('prepared driver is not executable', lambda: (binary_dir / 'dawnc').chmod(0o644),
+                   False, 'not executable', restore_artifacts)
+        classified('extra file in the tool directory', lambda: (binary_dir / 'extra').write_bytes(b'x'),
+                   False, 'unexpected file(s)', restore_artifacts)
+        classified('missing tool artifact', (binary_dir / 'committed.json').unlink,
+                   False, 'missing prepared tool artifact(s)', restore_artifacts)
+        classified('symlinked tool artifact', link_artifact, False, 'symbolic link', restore_artifacts)
+        classified('tool artifact changed', lambda: (binary_dir / 'generation.json').write_bytes(b'other'),
+                   False, 'disagrees with receipt', restore_artifacts)
+        classified('stray entry in the tools directory', lambda: (m.NATIVE / 'tools' / 'stray').write_bytes(b'x'),
+                   False, 'unexpected entry', lambda: (m.NATIVE / 'tools' / 'stray').unlink())
 
         # SourcePlan execution is covered by the real build and JVM manifest
         # comparison. These receipt fixtures supply one deterministic plan.

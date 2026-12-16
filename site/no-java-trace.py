@@ -293,8 +293,12 @@ def native_controls(failures, passed, trace):
                 # execvp tries the sentinel directory first and finds nothing.
                 'PATH search past the sentinel': [sys.executable, '-c',
                                                   'import subprocess; subprocess.run(["true"], check=True)']}
-    dawnc = os.environ.get('DAWNC_BIN') or str(ROOT / 'site/build/native/dawnc')
-    if os.path.isfile(dawnc) and os.access(dawnc, os.X_OK):
+    dawnc = os.environ.get('DAWNC_BIN')
+    if not dawnc:
+        run = subprocess.run([sys.executable, 'site/inputs.py', 'check'], cwd=ROOT,
+                             capture_output=True, text=True)
+        dawnc = run.stdout.strip() if run.returncode == 0 else None
+    if dawnc and os.path.isfile(dawnc) and os.access(dawnc, os.X_OK):
         controls['dawnc --version'] = [dawnc, '--version']
     else:
         print('SKIP: native dawnc control (no prepared dawnc; run site/prepare.sh)')
@@ -402,6 +406,12 @@ def prepared_dawnc():
 # name: (argv, needs DAWNC_BIN from the prepared site, expected outcome, the knife that flips it)
 SCENARIOS = {
     'prepare-hot': (['site/prepare.sh'], False, 'clean', None),
+    # K3 built the site tool from the native-seed launcher instead of the JVM
+    # emitter; a real miss (the receipt is deleted first) is an assertion too,
+    # not only the cheap hot recheck above. Expensive under a full trace
+    # (section 7.1): a real launcher invocation plus a live source rescan,
+    # never run by the per-push self-test.
+    'prepare-cold': (['site/prepare.sh'], False, 'clean', None),
     # K4 built the gpu-map harness natively; both of these are assertions now,
     # and a return to the JVM fails them without --strict.
     'gpu-map': ([sys.executable, 'site/gpu-map/record.py'], True, 'clean', None),
@@ -416,6 +426,11 @@ def scenario(name, strict, trace):
         env['DAWNC_BIN'] = prepared_dawnc()
     elif name == 'prepare-hot':
         prepared_dawnc()
+    elif name == 'prepare-cold':
+        # A miss needs a prior successful preparation to know deleting the
+        # receipt creates one, rather than exercising an unprepared checkout.
+        prepared_dawnc()
+        (ROOT / 'site/build/native/dawnc.tool.json').unlink()
     report = observe(argv, env=env, trace=trace)
     outcome = 'java' if report.java else 'clean'
     print(f'scenario {name}: {outcome}; ' + report.describe())

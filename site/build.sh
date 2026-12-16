@@ -4,6 +4,15 @@
 # and every child use the verified native binary without a JVM stamp lookup.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# Shared for the whole build, so prepare's exclusive lock (site/inputs.py,
+# docs/site-prepare-native-design.md section 2.3 step 1 and section 6 note 5)
+# can never prune a tools/ directory this process is still reading from.
+mkdir -p site/build
+touch site/build/.prepare.lock
+exec 9< site/build/.prepare.lock
+flock --shared --timeout 600 9 || { echo "error: could not acquire the shared site build lock" >&2; exit 1; }
+
 . site/dawnc.sh
 
 DAWNC_BIN="$(python3 site/inputs.py check)"

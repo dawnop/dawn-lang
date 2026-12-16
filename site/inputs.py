@@ -7,6 +7,8 @@ is a sidecar, so the compiler's JSON contract remains the only document schema.
 """
 import argparse
 import concurrent.futures
+import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -22,13 +24,26 @@ import tomllib
 ROOT = Path(__file__).resolve().parent.parent
 NATIVE = ROOT / 'site/build/native'
 TOOL = NATIVE / 'dawnc.tool.json'
+PREPARE_LOCK = ROOT / 'site/build/.prepare.lock'
 PREPARED = ROOT / 'site/build/prepared.json'
 DATA = ROOT / 'site/build/java-metadata/manifest.json'
 LOCK = ROOT / 'site/java-metadata.lock.json'
-TOOL_SCHEMA = 'dawn-doc-tool-v2'
-RECIPE = ['bin/dawn', 'scripts/cc-units.sh', 'scripts/pinned-cc.sh',
-          'scripts/seedjar.sh', 'scripts/seed-release.txt',
-          'scripts/seed-checksums.txt', 'scripts/seed-std-checksums.txt']
+TOOL_SCHEMA = 'dawn-doc-tool-v3'
+PREPARED_SCHEMA = 'dawn-site-prepared-v2'
+# site/native_tool.py is its own producer fingerprint even though it is run
+# out of process: a change there changes what the tool receipt attests.
+RECIPE = ['site/inputs.py', 'site/native_tool.py', 'site/prepare.sh', 'site/dawnc.sh', 'bin/dawn',
+          'scripts/native-seed-chain.py', 'scripts/native_seed/launcher.py', 'scripts/fetch_transport_core.py']
+TOOL_FILES = frozenset({'dawnc', 'chain-receipt.json', 'generation.json', 'committed.json'})
+TOOL_FIELDS = frozenset({
+    'schema', 'backend', 'producer', 'execution', 'source_commit',
+    'compilation', 'compilation_sha256', 'compilation_without_toolchain_sha256',
+    'generation', 'binary', 'controls', 'recipe', 'capture_before',
+})
+CORRUPT_HINT = 'delete site/build/native/tools and site/build/native/dawnc.tool.json, then rerun site/prepare.sh'
+SHA_RE = re.compile('[0-9a-f]{64}')
+COMMIT_RE = re.compile('[0-9a-f]{40}')
+BUILD_ID_RE = re.compile('b1:[0-9a-f]{64}')
 
 
 class Stale(ValueError):
@@ -47,6 +62,11 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def corrupt(ok, message):
+    if not ok:
+        raise ValueError(message + '; ' + CORRUPT_HINT)
+
+
 def fresh(ok, message):
     if not ok:
         raise Stale(message)
@@ -58,25 +78,94 @@ def sha(raw):
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'),
-                      ensure_ascii=False).encode()
+                      ensure_ascii=False, allow_nan=False).encode()
 
 
 def identity(value):
     return sha(canonical(value))
 
 
+def native_identity(value):
+    # native_seed.contract.canonical ends its bytes with a newline, and the
+    # compilation digests in the receipt are taken over those bytes.
+    return sha(canonical(value) + b'\n')
+
+
 def write_json(path, value):
     path.write_bytes(canonical(value) + b'\n')
 
 
-def read_json(path):
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write_json(path, value):
+    # The tool receipt is the one commit point of a cold or controls-only
+    # prepare (docs/site-prepare-native-design.md section 2.3 steps 5 and 6):
+    # a reader must never observe a partially written one.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.tool-')
+    name = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(canonical(value) + b'\n')
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+        fsync_dir(path.parent)
+    except BaseException:
+        name.unlink(missing_ok=True)
+        raise
+
+
+@contextlib.contextmanager
+def prepare_lock():
+    # Exclusive here, shared throughout build.sh (section 6 note 5): prepare's
+    # cleanup of old tools/ directories must never race a build in progress.
+    PREPARE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(PREPARE_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def run_native_tool(*argv):
+    # Isolated to a subprocess: native_tool.py importing native_seed.builder
+    # installs a process-wide audit hook and patches os.open, written for the
+    # builder's own read-boundary contract, not for what this module does.
+    result = subprocess.run([sys.executable, '-B', str(ROOT / 'site/native_tool.py'), *argv],
+                            cwd=ROOT, capture_output=True, text=True)
+    require(result.returncode == 0,
+            'native_tool.py ' + ' '.join(argv) + ': ' + result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def tool_binary():
+    return NATIVE / read_json(TOOL)['binary']['path']
+
+
+def read_json_bytes(raw):
     def unique(pairs):
         result = {}
         for key, value in pairs:
             require(key not in result, 'duplicate JSON key: ' + key)
             result[key] = value
         return result
-    return json.loads(path.read_bytes(), object_pairs_hook=unique)
+
+    def reject_constant(token):
+        raise ValueError('invalid JSON constant: ' + token)
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_constant)
+
+
+def read_json(path):
+    return read_json_bytes(path.read_bytes())
 
 
 def run(argv, **kwargs):
@@ -167,12 +256,158 @@ def plan(project):
     # the same compiler-plan source by the same dawnc, so it was never a second
     # opinion; JVM agreement is now the site's explicit oracle instead
     # (scripts/site-dist-diff.sh, docs/site-prepare-native-design.md section 3).
-    return run([NATIVE / 'dawnc', '__source-inputs', '--base', ROOT, project],
+    return run([tool_binary(), '__source-inputs', '--base', ROOT, project],
                capture_output=True, text=True).stdout
 
 
-def recipe_sha():
-    return identity([file_record(ROOT / name, name) for name in RECIPE])
+def recipe_records():
+    return [file_record(ROOT / name, name) for name in RECIPE]
+
+
+def recipe_sha(records=None):
+    return identity(recipe_records() if records is None else records)
+
+
+def capture_fields(value, recipe_digest):
+    return {'compilation': value['compilation'],
+            'compilation_sha256': value['compilation_sha256'],
+            'compilation_without_toolchain_sha256': value['compilation_without_toolchain_sha256'],
+            'controls': value['controls'],
+            'development_cc': value['development_cc'],
+            'recipe_sha256': recipe_digest}
+
+
+def is_sha(value):
+    return type(value) is str and SHA_RE.fullmatch(value) is not None
+
+
+def sweep_staging():
+    # A killed prepare leaves its staging directory behind. Safe to sweep only
+    # under the exclusive prepare lock (section 2.4).
+    if not NATIVE.is_dir():
+        return
+    for leftover in NATIVE.glob('.tool-staging-*'):
+        if leftover.is_symlink() or leftover.is_file():
+            leftover.unlink(missing_ok=True)
+        elif leftover.is_dir():
+            shutil.rmtree(leftover, ignore_errors=True)
+
+
+def validate_tool_dir(tool_dir, expected_digests):
+    tools_dir = NATIVE / 'tools'
+    try:
+        safe(tools_dir)
+    except ValueError as error:
+        corrupt(False, str(error))
+    corrupt(tools_dir.is_dir(), 'missing site tools directory')
+    for entry in sorted(tools_dir.iterdir()):
+        corrupt(not entry.is_symlink() and entry.is_dir(),
+                'unexpected entry in site tools directory: ' + entry.name)
+    try:
+        safe(tool_dir)
+    except ValueError as error:
+        corrupt(False, str(error))
+    corrupt(tool_dir.is_dir(), 'missing prepared tool directory: ' + tool_dir.name)
+    actual = set()
+    for entry in sorted(tool_dir.iterdir()):
+        corrupt(not entry.is_symlink(), 'symbolic link in prepared tool directory: ' + entry.name)
+        corrupt(entry.is_file(), 'unexpected directory in prepared tool directory: ' + entry.name)
+        actual.add(entry.name)
+    missing = sorted(TOOL_FILES - actual)
+    extra = sorted(actual - TOOL_FILES)
+    corrupt(not missing, 'missing prepared tool artifact(s): ' + ', '.join(missing))
+    corrupt(not extra, 'unexpected file(s) in prepared tool directory: ' + ', '.join(extra))
+    binary = tool_dir / 'dawnc'
+    corrupt(os.access(binary, os.X_OK), 'prepared native tool is not executable')
+    corrupt(file_sha(binary) == expected_digests['dawnc'],
+            'prepared driver is not the one the receipt attests')
+    for name in ('chain-receipt.json', 'generation.json', 'committed.json'):
+        corrupt(file_sha(tool_dir / name) == expected_digests[name],
+                'prepared tool artifact disagrees with receipt: ' + name)
+
+
+def validate_tool_receipt():
+    """Reject a tool receipt that disagrees with itself or the prepared binary.
+
+    Deliberately separate from the freshness comparison against the live tree
+    (docs/site-prepare-native-design.md section 2.4): this alone decides
+    whether a receipt is a usable starting point, so prepare can tell "stale
+    but otherwise a sound record" from "not a record at all" without first
+    forcing every staleness into the same full rebuild.
+    """
+    try:
+        safe(TOOL)
+    except ValueError as error:
+        corrupt(False, str(error))
+    corrupt(TOOL.is_file(), 'site tool receipt is not a regular file')
+    raw = TOOL.read_bytes()
+    try:
+        tool = read_json_bytes(raw)
+    except (UnicodeError, ValueError) as error:
+        corrupt(False, 'invalid site tool receipt JSON: ' + str(error))
+    corrupt(type(tool) is dict and 'schema' in tool, 'site tool receipt is missing schema')
+    fresh(tool['schema'] == TOOL_SCHEMA,
+          'site tool receipt is of another generation: ' + str(tool['schema']))
+    corrupt(raw == canonical(tool) + b'\n', 'site tool receipt is not in canonical form')
+    missing = sorted(TOOL_FIELDS - set(tool))
+    extra = sorted(set(tool) - TOOL_FIELDS)
+    corrupt(not missing, 'site tool receipt is missing field(s): ' + ', '.join(missing))
+    corrupt(not extra, 'site tool receipt has unexpected field(s): ' + ', '.join(extra))
+    corrupt(tool['backend'] == 'native' and tool['producer'] == 'native-launcher-generation-copy',
+            'unsupported site tool receipt')
+    execution = tool['execution']
+    corrupt(type(execution) is dict and set(execution) == {'development', 'development_cc'} and
+            execution['development'] is True and type(execution['development_cc']) is bool,
+            'invalid tool execution record')
+    corrupt(type(tool['source_commit']) is str and COMMIT_RE.fullmatch(tool['source_commit']) is not None,
+            'invalid tool source commit')
+    compilation = tool['compilation']
+    corrupt(type(compilation) is dict and is_sha(tool['compilation_sha256']) and
+            is_sha(tool['compilation_without_toolchain_sha256']),
+            'invalid tool compilation identity')
+    without = {k: v for k, v in compilation.items() if k != 'toolchain_sha256'}
+    corrupt(tool['compilation_sha256'] == native_identity(compilation) and
+            tool['compilation_without_toolchain_sha256'] == native_identity(without),
+            'tool compilation digest disagrees with compilation object')
+    generation = tool['generation']
+    corrupt(type(generation) is dict and
+            set(generation) == {'key', 'generation_json_sha256', 'committed_sha256', 'chain_receipt_sha256'} and
+            all(is_sha(generation[k]) for k in generation),
+            'invalid tool generation record')
+    binary_rec = tool['binary']
+    corrupt(type(binary_rec) is dict and set(binary_rec) == {'path', 'elf_sha256', 'build_id'} and
+            binary_rec['path'] == 'tools/' + generation['key'] + '/dawnc' and
+            is_sha(binary_rec['elf_sha256']) and
+            type(binary_rec['build_id']) is str and BUILD_ID_RE.fullmatch(binary_rec['build_id']) is not None,
+            'invalid tool binary record')
+    controls = tool['controls']
+    corrupt(type(controls) is dict and
+            set(controls) == {'lock_sha256', 'revoked_sha256', 'history_sha256', 'seed_sha256'} and
+            all(is_sha(controls[k]) for k in controls),
+            'invalid tool controls record')
+    comp_seed = compilation.get('seed', {}).get('seed', {}) if type(compilation.get('seed')) is dict else {}
+    corrupt(type(comp_seed) is dict and controls['seed_sha256'] == comp_seed.get('sha256'),
+            'tool controls seed disagrees with compilation seed')
+    recipe = tool['recipe']
+    corrupt(type(recipe) is list and len(recipe) == len(RECIPE) and
+            all(type(item) is dict and set(item) == {'path', 'size', 'sha256'} and
+                type(item['path']) is str and type(item['size']) is int and is_sha(item['sha256'])
+                for item in recipe) and
+            [item['path'] for item in recipe] == RECIPE,
+            'invalid tool recipe record')
+    # Receipt against itself first: preparation records this before building
+    # and recomputes it after, so a difference means an input moved while it
+    # ran and the receipt attests a tree that never existed.
+    corrupt(tool['capture_before'] == capture_fields(
+        dict(tool, development_cc=execution['development_cc']), identity(recipe)),
+            'tool inputs moved during preparation')
+    validate_tool_dir(NATIVE / 'tools' / generation['key'], {
+        'dawnc': binary_rec['elf_sha256'],
+        'chain-receipt.json': generation['chain_receipt_sha256'],
+        'generation.json': generation['generation_json_sha256'],
+        'committed.json': generation['committed_sha256'],
+    })
+    return tool
 
 
 def check_tool():
@@ -184,29 +419,12 @@ def check_tool():
     the prepared directory disagreeing with itself, which no rebuild may paper
     over (docs/site-prepare-native-design.md section 2.4).
     """
-    if not TOOL.is_file():
+    if not TOOL.exists() and not TOOL.is_symlink():
         raise Stale('no site tool receipt')
-    tool = read_json(TOOL)
-    fresh(tool['schema'] == TOOL_SCHEMA,
-          'site tool receipt is of another generation: ' + str(tool['schema']))
-    require(tool['backend'] == 'native', 'unsupported site tool receipt')
-    require(re.fullmatch('[0-9a-f]{40}', tool['source_commit']), 'invalid tool source commit')
-    require(os.access(NATIVE / 'dawnc', os.X_OK), 'prepared native tool is not executable')
-    bound = ('source_inputs_sha256', 'embedded_std_sha256', 'runtime_inputs_sha256',
-             'recipe_sha256')
-    # Receipt against itself first: preparation records these before building
-    # and recomputes them after, so a difference means an input moved while it
-    # ran and the receipt attests a tree that never existed.
-    require(tool['capture_before'] == {key: tool[key] for key in bound},
-            'tool inputs moved during preparation')
-    require(tool['binary_sha256'] == file_sha(NATIVE / 'dawnc'),
-            'prepared driver is not the one the receipt attests')
-    for key, value in {
-        'source_inputs_sha256': source_state(tool['source_inputs']),
-        'embedded_std_sha256': identity(tree_records(ROOT / 'std')),
-        'runtime_inputs_sha256': identity(tree_records(ROOT / 'runtime/c')),
-        'recipe_sha256': recipe_sha(),
-    }.items():
+    tool = validate_tool_receipt()
+    live = run_native_tool('capture')
+    for key, value in {'compilation_without_toolchain_sha256': live['compilation_without_toolchain_sha256'],
+                       'controls': live['controls'], 'recipe': recipe_records()}.items():
         fresh(tool[key] == value, 'stale site tool receipt: ' + key)
     return tool
 
@@ -240,7 +458,7 @@ def check_data(manifest=None):
 
 def check_prepared():
     prepared = read_json(PREPARED)
-    require(prepared['schema'] == 'dawn-site-prepared-v1', 'unsupported preparation receipt')
+    require(prepared['schema'] == PREPARED_SCHEMA, 'unsupported preparation receipt')
     require(prepared['tool_identity_sha256'] == file_sha(TOOL),
             'prepared tool receipt changed')
     require(prepared['java_manifest_sha256'] == file_sha(DATA),
@@ -250,67 +468,126 @@ def check_prepared():
     return check_data()
 
 
-def prepare(jdk):
+def cold_build_tool(capture_before):
+    # The one place D12-3 invokes the native-seed launcher. staging is on the
+    # same filesystem as NATIVE so the final promotion is a rename, never a
+    # copy (docs/site-prepare-native-design.md section 2.3 steps 4 to 6).
     NATIVE.mkdir(parents=True, exist_ok=True)
-    try:
-        check_tool()
-    except Stale:
-        # Without a matching receipt a cache entry is not an attested compiler.
-        # Bootstrap here, never in build.sh or its children. Every other
-        # refusal reaches the caller: a prepared directory that contradicts
-        # itself is cleared by hand, not rebuilt over.
-        (NATIVE / 'dawnc.stamp').unlink(missing_ok=True)
-        # The planner helper of the v1 receipt is no longer built or read;
-        # leaving it would keep a stale ELF in the one cached directory.
-        (NATIVE / 'site_source_inputs').unlink(missing_ok=True)
-        env = dict(os.environ)
-        # D12-3 owns native preparation; this bootstrap consumes the JAR plan.
-        env['DAWN_SEED_CHAIN'] = 'jar'
-        env.pop('DAWNC_BIN', None)
-        inputs = run([ROOT / 'bin/dawn', '__source-inputs', '--base', ROOT, 'selfhost'],
-                     env=env, capture_output=True, text=True).stdout
-        capture = {
-            'source_inputs_sha256': source_state(inputs),
-            'embedded_std_sha256': identity(tree_records(ROOT / 'std')),
-            'runtime_inputs_sha256': identity(tree_records(ROOT / 'runtime/c')),
-            'recipe_sha256': recipe_sha(),
-        }
-        run(['bash', '-euc', '. site/dawnc.sh; site_dawnc'], env=env,
-            stdout=subprocess.DEVNULL)
-        # The driver this receipt attests must answer the plan the JAR driver
-        # of this same tree does. Independent of the oracle in
-        # scripts/site-dist-diff.sh, which covers every project; this one
-        # covers the manifest the receipt itself records.
-        require(plan('selfhost') == inputs,
-                'bootstrap and native SourcePlan manifests differ')
-        tool = {
-            'schema': TOOL_SCHEMA, 'backend': 'native',
-            'binary_sha256': sha((NATIVE / 'dawnc').read_bytes()),
-            'source_commit': commit(), 'source_inputs': inputs,
-            'source_inputs_sha256': source_state(inputs),
-            'embedded_std_sha256': identity(tree_records(ROOT / 'std')),
-            'runtime_inputs_sha256': identity(tree_records(ROOT / 'runtime/c')),
-            'recipe_sha256': recipe_sha(),
-            'capture_before': capture,
-        }
-        write_json(TOOL, tool)
-        check_tool()
-    if DATA.parent.exists():
-        check_data()
+    tools_dir = NATIVE / 'tools'
+    tools_dir.mkdir(exist_ok=True)
+    sweep_staging()
+    staging = Path(tempfile.mkdtemp(prefix='.tool-staging-', dir=NATIVE))
+    # Failed staging is intentionally preserved for diagnosis (section 2.3 step 6)
+    # and never consulted by selection; the next locked prepare sweeps it.
+    result = run_native_tool('build-tool', '--staging', str(staging))
+    after_live = run_native_tool('capture', '--full')
+    after_recipe = recipe_records()
+    after_recipe_sha = identity(after_recipe)
+    require(capture_fields(result, after_recipe_sha) == capture_before and
+            capture_fields(after_live, after_recipe_sha) == capture_before,
+            'build closure, control records or recipe moved during preparation; staging preserved at ' + str(staging))
+    key = result['generation']['key']
+    destination = tools_dir / key
+    expected_digests = {
+        'dawnc': result['binary']['elf_sha256'],
+        'chain-receipt.json': result['generation']['chain_receipt_sha256'],
+        'generation.json': result['generation']['generation_json_sha256'],
+        'committed.json': result['generation']['committed_sha256'],
+    }
+    if destination.exists() or destination.is_symlink():
+        # A killed prior attempt can leave the rename done but the receipt
+        # unwritten; recovery must prove every artifact still agrees byte for
+        # byte, never assume it and never overwrite it blind.
+        validate_tool_dir(destination, expected_digests)
+        shutil.rmtree(staging)
     else:
-        require(jdk is not None, 'metadata preparation requires --jdk or JAVA_HOME')
-        spec = importlib.util.spec_from_file_location(
-            'java_prepare', ROOT / 'scripts/java-metadata/prepare.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        module.prepare(jdk, DATA.parent)
-        check_data()
-    write_json(PREPARED, {
-        'schema': 'dawn-site-prepared-v1',
-        'tool_identity_sha256': file_sha(TOOL),
-        'java_manifest_sha256': file_sha(DATA),
-        'java_lock_sha256': file_sha(LOCK),
-    })
+        fsync_dir(staging)
+        os.rename(staging, destination)
+        fsync_dir(tools_dir)
+    previous_dir = None
+    if TOOL.exists() and not TOOL.is_symlink():
+        try:
+            previous_dir = (NATIVE / read_json(TOOL)['binary']['path']).parent
+        except (ValueError, KeyError, TypeError, OSError):
+            previous_dir = None
+    tool = {
+        'schema': TOOL_SCHEMA, 'backend': 'native', 'producer': 'native-launcher-generation-copy',
+        'execution': {'development': True, 'development_cc': result['development_cc']},
+        'source_commit': result['source_commit'],
+        'compilation': result['compilation'], 'compilation_sha256': result['compilation_sha256'],
+        'compilation_without_toolchain_sha256': result['compilation_without_toolchain_sha256'],
+        'generation': result['generation'],
+        'binary': {'path': 'tools/' + key + '/dawnc', 'elf_sha256': result['binary']['elf_sha256'],
+                   'build_id': result['binary']['build_id']},
+        'controls': result['controls'], 'recipe': after_recipe,
+        'capture_before': capture_before,
+    }
+    atomic_write_json(TOOL, tool)
+    keep = {destination.name}
+    if previous_dir is not None and previous_dir.parent == tools_dir:
+        keep.add(previous_dir.name)
+    for entry in tools_dir.iterdir():
+        if entry.is_dir() and not entry.is_symlink() and entry.name not in keep:
+            shutil.rmtree(entry)
+    for legacy in ('dawnc', 'dawnc.stamp', 'site_source_inputs'):
+        (NATIVE / legacy).unlink(missing_ok=True)
+
+
+def prepare_tool():
+    # Only a receipt of another generation, or no receipt at all, is treated
+    # as "nothing usable, proceed cold": every other failure here is the
+    # receipt or prepared directory disagreeing with itself, which must
+    # refuse exactly as check_tool() does, never be rebuilt over in silence
+    # (docs/site-prepare-native-design.md section 2.4).
+    tool = None
+    if TOOL.exists() or TOOL.is_symlink():
+        try:
+            tool = validate_tool_receipt()
+        except Stale:
+            tool = None
+    live = run_native_tool('capture', '--full')
+    live_recipe = recipe_records()
+    capture_before = capture_fields(live, identity(live_recipe))
+    if (tool is not None and tool['compilation_sha256'] == live['compilation_sha256'] and
+            tool['recipe'] == live_recipe and tool['execution']['development_cc'] == live['development_cc']):
+        probed = run_native_tool('probe-binary', '--binary', str(NATIVE / tool['binary']['path']))
+        corrupt(probed['elf_sha256'] == tool['binary']['elf_sha256'] and
+                probed['build_id'] == tool['binary']['build_id'],
+                'prepared driver build ID or bytes disagree with receipt')
+        if tool['controls'] != live['controls']:
+            # Legitimate staleness confined to control records that name no new
+            # seed or binary (docs/site-prepare-native-design.md section 2.4):
+            # capture --full already verified the lock chain and refused a
+            # revoked seed, so only the controls field is rewritten in place.
+            refreshed = dict(tool, controls=live['controls'],
+                             capture_before=dict(tool['capture_before'], controls=live['controls']))
+            atomic_write_json(TOOL, refreshed)
+        sweep_staging()
+        check_tool()
+        return
+    cold_build_tool(capture_before)
+    check_tool()
+
+
+def prepare(jdk):
+    with prepare_lock():
+        prepare_tool()
+        if DATA.parent.exists():
+            check_data()
+        else:
+            require(jdk is not None, 'metadata preparation requires --jdk or JAVA_HOME')
+            spec = importlib.util.spec_from_file_location(
+                'java_prepare', ROOT / 'scripts/java-metadata/prepare.py')
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.prepare(jdk, DATA.parent)
+            check_data()
+        atomic_write_json(PREPARED, {
+            'schema': PREPARED_SCHEMA,
+            'tool_identity_sha256': file_sha(TOOL),
+            'java_manifest_sha256': file_sha(DATA),
+            'java_lock_sha256': file_sha(LOCK),
+        })
     print('OK: native site tool and locked raw Java metadata prepared')
 
 
@@ -339,7 +616,7 @@ def targets(lock):
 
 def doc(argv, path):
     with path.open('wb') as out:
-        run([NATIVE / 'dawnc', *argv], stdout=out)
+        run([tool_binary(), *argv], stdout=out)
     value = read_json(path)
     schema = 'dawn-doc-stdlib-v1' if argv == ['doc', '--stdlib'] else 'dawn-doc-project-v1'
     check_doc(value, schema)
@@ -433,7 +710,7 @@ def main():
             prepare(args.jdk)
         elif args.command == 'check':
             check_prepared()
-            print(NATIVE / 'dawnc')
+            print(tool_binary())
         elif args.command == 'bundle':
             bundle(args.out.absolute())
         elif args.command == 'check-bundle':
