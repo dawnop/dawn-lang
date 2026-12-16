@@ -54,7 +54,7 @@ COND_BOOL = """        if ct != TyBool && not is_errorish(ct) {
 NEEDS_EXPECTED_SPREAD = "    LeSpread(e, _, _) -> needs_expected(cx, e)\n"
 NEEDS_EXPECTED_COND = """    LeIf(arms, _, _) -> {
       for a in arms {
-        if not needs_expected(cx, if_body_value(a.body)) { return false }
+        if not value_needs_expected(cx, a.body) { return false }
       }
       true
     }

@@ -26,6 +26,8 @@ prints how many there are on every run.
 
 | [api-snapshot-native-design.md](api-snapshot-native-design.md) | current | 发布快照按目标传入原始 class 数据，消费本版 native artifact；完整包清单、可靠拒绝与轻量发布接线合同。 |
 
+| [branch-sibling-typing-design.md](branch-sibling-typing-design.md) | current | issue #1070 刀 1：`if`、staged `if`、`match` 与列表条件元素的统一分支定型规则、覆盖边界与不做的理由。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |

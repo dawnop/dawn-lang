@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 0ab40e0ecc8efbaa -->
+<!-- doc-check: translation-of docs/spec.md @ dd884b9f74c31c29 -->
 
 # Dawn Language Specification
 
@@ -1868,11 +1868,22 @@ let sign = if x > 0 { 1 } else if x < 0 { -1 } else { 0 }
   used as a statement (the value is discarded) `else` may be omitted, and then the branches
   must be `Unit`.
 
+- **Branch typing rule** (shared by `if`, staged `if`, and `match`). Without an outer expected
+  type, branches are checked in two rounds: **self-sufficient** branches first in source order,
+  then **context-dependent** branches in source order. Each branch is checked against the outer
+  expected type; when there is none, it uses the unified result of already-checked branches,
+  provided that result is fully concrete and not `Never`. A branch is context-dependent if and
+  only if its value position (a block's tail expression; for a nested `if` or `match`, every
+  branch recursively) is a numeric literal atom or a form whose type parameters cannot all be
+  determined alone (`None`, `[]`, nullary generic constructors, generic functions used as values,
+  zero-argument generic calls, unannotated lambdas, and so on, using the same criterion as §4.11).
+  All branches must have the same type. This rule introduces no inference variables: only a
+  concrete type flows down.
+
 - **Staged `if`**: a non-Bool condition implementing `StagedCond` is rewritten into a call to
   its impl with two parameterless closures. The condition is evaluated once outside the arms,
-  before opening cells. A value form requires else and matching arm types, with the expected
-  type flowing into both arms; without an outer expectation, a self-sufficient arm supplies the
-  type for a context-dependent sibling. A non-Unit result T needs StagedResult: the checker opens
+  before opening cells. A value form requires else and checks both arms under the branch typing
+  rule above, requiring matching arm types. A non-Unit result T needs StagedResult: the checker opens
   an uninitialized slot, writes it at each arm's normal exit and reads it only after staged_if
   returns. Neither arm is evaluated eagerly; the slot has no user-visible binding and cannot
   escape before the merge. Non-Unit values cannot be silently discarded as statements.
@@ -2262,7 +2273,8 @@ The third line is why intermediate bindings like `let note: List[Widget[Msg]] = 
 **disappear**: a standalone `[text(s)]` binding has no sibling to ask and must be annotated,
 while the same things written as elements of one literal need no annotation. Elements that
 cannot be checked without an expectation (a bare `None`, a nested `[]`) are still checked in a
-second round, so they do not depend on source order.
+second round, so they do not depend on source order; conditional elements inspect each arm's
+value position for context dependence using the same block-tail and nested-branch peeling as §4.6.
 
 > **Breaking change in meaning (after v0.67.0)**: `[if c { <a Unit expression> }]` used to be
 > legal, of type `List[Unit]`, and **always of length 1** — the `if` inside was an ordinary
@@ -2302,6 +2314,8 @@ not a separator: `match x { 0 -> 1 1 -> 2 }` reports the missing newline or comm
 `1`, rather than treating a token that looks like a pattern as an implicit boundary. This does
 not change §1.7 newline continuation: a newline nested inside `()`, `[]`, or `{}` still belongs
 to the arm body expression.
+
+Match arm result typing and sibling expectation propagation follow the branch typing rule in §4.6.
 
 ### 5.1 Pattern forms
 

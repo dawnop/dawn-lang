@@ -4730,43 +4730,74 @@ fn ctor_needs_expected(cx: Cx, cname: String, bare: Bool) -> Bool =
     }
   }
 
+## The value position of a branch: a block's tail expression, ignoring any
+## preceding statements. Nested `if` and `match` are peeled by the predicates
+## below rather than here.
+fn branch_value(e: Expr) -> Expr =
+  match e {
+    EBlock(_, Some(t), _, _) -> branch_value(t)
+    _ -> e
+  }
+
+## Whether a branch body needs an expectation after peeling blocks and nested
+## value-producing `if` or `match` forms. Used by list `LeIf`, which keeps its
+## own §4.11 literal rules instead of waiting on numeric literal atoms.
+##
+## Kept separate from `needs_expected` rather than giving `needs_expected` an
+## `EBlock`/`EIf`/`EMatch` arm, which would re-order the two checking rounds
+## for call arguments across the tree. `[{ None }, Some(1)]` stays refused for
+## that same reason.
+pub(pkg) fn value_needs_expected(cx: Cx, e: Expr) -> Bool = {
+  let v = branch_value(e)
+  match v {
+    EIf(_, thn, Some(els), _, _) ->
+      value_needs_expected(cx, thn) && value_needs_expected(cx, els)
+    EMatch(_, arms, _, _) -> {
+      if len(arms) == 0 { return false }
+      for arm in arms {
+        if not value_needs_expected(cx, arm.body) { return false }
+      }
+      true
+    }
+    _ -> needs_expected(cx, v)
+  }
+}
+
+## The unified branch-typing predicate (spec §4.6, shared by `if`, staged `if`,
+## and `match`): a branch waits for a sibling's concrete type when its value
+## position is a numeric literal atom or needs an expected type, recursing into
+## nested `if` and `match` so a branch waits only when every sub-branch waits.
+pub(pkg) fn branch_waits(cx: Cx, e: Expr) -> Bool = {
+  let v = branch_value(e)
+  match v {
+    EIf(_, thn, Some(els), _, _) ->
+      branch_waits(cx, thn) && branch_waits(cx, els)
+    EMatch(_, arms, _, _) -> {
+      if len(arms) == 0 { return false }
+      for arm in arms {
+        if not branch_waits(cx, arm.body) { return false }
+      }
+      true
+    }
+    _ -> is_lit_atom(v) || needs_expected(cx, v)
+  }
+}
+
 ## The same question for one list-literal element. A spread asks it of its
-## operand -- `..[]` is exactly as undecidable alone as `[]` is -- and a
-## conditional element asks it of its bodies, under the rule the literal
-## itself uses: one body that types on its own settles the element, so the
-## whole form needs an expectation only when every body does.
+## operand (`..[]` is exactly as undecidable alone as `[]` is), and a
+## conditional element asks it of its bodies under `value_needs_expected`: one
+## body that types on its own settles the element, so the whole form needs an
+## expectation only when every body does.
 pub(pkg) fn needs_expected_elem(cx: Cx, x: ListElem) -> Bool =
   match x {
     LeExpr(e) -> needs_expected(cx, e)
     LeSpread(e, _, _) -> needs_expected(cx, e)
     LeIf(arms, _, _) -> {
       for a in arms {
-        if not needs_expected(cx, if_body_value(a.body)) { return false }
+        if not value_needs_expected(cx, a.body) { return false }
       }
       true
     }
-  }
-
-## What an `if` body produces, with a one-expression block peeled off.
-##
-## The parser always makes an `if` body a block (`if_expr` calls `block_expr`),
-## and `needs_expected` has no `EBlock` arm -- it falls to the wildcard and
-## answers false. So without this peel the arm above could never return true,
-## and `[if c { None }, Some(1)]` would be refused while `[None, Some(1)]` and
-## `[..[], Some(1)]` are accepted: a rule written and never able to fire.
-##
-## Peeled here rather than by giving `needs_expected` an `EBlock` arm, which
-## would re-order the two rounds for every argument and every match arm in the
-## tree. `[{ None }, Some(1)]` is refused for the same missing arm and stays
-## refused; that is the pre-existing shape, not this one.
-fn if_body_value(e: Expr) -> Expr =
-  match e {
-    EBlock(stmts, tail, _, _) ->
-      match tail {
-        Some(t) -> if len(stmts) == 0 { t } else { e }
-        None -> e
-      }
-    _ -> e
   }
 
 ## A top-level function or builtin used as a value; generics need the expected
@@ -6220,10 +6251,10 @@ fn check_if(
     cx2 = cerr(cx2, "if condition must be Bool, got " ++ text,
       e_lo(cond), e_hi(cond))
   }
-  let (cx3, tt, thnx) = check_expr(cx2, thn, expected)
   match els {
     None -> {
       # no else: statement position only, branch must be Unit
+      let (cx3, tt, thnx) = check_expr(cx2, thn, expected)
       var cx4 = cx3
       if tt != TyUnit && not is_errorish(tt) {
         let text = ty_show(cx4.adts, tt)
@@ -6234,7 +6265,16 @@ fn check_if(
       (cx4, TyUnit, XIf(cndx, thnx, None, owner_off(cx, lo), owner_off(cx, hi), TyUnit))
     }
     Some(eb) -> {
-      let (cx4, et, ex) = check_expr(cx3, eb, expected)
+      let reverse = expected == None && branch_waits(cx2, thn) && not branch_waits(cx2, eb)
+      let first = if reverse { eb } else { thn }
+      let second = if reverse { thn } else { eb }
+      let (cx3, ft, fx) = check_expr(cx2, first, expected)
+      let next_exp: Option[Ty] = match expected {
+        Some(e) -> Some(e)
+        None -> if not is_errorish(ft) && is_concrete(cx3, ft) { Some(ft) } else { None }
+      }
+      let (cx4, st, sx) = check_expr(cx3, second, next_exp)
+      let (tt, thnx, et, ex) = if reverse { (st, sx, ft, fx) } else { (ft, fx, st, sx) }
       let (cx5, t) = unify_branches(cx4, tt, et, lo, hi, "the if branches")
       (cx5, t, XIf(cndx, thnx, Some(ex), owner_off(cx, lo), owner_off(cx, hi), t))
     }
@@ -10257,14 +10297,6 @@ fn check_staged_arm(cx: Cx, body: Expr, cells: Map[Int, StagedCell], expected: O
     ty_fn([], bt, row, contract), "if-body"), row, popped.staged)
 }
 
-## A branch may infer its result from its sibling. Only the result tail is
-## inspected; names and carried cells still resolve in the single checking pass.
-fn staged_arm_waits(cx: Cx, e: Expr) -> Bool =
-  match e {
-    EBlock(_, Some(t), ..) -> staged_arm_waits(cx, t)
-    _ -> is_lit_atom(e) || needs_expected(cx, e)
-  }
-
 ## Put the branch result into the hidden slot on every normal exit. The slot
 ## is captured only by these two closures, never entered in a user scope.
 fn staged_result_arm(cx: Cx, lam: TExpr, t: Ty, slot: Int, wit: WitRef, lo: Int,
@@ -10305,13 +10337,13 @@ fn check_staged_if(cx: Cx, ct: Ty, cond: TExpr, thn: Expr, els: Option[Expr], ex
   let (cxr, sid) = hidden_local(cx, "\$condition", ct, lo, hi)
   var stmts: List[TStmt] = [TSLet(Some(sid), "\$condition", cond, olo, ohi)]
   let other = match els { Some(e) -> e, None -> EUnit(lo, hi) }
-  let reverse = expected == None && staged_arm_waits(cxr, thn) && not staged_arm_waits(cxr, other)
+  let reverse = expected == None && branch_waits(cxr, thn) && not branch_waits(cxr, other)
   let first = if reverse { other } else { thn }
   let second = if reverse { thn } else { other }
   let (cxt, at, ax, ae, cells) = check_staged_arm(cxr, first, map.empty(), expected, lo, hi)
-  let next_expected = match expected {
+  let next_expected: Option[Ty] = match expected {
     Some(t) -> Some(t)
-    None -> if not is_errorish(at) { Some(at) } else { None }
+    None -> if not is_errorish(at) && is_concrete(cxt, at) { Some(at) } else { None }
   }
   let (cxf, bt, bx, be, shared) = check_staged_arm(cxt, second, cells, next_expected, lo, hi)
   let (tt, et) = if reverse { (bt, at) } else { (at, bt) }
@@ -14437,7 +14469,7 @@ fn check_match(
   var order: List[Int] = []
   var oi = 0
   for arm in arms {
-    let d = needs_expected(cx1, arm.body)
+    let d = expected == None && branch_waits(cx1, arm.body)
     defer_at = defer_at ++ [d]
     if not d { order = order ++ [oi] }
     oi = oi + 1
@@ -14470,7 +14502,7 @@ fn check_match(
     # prefer the match's own expected; else the result inferred from concrete arms
     let arm_exp: Option[Ty] = match expected {
       Some(e) -> Some(e)
-      None -> if result != TyNever && is_concrete(cx1, result) { Some(result) } else { None }
+      None -> if not is_errorish(result) && is_concrete(cx1, result) { Some(result) } else { None }
     }
     let (cxb, bt, bx) = check_expr(cx1, arm.body, arm_exp)
     cx1 = cxb
@@ -20157,4 +20189,98 @@ test "carried contents preserve ordinary scalars and real resource support" {
       assert capture.equal(solved.value, expected)
     }
   }
+}
+
+fn check_branch_src(src: String) -> Cx !io = {
+  let (md, pdiags) = parser.parse_module(src)
+  if len(pdiags) != 0 { panic("check_branch_src: parse failed") }
+  let env: Map[String, ModExports] = map.empty()
+  let (cx, _) = check_module(seed_prelude(test_cx()), md, env)
+  cx
+}
+
+test "sibling branch typing accepts T1 to T12 across if and match" {
+  let src =
+    "pub type Tree[T] = Leaf | Node(val: T, left: Tree[T], right: Tree[T])\n" ++
+    "fn id[T](x: T) -> T = x\n" ++
+    "fn describe[T](x: Option[T]) -> Int = match x { Some(_) -> 1\n None -> 0 }\n" ++
+    "fn take_ints(xs: List[Int]) -> Int = 1\n" ++
+    "fn take_tree(t: Tree[Int]) -> Int = 1\n" ++
+    "fn take_res(r: Result[Int, String]) -> Int = 1\n" ++
+    "fn parse_pos(s: String) -> Result[Int, String] = if s == \"1\" { Ok(1) } else { Err(\"bad\") }\n" ++
+    "pub fn t1_t2(flag: Bool, now: Int) -> Int = {\n" ++
+    "  let a = if flag { None } else { Some(now + 1) }\n" ++
+    "  let b = if flag { Some(now + 1) } else { None }\n" ++
+    "  describe(a) + describe(b)\n" ++
+    "}\n" ++
+    "pub fn t3_else_if(k: Int) -> Int = {\n" ++
+    "  let a = if k == 0 { None } else if k == 1 { Some(1) } else { Some(2) }\n" ++
+    "  let b = if k == 0 { Some(1) } else if k == 1 { None } else { Some(2) }\n" ++
+    "  let c = if k == 0 { Some(1) } else if k == 1 { Some(2) } else { None }\n" ++
+    "  let d = if k == 0 { None } else if k == 1 { None } else { Some(3) }\n" ++
+    "  describe(a) + describe(b) + describe(c) + describe(d)\n" ++
+    "}\n" ++
+    "pub fn t4_t5(a: Bool, b: Bool, now: Int) -> Int = {\n" ++
+    "  let x = if a { let y = now + 1\n let _ = y\n None } else { Some(now) }\n" ++
+    "  let z = if a { if b { None } else { None } } else { Some(1) }\n" ++
+    "  describe(x) + describe(z)\n" ++
+    "}\n" ++
+    "pub fn t6_t7(k: Int, flag: Bool) -> Int = {\n" ++
+    "  let m1 = match k { 0 -> { None }\n _ -> Some(k) }\n" ++
+    "  let m2 = match k { 0 -> { if flag { None } else { None } }\n _ -> Some(k) }\n" ++
+    "  let m3 = match k { 0 -> None\n 1 -> Some(k)\n _ -> None }\n" ++
+    "  describe(m1) + describe(m2) + describe(m3)\n" ++
+    "}\n" ++
+    "pub fn t8_t9_fn_lam(flag: Bool) -> Int = {\n" ++
+    "  let l1 = if flag { [] } else { [1, 2] }\n" ++
+    "  let l2 = if flag { [1, 2] } else { [] }\n" ++
+    "  let t1 = if flag { Leaf } else { Node(val = 1, left = Leaf, right = Leaf) }\n" ++
+    "  let t2 = if flag { Node(val = 1, left = Leaf, right = Leaf) } else { Leaf }\n" ++
+    "  let f1 = if flag { id } else { (n: Int) => n + 1 }\n" ++
+    "  let f2 = if flag { (n) => n + 1 } else { (n: Int) => n + 2 }\n" ++
+    "  take_ints(l1) + take_ints(l2) + take_tree(t1) + take_tree(t2) + f1(1) + f2(2)\n" ++
+    "}\n" ++
+    "pub fn t10_t11_t12(flag: Bool, k: Int, s: String, xf: Float) -> Float = {\n" ++
+    "  let _ = describe(if flag { None } else { Some(42) })\n" ++
+    "  let r = if flag { parse_pos(s) } else { Ok(1) }\n" ++
+    "  let _ = take_res(r)\n" ++
+    "  let a = if flag { 0 } else { xf }\n" ++
+    "  let b = match k { 0 -> 0\n _ -> xf }\n" ++
+    "  a + b\n" ++
+    "}\n"
+  let cx = check_branch_src(src)
+  assert len(cx.diags) == 0
+}
+
+test "sibling branch typing preserves diagnostics on N1 to N5" {
+  let c1 = check_branch_src("pub fn f(c: Bool) -> Int = { let x = if c { None } else { None }\n 1 }\n")
+  assert len(c1.diags) == 2
+  assert c1.diags[0].msg == "cannot infer type parameter(s) T for `None`"
+  assert c1.diags[1].msg == "cannot infer type parameter(s) T for `None`"
+  assert c1.diags[0].lo < c1.diags[1].lo
+
+  let c2 = check_branch_src("pub fn f(c: Bool) -> Int = { let x = if c { Ok(1) } else { Err(\"e\") }\n 1 }\n")
+  assert len(c2.diags) == 2
+  assert c2.diags[0].msg == "cannot infer type parameter(s) E for `Ok`"
+  assert c2.diags[1].msg == "cannot infer type parameter(s) T for `Err`"
+  assert c2.diags[0].lo < c2.diags[1].lo
+
+  let c3 = check_branch_src("pub fn f(c: Bool) -> Int = { let x = if c { None } else { return 0 }\n 1 }\n")
+  assert len(c3.diags) == 2
+  assert c3.diags[0].msg == "cannot infer type parameter(s) T for `None`"
+  assert c3.diags[1].msg == "cannot bind Never (this expression does not return)"
+
+  let c4 = check_branch_src(
+    "fn parse_pos(s: String) -> Result[Int, String] = if s == \"1\" { Ok(1) } else { Err(\"bad\") }\n" ++
+      "pub fn f(c: Bool, s: String) -> Int = { let x = if c { Ok(1) } else { parse_pos(s) }\n 1 }\n")
+  assert len(c4.diags) == 1
+  assert c4.diags[0].msg == "cannot infer type parameter(s) E for `Ok`"
+
+  let c5 = check_branch_src("pub fn f(c: Bool) -> Int = { let x = if c { Some(2) } else { Some(1.5) }\n 1 }\n")
+  assert len(c5.diags) == 1
+  assert c5.diags[0].msg == "field `value` of `Some` is Int, got Float"
+
+  let c5b = check_branch_src("pub fn f(c: Bool, a: Option[Int], b: Option[Float]) -> Int = { let x = if c { a } else { b }\n 1 }\n")
+  assert len(c5b.diags) == 1
+  assert c5b.diags[0].msg == "the if branches have mismatched types: Option[Int] vs Option[Float]"
 }
