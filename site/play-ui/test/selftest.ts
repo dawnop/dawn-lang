@@ -58,6 +58,7 @@ import { playEndpoints } from '../src/endpoints'
 import { compileViewTests } from './compile-selftest'
 import { panesTests } from './panes-selftest'
 import { draftTests } from './draft-selftest'
+import { routeTests } from './route-selftest'
 
 let fails = 0
 function expect(name: string, got: unknown, want: unknown) {
@@ -1215,6 +1216,7 @@ fails += await docRenderTests(expect)
 fails += sanitizeTests(expect)
 fails += panesTests(expect)
 fails += draftTests(expect)
+fails += await routeTests(expect)
 
 console.log(fails === 0 ? 'ALL PASS' : `${fails} FAILURES`)
 process.exit(fails === 0 ? 0 : 1)
