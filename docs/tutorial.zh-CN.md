@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/tutorial.md @ f9b84a3045cf13fa -->
+<!-- doc-check: translation-of docs/tutorial.md @ 3c27c30ba085fe73 -->
 
 # Dawn 教程
 
@@ -23,7 +23,7 @@
 
 ## 1. 安装与第一个程序
 
-按[安装说明](https://github.com/dawnop/dawn-lang/blob/main/README.zh-CN.md#安装)下载同一 release tag 的文件，校验 checksum 与
+按[安装说明](https://github.com/dawnlang-org/dawn-lang/blob/main/README.zh-CN.md#安装)下载同一 release tag 的文件，校验 checksum 与
 native 元数据。显式选择入口：
 
 | 入口 | 运行身份 |
@@ -62,7 +62,7 @@ VS Code 默认启动 `dawn lsp`。把 `dawn.lspPath` 设为检出中 `bin/dawn` 
 `DAWN_SEED_CHAIN=jar`。使用显式 JVM release 时，把 `dawn.lspPath` 设为 `java`，把 `dawn.lspArgs` 设为
 `["-jar", "/absolute/versioned/dawn-selfhost.jar"]`；JDK 参数放在 `-jar` 之前。扩展在末尾追加
 `lsp`，不经 shell 逐元素传递原始参数，任一配置变化都会重启服务。Neovim 与 Helix 的 argv 数组
-见[编辑器集成](https://github.com/dawnop/dawn-lang/tree/main/editors)。
+见[编辑器集成](https://github.com/dawnlang-org/dawn-lang/tree/main/editors)。
 
 第一个程序。函数默认是纯的；碰 IO（这里是打印）必须在签名标 `!io`：
 
@@ -1401,7 +1401,7 @@ error: `shout` is package-private to package `greet`
 
 ```toml
 [deps.json]
-url = "https://github.com/dawnop/dawn-lang/archive/refs/tags/v0.7.0.zip"
+url = "https://github.com/dawnlang-org/dawn-lang/archive/refs/tags/v0.7.0.zip"
 version = "1.0.0"
 hash = "d1:<sha256>"          # 解包后文件树的内容哈希
 subdir = "packages/json"      # 包在归档里的位置

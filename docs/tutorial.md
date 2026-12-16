@@ -24,7 +24,7 @@ packages and to the targets a program compiles for, and last to kernels for a GP
 
 ## 1. Installing, and the first program
 
-Follow the [installation instructions](https://github.com/dawnop/dawn-lang#install) to download one
+Follow the [installation instructions](https://github.com/dawnlang-org/dawn-lang#install) to download one
 release tag and verify its checksums and native metadata. Choose the entry point
 explicitly:
 
@@ -68,7 +68,7 @@ checkout session, start the editor with `DAWN_SEED_CHAIN=jar` in its environment
 For an explicit JVM release, set `dawn.lspPath` to `java` and `dawn.lspArgs` to
 `["-jar", "/absolute/versioned/dawn-selfhost.jar"]`; JDK options go before `-jar`.
 The extension appends `lsp`, passes literal argv elements without a shell, and
-restarts when either setting changes. See [editor integration](https://github.com/dawnop/dawn-lang/tree/main/editors)
+restarts when either setting changes. See [editor integration](https://github.com/dawnlang-org/dawn-lang/tree/main/editors)
 for Neovim and Helix argv arrays.
 
 The first program. Functions are pure by default; touching IO — printing, here —
@@ -1501,7 +1501,7 @@ pinned by the hash of what it unpacks to:
 
 ```toml
 [deps.json]
-url = "https://github.com/dawnop/dawn-lang/archive/refs/tags/v0.7.0.zip"
+url = "https://github.com/dawnlang-org/dawn-lang/archive/refs/tags/v0.7.0.zip"
 version = "1.0.0"
 hash = "d1:<sha256>"          # content hash of the unpacked file tree
 subdir = "packages/json"      # where the package sits inside the archive

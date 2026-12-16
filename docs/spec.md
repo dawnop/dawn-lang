@@ -3498,7 +3498,7 @@ sqlite = "org.xerial:sqlite-jdbc:3.36.0.3"      # 精确坐标；禁 SNAPSHOT、
 web = "../packages/web"
 
 [deps.json]                                     # 或远端归档（zip / tar.gz）
-url = "https://github.com/dawnop/dawn-lang/archive/refs/tags/v0.7.0.zip"
+url = "https://github.com/dawnlang-org/dawn-lang/archive/refs/tags/v0.7.0.zip"
 version = "1.0.0"                               # 严格 x.y.z；版本求解 = MVS
 hash = "d1:<sha256>"                            # 解包文件树的内容哈希，即包身份
 subdir = "packages/json"                        # 归档内的包根（可选）

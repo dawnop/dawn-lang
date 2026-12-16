@@ -505,7 +505,7 @@ GPU and no driver.
 官方 wheel 的 SHA-256、包版本及工具版本；升级不重录文本或字节 golden。
 
 13.4.92 在部分目标上会错编含 `break` 的循环
-（[#558](https://github.com/dawnop/dawn-lang/issues/558)、
+（[#558](https://github.com/dawnlang-org/dawn-lang/issues/558)、
 [NVIDIA/cuda-tile#25](https://github.com/NVIDIA/cuda-tile/issues/25)）。13.5.37 已修复该问题，
 `assemble` 与设备录制都使用 `--gpu-name <target>` 和默认 O3。旧 pin 不再支持，已删除旧版
 绕行和 `tileiras_args`、`assembler_defect`、`has_break_loop` 接口；不保留兼容包装。
