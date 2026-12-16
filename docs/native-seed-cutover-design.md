@@ -1257,6 +1257,8 @@ run/attempt/job/step、step_sha256、archive_sha256、step_log_sha256，再加 c
 不参与形态比较；compilation schema 2 只绑定配方身份，不绑定完整环境。仅 image 变化不重起，recipe 变化重起。
 实际秒数逐次保留，正常运行时间抖动不视作新增准备操作；准备次数/阶段/下载策略变化或超出登记预算
 均拒绝续窗。新形态从其第一次执行重起，即使后来恢复旧形态也不能拼接旧窗口；旧表永久保留。
+带未开始 job（0 step 且结论为 cancelled 或 skipped）的部分执行 attempt 只在与当前段全部其余形态字段、
+job 集合及已开始 job 的实际 step 列表逐项兼容时暂停窗口，永不开启或延长窗口；任何已观测差异（含 0 step 的 failure）仍开新段。
 控制或 docs 变更只有上述键均不变才可续窗。相同 recipe 下 B 不同须停交容器方案。
 
 机器结果分别给出 ≥7 日、≥10 成功、native 归因失败零（有 unknown 时为 null）、当前窗口起点与
@@ -1564,6 +1566,9 @@ and the registered preparation strategy/budget. Recipe and lock digests are mand
 Images remain validated against Actions logs and retained per job, along with the environment
 digest. An image-only or non-recipe environment change keeps the window; recipe, lock, compilation
 or step changes start a new segment. Returning to a previous shape cannot join old segments.
+A partial-execution attempt whose only step differences are unstarted cancelled or skipped jobs
+may pause a compatible active window, never open or extend one; any observed native field, job
+set, started-job step or zero-step failure difference still starts a new segment.
 Unknown image, cancellation, reruns, attribution and same-recipe B drift retain their strict rules.
 
 `orchestration.pairs` requires every registered group/root, a distinct successful Actions job,

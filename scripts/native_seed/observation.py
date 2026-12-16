@@ -22,6 +22,14 @@ WATCHED = {
 }
 
 
+def compatible(partial, full, unstarted):
+    """True when partial matches full everywhere except unstarted empty jobs."""
+    if {k: v for k, v in partial.items() if k != 'actual_steps'} != {k: v for k, v in full.items() if k != 'actual_steps'}:
+        return False
+    a, b = partial['actual_steps'], full['actual_steps']
+    return set(a) == set(b) and all(a[n] == b[n] or (n in unstarted and not a[n]) for n in a)
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
@@ -85,7 +93,7 @@ def readiness(raw, *, reviews=None, pair_audit=None):
     for row in report['records']:
         records.setdefault((row['run'], row['attempt']), []).append(row)
     ledger, windows, native_failures, unresolved, equivalence = [], [], [], [], {}
-    current = None
+    current, current_shape = None, None
     for entry in sorted(report['raw_attempts'], key=lambda e: (instant(e['run']['created_at']),
                                                               e['run']['id'], e['run']['run_attempt'])):
         run = entry['run']
@@ -221,10 +229,24 @@ def readiness(raw, *, reviews=None, pair_audit=None):
         # alone pauses counting, as it does not prove an execution shape changed.
         if key is None:
             if not cancelled:
-                current = None
+                current, current_shape = None, None
             continue
+        unstarted = {job_name(j) for j in jobs
+                     if not j.get('steps') and j.get('conclusion') in ('cancelled', 'skipped')}
+        if unstarted and (current is None or current['shape_sha256'] != key):
+            # A job that never started reports no steps; its declared steps stay
+            # bound by job_steps. Such partial evidence may pause a window, never
+            # open or extend one; any started job or native field that differs
+            # still starts a new segment.
+            if current is None:
+                reasons.append('partial_execution_without_window')
+                continue
+            if compatible(shape, current_shape, unstarted):
+                reasons.append('partial_execution_compatible_with_window')
+                continue
         if current is None or current['shape_sha256'] != key:
             current = {'start': run['created_at'], 'shape_sha256': key, 'runs': [], 'sample_days': []}
+            current_shape = shape
             windows.append(current)
         if eligible:
             current['runs'].append(rid)
