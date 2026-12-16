@@ -1,6 +1,6 @@
 # GPU N1b：F32 输入、F32 累加 GEMM
 
-> 状态：**proposed**。动码前的数值合同、oracle 推导与验收边界；验收完成后更新为 current，若触发停止判据则转为拒绝/研究状态。
+> 状态：**current**。实现和三卡设备对账已完成，最终门禁与 CI 随 PR 验收。
 
 本刀复用 `GemmElem[D]` 与其关联类型 `D.Acc`，在 `scripts/tile-golden/kernels.dawn` 新增 `GemmElem[F32]` 实例，交付 **F32 输入（保留全部 24 位有效位，即 23 位显式尾数）、F32 累加、F32 或 BF16 输出** 的 MMA GEMM，复用既有 identity、启动标量 scale 与 bias+ReLU 到 BF16 三个 epilogue，不修改 `packages/tileir`，不动既有两个 GEMM 家族与既有 golden 字节。
 
@@ -127,14 +127,14 @@ A 的底层缓冲是 `m * k`，**行距是活跃的 `k`**，上取整多出来�
 
   **`f16gemm-no-pad` 的架构相关例外**：该负控去掉 `gemm_record_with` 两个操作数的 `PadZero`，
   预期越界读到毒值。三卡实测：`.tilebc` 层面，三卡上该变异体对每个形状的 `scale`/`bias`（`trace4`）
-  字节都确实发生了移动，`identity`（`trace3`）字节逐一比对完全不变——变异体不是空变异体，
+  字节都确实发生了移动，`identity`（`trace3`）字节逐一比对完全不变，说明变异体不是空变异体，
   `run.sh` 在设备执行前就核对这一点。但数值层面只有 `sm_100` 读到毒值变红（`64x64x17` 档的
   `scale`/`bias` 两项 `nonfinite > 0`）；同一份（已确认移动过的）`.tilebc` 在 `sm_90` 与本机 `sm_86`
   上答案与正确实现逐位相同，`tiers exact=48 tolerance=6` 全绿，与另外 11 条负控在这两张卡上
   都如期变红形成对照（§6 三卡录账表）。两张独立架构（Hopper、Ampere）给出一致结论、且与
   Blackwell 相反，判定为 `tileiras 13.5.37` 对 `pad = NoPadding` 的越界读在不同架构上代码生成不同
   （Blackwell 确实发出越界读指令并落到毒值区，另两边大概率把该读 predicate 掉、寄存器按零处理），
-  不是 F32 GEMM 实现或数值合同本身的问题——O1 至 O11 在三卡上都已验证 exact 档误差恰为 `0.0`。
+  不是 F32 GEMM 实现或数值合同本身的问题，O1 至 O11 在三卡上都已验证 exact 档误差恰为 `0.0`。
   `run.sh` 对这条负控按架构分流：`sm_100` 仍硬性要求该负控数值变红（一如既往，不放宽）；
   `sm_90`/`sm_86` 上若数值确实变红（例如未来 `tileiras` 版本改变代码生成）则按 `PASS` 记账，
   若数值与正确实现一致则打印 `SKIP`（绝不记 `PASS`），理由文本写明「`.tilebc` 已移动但答案未变」。
