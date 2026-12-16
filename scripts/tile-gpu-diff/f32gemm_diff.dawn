@@ -40,7 +40,7 @@
 # Every input buffer, the bias row included, ends in +inf poison, and the
 # poison length is computed from the receipt's own tiles rather than inherited:
 # dropping PadZero lets A be read over ceil(m/tm)*tm by ceil(k/tk)*tk and B
-# over ceil(k/tk)*tk by ceil(n/tn)*tn, whose worst case over these six shapes
+# over ceil(k/tk)*tk by ceil(n/tn)*tn, whose worst case over these seven shapes
 # is 73841 elements on the 256x128x64 plan, well past f16gemm_diff.dawn's
 # static 65536. Every output keeps 512 sentinel rows, which covers the largest
 # rounded-up output any of these plans can write (256x128 over a 64x64 shape
@@ -72,7 +72,7 @@ fn round_up(x: Int, t: Int) -> Int = (x + t - 1) / t * t
 fn pow2_at_least(n: Int) -> Int = list.fold(range(0, 40), 1, (v, _i) => if v >= n { v } else { v * 2 })
 fn signum(positive: Bool) -> Float = if positive { 1.0 } else { -1.0 }
 
-fn shapes() -> List[(Int, Int, Int)] = [(256, 256, 256), (301, 256, 256), (256, 203, 256), (256, 256, 299), (301, 203, 299), (64, 64, 17)]
+fn shapes() -> List[(Int, Int, Int)] = [(256, 256, 256), (301, 256, 256), (256, 203, 256), (256, 256, 299), (301, 203, 299), (64, 64, 17), (64, 64, 13)]
 fn matrix(rows: Int, cols: Int, f: fn(Int, Int) -> Float) -> List[Float] = list.map(range(0, rows * cols), x => f(x / cols, x % cols))
 
 # The K positions every witness corpus places its terms on: the first column,

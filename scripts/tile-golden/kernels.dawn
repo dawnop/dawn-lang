@@ -768,8 +768,12 @@ pub fn f16gemm_shapes() -> List[MmShape] = [mm_shape(),
   MmShape { m = 256, n = 256, k = 299 }, mm_tail_shape(), MmShape { m = 64, n = 64, k = 17 }]
 
 # The F32 GEMM device corpus reuses the same six shapes (K <= 299 keeps all
-# exact lattice partial sums below 2^24 in any reduction order).
-pub fn f32gemm_shapes() -> List[MmShape] = f16gemm_shapes()
+# exact lattice partial sums below 2^24 in any reduction order) and adds a
+# seventh whose K is below one tile on every F32 plan. Shape 5 stopped being
+# short when the F32 plans moved to tk = 16 (K = 17 is then two K blocks), and
+# the carry-corruption controls need a shape on which a carried accumulator
+# cannot exist, so that their mutants stay green there.
+pub fn f32gemm_shapes() -> List[MmShape] = f16gemm_shapes() ++ [MmShape { m = 64, n = 64, k = 13 }]
 
 # The batched GEMM: BMM_B independent 64x64 products in 32x32 tiles, the
 # batch on the grid's THIRD axis. leetgpu 30.
