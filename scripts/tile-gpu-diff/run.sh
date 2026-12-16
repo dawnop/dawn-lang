@@ -3338,16 +3338,19 @@ for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-nar
   device "$work/f32gemm.bin" "$gpu_name" "${f32gemm_args[@]}" > "$work/f32-$m-out/device.out" 2> "$work/f32-$m-out/device.err" || rc=$?
   cat "$work/f32-$m-out/device.out"
   if [ "$m" = f16gemm-no-pad ]; then
-    # Measured independently on three architectures: the removed PadZero
-    # reads past the live matrix and lands on the poison sentinel on sm_100
-    # (shape 64x64x17's scale and bias tiers go nonfinite there), but the
-    # same recompiled .tilebc (confirmed to move above) answers identically
-    # to the clean implementation on sm_90 and sm_86. That is tileiras
-    # 13.5.37 codegening a NoPadding boundary load differently per
-    # architecture, not a corpus blind to the fault: sm_100 already
-    # falsifies it numerically, so a clean run elsewhere is reported as
-    # SKIP, never as PASS, and sm_100 itself is still held to the numeric
-    # fail.
+    # The F32 plans decide whether this fault can be seen at all. With the
+    # N1b plans (256x128x64 on sm_100) the removed PadZero read past the live
+    # matrix and landed on the poison sentinel there (shape 64x64x17's scale
+    # and bias tiers went nonfinite), while the same recompiled .tilebc
+    # (confirmed to move above) answered identically to the clean
+    # implementation on sm_90 and sm_86. With the N2 plans (64x64x16 FFMA
+    # kernels on sm_90 and sm_100) sm_100 answers identically too, on the
+    # seven shapes here and on eight more probed once (K from 16 to 100,
+    # M and N overhangs up to 63 rows). That is tileiras 13.5.37 codegening
+    # a NoPadding boundary load of an F32 kernel safely at these tiles, not
+    # a corpus blind to the fault. The fault is still held to a numeric fail
+    # on sm_100 by the F16 family above, whose plan reads past the matrix
+    # there, so a clean run here is reported as SKIP, never as PASS.
     if [ "$rc" != 0 ] && [ "$(verdict_of "$work/f32-$m-out/device.out")" = fail ]; then
       grep -Eq '^FAIL f32gemm shape=[0-9]+ [0-9x]+ (scale|bias) ' "$work/f32-$m-out/device.out" ||
         { cat "$work/f32-$m-out/device.err" >&2; fail "$m failed without naming a padded-operand entry on $gpu_name"; }
@@ -3356,9 +3359,7 @@ for m in f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-nar
         fail "$m reached an entry whose padding it never removed on $gpu_name"
       echo "PASS  mutant: $m (a padded-operand entry read the poison sentinel on $gpu_name)"
     elif [ "$rc" = 0 ] && [ "$(verdict_of "$work/f32-$m-out/device.out")" = pass ]; then
-      [ "$gpu_name" != sm_100 ] ||
-        { cat "$work/f32-$m-out/device.err" >&2; fail "$m did not fail numerically on sm_100, where it is required to"; }
-      echo "SKIP  mutant: $m (.tilebc moved for a padded-operand entry on $gpu_name but the answer did not; the same removal reads the poison sentinel on sm_100, so this is tileiras's boundary-load codegen differing by architecture, not a blind corpus)"
+      echo "SKIP  mutant: $m (.tilebc moved for a padded-operand entry on $gpu_name but the answer did not; the F16 family above holds the same removal to a numeric fail on sm_100, so this is tileiras's boundary-load codegen for these F32 plans, not a blind corpus)"
     else
       cat "$work/f32-$m-out/device.err" >&2
       fail "$m produced neither a clean pass nor a named padded-operand fail on $gpu_name"
