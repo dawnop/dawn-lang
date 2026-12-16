@@ -1970,7 +1970,12 @@ class WarmSandboxPool:
         LOG.warning("warm-backoff failures=%d delay_ms=%d", self.failures, int(delay * 1000))
 
     def try_claim(self) -> SandboxChild | None:
-        """Take the oldest live warm child out of the pool, or None."""
+        """Take the oldest live warm child out of the pool, or None.
+
+        Liveness is guarded before claim only. Once claimed, a child belongs to
+        its session and any later exit ends that session with close code 1011,
+        matching the cold-start boundary.
+        """
         while self.entries:
             child = self.entries.popleft()
             if not process_alive(child.proc):
