@@ -428,6 +428,60 @@ class ReaderControls(unittest.TestCase):
         got = self.read(history())
         self.assertFalse(got['production_authorized'])
 
+    def _make_partial_cancelled(self, entry, *, job_index=-1, conclusion='cancelled'):
+        entry['run']['conclusion'] = 'cancelled' if conclusion == 'cancelled' else 'failure'
+        target = entry['jobs_pages'][0]['jobs'][job_index]
+        target['conclusion'] = conclusion
+        target['steps'] = []
+        return target
+
+    def test_partial_cancelled_unstarted_job_pauses_window(self):
+        # R1: a cancelled attempt with an unstarted job pauses without splitting.
+        raw = history(count=11)
+        self._make_partial_cancelled(raw['raw_attempts'][5])
+        got = self.read(raw)
+        self.assertEqual(len(got['windows']), 1)
+        self.assertEqual(got['successful_main_pushes'], 10)
+        self.assertTrue(got['observation_ready'])
+        self.assertIn('partial_execution_compatible_with_window', got['ledger'][5]['reasons'])
+
+    def test_partial_execution_with_different_compilation_still_splits(self):
+        # C1: differing native identity in a partial run still starts a new segment.
+        raw = history(count=11)
+        self._make_partial_cancelled(raw['raw_attempts'][5])
+        raw['raw_attempts'][5]['native_observation']['compilation_sha256'] = '9' * 64
+        got = self.read(raw)
+        self.assertGreater(len(got['windows']), 1)
+        self.assertLess(got['successful_main_pushes'], 10)
+        self.assertFalse(got['observation_ready'])
+
+    def test_partial_execution_with_started_step_change_still_splits(self):
+        # C2: a step rename on a started job in a partial run still starts a new segment.
+        raw = history(count=11)
+        self._make_partial_cancelled(raw['raw_attempts'][5])
+        raw['raw_attempts'][5]['jobs_pages'][0]['jobs'][0]['steps'][-1]['name'] += ' changed'
+        got = self.read(raw)
+        self.assertGreater(len(got['windows']), 1)
+        self.assertLess(got['successful_main_pushes'], 10)
+
+    def test_zero_step_failed_job_is_not_wildcarded(self):
+        # C3: a 0-step job that concluded failure is not partial cancellation and still splits.
+        raw = history(count=11)
+        self._make_partial_cancelled(raw['raw_attempts'][5], conclusion='failure')
+        got = self.read(raw)
+        self.assertGreater(len(got['windows']), 1)
+        self.assertLess(got['successful_main_pushes'], 10)
+
+    def test_partial_execution_cannot_open_window(self):
+        # C4: a partial attempt before any window cannot open a window segment.
+        raw = history(count=11)
+        self._make_partial_cancelled(raw['raw_attempts'][0])
+        got = self.read(raw)
+        self.assertEqual(len(got['windows']), 1)
+        self.assertEqual(got['current_window_start'], raw['raw_attempts'][1]['run']['created_at'])
+        self.assertEqual(got['successful_main_pushes'], 10)
+        self.assertIn('partial_execution_without_window', got['ledger'][0]['reasons'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
