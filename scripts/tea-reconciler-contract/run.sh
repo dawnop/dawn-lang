@@ -49,10 +49,12 @@ cd "$root"
 
 # warm the toolchain first: bin/dawn announces a rebuild on stderr
 ./bin/dawn --version > /dev/null
+dawn_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
+jar="$root/build/dawn-selfhost.jar"
 
 # The positive control. A mutant run whose baseline was already red would
 # report every mutant killed and mean nothing.
-if ! ./bin/dawn test "$here/oracle"; then
+if ! "$dawn_java" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$jar" test "$here/oracle"; then
   echo "FAIL: the differential is red before any mutant was applied" >&2
   exit 1
 fi

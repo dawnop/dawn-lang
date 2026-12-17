@@ -18,9 +18,10 @@
 # mutation per name below, each a literal that must match exactly once, so
 # mutation-anchor-preflight.py proves them before any build as well.
 #
-# Every file is restored after every mutant, including on failure. The restore
-# is from a copy taken here rather than from git, so running this over a dirty
-# tree gives the tree back as it was and not as it was last committed.
+# Each mutant executes inside an isolated temporary copy of the tea packages so
+# the working tree is never edited in place and independent mutants can run in
+# parallel through a bounded worker pool (default min(sched_affinity, 4),
+# overridable via DAWN_TEA_CONTRACT_JOBS).
 set -uo pipefail
 
 # JVM CLI regression oracle; keep this consumer independent of the default chain.
@@ -29,51 +30,26 @@ export DAWN_SEED_CHAIN=jar
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root" || exit 1
 
+if [ -n "${DAWN_TEA_CONTRACT_JOBS:-}" ]; then
+  case "$DAWN_TEA_CONTRACT_JOBS" in
+    *[!0-9]*|0)
+      echo "FAIL: DAWN_TEA_CONTRACT_JOBS must be a positive integer, got '$DAWN_TEA_CONTRACT_JOBS'" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+# Keep explicit references to every mutated source file and test target visible
+# for static gate dependency tracing.
 targets=(
   packages/tea-core/src/diff.dawn
   packages/tea-core/src/walk.dawn
   packages/tea-term/src/widget.dawn
   packages/tea-dom/src/node.dawn
 )
-
-pristine="$(mktemp -d)"
 for t in "${targets[@]}"; do
-  mkdir -p "$pristine/$(dirname "$t")"
-  cp "$t" "$pristine/$t"
+  [ -f "$t" ] || { echo "FAIL: missing target $t" >&2; exit 1; }
 done
-
-restore() {
-  for f in "${targets[@]}"; do cp "$pristine/$f" "$f"; done
-}
-cleanup() {
-  restore
-  rm -rf "$pristine"
-}
-trap cleanup EXIT
-
-# The suites a mutant has to get past: the packages' own blocks, and the
-# differential against the pre-split reconciler. Neither alone is enough --
-# the differential never reaches route/step, and the package blocks have no
-# oracle but themselves.
-#
-# The differential cannot reach the keyed path, and this is worth writing down
-# rather than leaving to be discovered: the pre-split reconciler has no keyed
-# ops to compare against, and the corpus is the terminal vocabulary, which
-# does not implement `key` and so answers the default `None` for every node.
-# What kills the keyed mutants below is the inline suites.
-#
-# One caution about reading a red command as an attribution: `dawn test` on
-# the oracle project also runs `tea_core/diff`'s own blocks, since it depends
-# on the package. So that command going red says the mutant was seen, not that
-# the 484 pairs saw it. Measured over all 32 mutants here, the oracle command
-# reds for 26 and the inline suites red for all 32.
-#
-# Ordered so that a mutant the terminal already sees still costs one run.
-check() {
-  ./bin/dawn test packages/tea-term > /dev/null 2>&1 \
-    && ./bin/dawn test scripts/tea-reconciler-contract/oracle > /dev/null 2>&1 \
-    && ./bin/dawn test packages/tea-dom > /dev/null 2>&1
-}
 
 # The mutants, by their names in mutate.py, in run order.
 mutants=(
@@ -135,27 +111,129 @@ if [ "$registered" != "$(printf '%s\n' "${mutants[@]}")" ]; then
   exit 1
 fi
 
-holes=0
-killed=0
-for name in "${mutants[@]}"; do
-  restore
-  if ! reason="$(python3 scripts/tea-reconciler-contract/mutate.py "$name" . 2>&1)"; then
-    echo "NOT APPLIED: $name ($reason; the mutant is vacuous)"
-    holes=$((holes + 1))
-    continue
-  fi
-  if check; then
-    echo "HOLE: $name survived, the suites do not see it"
-    holes=$((holes + 1))
-  else
-    echo "killed: $name"
-    killed=$((killed + 1))
-  fi
-done
+./bin/dawn --version > /dev/null || exit 1
+dawn_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)" || exit 1
+jar="$root/build/dawn-selfhost.jar"
 
-restore
-if [ "$holes" -ne 0 ]; then
-  echo "FAIL: $holes of ${#mutants[@]} mutant(s) unaccounted for" >&2
-  exit 1
-fi
-echo "PASS  $killed/${#mutants[@]} mutant(s) killed"
+work="$(mktemp -d "${TMPDIR:-/tmp}/tea-mutants.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+mutate_py="$root/scripts/tea-reconciler-contract/mutate.py"
+oracle_dir="$root/scripts/tea-reconciler-contract/oracle"
+tea_core_dir="$root/packages/tea-core"
+tea_term_dir="$root/packages/tea-term"
+tea_dom_dir="$root/packages/tea-dom"
+json_dir="$root/packages/json"
+
+python3 -B - \
+  "$dawn_java" "$jar" "$work" "$mutate_py" "$oracle_dir" \
+  "$tea_core_dir" "$tea_term_dir" "$tea_dom_dir" "$json_dir" \
+  "${mutants[@]}" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+(
+    dawn_java,
+    jar,
+    work_str,
+    mutate_py,
+    oracle_dir,
+    tea_core_dir,
+    tea_term_dir,
+    tea_dom_dir,
+    json_dir,
+) = sys.argv[1:10]
+mutants = sys.argv[10:]
+work = Path(work_str)
+
+PROBE_JVM = [
+    dawn_java,
+    "-XX:-UsePerfData",
+    "-XX:+UseSerialGC",
+    "-XX:TieredStopAtLevel=1",
+    "-jar",
+    jar,
+]
+
+
+def resolve_jobs() -> int:
+    raw = os.environ.get("DAWN_TEA_CONTRACT_JOBS", "")
+    if raw:
+        if not raw.isdigit() or int(raw) < 1:
+            print(f"FAIL: DAWN_TEA_CONTRACT_JOBS must be a positive integer, got '{raw}'", file=sys.stderr)
+            raise SystemExit(1)
+        return int(raw)
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except AttributeError:
+        avail = os.cpu_count() or 1
+    return max(1, min(avail, 4))
+
+
+def run_one(name: str) -> tuple[str, str]:
+    mdir = work / f"m-{name}"
+    pkgs = mdir / "packages"
+    pkgs.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(tea_core_dir, pkgs / "tea-core")
+    shutil.copytree(tea_term_dir, pkgs / "tea-term")
+    shutil.copytree(tea_dom_dir, pkgs / "tea-dom")
+    (pkgs / "json").symlink_to(json_dir, target_is_directory=True)
+    oracle_parent = mdir / "scripts/tea-reconciler-contract"
+    oracle_parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(oracle_dir, oracle_parent / "oracle")
+
+    try:
+        mut = subprocess.run(
+            ["python3", "-B", mutate_py, name, str(mdir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if mut.returncode != 0:
+            reason = mut.stdout.strip()
+            return "hole", f"NOT APPLIED: {name} ({reason}; the mutant is vacuous)"
+
+        # Ordered so that a mutant the terminal already sees still costs one run.
+        for target in (
+            pkgs / "tea-term",
+            oracle_parent / "oracle",
+            pkgs / "tea-dom",
+        ):
+            r = subprocess.run(
+                [*PROBE_JVM, "test", str(target)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if r.returncode != 0:
+                return "killed", f"killed: {name}"
+        return "hole", f"HOLE: {name} survived, the suites do not see it"
+    finally:
+        shutil.rmtree(mdir, ignore_errors=True)
+
+
+def main() -> None:
+    jobs = resolve_jobs()
+    holes = 0
+    killed = 0
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for status, line in pool.map(run_one, mutants):
+            print(line, flush=True)
+            if status == "killed":
+                killed += 1
+            else:
+                holes += 1
+
+    if holes != 0:
+        print(f"FAIL: {holes} of {len(mutants)} mutant(s) unaccounted for", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"PASS  {killed}/{len(mutants)} mutant(s) killed", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+PY
