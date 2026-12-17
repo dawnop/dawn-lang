@@ -1,0 +1,13 @@
+# RoPE factories only offer BF16, F16 and F32 input impls. Integer inputs
+# must fail in the type checker before any recording or assembly runs.
+use std/int/i32.{I32}
+use std/narrow.{F32}
+use kernels.{Generic, RoPEShape, rope_half_record, rope_interleaved_record}
+
+pub fn no_i32_rope_half() -> Unit = {
+  let _p = rope_half_record("r", I32, F32, Generic, RoPEShape { bh = 2, seq = 16, head_dim = 64, max_seq = 64 })
+}
+
+pub fn no_i32_rope_interleaved() -> Unit = {
+  let _p = rope_interleaved_record("r", I32, F32, Generic, RoPEShape { bh = 2, seq = 16, head_dim = 64, max_seq = 64 })
+}

@@ -568,6 +568,7 @@ kernels=(
   gemm_f32 gemm_f32_sm90 gemm_f32_sm100 gemm_scale_f32 gemm_bias_relu_f32 gemm_f32_tail gemm_f32_tail_sm90 gemm_f32_tail_sm100 gemm_scale_f32_tail gemm_bias_relu_f32_tail gemm_f32_m_tail gemm_f32_n_tail gemm_f32_k_tail gemm_f32_short_k
   rmsnorm_bf16 rmsnorm_bf16_tail rmsnorm_f16_tail rmsnorm_f32_large fused_rmsnorm_bf16_tail fused_rmsnorm_bf16_large fused_rmsnorm_f16_tail fused_rmsnorm_f32_large
   softmax_bf16 softmax_bf16_tail softmax_f16_tail softmax_f32_large causal_softmax_bf16_tail causal_softmax_bf16_large causal_softmax_f16_tail causal_softmax_f32_large
+  rope_half_bf16 rope_half_bf16_narrow rope_half_f16_wide rope_half_f32_long rope_interleaved_bf16 rope_interleaved_bf16_narrow rope_interleaved_f16_wide rope_interleaved_f32_tail
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -742,6 +743,7 @@ mutants=(
   f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-narrowed f32gemm-carry-zeroed
   rmsnorm-type-rejections rmsnorm-div-padded-d rmsnorm-drop-eps rmsnorm-eps-outside-sqrt rmsnorm-narrow-acc rmsnorm-drop-gamma rmsnorm-early-narrow rmsnorm-drop-residual rmsnorm-out-roundup rmsnorm-pad-posinf rmsnorm-no-pad rmsnorm-use-rsqrt
   softmax-type-rejections softmax-no-max-subtract softmax-pad-zero softmax-pad-posinf softmax-no-pad softmax-online-drop-alpha softmax-online-zero-alpha softmax-causal-drop-mask softmax-causal-strict-lt softmax-causal-drop-offset softmax-narrow-acc softmax-out-roundup
+  rope-type-rejections rope-sign-flip-y0 rope-sign-flip-y1 rope-swap-cos-sin rope-drop-pos-offset rope-offset-as-tile rope-half-as-interleaved rope-interleaved-as-half rope-narrow-rotate rope-out-roundup rope-trig-narrow-bf16 rope-drop-y1-store
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -3760,6 +3762,67 @@ if run_item softmax-narrow-acc; then
 fi
 if run_item softmax-out-roundup; then
   gemm_mutant softmax-out-roundup causal_softmax_bf16_large
+fi
+
+if run_item rope-type-rejections; then
+  # RoPE refuses unsupported integer inputs at check time and invalid
+  # shape, head_dim or block_s parameters at recording time.
+  project "$work/rope-rejected" "$root/packages/tileir"
+  mv "$work/rope-rejected/src/main.dawn" "$work/rope-rejected/src/kernels.dawn"
+  cp "$here/rope-rejected.dawn" "$work/rope-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/rope-rejected" > "$work/rope-rejected.out" 2>&1; then
+    fail "rope-type-rejections: invalid RoPE input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/rope-rejected.out" > "$work/rope-rejected.errors"
+  cmp -s "$here/rope-rejected.expected" "$work/rope-rejected.errors" || {
+    diff -u "$here/rope-rejected.expected" "$work/rope-rejected.errors" >&2 || true
+    fail "rope-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/rope-domain" "$root/packages/tileir"
+  for probe in zero_bh zero_seq max_seq_lt_seq head_dim_96 block_non_pow2 block_too_large; do
+    if "$root/bin/dawn" run "$work/rope-domain" -- --rope-domain-probe "$probe" > "$work/rope-domain.$probe.out" 2>&1; then
+      fail "rope-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/rope-domain" -- --rope-domain-probe ok_all > "$work/rope-domain.ok.out" 2>&1 || {
+    cat "$work/rope-domain.ok.out" >&2
+    fail "rope-type-rejections: legal BF16/F16/F32 positive controls failed"
+  }
+  echo "PASS  rope factory: I32 input and invalid shape/head_dim/block_s domains refused; legal BF16/F16/F32 accepted"
+fi
+
+if run_item rope-sign-flip-y0; then
+  gemm_mutant rope-sign-flip-y0 rope_half_bf16
+fi
+if run_item rope-sign-flip-y1; then
+  gemm_mutant rope-sign-flip-y1 rope_half_bf16
+fi
+if run_item rope-swap-cos-sin; then
+  gemm_mutant rope-swap-cos-sin rope_half_bf16
+fi
+if run_item rope-drop-pos-offset; then
+  gemm_mutant rope-drop-pos-offset rope_half_bf16
+fi
+if run_item rope-offset-as-tile; then
+  gemm_mutant rope-offset-as-tile rope_half_bf16
+fi
+if run_item rope-half-as-interleaved; then
+  gemm_mutant rope-half-as-interleaved rope_half_bf16
+fi
+if run_item rope-interleaved-as-half; then
+  gemm_mutant rope-interleaved-as-half rope_interleaved_bf16
+fi
+if run_item rope-narrow-rotate; then
+  gemm_mutant rope-narrow-rotate rope_half_bf16
+fi
+if run_item rope-out-roundup; then
+  gemm_mutant rope-out-roundup rope_half_bf16
+fi
+if run_item rope-trig-narrow-bf16; then
+  gemm_mutant rope-trig-narrow-bf16 rope_half_bf16
+fi
+if run_item rope-drop-y1-store; then
+  gemm_mutant rope-drop-y1-store rope_half_bf16
 fi
 
 if run_item gemm-bias-after-convert; then
