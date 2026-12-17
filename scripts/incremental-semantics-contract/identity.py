@@ -9,122 +9,102 @@ its files, in registry order.
 """
 import re
 import runpy
-import shutil
 import tempfile
 import time
 from pathlib import Path
 
-from cold import HERE, ROOT, apply, owned, run
+from cold import HERE, ROOT, apply, owned, run, run_in_slots
 
 
 def main():
     started = time.monotonic()
-    original = (ROOT / "selfhost/src/check/identity.dawn").read_text()
+    id_path = "selfhost/src/check/identity.dawn"
+    lower_path = "selfhost/src/ir/lower.dawn"
+    cx_path = "selfhost/src/check/cx.dawn"
+    driver_path = "selfhost/src/driver/analyze.dawn"
+    std_path = "selfhost/src/driver/stdlib.dawn"
+    passes_path = "selfhost/src/check/passes.dawn"
+
+    all_originals = {
+        path: (ROOT / path).read_text()
+        for path in (id_path, lower_path, cx_path, driver_path, std_path, passes_path)
+    }
     group = owned(runpy.run_path(str(HERE / "mutate.py"))["MUTATIONS"], "identity")
 
     def section(*paths):
         return [(name, edits) for name, edits in group.items() if edits[0][0] in paths]
 
-    variants = section("selfhost/src/check/identity.dawn")
-    with tempfile.TemporaryDirectory(prefix="dawn-declaration-identity-") as temp:
-        root = Path(temp)
-        for directory in ("selfhost", "compiler-plan"):
-            shutil.copytree(ROOT / directory, root / directory,
-                            ignore=shutil.ignore_patterns("build", ".dawn"))
-        (root / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
-        target = root / "selfhost/src/check/identity.dawn"
-        for name, source in [("positive", original)] + [
-                (n, apply(original, e, "selfhost/src/check/identity.dawn")) for n, e in variants]:
-            target.write_text(source)
-            status, output = run("test", target)
-            if name == "positive":
-                if status:
-                    raise RuntimeError("Positive identity subject failed\n" + output)
-            elif not status or not re.search(r"^FAIL\s+check/identity :: identity [^\n]*\n\s+assertion failed:", output, re.M):
-                raise RuntimeError(name + " did not reach its owning assertion\n" + output)
-            print("OK: declaration identity " + name, flush=True)
-        target.write_text(original)
-        # The other end of the same numbering. A packed key means nothing
-        # below the checker, so lowering renumbers every one of them into one
-        # run of small integers per module, in the order `ir/coredump` names
-        # them. Both consumers are outside Core's own meaning -- `emitc`
-        # prints a local as `v<id>`, the JVM emitter looks its type up in one
-        # module-wide table -- and neither can tell a wrong order from a right
-        # one, so the order is held here.
-        #
-        # A lifted body refers to its captures by the ids the enclosing
-        # function gave them, so a pass that stops visiting them does not
-        # crash: it numbers them at their first appearance in the body, which
-        # is why these are assertions about an order rather than a missing key.
-        lower_target = root / "selfhost/src/ir/lower.dawn"
-        lower_original = lower_target.read_text()
-        lower_variants = section("selfhost/src/ir/lower.dawn")
-        for name, source in ([("positive", lower_original)] +
-                             [(n, apply(lower_original, e, "selfhost/src/ir/lower.dawn")) for n, e in lower_variants]):
-            lower_target.write_text(source)
-            status, output = run("test", lower_target)
-            if name == "positive":
-                if status:
-                    raise RuntimeError("Positive densify subject failed\n" + output)
-            elif not status or not re.search(
-                    r"^FAIL\s+ir/lower :: lowering numbers [^\n]*\n\s+assertion failed:", output, re.M):
-                raise RuntimeError(name + " did not reach its owning assertion\n" + output)
-            print("OK: dense numbering " + name, flush=True)
-        lower_target.write_text(lower_original)
-        # The minting end of the same identities: `cx.mint` interns a derived
-        # id and refuses a collision, and `enter_decl` opens the declaration
-        # whose slots its bindings take. These controls lived in allocation.py
-        # beside the provenance ledger until that ledger went with the replay
-        # engine (2026-09-27); the code they hold is on every cold check.
-        cx_target = root / "selfhost/src/check/cx.dawn"
-        cx_original = cx_target.read_text()
-        cx_variants = section("selfhost/src/check/cx.dawn")
-        for name, source in [("positive", cx_original)] + [
-                (n, apply(cx_original, e, "selfhost/src/check/cx.dawn")) for n, e in cx_variants]:
-            cx_target.write_text(source)
-            status, output = run("test", cx_target)
-            if name == "positive":
-                if status:
-                    raise RuntimeError("Positive mint subject failed\n" + output)
-            elif not status or not re.search(
-                    r"^FAIL\s+check/cx :: (a minted id|two declarations|identifiers are numbered|the free pool) "
-                    r"[^\n]*\n\s+assertion failed:", output, re.M):
-                raise RuntimeError(name + " did not reach its owning assertion\n" + output)
-            print("OK: derived identity " + name, flush=True)
-        cx_target.write_text(cx_original)
-        # The carry between modules. The intern table travels on it for the
-        # reason the carry exists: a digest collision between two modules is
-        # as fatal as one inside a module, and only a program-wide table can
-        # see it. These controls lived in provenance.py until the provenance
-        # half of the carry went with the replay engine (2026-09-27).
-        carry = "module identity carry keeps exporting owners across header reorder"
-        effects = "a consumer names a provider's effect without minting the provider's identity"
-        spans = "the program a render reads from carries this revision's declaration spans"
-        driver_path = "selfhost/src/driver/analyze.dawn"
-        std_path = "selfhost/src/driver/stdlib.dawn"
-        passes_path = "selfhost/src/check/passes.dawn"
-        carry_originals = {path: (root / path).read_text() for path in (driver_path, std_path, passes_path)}
-        owners = {"drop-identity-carry": carry, "drop-std-identity-carry": carry,
-                  "drop-std-identity-step": carry, "drop-render-view": spans, "mint-imported-effect": effects}
-        carry_variants = [(name, owners[name], edits[0][0], edits)
-                          for name, edits in section(driver_path, std_path, passes_path)]
-        if [name for name, *_ in carry_variants] != list(owners):
-            raise RuntimeError(f"mutate.py's identity carry mutants are not {list(owners)}")
-        carry_subjects = [("positive", carry, driver_path, carry_originals[driver_path])] + [
-            (name, owner, path, apply(carry_originals[path], edits, path))
-            for name, owner, path, edits in carry_variants]
-        for name, owner, path, source in carry_subjects:
-            (root / path).write_text(source)
-            status, output = run("test", root / driver_path)
-            (root / path).write_text(carry_originals[path])
-            failure = re.search(r"^FAIL\s+driver/analyze :: " + re.escape(owner) +
-                                r"[^\n]*\n\s+assertion failed:", output, re.M)
-            if (status if name == "positive" else not status or not failure):
-                raise RuntimeError(name + " did not satisfy its owning contract\n" + output)
-            print("OK: identity carry " + name, flush=True)
+    variants = section(id_path)
+    lower_variants = section(lower_path)
+    cx_variants = section(cx_path)
+
+    carry = "module identity carry keeps exporting owners across header reorder"
+    effects = "a consumer names a provider's effect without minting the provider's identity"
+    spans = "the program a render reads from carries this revision's declaration spans"
+    owners = {"drop-identity-carry": carry, "drop-std-identity-carry": carry,
+              "drop-std-identity-step": carry, "drop-render-view": spans, "mint-imported-effect": effects}
+    carry_variants = [(name, owners[name], edits[0][0], edits)
+                      for name, edits in section(driver_path, std_path, passes_path)]
+    if [name for name, *_ in carry_variants] != list(owners):
+        raise RuntimeError(f"mutate.py's identity carry mutants are not {list(owners)}")
+
     total = len(variants) + len(lower_variants) + len(cx_variants) + len(carry_variants)
     if total != len(group):
         raise RuntimeError(f"{len(group) - total} of mutate.py's identity mutants edit no file this harness tests")
+
+    tasks = []
+    # Section 1: check/identity.dawn
+    id_fail_re = r"^FAIL\s+check/identity :: identity [^\n]*\n\s+assertion failed:"
+    for name, source in [("positive", all_originals[id_path])] + [
+            (n, apply(all_originals[id_path], e, id_path)) for n, e in variants]:
+        tasks.append(("declaration identity", name, id_path, id_path, source, id_fail_re,
+                      "Positive identity subject failed\n", name + " did not reach its owning assertion\n"))
+
+    # Section 2: ir/lower.dawn (dense numbering)
+    lower_fail_re = r"^FAIL\s+ir/lower :: lowering numbers [^\n]*\n\s+assertion failed:"
+    for name, source in [("positive", all_originals[lower_path])] + [
+            (n, apply(all_originals[lower_path], e, lower_path)) for n, e in lower_variants]:
+        tasks.append(("dense numbering", name, lower_path, lower_path, source, lower_fail_re,
+                      "Positive densify subject failed\n", name + " did not reach its owning assertion\n"))
+
+    # Section 3: check/cx.dawn (derived identity minting)
+    cx_fail_re = (
+        r"^FAIL\s+check/cx :: (a minted id|two declarations|identifiers are numbered|the free pool) "
+        r"[^\n]*\n\s+assertion failed:"
+    )
+    for name, source in [("positive", all_originals[cx_path])] + [
+            (n, apply(all_originals[cx_path], e, cx_path)) for n, e in cx_variants]:
+        tasks.append(("derived identity", name, cx_path, cx_path, source, cx_fail_re,
+                      "Positive mint subject failed\n", name + " did not reach its owning assertion\n"))
+
+    # Section 4: identity carry across driver/analyze, driver/stdlib, check/passes
+    carry_subjects = [("positive", carry, driver_path, all_originals[driver_path])] + [
+        (name, owner, path, apply(all_originals[path], edits, path))
+        for name, owner, path, edits in carry_variants]
+    for name, owner, path, source in carry_subjects:
+        carry_fail_re = r"^FAIL\s+driver/analyze :: " + re.escape(owner) + r"[^\n]*\n\s+assertion failed:"
+        tasks.append(("identity carry", name, path, driver_path, source, carry_fail_re,
+                      name + " did not satisfy its owning contract\n",
+                      name + " did not satisfy its owning contract\n"))
+
+    with tempfile.TemporaryDirectory(prefix="dawn-declaration-identity-") as temp:
+        def run_task(slot_root, item):
+            label, name, edit_path, test_path, source, fail_re, pos_err, mut_err = item
+            target = slot_root / edit_path
+            try:
+                target.write_text(source)
+                status, output = run("test", slot_root / test_path)
+                if name == "positive":
+                    if status:
+                        raise RuntimeError(pos_err + output)
+                elif not status or not re.search(fail_re, output, re.M):
+                    raise RuntimeError(mut_err + output)
+                return f"OK: {label} {name}"
+            finally:
+                target.write_text(all_originals[edit_path])
+
+        for line in run_in_slots(Path(temp), tasks, run_task):
+            print(line, flush=True)
     print(f"OK: declaration identity and {total} compiling mutants, "
           f"{time.monotonic() - started:.2f}s")
 
