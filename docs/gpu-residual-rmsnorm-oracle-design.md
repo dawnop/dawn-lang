@@ -1,6 +1,6 @@
 # GPU N3：residual + RMSNorm 数值 oracle 提案
 
-> 状态：**proposed**。动码前的调研与方案，未裁决、未实现、未运行新设备实验。
+> 状态：**historical**。本文的数值 oracle 提案已由 [GPU N3：RMSNorm 核与三卡数值及性能契约](gpu-n3-rmsnorm-design.md) 吸收并推进实施，保留原稿作为设计背景记录。
 
 本提案把 N3 的舍入边界、独立参考和可失败的验收输入写全。
 实施仍须等待 P4 放行，并遵循 N1b/N2 后推进 N3 的顺序。
