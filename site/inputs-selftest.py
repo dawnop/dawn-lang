@@ -12,7 +12,9 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import tempfile
 from unittest.mock import patch
 import warnings
@@ -161,10 +163,91 @@ def metadata_producer_controls():
     print('OK: ' + str(len(cases)) + ' metadata producer controls')
 
 
+def cache_key_recipe_controls(original):
+    """Ensure site/cache-keys.sh tracks every file in site/inputs.py RECIPE.
+
+    If a recipe file changes without moving the primary cache key, actions/cache
+    reports a primary hit on the stale cache, site/prepare.sh cold-rebuilds, and
+    Post cache refuses to overwrite the entry on every subsequent push.
+    """
+    key_re = re.compile(r'^native=[0-9a-f]{64}$')
+    with tempfile.TemporaryDirectory(prefix='site-cache-key-controls-') as work:
+        root = Path(work)
+        (root / 'site').mkdir()
+        for name in ('cache-keys.sh', 'dawnc.sh', 'inputs.py'):
+            shutil.copy2(original / 'site' / name, root / 'site' / name)
+        (root / 'site/native_tool.py').write_text(
+            'import json\n'
+            'print(json.dumps({"compilation_without_toolchain_sha256": "' + 'a' * 64 + '"}))\n'
+        )
+        (root / 'site/native-progs.txt').write_text('demo prog\n')
+        (root / 'prog/src').mkdir(parents=True)
+        (root / 'prog/dawn.toml').write_text('name = "demo"\n')
+        (root / 'prog/src/main.dawn').write_text('fn main() -> Unit = ()\n')
+        for rel in m.RECIPE:
+            target = root / rel
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('# fixture\n')
+        unrelated = root / 'unrelated.txt'
+        unrelated.write_text('hello\n')
+
+        def run_key(script):
+            res = subprocess.run(['bash', str(script)], cwd=root, capture_output=True, text=True, check=True)
+            out = res.stdout.strip()
+            m.require(key_re.fullmatch(out) is not None, 'unexpected cache-keys output: ' + repr(out))
+            return out
+
+        script = root / 'site/cache-keys.sh'
+        baseline = run_key(script)
+        for rel in m.RECIPE:
+            target = root / rel
+            before = target.read_bytes()
+            try:
+                target.write_bytes(before + b'\n# mutated\n')
+                after = run_key(script)
+                m.require(after != baseline, 'cache key did not change when recipe file moved: ' + rel)
+            finally:
+                target.write_bytes(before)
+            m.require(run_key(script) == baseline, 'cache key did not restore after reverting: ' + rel)
+
+        # Non-recipe, non-program files must leave the primary key untouched.
+        unrelated.write_text('changed\n')
+        m.require(run_key(script) == baseline, 'cache key moved on unrelated file edit')
+
+        # Program sources still move the primary key.
+        prog_src = root / 'prog/src/main.dawn'
+        prog_before = prog_src.read_bytes()
+        try:
+            prog_src.write_bytes(prog_before + b'# mutated\n')
+            m.require(run_key(script) != baseline, 'cache key did not move on program source edit')
+        finally:
+            prog_src.write_bytes(prog_before)
+        m.require(run_key(script) == baseline, 'cache key did not restore after reverting program source')
+
+        # Negative control: stripping the recipe digest from cache-keys.sh must
+        # lose sensitivity to a recipe file edit.
+        snippet = 'python3 -B site/inputs.py recipe-sha; '
+        script_text = script.read_text()
+        m.require(snippet in script_text, 'expected recipe-sha invocation in site/cache-keys.sh')
+        mutant = root / 'site/cache-keys-mutant.sh'
+        mutant.write_text(script_text.replace(snippet, '', 1))
+        mutant_base = run_key(mutant)
+        probe_target = root / m.RECIPE[4]
+        probe_before = probe_target.read_bytes()
+        try:
+            probe_target.write_bytes(probe_before + b'\n# mutated\n')
+            m.require(run_key(mutant) == mutant_base, 'mutant unexpectedly saw recipe edit')
+        finally:
+            probe_target.write_bytes(probe_before)
+    print('OK: ' + str(len(m.RECIPE)) + ' recipe cache-key controls + stability + negative control')
+
+
 def main():
     no_java.selftest()
     metadata_producer_controls()
     original = m.ROOT
+    cache_key_recipe_controls(original)
     with tempfile.TemporaryDirectory(prefix='site-input-controls-') as work:
         m.ROOT = Path(work)
         m.NATIVE = m.ROOT / 'site/build/native'
