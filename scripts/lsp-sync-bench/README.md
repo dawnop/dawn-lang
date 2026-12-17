@@ -26,6 +26,10 @@ python3 scripts/lsp-sync-bench/bench.py --rejudge sync.json --line L-ws-sig=250
 
 # no JVM: the edit logic, and every anchor still matching exactly once
 python3 scripts/lsp-sync-bench/bench.py --self-test
+
+# VS Code typing replay (#790): sync-only vs vscode-c vs vscode-qs on driver/analyze
+python3 scripts/lsp-sync-bench/replay.py --jar build/dawn-selfhost.jar
+python3 scripts/lsp-sync-bench/replay.py --self-test
 ```
 
 Wrap a measuring run in `dcap` on the shared development machine.
