@@ -701,6 +701,7 @@ def main():
     prep = sub.add_parser('prepare')
     prep.add_argument('--jdk', default=os.environ.get('JAVA_HOME'))
     sub.add_parser('check')
+    sub.add_parser('recipe-sha')
     for name in ('bundle', 'check-bundle', 'packages'):
         sub.add_parser(name).add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
@@ -711,6 +712,8 @@ def main():
         elif args.command == 'check':
             check_prepared()
             print(tool_binary())
+        elif args.command == 'recipe-sha':
+            print(recipe_sha())
         elif args.command == 'bundle':
             bundle(args.out.absolute())
         elif args.command == 'check-bundle':
