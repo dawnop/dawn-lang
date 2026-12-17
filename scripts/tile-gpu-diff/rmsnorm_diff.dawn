@@ -1,0 +1,820 @@
+# Independent RMSNorm and fused residual+RMSNorm host oracle (GPU P0 N3).
+#
+# Reads kernel geometry (rows, dim, block, out_tile) strictly from the
+# recorder's receipt; never copies plan constants and never calls tileref or
+# factory code. Decodes uploaded quantized bit patterns on the host and checks:
+#   - E1..E6 closed-form exact witnesses (tolerance = 0.0, bit-exact)
+#   - 32-row exact sqrt+div witness at dim = 256 (distinguishes IEEE sqrt+div
+#     from approximate rsqrt at zero tolerance)
+#   - Fixed-seed general corpus with preregistered F64 envelope
+#     E_rel = 4 * (g_N + 6 * u) (F32 output) and monotone [lo_d, hi_d]
+#     intervals (BF16/F16 narrow output)
+#   - +Inf tail poison on every input and gamma buffer, 64 sentinel rows of
+#     -13.0 on every output buffer, and read-only input invariance.
+use std/io
+use std/gpu
+use std/gpu.{Axis, Free, Gpu, DeviceBuffer, Entry4, Entry5}
+use std/narrow
+use std/narrow.{BF16, F16, F32}
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+
+const SENT_ROWS: Int = 64
+const POISON_FLOOR: Int = 65536
+const OUT_SENTINEL: Float = -13.0
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("rmsnorm corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn imax(a: Int, b: Int) -> Int = if a > b { a } else { b }
+fn pow2_at_least(n: Int) -> Int = list.fold(range(0, 40), 1, (v, _i) => if v >= n { v } else { v * 2 })
+fn signum(pos: Bool) -> Float = if pos { 1.0 } else { -1.0 }
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != 0.0 - INFINITY
+
+# Independent integer round-to-nearest-even from normal F32 bit patterns to
+# BF16 and F16 16-bit patterns, used by E5 midpoint witnesses without trusting
+# a single host cast alone.
+fn rn_bf16_bits_from_f32_bits(bits: Int) -> Int = {
+  let hi = (bits >>> 16) & 0xFFFF
+  let rem = bits & 0xFFFF
+  let inc = if rem > 0x8000 || (rem == 0x8000 && (hi & 1) == 1) { 1 } else { 0 }
+  (hi + inc) & 0xFFFF
+}
+
+fn rn_f16_bits_from_f32_bits(bits: Int) -> Int = {
+  let sign = (bits >>> 31) & 1
+  let exp32 = (bits >>> 23) & 0xFF
+  require(exp32 >= 113 && exp32 <= 142, "E5 F16 integer rounder expects normal range")
+  let exp16 = exp32 - 112
+  let mant = bits & 0x7FFFFF
+  let hi = mant >>> 13
+  let rem = mant & 0x1FFF
+  let inc = if rem > 0x1000 || (rem == 0x1000 && (hi & 1) == 1) { 1 } else { 0 }
+  (sign << 15) | ((exp16 << 10) + hi + inc)
+}
+
+fn upload_bf16(xs: List[Float], poison: Int) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[BF16] = gpu.alloc(BF16, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.bf16(x)))?
+  Ok(b)
+}
+
+fn upload_f16(xs: List[Float], poison: Int) -> Result[DeviceBuffer[F16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F16] = gpu.alloc(F16, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.f16(x)))?
+  Ok(b)
+}
+
+fn upload_f32(xs: List[Float], poison: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.f32(x)))?
+  Ok(b)
+}
+
+fn out_f32(rows: Int, dim: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, (rows + SENT_ROWS) * dim)?
+  gpu.copy_from_host(b, list.map(fill((rows + SENT_ROWS) * dim, OUT_SENTINEL), x => narrow.f32(x)))?
+  Ok(b)
+}
+
+fn out_bf16(rows: Int, dim: Int) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[BF16] = gpu.alloc(BF16, (rows + SENT_ROWS) * dim)?
+  gpu.copy_from_host(b, list.map(fill((rows + SENT_ROWS) * dim, OUT_SENTINEL), x => narrow.bf16(x)))?
+  Ok(b)
+}
+
+fn out_f16(rows: Int, dim: Int) -> Result[DeviceBuffer[F16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F16] = gpu.alloc(F16, (rows + SENT_ROWS) * dim)?
+  gpu.copy_from_host(b, list.map(fill((rows + SENT_ROWS) * dim, OUT_SENTINEL), x => narrow.f16(x)))?
+  Ok(b)
+}
+
+fn dl_f32(b: DeviceBuffer[F32]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+fn dl_bf16(b: DeviceBuffer[BF16]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+fn dl_f16(b: DeviceBuffer[F16]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+# ---- judging helpers ----
+
+fn check_readonly(name: String, got: List[Float], orig: List[Float], q: fn(Float) -> Float) -> Unit = {
+  require(len(got) >= len(orig), "${name} readonly length")
+  for i in range(0, len(orig)) {
+    require(got[i] == q(orig[i]), "${name} input mutated at live lane ${i}")
+  }
+  for i in range(len(orig), len(got)) {
+    require(got[i] == INFINITY, "${name} input poison mutated at ${i}")
+  }
+}
+
+fn judge_exact(name: String, rows: Int, dim: Int, got: List[Float], want_c: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(want_c, w => w != OUT_SENTINEL), "${name} valid answer equals sentinel")
+  let want = want_c ++ fill(SENT_ROWS * dim, OUT_SENTINEL)
+  require(len(got) == len(want), "${name} readback length")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  for i in range(0, len(want)) {
+    let f = is_finite(got[i])
+    let ok = if i >= rows * dim { f && got[i] == OUT_SENTINEL } else { f && got[i] == want[i] }
+    if not ok {
+      bad = bad + 1
+      if i >= rows * dim { over = over + 1 }
+      if i < rows * dim && i % dim == dim - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < rows * dim { worst = math.max(worst, math.abs(got[i] - want[i])) }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=0.0 max-ratio=0.0", true)
+}
+
+fn judge_env(name: String, rows: Int, dim: Int, got: List[Float], want_c: List[Float], env: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(want_c, w => w != OUT_SENTINEL), "${name} valid answer equals sentinel")
+  let want = want_c ++ fill(SENT_ROWS * dim, OUT_SENTINEL)
+  require(len(got) == len(want) && len(env) == rows * dim, "${name} lengths")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  var shown = 0.0
+  var ratio = 0.0
+  for i in range(0, len(want)) {
+    let f = is_finite(got[i])
+    let bound = if i >= rows * dim { 0.0 } else { env[i] }
+    let err = if f { math.abs(got[i] - want[i]) } else { 0.0 }
+    if not f || err > bound {
+      bad = bad + 1
+      if i >= rows * dim { over = over + 1 }
+      if i < rows * dim && i % dim == dim - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < rows * dim {
+      worst = math.max(worst, err)
+      shown = math.max(shown, bound)
+      if bound > 0.0 { ratio = math.max(ratio, err / bound) }
+    }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=${shown} max-ratio=${ratio}", false)
+}
+
+fn judge_interval(name: String, rows: Int, dim: Int, got: List[Float], ref_c: List[Float], lo_d: List[Float], hi_d: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(lo_d, w => w != OUT_SENTINEL) && list.all(hi_d, w => w != OUT_SENTINEL), "${name} interval overlaps sentinel")
+  let live = rows * dim
+  require(len(got) == (rows + SENT_ROWS) * dim && len(lo_d) == live && len(hi_d) == live, "${name} lengths")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  var shown = 0.0
+  var ratio = 0.0
+  for i in range(0, len(got)) {
+    let f = is_finite(got[i])
+    let ok = if i >= live { f && got[i] == OUT_SENTINEL } else { f && got[i] >= lo_d[i] && got[i] <= hi_d[i] }
+    if not ok {
+      bad = bad + 1
+      if i >= live { over = over + 1 }
+      if i < live && i % dim == dim - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < live {
+      let err = math.abs(got[i] - ref_c[i])
+      let half = math.max(math.abs(hi_d[i] - ref_c[i]), math.abs(ref_c[i] - lo_d[i]))
+      worst = math.max(worst, err)
+      shown = math.max(shown, half)
+      if half > 0.0 { ratio = math.max(ratio, err / half) }
+    }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=${shown} max-ratio=${ratio}", false)
+}
+
+# ---- corpora and independent F64 reference ----
+
+fn matrix(rows: Int, dim: Int, f: fn(Int, Int) -> Float) -> List[Float] =
+  list.map(range(0, rows * dim), x => f(x / dim, x % dim))
+
+fn gen_x(r: Int, j: Int, q: fn(Float) -> Float) -> Float =
+  q(signum((r + j) % 2 == 0) * (0.5 + 0.375 * math.sin(to_float(r * 17 + j * 3 + 1))))
+
+fn gen_res(r: Int, j: Int, q: fn(Float) -> Float) -> Float =
+  q(signum(j % 2 == 0) * (0.375 + 0.25 * math.cos(to_float(r * 5 + j * 7 + 2))))
+
+fn gen_gamma(dim: Int) -> List[Float] =
+  list.map(range(0, dim), j => narrow.round_f32(signum(j % 2 == 0) * (1.0 + to_float(j % 7) / 16.0)))
+
+fn e6_gamma(dim: Int) -> List[Float] =
+  list.map(range(0, dim), j => if j == dim - 1 { 3.0 } else { signum(j % 2 == 0) * (1.0 + to_float(j % 4) * 0.25) })
+
+fn ref_and_env(rows: Int, dim: Int, x: List[Float], res: List[Float], fused: Bool, gamma: List[Float], eps: Float) -> (List[Float], List[Float]) = {
+  let u = math.ldexp(1.0, -24)
+  let df = to_float(dim)
+  let gn = (df * u) / (1.0 - df * u)
+  let e_rel = 4.0 * (gn + 6.0 * u)
+  var want: List[Float] = []
+  var env: List[Float] = []
+  for r in range(0, rows) {
+    var sq = 0.0
+    for j in range(0, dim) {
+      let h = if fused { x[r * dim + j] + res[r * dim + j] } else { x[r * dim + j] }
+      sq = sq + h * h
+    }
+    let rms = math.sqrt(sq / df + eps)
+    for j in range(0, dim) {
+      let h = if fused { x[r * dim + j] + res[r * dim + j] } else { x[r * dim + j] }
+      let v = (h / rms) * gamma[j]
+      want = want ++ [v]
+      env = env ++ [if v == 0.0 { 0.0 } else { e_rel * math.abs(v) + 1.0e-6 }]
+    }
+  }
+  (want, env)
+}
+
+# ---- typed device launch helpers ----
+
+fn run_pure_bf16_f32(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], gamma: List[Float], eps: Float, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry4[BF16, F32, F32, F32] = gpu.entry4(kname, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_bf16(x, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_f32(rows, dim)?
+  gpu.launch_entry4(e, gpu.buffer_arg(dx), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro {
+    check_readonly(kname, dl_bf16(dx)?, x, narrow.round_bf16)
+    check_readonly(kname, dl_f32(dg)?, gamma, x => narrow.round_f32(x))
+  }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_pure_f16_f32(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], gamma: List[Float], eps: Float, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry4[F16, F32, F32, F32] = gpu.entry4(kname, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_f16(x, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_f32(rows, dim)?
+  gpu.launch_entry4(e, gpu.buffer_arg(dx), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f16(dx)?, x, narrow.round_f16) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_pure_f32_f32(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], gamma: List[Float], eps: Float, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry4[F32, F32, F32, F32] = gpu.entry4(kname, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_f32(x, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_f32(rows, dim)?
+  gpu.launch_entry4(e, gpu.buffer_arg(dx), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f32(dx)?, x, v => narrow.round_f32(v)) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_pure_bf16_bf16(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], gamma: List[Float], eps: Float) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry4[BF16, F32, F32, BF16] = gpu.entry4(kname, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_bf16(x, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_bf16(rows, dim)?
+  gpu.launch_entry4(e, gpu.buffer_arg(dx), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = dl_bf16(o)?
+  gpu.free(dx)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_pure_f16_f16(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], gamma: List[Float], eps: Float) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry4[F16, F32, F32, F16] = gpu.entry4(kname, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_f16(x, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_f16(rows, dim)?
+  gpu.launch_entry4(e, gpu.buffer_arg(dx), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = dl_f16(o)?
+  gpu.free(dx)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_fused_bf16_f32(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], res: List[Float], gamma: List[Float], eps: Float, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry5[BF16, BF16, F32, F32, F32] = gpu.entry5(kname, xi, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_bf16(x, poison)?
+  let dr = upload_bf16(res, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_f32(rows, dim)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dr), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro {
+    check_readonly(kname, dl_bf16(dx)?, x, narrow.round_bf16)
+    check_readonly(kname, dl_bf16(dr)?, res, narrow.round_bf16)
+  }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dr)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_fused_f16_f32(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], res: List[Float], gamma: List[Float], eps: Float, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry5[F16, F16, F32, F32, F32] = gpu.entry5(kname, xi, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_f16(x, poison)?
+  let dr = upload_f16(res, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_f32(rows, dim)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dr), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f16(dr)?, res, narrow.round_f16) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dr)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_fused_f32_f32(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], res: List[Float], gamma: List[Float], eps: Float) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry5[F32, F32, F32, F32, F32] = gpu.entry5(kname, xi, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_f32(x, poison)?
+  let dr = upload_f32(res, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_f32(rows, dim)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dr), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dr)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_fused_bf16_bf16(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], res: List[Float], gamma: List[Float], eps: Float) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry5[BF16, BF16, F32, F32, BF16] = gpu.entry5(kname, xi, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_bf16(x, poison)?
+  let dr = upload_bf16(res, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_bf16(rows, dim)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dr), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = dl_bf16(o)?
+  gpu.free(dx)?
+  gpu.free(dr)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_fused_f16_f16(kname: String, rows: Int, dim: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], res: List[Float], gamma: List[Float], eps: Float) -> Result[List[Float], ForeignError] !Gpu = {
+  let xi = gpu.arg_in([rows, dim], [1, block], [Axis(0), Free])
+  let gi = gpu.arg_in([1, dim], [1, block], [Free, Free])
+  let yo = gpu.arg_out([rows, dim], [1, out_tile])
+  let e: Entry5[F16, F16, F32, F32, F16] = gpu.entry5(kname, xi, xi, gi, gpu.arg_scalar(), yo, [])
+  let dx = upload_f16(x, poison)?
+  let dr = upload_f16(res, poison)?
+  let dg = upload_f32(gamma, poison)?
+  let o = out_f16(rows, dim)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dr), gpu.buffer_arg(dg), gpu.scalar_arg(narrow.f32(eps)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  let got = dl_f16(o)?
+  gpu.free(dx)?
+  gpu.free(dr)?
+  gpu.free(dg)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+# ---- witness and general case runners ----
+
+fn e1_inputs(rows: Int, dim: Int, fused: Bool) -> (List[Float], List[Float], List[Float]) = {
+  let h = matrix(rows, dim, (r, j) => signum((r + j) % 2 == 0))
+  let x = if fused { fill(rows * dim, 0.0) } else { h }
+  let res = if fused { h } else { [] }
+  let want = list.map(h, v => v * 0.5)
+  (x, res, want)
+}
+
+fn e2_inputs(rows: Int, dim: Int, fused: Bool) -> (List[Float], List[Float], List[Float]) = {
+  if fused {
+    let x = matrix(rows, dim, (r, j) =>
+        if r % 3 == 1 { signum(j % 2 == 0) * (1.0 + to_float(r % 4) * 0.25) } else { 0.0 })
+    let res = matrix(rows, dim, (r, j) =>
+        if r % 3 == 1 { 0.0 - x[r * dim + j] }
+        else if r % 3 == 2 { signum((r + j) % 2 == 0) }
+        else { 0.0 })
+    let want = matrix(rows, dim, (r, j) => if r % 3 == 2 { signum((r + j) % 2 == 0) * 0.5 } else { 0.0 })
+    (x, res, want)
+  } else {
+    let x = matrix(rows, dim, (r, j) => if r % 2 == 1 { signum((r + j) % 2 == 0) } else { 0.0 })
+    let want = matrix(rows, dim, (r, j) => if r % 2 == 1 { signum((r + j) % 2 == 0) * 0.5 } else { 0.0 })
+    (x, [], want)
+  }
+}
+
+fn e3_inputs(rows: Int, d: Float) -> (List[Float], List[Float], Float, List[Float]) = {
+  let x = matrix(rows, 2, (r, _j) => signum(r % 2 == 0))
+  let res = matrix(rows, 2, (r, j) => signum(r % 2 == 0) * (if j == 0 { d } else { 0.0 - d }))
+  let eps = narrow.round_f32(3.0 - d * d)
+  require(eps == 3.0 - d * d, "E3 eps must be exact in F32")
+  let want = matrix(rows, 2, (r, j) => signum(r % 2 == 0) * (if j == 0 { 0.5 + d * 0.5 } else { 0.5 - d * 0.5 }))
+  (x, res, eps, want)
+}
+
+fn e5_probes(is_bf16: Bool) -> List[(Float, Float, Float, Int)] = {
+  let half_ulp = if is_bf16 { math.ldexp(1.0, -8) } else { math.ldexp(1.0, -11) }
+  let eps23 = math.ldexp(1.0, -23)
+  let gs = [1.0 + half_ulp - eps23, 1.0 + half_ulp, 1.0 + half_ulp + eps23]
+  var out: List[(Float, Float, Float, Int)] = []
+  for h in [1.0, -1.0] {
+    for g in gs {
+      let g32 = narrow.round_f32(g)
+      let z32 = narrow.round_f32((h * 0.5) * g32)
+      let zbits = narrow.f32_bits(z32)
+      let want_bits = if is_bf16 { rn_bf16_bits_from_f32_bits(zbits) } else { rn_f16_bits_from_f32_bits(zbits) }
+      let ref_bits = if is_bf16 { narrow.bf16_bits(narrow.round_bf16(z32)) } else { narrow.f16_bits(narrow.round_f16(z32)) }
+      require(want_bits == ref_bits, "E5 integer rounder disagreed with std/narrow")
+      out = out ++ [(h, g32, 3.0, want_bits)]
+    }
+  }
+  # Seventh probe: v = 0.75 (h = 3, eps = 7), gamma = 1 + half_ulp.
+  # True F32 product 0.75 * (1 + half_ulp) = 0.75 + 1.5*half_ulp > midpoint,
+  # so it rounds UP, while narrowing gamma first collapses gamma to 1.0.
+  let g_early = narrow.round_f32(1.0 + half_ulp)
+  let z_early = narrow.round_f32(0.75 * g_early)
+  let b_early = if is_bf16 { rn_bf16_bits_from_f32_bits(narrow.f32_bits(z_early)) }
+  else { rn_f16_bits_from_f32_bits(narrow.f32_bits(z_early)) }
+  let b_wrong = if is_bf16 { narrow.bf16_bits(0.75) } else { narrow.f16_bits(0.75) }
+  require(b_early != b_wrong, "E5 early-gamma probe must separate from narrowed gamma")
+  out ++ [(3.0, g_early, 7.0, b_early)]
+}
+
+fn judge_e5(label: String, is_bf16: Bool, got_list: List[List[Float]], want_bits: List[Int]) -> (Bool, String, Bool) = {
+  var bad = 0
+  var over = 0
+  var nonfinite = 0
+  var worst = 0.0
+  for p in range(0, len(got_list)) {
+    let got = got_list[p]
+    require(len(got) == 1 + SENT_ROWS, "${label} e5 length")
+    let f = is_finite(got[0])
+    if not f { nonfinite = nonfinite + 1 }
+    let gbits = if not f { -1 } else if is_bf16 { narrow.bf16_bits(got[0]) } else { narrow.f16_bits(got[0]) }
+    let wval = if is_bf16 { narrow.bf16_of_bits(want_bits[p]) } else { narrow.f16_of_bits(want_bits[p]) }
+    if not f || gbits != want_bits[p] { bad = bad + 1 }
+    if f { worst = math.max(worst, math.abs(got[0] - wval)) }
+    for s in range(1, len(got)) {
+      if not is_finite(got[s]) || got[s] != OUT_SENTINEL {
+        bad = bad + 1
+        over = over + 1
+      }
+    }
+  }
+  (bad == 0, "${label} different=${bad} sentinel=${over} last-column=0 nonfinite=${nonfinite} max-error=${worst} tolerance=0.0 max-ratio=0.0", true)
+}
+
+fn sqrt_div_probe_inputs(rows: Int, dim: Int) -> (List[Float], List[Float]) = {
+  let x = matrix(rows, dim, (r, _j) => 1.0 + to_float(r % 32) / 16.0)
+  let want = matrix(rows, dim, (r, _j) => {
+    let h = 1.0 + to_float(r % 32) / 16.0
+    let d = narrow.round_f32(h * h + 2.0)
+    let t = narrow.round_f32(math.sqrt(d))
+    narrow.round_f32(h / t)
+  })
+  (x, want)
+}
+
+# ---- suite drivers ----
+
+type KRec = { name: String, rows: Int, dim: Int, block: Int, out_tile: Int }
+
+fn run_e5_suite(k: KRec, fused: Bool, is_bf16: Bool, poison: Int, label: String) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let probes = e5_probes(is_bf16)
+  var gots: List[List[Float]] = []
+  var wants: List[Int] = []
+  for (h, g, eps, wb) in probes {
+    let x = if fused { [0.0] } else { [h] }
+    let res = [h]
+    let got = if fused && is_bf16 { run_fused_bf16_bf16(k.name, 1, 1, k.block, k.out_tile, poison, x, res, [g], eps)? }
+    else if fused { run_fused_f16_f16(k.name, 1, 1, k.block, k.out_tile, poison, x, res, [g], eps)? }
+    else if is_bf16 { run_pure_bf16_bf16(k.name, 1, 1, k.block, k.out_tile, poison, x, [g], eps)? }
+    else { run_pure_f16_f16(k.name, 1, 1, k.block, k.out_tile, poison, x, [g], eps)? }
+    gots = gots ++ [got]
+    wants = wants ++ [wb]
+  }
+  Ok(judge_e5(label, is_bf16, gots, wants))
+}
+
+fn run_pure_suite(recs: List[KRec], poison: Int) -> Result[List[(Bool, String, Bool)], ForeignError] !Gpu = {
+  var lines: List[(Bool, String, Bool)] = []
+  let eps_g = narrow.round_f32(1.0e-5)
+
+  # 0..7: pure BF16 -> F32 across all 8 shapes
+  for idx in range(0, 8) {
+    let k = recs[idx]
+    let pfx = "rmsnorm pure bf16->f32 shape=${idx} ${k.rows}x${k.dim}"
+    let g1 = fill(k.dim, 1.0)
+    let (e1x, _e1r, e1w) = e1_inputs(k.rows, k.dim, false)
+    lines = lines ++ [judge_exact("${pfx} e1", k.rows, k.dim,
+      run_pure_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, e1x, g1, 3.0, true)?, e1w)]
+    if idx == 1 || idx == 2 {
+      let (e2x, _e2r, e2w) = e2_inputs(k.rows, k.dim, false)
+      lines = lines ++ [judge_exact("${pfx} e2", k.rows, k.dim,
+        run_pure_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, e2x, g1, 3.0, false)?, e2w)]
+    }
+    if idx == 3 {
+      let e4x = fill(k.rows * k.dim, 3.0)
+      let e4w = fill(k.rows * k.dim, 0.75)
+      lines = lines ++ [judge_exact("${pfx} e4", k.rows, k.dim,
+        run_pure_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, e4x, g1, 7.0, false)?, e4w)]
+    }
+    if idx != 0 && idx != 5 {
+      let g6 = e6_gamma(k.dim)
+      let e6w = matrix(k.rows, k.dim, (r, j) => signum((r + j) % 2 == 0) * 0.5 * g6[j])
+      lines = lines ++ [judge_exact("${pfx} e6", k.rows, k.dim,
+        run_pure_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, e1x, g6, 3.0, false)?, e6w)]
+    }
+    if idx != 0 {
+      let gx = matrix(k.rows, k.dim, (r, j) => gen_x(r, j, narrow.round_bf16))
+      let gg = gen_gamma(k.dim)
+      let (gw, ge) = ref_and_env(k.rows, k.dim, gx, [], false, gg, eps_g)
+      lines = lines ++ [judge_env("${pfx} general", k.rows, k.dim,
+        run_pure_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, gx, gg, eps_g, false)?, gw, ge)]
+    }
+  }
+
+  # 8: pure F16 -> F32 shape 3 (17x257), includes F16 256^2 overflow witness
+  let k8 = recs[8]
+  let p8 = "rmsnorm pure f16->f32 shape=3 ${k8.rows}x${k8.dim}"
+  let g8 = fill(k8.dim, 1.0)
+  let (e1x8, _, e1w8) = e1_inputs(k8.rows, k8.dim, false)
+  lines = lines ++ [judge_exact("${p8} e1", k8.rows, k8.dim,
+    run_pure_f16_f32(k8.name, k8.rows, k8.dim, k8.block, k8.out_tile, poison, e1x8, g8, 3.0, true)?, e1w8)]
+  lines = lines ++ [judge_exact("${p8} e4-overflow", k8.rows, k8.dim,
+    run_pure_f16_f32(k8.name, k8.rows, k8.dim, k8.block, k8.out_tile, poison,
+      fill(k8.rows * k8.dim, 256.0), g8, 196608.0, false)?, fill(k8.rows * k8.dim, 0.5))]
+  let gx8 = matrix(k8.rows, k8.dim, (r, j) => gen_x(r, j, narrow.round_f16))
+  let gg8 = gen_gamma(k8.dim)
+  let (gw8, ge8) = ref_and_env(k8.rows, k8.dim, gx8, [], false, gg8, eps_g)
+  lines = lines ++ [judge_env("${p8} general", k8.rows, k8.dim,
+    run_pure_f16_f32(k8.name, k8.rows, k8.dim, k8.block, k8.out_tile, poison, gx8, gg8, eps_g, false)?, gw8, ge8)]
+
+  # 9: pure F32 -> F32 shape 2 (65x256), includes exact 32-row sqrt+div probe
+  let k9 = recs[9]
+  let p9 = "rmsnorm pure f32->f32 shape=2 ${k9.rows}x${k9.dim}"
+  let g9 = fill(k9.dim, 1.0)
+  let (e1x9, _, e1w9) = e1_inputs(k9.rows, k9.dim, false)
+  lines = lines ++ [judge_exact("${p9} e1", k9.rows, k9.dim,
+    run_pure_f32_f32(k9.name, k9.rows, k9.dim, k9.block, k9.out_tile, poison, e1x9, g9, 3.0, true)?, e1w9)]
+  let (sdx, sdw) = sqrt_div_probe_inputs(k9.rows, k9.dim)
+  lines = lines ++ [judge_exact("${p9} sqrt-div", k9.rows, k9.dim,
+    run_pure_f32_f32(k9.name, k9.rows, k9.dim, k9.block, k9.out_tile, poison, sdx, g9, 2.0, false)?, sdw)]
+  let gx9 = matrix(k9.rows, k9.dim, (r, j) => gen_x(r, j, v => narrow.round_f32(v)))
+  let gg9 = gen_gamma(k9.dim)
+  let (gw9, ge9) = ref_and_env(k9.rows, k9.dim, gx9, [], false, gg9, eps_g)
+  lines = lines ++ [judge_env("${p9} general", k9.rows, k9.dim,
+    run_pure_f32_f32(k9.name, k9.rows, k9.dim, k9.block, k9.out_tile, poison, gx9, gg9, eps_g, false)?, gw9, ge9)]
+
+  # 10..11: pure narrow output E5 midpoint + gamma-narrowing witnesses
+  lines = lines ++ [run_e5_suite(recs[10], false, true, poison, "rmsnorm pure bf16->bf16 shape=0 1x1 e5")?]
+  lines = lines ++ [run_e5_suite(recs[11], false, false, poison, "rmsnorm pure f16->f16 shape=0 1x1 e5")?]
+  Ok(lines)
+}
+
+fn run_fused_suite(recs: List[KRec], poison: Int) -> Result[List[(Bool, String, Bool)], ForeignError] !Gpu = {
+  var lines: List[(Bool, String, Bool)] = []
+  let eps_g = narrow.round_f32(1.0e-5)
+
+  # 12..15: fused BF16 -> F32 shapes s1, s2, s3, s4
+  let bf_sids = [1, 2, 3, 4]
+  for pos in range(0, 4) {
+    let k = recs[12 + pos]
+    let sid = bf_sids[pos]
+    let pfx = "rmsnorm fused bf16->f32 shape=${sid} ${k.rows}x${k.dim}"
+    let g1 = fill(k.dim, 1.0)
+    let (e1x, e1r, e1w) = e1_inputs(k.rows, k.dim, true)
+    lines = lines ++ [judge_exact("${pfx} e1", k.rows, k.dim,
+      run_fused_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, e1x, e1r, g1, 3.0, true)?, e1w)]
+    if sid != 4 {
+      let (e2x, e2r, e2w) = e2_inputs(k.rows, k.dim, true)
+      lines = lines ++ [judge_exact("${pfx} e2", k.rows, k.dim,
+        run_fused_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, e2x, e2r, g1, 3.0, false)?, e2w)]
+    }
+    if sid == 3 {
+      let e4x = fill(k.rows * k.dim, 0.0)
+      let e4r = fill(k.rows * k.dim, 3.0)
+      lines = lines ++ [judge_exact("${pfx} e4", k.rows, k.dim,
+        run_fused_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, e4x, e4r, g1, 7.0, false)?,
+        fill(k.rows * k.dim, 0.75))]
+    }
+    let g6 = e6_gamma(k.dim)
+    let e6w = matrix(k.rows, k.dim, (r, j) => signum((r + j) % 2 == 0) * 0.5 * g6[j])
+    lines = lines ++ [judge_exact("${pfx} e6", k.rows, k.dim,
+      run_fused_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, e1x, e1r, g6, 3.0, false)?, e6w)]
+    let gx = matrix(k.rows, k.dim, (r, j) => gen_x(r, j, narrow.round_bf16))
+    let gr = matrix(k.rows, k.dim, (r, j) => gen_res(r, j, narrow.round_bf16))
+    let gg = gen_gamma(k.dim)
+    let (gw, ge) = ref_and_env(k.rows, k.dim, gx, gr, true, gg, eps_g)
+    lines = lines ++ [judge_env("${pfx} general", k.rows, k.dim,
+      run_fused_bf16_f32(k.name, k.rows, k.dim, k.block, k.out_tile, poison, gx, gr, gg, eps_g, false)?, gw, ge)]
+  }
+
+  # 16: fused BF16 -> F32 E3 (4x2, d = 2^-8)
+  let k16 = recs[16]
+  let (e3bx, e3br, e3be, e3bw) = e3_inputs(k16.rows, math.ldexp(1.0, -8))
+  lines = lines ++ [judge_exact("rmsnorm fused bf16->f32 shape=8 ${k16.rows}x${k16.dim} e3", k16.rows, k16.dim,
+    run_fused_bf16_f32(k16.name, k16.rows, k16.dim, k16.block, k16.out_tile, poison, e3bx, e3br, fill(2, 1.0), e3be, false)?, e3bw)]
+
+  # 17: fused F16 -> F32 shape 1 (3x255), includes F16 256^2 overflow
+  let k17 = recs[17]
+  let p17 = "rmsnorm fused f16->f32 shape=1 ${k17.rows}x${k17.dim}"
+  let g17 = fill(k17.dim, 1.0)
+  let (e1x17, e1r17, e1w17) = e1_inputs(k17.rows, k17.dim, true)
+  lines = lines ++ [judge_exact("${p17} e1", k17.rows, k17.dim,
+    run_fused_f16_f32(k17.name, k17.rows, k17.dim, k17.block, k17.out_tile, poison, e1x17, e1r17, g17, 3.0, true)?, e1w17)]
+  lines = lines ++ [judge_exact("${p17} e4-overflow", k17.rows, k17.dim,
+    run_fused_f16_f32(k17.name, k17.rows, k17.dim, k17.block, k17.out_tile, poison,
+      fill(k17.rows * k17.dim, 0.0), fill(k17.rows * k17.dim, 256.0), g17, 196608.0, false)?,
+    fill(k17.rows * k17.dim, 0.5))]
+  let gx17 = matrix(k17.rows, k17.dim, (r, j) => gen_x(r, j, narrow.round_f16))
+  let gr17 = matrix(k17.rows, k17.dim, (r, j) => gen_res(r, j, narrow.round_f16))
+  let gg17 = gen_gamma(k17.dim)
+  let (gw17, ge17) = ref_and_env(k17.rows, k17.dim, gx17, gr17, true, gg17, eps_g)
+  lines = lines ++ [judge_env("${p17} general", k17.rows, k17.dim,
+    run_fused_f16_f32(k17.name, k17.rows, k17.dim, k17.block, k17.out_tile, poison, gx17, gr17, gg17, eps_g, false)?, gw17, ge17)]
+
+  # 18: fused F16 -> F32 E3 (4x2, d = 2^-11)
+  let k18 = recs[18]
+  let (e3fx, e3fr, e3fe, e3fw) = e3_inputs(k18.rows, math.ldexp(1.0, -11))
+  lines = lines ++ [judge_exact("rmsnorm fused f16->f32 shape=8 ${k18.rows}x${k18.dim} e3", k18.rows, k18.dim,
+    run_fused_f16_f32(k18.name, k18.rows, k18.dim, k18.block, k18.out_tile, poison, e3fx, e3fr, fill(2, 1.0), e3fe, false)?, e3fw)]
+
+  # 19..20: fused F32 -> F32 shape 6 (4x5120) and shape 8 E3 (4x2, d = 2^-11)
+  let k19 = recs[19]
+  let p19 = "rmsnorm fused f32->f32 shape=6 ${k19.rows}x${k19.dim}"
+  let (e1x19, e1r19, e1w19) = e1_inputs(k19.rows, k19.dim, true)
+  lines = lines ++ [judge_exact("${p19} e1", k19.rows, k19.dim,
+    run_fused_f32_f32(k19.name, k19.rows, k19.dim, k19.block, k19.out_tile, poison, e1x19, e1r19, fill(k19.dim, 1.0), 3.0)?, e1w19)]
+  let gx19 = matrix(k19.rows, k19.dim, (r, j) => gen_x(r, j, v => narrow.round_f32(v)))
+  let gr19 = matrix(k19.rows, k19.dim, (r, j) => gen_res(r, j, v => narrow.round_f32(v)))
+  let gg19 = gen_gamma(k19.dim)
+  let (gw19, ge19) = ref_and_env(k19.rows, k19.dim, gx19, gr19, true, gg19, eps_g)
+  lines = lines ++ [judge_env("${p19} general", k19.rows, k19.dim,
+    run_fused_f32_f32(k19.name, k19.rows, k19.dim, k19.block, k19.out_tile, poison, gx19, gr19, gg19, eps_g)?, gw19, ge19)]
+  let k20 = recs[20]
+  let (e3s3x, e3s3r, e3s3e, e3s3w) = e3_inputs(k20.rows, math.ldexp(1.0, -11))
+  lines = lines ++ [judge_exact("rmsnorm fused f32->f32 shape=8 ${k20.rows}x${k20.dim} e3", k20.rows, k20.dim,
+    run_fused_f32_f32(k20.name, k20.rows, k20.dim, k20.block, k20.out_tile, poison, e3s3x, e3s3r, fill(2, 1.0), e3s3e)?, e3s3w)]
+
+  # 21..24: fused narrow output E5 midpoint + narrow interval general checks
+  lines = lines ++ [run_e5_suite(recs[21], true, true, poison, "rmsnorm fused bf16->bf16 shape=0 1x1 e5")?]
+  let k22 = recs[22]
+  let gx22 = matrix(k22.rows, k22.dim, (r, j) => gen_x(r, j, narrow.round_bf16))
+  let gr22 = matrix(k22.rows, k22.dim, (r, j) => gen_res(r, j, narrow.round_bf16))
+  let gg22 = gen_gamma(k22.dim)
+  let (gw22, ge22) = ref_and_env(k22.rows, k22.dim, gx22, gr22, true, gg22, eps_g)
+  let lo22 = list.map(range(0, len(gw22)), i => narrow.round_bf16(gw22[i] - ge22[i]))
+  let hi22 = list.map(range(0, len(gw22)), i => narrow.round_bf16(gw22[i] + ge22[i]))
+  lines = lines ++ [judge_interval("rmsnorm fused bf16->bf16 shape=3 ${k22.rows}x${k22.dim} general",
+    k22.rows, k22.dim, run_fused_bf16_bf16(k22.name, k22.rows, k22.dim, k22.block, k22.out_tile, poison, gx22, gr22, gg22, eps_g)?,
+    gw22, lo22, hi22)]
+
+  lines = lines ++ [run_e5_suite(recs[23], true, false, poison, "rmsnorm fused f16->f16 shape=0 1x1 e5")?]
+  let k24 = recs[24]
+  let gx24 = matrix(k24.rows, k24.dim, (r, j) => gen_x(r, j, narrow.round_f16))
+  let gr24 = matrix(k24.rows, k24.dim, (r, j) => gen_res(r, j, narrow.round_f16))
+  let gg24 = gen_gamma(k24.dim)
+  let (gw24, ge24) = ref_and_env(k24.rows, k24.dim, gx24, gr24, true, gg24, eps_g)
+  let lo24 = list.map(range(0, len(gw24)), i => narrow.round_f16(gw24[i] - ge24[i]))
+  let hi24 = list.map(range(0, len(gw24)), i => narrow.round_f16(gw24[i] + ge24[i]))
+  lines = lines ++ [judge_interval("rmsnorm fused f16->f16 shape=1 ${k24.rows}x${k24.dim} general",
+    k24.rows, k24.dim, run_fused_f16_f16(k24.name, k24.rows, k24.dim, k24.block, k24.out_tile, poison, gx24, gr24, gg24, eps_g)?,
+    gw24, lo24, hi24)]
+  Ok(lines)
+}
+
+fn read_cubin(path: String) -> Bytes !io =
+  match io.with_fs_real(() => io.read_bytes(path)) {
+    Ok(b) -> b
+    Err(e) -> panic("rmsnorm_diff: cannot read ${path}: ${e.message}")
+  }
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("rmsnorm_diff: not a number: ${s}")
+}
+
+fn expected_names() -> List[String] = [
+  "rmsnorm_pure_bf16_f32_s0", "rmsnorm_pure_bf16_f32_s1", "rmsnorm_pure_bf16_f32_s2",
+  "rmsnorm_pure_bf16_f32_s3", "rmsnorm_pure_bf16_f32_s4", "rmsnorm_pure_bf16_f32_s5",
+  "rmsnorm_pure_bf16_f32_s6", "rmsnorm_pure_bf16_f32_s7",
+  "rmsnorm_pure_f16_f32_s3", "rmsnorm_pure_f32_f32_s2",
+  "rmsnorm_pure_bf16_bf16_s0", "rmsnorm_pure_f16_f16_s0",
+  "rmsnorm_fused_bf16_f32_s1", "rmsnorm_fused_bf16_f32_s2", "rmsnorm_fused_bf16_f32_s3",
+  "rmsnorm_fused_bf16_f32_s4", "rmsnorm_fused_bf16_f32_s8",
+  "rmsnorm_fused_f16_f32_s1", "rmsnorm_fused_f16_f32_s8",
+  "rmsnorm_fused_f32_f32_s6", "rmsnorm_fused_f32_f32_s8",
+  "rmsnorm_fused_bf16_bf16_s0", "rmsnorm_fused_bf16_bf16_s3",
+  "rmsnorm_fused_f16_f16_s0", "rmsnorm_fused_f16_f16_s1",
+]
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  let names = expected_names()
+  if len(ps) != 1 + len(names) * 5 {
+    io.eprintln("usage: rmsnorm_diff <arch> then, per kernel, <cubin> <rows> <dim> <block> <out_tile>")
+    io.exit(2)
+  }
+  var kernels: Map[String, Bytes] = map.empty()
+  var recs: List[KRec] = []
+  var need = POISON_FLOOR
+  for i in range(0, len(names)) {
+    let base = 1 + i * 5
+    let rows = int_arg(ps[base + 1])
+    let dim = int_arg(ps[base + 2])
+    let block = int_arg(ps[base + 3])
+    let out_tile = int_arg(ps[base + 4])
+    kernels = map.insert(kernels, names[i], read_cubin(ps[base]))
+    recs = recs ++ [KRec { name = names[i], rows = rows, dim = dim, block = block, out_tile = out_tile }]
+    let over = rows * out_tile - rows * dim
+    if over > need { need = over }
+  }
+  let poison = pow2_at_least(need)
+  let rlist = recs
+  let result: Result[List[(Bool, String, Bool)], ForeignError] = gpu.with_gpu_real(kernels, () => {
+    let a = run_pure_suite(rlist, poison)?
+    let b = run_fused_suite(rlist, poison)?
+    Ok(a ++ b)
+  })
+  let lines = match result {
+    Ok(v) -> v
+    Err(e) -> panic("rmsnorm device refused: ${e}")
+  }
+  println("  arch ${ps[0]} poison=${poison} sentinel-rows=${SENT_ROWS}")
+  var failures = 0
+  var exact = 0
+  var tolerance = 0
+  for (ok, line, is_exact) in lines {
+    println("${if ok { "PASS" } else { "FAIL" }} ${line}")
+    if not ok { failures = failures + 1 }
+    if is_exact { exact = exact + 1 } else { tolerance = tolerance + 1 }
+  }
+  println("tiers exact=${exact} tolerance=${tolerance}")
+  println("tile-gpu-diff: ${if failures == 0 { "pass" } else { "fail" }}")
+  if failures != 0 { io.exit(1) }
+})
