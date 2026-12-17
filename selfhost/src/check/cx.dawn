@@ -468,7 +468,11 @@ pub(pkg) type StagedKind = OrdinaryClosure | StagedLoop | StagedBranch(lo: Int, 
 pub(pkg) type LambdaCx =
   {
     boundary: Int,
+    # Concrete return type required by `return` (assignability needs a full type).
     expected_ret: Option[Ty],
+    # Return shell known well enough for `?`: either fully concrete or a partial
+    # `Option[_]` / `Result[_, E]` whose `E` contains no unresolved variables.
+    propagate_ret: Option[Ty],
     captures: List[Int],
     # Witnesses retain their public W even when no dictionary object is emitted.
     static_captures: capture.Capture,

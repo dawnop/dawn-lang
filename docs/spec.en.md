@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 897778d8788ec09f -->
+<!-- doc-check: translation-of docs/spec.md @ 997c568c1f9b6fcb -->
 
 # Dawn Language Specification
 
@@ -1849,6 +1849,7 @@ xs |> map(x => x * x)             # parentheses optional for a single parameter
 - There are exactly two exceptions, and both are **cells**: a handler's cells (§6.5) and the
   staged `for`/`if` cells (§4.6, §4.7). Each crosses only the closures it is licensed for, as a cell, and
   reads and writes go through the cell; every other closure is unchanged.
+- **Partial expected-type propagation in generic higher-order callbacks**: when a lambda (including a closure synthesized by `with` sugar) is passed to a generic call whose expected return type carries structure but still contains unresolved callee type parameters (for example `fn() -> Result[T, String]` or `fn() -> Option[T]`), the checker introduces no inference variables and propagates only the already determined parts downward: constructors and generic calls seed only fully concrete type components from the partial expectation (for example supplying `E = String` to `Ok(x + 1)` while refusing to bind an unresolved `T` into `Err("boom")` or `None`); tail `if`, staged `if`, and `match` expressions check self-sufficient branches before branches missing an unresolved component and pass the resulting concrete type to the remaining branches; `return` still requires a fully concrete return type. See [lambda-partial-expected-design.md](lambda-partial-expected-design.md).
 - **Division of labour between the arrows (design verdict, 2026-07-31, deliberately not
   unified)**: `->` is the **clause arrow** and appears only in "declaration-shaped"
   positions — function types (§2.2) and match arms (§5.1); `=>` is the **expression arrow**,
@@ -3616,7 +3617,10 @@ rest.
 > function.
 
 `?` inside a lambda returns from that lambda, so bridges inside closures can collapse the
-same way.
+same way. When a lambda carries a partial expected return type (§4.5) whose outer shape is
+`Option[_]`, or `Result[_, E]` with a fully concrete `E` (containing no unresolved callee
+type or effect variables), `?` checks against that known shell and `E`; a standalone lambda
+with no expected type, or a `Result[_, E]` whose `E` is still unresolved, remains rejected.
 
 ### 8.2 Unrecoverable: panic
 

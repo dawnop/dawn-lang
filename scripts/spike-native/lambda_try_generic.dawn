@@ -1,0 +1,141 @@
+# Differential test for issue #1094: `?` and partial expected-type propagation
+# inside callbacks passed to generic higher-order functions.
+
+fn f_ok() -> Result[Int, String] = Ok(1)
+fn f_err() -> Result[Int, String] = Err("bad")
+fn g_some() -> Option[Int] = Some(1)
+fn g_none() -> Option[Int] = None
+
+fn run[T](body: fn() -> Result[T, String]) -> Result[T, String] = body()
+fn run_opt[T](body: fn() -> Option[T]) -> Option[T] = body()
+fn run_nested[T](body: fn() -> Result[Option[T], String]) -> Result[Option[T], String] = body()
+fn run_higher[T](body: fn() -> fn() -> Result[T, String]) -> Result[T, String] = body()()
+
+fn wrap_ok[A, E](v: A) -> Result[A, E] = Ok(v)
+
+fn run_fixed[T, F](_tag: F, body: fn() -> Result[T, F]) -> Result[T, F] = body()
+
+fn outer_rigid[E](src: fn() -> Result[Int, E], tag: E) -> Result[Int, E] =
+  run_fixed(tag, () => {
+    let x = src()?
+    Ok(x + 1)
+  })
+
+fn with_tx[T, !e](body: fn() -> Result[T, String] !e !io) -> Result[T, String] !e !io = body()
+
+fn with_tx_arg[T, !e](seed: Int, body: fn(Int) -> Result[T, String] !e !io) -> Result[T, String] !e !io =
+  body(seed)
+
+fn f_bool_ok(v: Bool) -> Result[Bool, String] = Ok(v)
+fn f_bool_err() -> Result[Bool, String] = Err("boom")
+
+pub fn main() -> Unit !io = {
+  # P1: original issue #1094 reproducer
+  let p1 = run(() => {
+    let x = f_ok()?
+    Ok(x + 1)
+  })
+  println("p1: ${p1}")
+
+  # P2: symmetric Option case
+  let p2 = run_opt(() => {
+    let x = g_some()?
+    Some(x + 1)
+  })
+  println("p2: ${p2}")
+
+  # P3: early return on Err / None does not run subsequent code
+  let p3_res = with_tx(() => {
+    let x = f_err()?
+    println("p3_res_unreachable")
+    Ok(x + 1)
+  })
+  let p3_opt = run_opt(() => {
+    let x = g_none()?
+    Some(x + 1)
+  })
+  println("p3: ${p3_res} | ${p3_opt}")
+
+  # P4: multiple `?` statements and short-circuit `&&` / `||`
+  let p4 = run(() => {
+    let a = f_ok()?
+    let b = f_ok()?
+    let skip_and = false && f_bool_err()?
+    let skip_or = true || f_bool_err()?
+    let ok_and = f_bool_ok(true)? && skip_or
+    if ok_and && not skip_and {
+      Ok(a + b)
+    } else {
+      Err("unexpected")
+    }
+  })
+  println("p4: ${p4}")
+
+  # P5: nested Result[Option[T], String]
+  let p5 = run_nested(() => {
+    let x = f_ok()?
+    Ok(Some(x + 1))
+  })
+  println("p5: ${p5}")
+
+  # P6: nested generic HOF callbacks and higher-order returning lambda
+  let p6a = run(() => {
+    let a = f_ok()?
+    let b = run_opt(() => {
+      let y = g_some()?
+      Some(y + a)
+    })
+    Ok(b)
+  })
+  let p6b = run_higher(() => () => {
+    let x = f_ok()?
+    Ok(x + 10)
+  })
+  println("p6: ${p6a} | ${p6b}")
+
+  # P7: tail if / match early-failure branches in both orders and diverging branch
+  let p7a = run(() => {
+    let x = f_ok()?
+    if x < 0 { Err("neg") } else { Ok(x + 1) }
+  })
+  let p7b = run(() => {
+    let x = f_ok()?
+    if x > 0 { Ok(x + 2) } else { Err("neg") }
+  })
+  let p7c = run(() => {
+    let x = f_ok()?
+    match x {
+      0 -> Err("zero")
+      n -> Ok(n + 3)
+    }
+  })
+  let p7d = run(() => {
+    let x = f_ok()?
+    if x < 0 { panic("unreachable") } else { Ok(x + 4) }
+  })
+  println("p7: ${p7a} | ${p7b} | ${p7c} | ${p7d}")
+
+  # P8: tail generic helper call
+  let p8 = run(() => {
+    let x = f_ok()?
+    wrap_ok(x + 5)
+  })
+  println("p8: ${p8}")
+
+  # P9: rigid outer error type parameter
+  let p9 = outer_rigid(f_ok, "fallback")
+  println("p9: ${p9}")
+
+  # P10: effect-polymorphic transaction helper and `with` sugar
+  let p10a = with_tx(() => {
+    let x = f_ok()?
+    println("p10a_tx")
+    Ok(x + 1)
+  })
+  let p10b = {
+    with seed <- with_tx_arg(10)
+    let x = f_ok()?
+    Ok(seed + x)
+  }
+  println("p10: ${p10a} | ${p10b}")
+}

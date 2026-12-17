@@ -1,0 +1,105 @@
+# checker.dawn: issue #1094 partial expected-type propagation in generic HOF callbacks
+# Covers negative boundaries (N1-N8) and free TyVar leak prevention.
+
+fn f_str() -> Result[Int, String] = Ok(1)
+fn f_int() -> Result[Int, Int] = Ok(1)
+fn g_opt() -> Option[Int] = Some(1)
+
+fn run[T](body: fn() -> Result[T, String]) -> Result[T, String] = body()
+fn run_opt[T](body: fn() -> Option[T]) -> Option[T] = body()
+fn run_err[E](body: fn() -> Result[Int, E]) -> Result[Int, E] = body()
+fn run_both[T, E](body: fn() -> Result[T, E]) -> Result[T, E] = body()
+fn run_nested[T](body: fn() -> Result[Option[T], String]) -> Result[Option[T], String] = body()
+fn run_fn[T](body: fn() -> Result[fn(T) -> Int, String]) -> Result[fn(T) -> Int, String] = body()
+
+# Positive smoke cases (must emit 0 diagnostics)
+pub fn ok_cases() -> Unit = {
+  let _ = run(() => {
+    let x = f_str()?
+    Ok(x + 1)
+  })
+  let _ = run_opt(() => {
+    let x = g_opt()?
+    Some(x + 1)
+  })
+  let _ = run_nested(() => {
+    let x = f_str()?
+    Ok(Some(x + 1))
+  })
+  let _ = run(() => {
+    let x = f_str()?
+    if x < 0 { Err("neg") } else { Ok(x + 1) }
+  })
+  ()
+}
+
+# N1: standalone lambda with no expected type keeps unchanged diagnostic
+pub fn n1_standalone() -> Unit = {
+  let _ = () => f_str()?
+  ()
+}
+
+# N2: standalone lambda nested inside a generic HOF callback keeps unchanged diagnostic
+pub fn n2_nested_standalone() -> Result[Int, String] =
+  run(() => {
+    let _ = () => f_str()?
+    Ok(1)
+  })
+
+# N3: unresolved error type E in Result[Int, E] refuses `?`
+pub fn n3_unresolved_err() -> Unit = {
+  let _ = run_err(() => {
+    let x = f_str()?
+    Ok(x + 1)
+  })
+  ()
+}
+
+# N4: both T and E unresolved in Result[T, E] refuses `?`
+pub fn n4_both_unresolved() -> Unit = {
+  let _ = run_both(() => {
+    let x = f_str()?
+    Ok(x + 1)
+  })
+  ()
+}
+
+# N5: `?` error type mismatch inside generic HOF callback
+pub fn n5_err_mismatch() -> Unit = {
+  let _ = run(() => {
+    let x = f_int()?
+    Ok(x + 1)
+  })
+  ()
+}
+
+# N6: `?` outer shell mismatch in both directions
+pub fn n6_shell_mismatch() -> Unit = {
+  let _ = run(() => {
+    let x = g_opt()?
+    Ok(x + 1)
+  })
+  let _ = run_opt(() => {
+    let x = f_str()?
+    Some(x + 1)
+  })
+  ()
+}
+
+# N7: free callee TyVar leak prevention (all must report cannot infer T)
+pub fn n7_no_tyvar_leak(flag: Bool) -> Unit = {
+  let _ = run(() => Err("boom"))
+  let _ = run_opt(() => None)
+  let _ = run_fn(() => Err("boom"))
+  let _ = run_nested(() => Ok(None))
+  let _ = run(() => if flag { Err("a") } else { Err("b") })
+  ()
+}
+
+# N8: `return` inside generic HOF callback still requires a concrete return type
+pub fn n8_return_in_partial() -> Unit = {
+  let _ = run(() => {
+    return Ok(1)
+  })
+  ()
+}

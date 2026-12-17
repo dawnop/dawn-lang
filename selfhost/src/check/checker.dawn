@@ -785,6 +785,7 @@ fn ev_expr(
 test "evidence reads preserve distinct origins behind the same runtime key" {
   let base = push_scope(test_cx())
   let closure = LambdaCx { static_captures = [], boundary = len(base.frame.scopes), expected_ret = None,
+    propagate_ret = None,
     captures = [], sugar = false, arm = false, ctl = false, local_fn = None, handler_of = None,
     staged_kind = OrdinaryClosure, staged = map.empty() }
   let origins: List[EvidenceRole] = [LabelSlot(71), VariableSlot(72),
@@ -1828,17 +1829,29 @@ fn earg_row_subtract(
 
 ## A rigid type parameter of the enclosing declaration is a known type; only a
 ## callee's still-unbound inference variables are not.
+fn is_rigid_tvar(cx: Cx, id: Int) -> Bool = {
+  for v in map.values(cx.current_tparams) {
+    match v {
+      TyVar(_, id2) -> if id2 == id { return true }
+      _ -> ()
+    }
+  }
+  false
+}
+
+fn is_rigid_eff_var(cx: Cx, id: Int) -> Bool = {
+  for v in map.values(cx.current_eff_vars) {
+    match v {
+      EffVar(_, id2) -> if id2 == id { return true }
+      _ -> ()
+    }
+  }
+  false
+}
+
 pub(pkg) fn is_concrete(cx: Cx, t: Ty) -> Bool =
   match t {
-    TyVar(_, id) -> {
-      for v in map.values(cx.current_tparams) {
-        match v {
-          TyVar(_, id2) -> if id2 == id { return true }
-          _ -> ()
-        }
-      }
-      false
-    }
+    TyVar(_, id) -> is_rigid_tvar(cx, id)
     # The two variants this walk stops at rather than descending into. A
     # function type is concrete as a *value*: what an expected `fn(T) -> T`
     # licenses is passing a lambda, and a still-rigid T in it is the lambda's
@@ -1855,6 +1868,110 @@ pub(pkg) fn is_concrete(cx: Cx, t: Ty) -> Bool =
     TyAssoc(_, _, _, _) -> true
     _ -> not ty_any_child(t, x => not is_concrete(cx, x))
   }
+
+## Whether an effect row contains no unresolved callee effect or type variables.
+pub(pkg) fn is_eff_concrete(cx: Cx, e: Eff) -> Bool = {
+  for v in eff_vars(e) {
+    let (eid, _) = v
+    if not is_rigid_eff_var(cx, eid) { return false }
+  }
+  for a in eff_assocs(e) {
+    let (_, subj_vid, _, _) = a
+    if not is_rigid_tvar(cx, subj_vid) { return false }
+  }
+  true
+}
+
+## Strict recursive closure check: unlike `is_concrete`, descends into `TyFn`
+## (parameters, return type, and effect row) and `TyAssoc` so a partial
+## expectation can never leak an unresolved callee `TyVar` or `EffVar`.
+pub(pkg) fn is_fully_concrete(cx: Cx, t: Ty) -> Bool =
+  match t {
+    TyVar(_, id) -> is_rigid_tvar(cx, id)
+    TyFn(ps, ret, eff, _, _) ->
+      is_eff_concrete(cx, eff) && is_fully_concrete(cx, ret) &&
+      list.all(ps, p => is_fully_concrete(cx, p))
+    TyAssoc(subj, _, _, _) -> is_fully_concrete(cx, subj)
+    _ -> not ty_any_child(t, x => not is_fully_concrete(cx, x))
+  }
+
+## Whether a partial lambda return expectation carries enough local structure
+## for `?` without inference variables: `Option[_]` needs only its shell, and
+## `Result[_, E]` needs a fully concrete error type `E`.
+fn partial_propagate_ok(cx: Cx, eret: Ty) -> Bool =
+  match eret {
+    TyAdt(aid, targs, _, _) ->
+      aid == OPTION_ID ||
+      (aid == RESULT_ID && len(targs) == 2 && is_fully_concrete(cx, targs[1]))
+    _ -> false
+  }
+
+## A bare `TyVar` carries no downward structure; every structured type can
+## still seed fully concrete components to constructors and calls inside a
+## lambda body.
+fn has_partial_structure(eret: Ty) -> Bool =
+  match eret {
+    TyVar(_, _) -> false
+    _ -> true
+  }
+
+## Seed type and effect substitutions from an expected type, retaining only
+## bindings that are completely free of unresolved callee variables.
+fn seed_from_expected(
+  cx: Cx,
+  declared: Ty,
+  et: Ty,
+  m: Map[Int, Ty],
+  em: Map[Int, Eff]
+) -> (Map[Int, Ty], Map[Int, Eff]) = {
+  let (m2, em2, _) = unify_into(cx, declared, et, m, em)
+  var mout = m
+  for entry in map.entries(m2) {
+    let (k, v) = entry
+    if not map.has(m, k) && is_fully_concrete(cx, v) {
+      mout = map.insert(mout, k, v)
+    }
+  }
+  var emout = em
+  for entry in map.entries(em2) {
+    let (k, v) = entry
+    if is_eff_concrete(cx, v) {
+      emout = map.insert(emout, k, v)
+    }
+  }
+  (mout, emout)
+}
+
+test "is_fully_concrete descends into TyFn and TyAssoc and partial_propagate_ok guards E" {
+  let rigid_t = TyVar("T", 10)
+  let free_t = TyVar("U", 11)
+  let rigid_e = EffVar("e", 20)
+  let free_e = EffVar("f", 21)
+  let base = test_cx()
+  let cx = Cx {
+    ..base,
+    current_tparams = map.from([("T", rigid_t)]),
+    current_eff_vars = map.from([("e", rigid_e)])
+  }
+  let fn_free_t = ty_fn([free_t], TyInt, EPure, capture.empty_function())
+  let fn_free_e = ty_fn([TyInt], TyInt, free_e, capture.empty_function())
+  let fn_rigid = ty_fn([rigid_t], TyInt, rigid_e, capture.empty_function())
+  let assoc_free = TyAssoc(free_t, capture.closed_trait(1), "Item", [])
+  let assoc_rigid = TyAssoc(rigid_t, capture.closed_trait(1), "Item", [])
+  assert is_concrete(cx, fn_free_t)
+  assert not is_fully_concrete(cx, fn_free_t)
+  assert not is_fully_concrete(cx, fn_free_e)
+  assert is_fully_concrete(cx, fn_rigid)
+  assert is_concrete(cx, assoc_free)
+  assert not is_fully_concrete(cx, assoc_free)
+  assert is_fully_concrete(cx, assoc_rigid)
+  assert partial_propagate_ok(cx, ty_adt(OPTION_ID, [free_t], capture.empty_arguments()))
+  assert partial_propagate_ok(cx, ty_adt(RESULT_ID, [free_t, TyString], capture.empty_arguments()))
+  assert partial_propagate_ok(cx, ty_adt(RESULT_ID, [free_t, rigid_t], capture.empty_arguments()))
+  assert not partial_propagate_ok(cx, ty_adt(RESULT_ID, [TyInt, free_t], capture.empty_arguments()))
+  assert not partial_propagate_ok(cx, ty_adt(RESULT_ID, [TyInt, fn_free_t], capture.empty_arguments()))
+  assert not partial_propagate_ok(cx, ty_adt(RESULT_ID, [TyInt, fn_free_e], capture.empty_arguments()))
+}
 
 ## The first part of `t` that `tid` has no answer for, or None.
 ##
@@ -2931,7 +3048,7 @@ pub(pkg) fn check_propagate_typed(cx: Cx, ot: Ty, operand: TExpr, lo: Int, hi: I
   }
   if len(cx.frame.lambda_stack) > 0 {
     let lc = cx.frame.lambda_stack[len(cx.frame.lambda_stack) - 1]
-    sig_ret = match lc.expected_ret {
+    sig_ret = match lc.propagate_ret {
       Some(t) -> t
       None ->
         # `?` is meant to compose transparently through `with` (spec §4.10):
@@ -3074,6 +3191,7 @@ test "loop jumps respect lambda boundaries" {
       ..cx.frame,
       lambda_stack = [LambdaCx { static_captures = [], boundary = 0,
         expected_ret = None,
+        propagate_ret = None,
         captures = [],
         sugar = false,
         arm = false,
@@ -4731,7 +4849,7 @@ test "an isolated context reports its own effects, then restores all ten fields"
           scope_inert = signature_scope_inert(identity_scope_params, identity_constraints, identity_param_tys, identity_ret, identity_eff) }
       }),
       dict_syms = outer_dicts,
-      lambda_stack = [LambdaCx { static_captures = [], boundary = 3, expected_ret = None, captures = [], sugar = false, arm = false,
+      lambda_stack = [LambdaCx { static_captures = [], boundary = 3, expected_ret = None, propagate_ret = None, captures = [], sugar = false, arm = false,
         ctl = false, local_fn = None, handler_of = None,
         staged_kind = OrdinaryClosure,
         staged = map.empty()
@@ -4989,6 +5107,62 @@ pub(pkg) fn branch_waits(cx: Cx, e: Expr) -> Bool = {
   }
 }
 
+## Under a partial expectation `et` (such as `Result[T_callee, String]`), a
+## constructor application like `Err("neg")` waits for a sibling branch if it
+## leaves an ADT type parameter both unseeded by `et` and absent from its own
+## field types, whereas `Ok(x + 1)` seeds `E` from `et` and solves `T` itself.
+fn ctor_waits_partial(cx: Cx, cname: String, et: Ty) -> Bool =
+  match map.get(cx.ctors_by_name, cname) {
+    None -> false
+    Some(key) -> {
+      let (aid, cslot) = key
+      let a = adt_of(cx.adts, aid)
+      if len(a.tparams) == 0 { return false }
+      let ci = a.ctors[cslot]
+      let self_ty = ty_adt(aid, a.tparams, capture.empty_arguments())
+      let (m_seed, _) = seed_from_expected(cx, self_ty, et, map.empty(), map.empty())
+      for tp in a.tparams {
+        match tp {
+          TyVar(_, vid) ->
+            if not map.has(m_seed, vid) && not list.any(ci.fields, f => ty_mentions_var(f.ty, vid)) {
+              return true
+            }
+          _ -> ()
+        }
+      }
+      false
+    }
+  }
+
+## Context-aware branch waiting: identical to `branch_waits` when `expected` is
+## `None`, false when `expected` is fully concrete, and sensitive to partially
+## unseeded constructors (such as `Err(...)` under `Result[T, String]`) when
+## `expected` is partial.
+fn branch_waits_at(cx: Cx, e: Expr, expected: Option[Ty]) -> Bool =
+  match expected {
+    None -> branch_waits(cx, e)
+    Some(et) ->
+      if is_fully_concrete(cx, et) {
+        false
+      } else {
+        let v = branch_value(e)
+        match v {
+          EIf(_, thn, Some(els), _, _) ->
+            branch_waits_at(cx, thn, expected) && branch_waits_at(cx, els, expected)
+          EMatch(_, arms, _, _) -> {
+            if len(arms) == 0 { return false }
+            for arm in arms {
+              if not branch_waits_at(cx, arm.body, expected) { return false }
+            }
+            true
+          }
+          EApply(ECtor(cname, _, _), _, _, _) ->
+            is_lit_atom(v) || needs_expected(cx, v) || ctor_waits_partial(cx, cname, et)
+          _ -> is_lit_atom(v) || needs_expected(cx, v)
+        }
+      }
+  }
+
 ## The same question for one list-literal element. A spread asks it of its
 ## operand (`..[]` is exactly as undecidable alone as `[]` is), and a
 ## conditional element asks it of its bodies under `value_needs_expected`: one
@@ -5203,6 +5377,7 @@ fn eta_bounded_fn_value(
 ) -> (Cx, Ty, TExpr) = {
   let ctx = LambdaCx { static_captures = [], boundary = len(cx.frame.scopes),
     expected_ret = None,
+    propagate_ret = None,
     captures = [],
     sugar = false,
     arm = false,
@@ -6473,13 +6648,21 @@ fn check_if(
       (cx4, TyUnit, XIf(cndx, thnx, None, owner_off(cx, lo), owner_off(cx, hi), TyUnit))
     }
     Some(eb) -> {
-      let reverse = expected == None && branch_waits(cx2, thn) && not branch_waits(cx2, eb)
+      let has_concrete_exp = match expected {
+        Some(e) -> is_fully_concrete(cx2, e)
+        None -> false
+      }
+      let reverse = not has_concrete_exp && branch_waits_at(cx2, thn, expected) &&
+        not branch_waits_at(cx2, eb, expected)
       let first = if reverse { eb } else { thn }
       let second = if reverse { thn } else { eb }
       let (cx3, ft, fx) = check_expr(cx2, first, expected)
-      let next_exp: Option[Ty] = match expected {
-        Some(e) -> Some(e)
-        None -> if not is_errorish(ft) && is_concrete(cx3, ft) { Some(ft) } else { None }
+      let next_exp: Option[Ty] = if has_concrete_exp {
+        expected
+      } else if not is_errorish(ft) && is_fully_concrete(cx3, ft) {
+        Some(ft)
+      } else {
+        expected
       }
       let (cx4, st, sx) = check_expr(cx3, second, next_exp)
       let (tt, thnx, et, ex) = if reverse { (st, sx, ft, fx) } else { (ft, fx, st, sx) }
@@ -6506,7 +6689,7 @@ fn check_list_lit(
   var cx = cx
   let expected_elem: Option[Ty] = match expected {
     Some(TyList(el, _)) -> {
-      if is_concrete(cx, el) { Some(el) } else { None }
+      if is_fully_concrete(cx, el) { Some(el) } else { None }
     }
     _ -> None
   }
@@ -6606,7 +6789,7 @@ fn check_tuple_lit(
       Some(ets) ->
         match get(ets, i) {
           Some(et) -> {
-            if is_concrete(cx1, et) { Some(et) } else { None }
+            if is_fully_concrete(cx1, et) { Some(et) } else { None }
           }
           None -> None
         }
@@ -6671,7 +6854,11 @@ fn check_binary_expr(cx: Cx, op: BinOp, left: Expr, right: Expr, olo: Int, ohi: 
   # where a Tile[A] is expected); Int and Float expectations stop here
   # (docs/arith-operator-traits-design.md D7, ruling 2026-10-06).
   let lexp: Option[Ty] = match expected {
-    Some(et) -> if (is_arith_op(op) && arith_routed(cx, et)) || (is_bitwise_op(op) && bitwise_routed(cx, et)) { Some(et) } else { None }
+    Some(et) ->
+      if is_fully_concrete(cx, et) &&
+        ((is_arith_op(op) && arith_routed(cx, et)) || (is_bitwise_op(op) && bitwise_routed(cx, et))) {
+        Some(et)
+      } else { None }
     None -> None
   }
   let (left_cx, lt, lx) = check_expr(cx, left, lexp)
@@ -6716,7 +6903,7 @@ fn op_takes_lit_yield(op: BinOp) -> Bool =
 fn both_lit_expectation(cx: Cx, op: BinOp, left: Expr, right: Expr, expected: Option[Ty]) -> Option[Ty] = {
   match expected {
     Some(t) ->
-      if (is_arith_op(op) || is_same_bitwise_op(op)) &&
+      if is_fully_concrete(cx, t) && (is_arith_op(op) || is_same_bitwise_op(op)) &&
         (lit_target(cx, t, is_float_atom(left)) == LitViaTrait ||
             lit_target(cx, t, is_float_atom(right)) == LitViaTrait) {
         return Some(t)
@@ -6960,7 +7147,7 @@ fn int_exact_as_float(n: Int) -> Bool = {
 ## A numeric literal atom at its expectation (D2, D6).
 fn check_num_lit(cx: Cx, e: Expr, expected: Option[Ty]) -> (Cx, Ty, TExpr) !io = {
   let t = match expected {
-    Some(x) -> x
+    Some(x) -> if is_fully_concrete(cx, x) { x } else { return check_lit_default(cx, e) }
     None -> return check_lit_default(cx, e)
   }
   let fl = is_float_atom(e)
@@ -8192,10 +8379,27 @@ fn check_lambda(
   let empty_w: Map[Eff, (Int, Int, String)] = map.empty()
   let exp_ret: Option[Ty] =
     if have_exp && is_concrete(cx1, eret) { Some(eret) } else { None }
+  let prop_ret: Option[Ty] =
+    if have_exp && is_fully_concrete(cx1, eret) {
+      Some(eret)
+    } else if have_exp && partial_propagate_ok(cx1, eret) {
+      Some(eret)
+    } else {
+      None
+    }
+  let body_exp: Option[Ty] =
+    if exp_ret != None {
+      exp_ret
+    } else if have_exp && has_partial_structure(eret) {
+      Some(eret)
+    } else {
+      None
+    }
   let ctx =
     LambdaCx { static_captures = [],
       boundary = len(cx1.frame.scopes),
       expected_ret = exp_ret,
+      propagate_ret = prop_ret,
       captures = [],
       sugar = sugar,
       arm = arm,
@@ -8227,7 +8431,7 @@ fn check_lambda(
     pnames = pnames ++ [p.name]
     j = j + 1
   }
-  let (cx2, bt, bx) = check_expr(cx1, body, exp_ret)
+  let (cx2, bt, bx) = check_expr(cx1, body, body_exp)
   var cx3 = pop_scope(cx2)
   let popped = cx3.frame.lambda_stack[len(cx3.frame.lambda_stack) - 1]
   let outer_lams = list.take(cx3.frame.lambda_stack, len(cx3.frame.lambda_stack) - 1)
@@ -10282,6 +10486,7 @@ fn check_staged_body(cx: Cx, pat: Pattern, item: Ty, body: Expr, lo: Int,
   let d = len(cx1.frame.loop_stack)
   let ctx = LambdaCx { static_captures = [], boundary = len(cx1.frame.scopes),
     expected_ret = Some(TyUnit),
+    propagate_ret = Some(TyUnit),
     captures = [],
     sugar = false,
     arm = false,
@@ -10509,7 +10714,7 @@ fn check_staged_arm(cx: Cx, body: Expr, cells: Map[Int, StagedCell], expected: O
   let saved_used = cx.frame.used_effects
   let saved_wit = cx.frame.eff_witness
   let empty_w: Map[Eff, (Int, Int, String)] = map.empty()
-  let ctx = LambdaCx { static_captures = [], boundary = len(cx.frame.scopes), expected_ret = Some(TyUnit), captures = [],
+  let ctx = LambdaCx { static_captures = [], boundary = len(cx.frame.scopes), expected_ret = Some(TyUnit), propagate_ret = Some(TyUnit), captures = [],
     sugar = false, arm = false, ctl = false, local_fn = None, handler_of = None,
     staged_kind = StagedBranch(lo, hi), staged = cells
   }
@@ -10539,7 +10744,7 @@ fn staged_result_arm(cx: Cx, lam: TExpr, t: Ty, slot: Int, wit: WitRef, lo: Int,
   let saved_used = cx.frame.used_effects
   let saved_wit = cx.frame.eff_witness
   let empty_w: Map[Eff, (Int, Int, String)] = map.empty()
-  let ctx = LambdaCx { static_captures = [], boundary = len(cx.frame.scopes), expected_ret = Some(TyUnit), captures = caps,
+  let ctx = LambdaCx { static_captures = [], boundary = len(cx.frame.scopes), expected_ret = Some(TyUnit), propagate_ret = Some(TyUnit), captures = caps,
     sugar = false, arm = false, ctl = false, local_fn = None, handler_of = None,
     staged_kind = StagedBranch(lo, hi), staged = map.empty()
   }
@@ -10568,13 +10773,21 @@ fn check_staged_if(cx: Cx, ct: Ty, cond: TExpr, thn: Expr, els: Option[Expr], ex
   let (cxr, sid) = hidden_local(cx, "\$condition", ct, lo, hi)
   var stmts: List[TStmt] = [TSLet(Some(sid), "\$condition", cond, olo, ohi)]
   let other = match els { Some(e) -> e, None -> EUnit(lo, hi) }
-  let reverse = expected == None && branch_waits(cxr, thn) && not branch_waits(cxr, other)
+  let has_concrete_exp = match expected {
+    Some(e) -> is_fully_concrete(cxr, e)
+    None -> false
+  }
+  let reverse = not has_concrete_exp && branch_waits_at(cxr, thn, expected) &&
+    not branch_waits_at(cxr, other, expected)
   let first = if reverse { other } else { thn }
   let second = if reverse { thn } else { other }
   let (cxt, at, ax, ae, cells) = check_staged_arm(cxr, first, map.empty(), expected, lo, hi)
-  let next_expected: Option[Ty] = match expected {
-    Some(t) -> Some(t)
-    None -> if not is_errorish(at) && is_concrete(cxt, at) { Some(at) } else { None }
+  let next_expected: Option[Ty] = if has_concrete_exp {
+    expected
+  } else if not is_errorish(at) && is_fully_concrete(cxt, at) {
+    Some(at)
+  } else {
+    expected
   }
   let (cxf, bt, bx, be, shared) = check_staged_arm(cxt, second, cells, next_expected, lo, hi)
   let (tt, et) = if reverse { (bt, at) } else { (at, bt) }
@@ -11478,14 +11691,12 @@ fn check_call(
   }
   var m: Map[Int, Ty] = map.empty()
   var em: Map[Int, Eff] = map.empty()
-  # seed inference from the expected result type (helps nested cases like Some(None))
+  # seed inference from the expected result type (helps nested cases like Some(None)
+  # and partial expectations like Result[T_callee, String] without leaking free vars)
   match expected {
     Some(et) ->
-      if len(s.tparams) > 0 && {
-        let concrete = is_concrete(cx1, et)
-        concrete
-      } {
-        let (m2, em2, _) = unify_into(cx1, s.ret, et, m, em)
+      if len(s.tparams) > 0 {
+        let (m2, em2) = seed_from_expected(cx1, s.ret, et, m, em)
         m = m2
         em = em2
       }
@@ -11560,7 +11771,7 @@ fn check_call(
   if unbound_any {
     match expected {
       Some(et) -> {
-        let (m4, em4, _) = unify_into(cx1, s.ret, et, m, em)
+        let (m4, em4) = seed_from_expected(cx1, s.ret, et, m, em)
         m = m4
         em = em4
       }
@@ -13133,14 +13344,12 @@ fn check_ctor_call(
   }
   var m: Map[Int, Ty] = map.empty()
   var em: Map[Int, Eff] = map.empty()
-  # seed inference from the expected result type (helps nested cases like Some(None))
+  # seed inference from the expected result type (helps nested cases like Some(None)
+  # and partial expectations like Result[T_callee, String] without leaking free vars)
   match expected {
     Some(et) ->
-      if len(ad.tparams) > 0 && {
-        let concrete = is_concrete(cx1, et)
-        concrete
-      } {
-        let (m2, em2, _) = unify_into(cx1, self_ty, et, m, em)
+      if len(ad.tparams) > 0 {
+        let (m2, em2) = seed_from_expected(cx1, self_ty, et, m, em)
         m = m2
         em = em2
       }
@@ -13223,7 +13432,7 @@ fn check_ctor_call(
   if unbound_any {
     match expected {
       Some(et) -> {
-        let (m4, em4, _) = unify_into(cx1, self_ty, et, m, em)
+        let (m4, em4) = seed_from_expected(cx1, self_ty, et, m, em)
         m = m4
         em = em4
       }
@@ -14719,11 +14928,15 @@ fn check_match(
   # source order for exhaustiveness + codegen.
   # `order` is two ascending runs, so the arms it produces are collected in
   # check order and merged back by position below, in one pass.
+  let has_concrete_exp = match expected {
+    Some(e) -> is_fully_concrete(cx1, e)
+    None -> false
+  }
   var defer_at: List[Bool] = []
   var order: List[Int] = []
   var oi = 0
   for arm in arms {
-    let d = expected == None && branch_waits(cx1, arm.body)
+    let d = not has_concrete_exp && branch_waits_at(cx1, arm.body, expected)
     defer_at = defer_at ++ [d]
     if not d { order = order ++ [oi] }
     oi = oi + 1
@@ -14753,10 +14966,13 @@ fn check_match(
       }
       None -> ()
     }
-    # prefer the match's own expected; else the result inferred from concrete arms
-    let arm_exp: Option[Ty] = match expected {
-      Some(e) -> Some(e)
-      None -> if not is_errorish(result) && is_concrete(cx1, result) { Some(result) } else { None }
+    # prefer a fully concrete match expectation; else upgrade from concrete arms
+    let arm_exp: Option[Ty] = if has_concrete_exp {
+      expected
+    } else if not is_errorish(result) && is_fully_concrete(cx1, result) {
+      Some(result)
+    } else {
+      expected
     }
     let (cxb, bt, bx) = check_expr(cx1, arm.body, arm_exp)
     cx1 = cxb
@@ -19296,6 +19512,7 @@ fn arm_cx() -> Cx =
         ..cx.frame,
         lambda_stack = [LambdaCx { static_captures = [], boundary = 0,
           expected_ret = None,
+          propagate_ret = None,
           captures = [],
           sugar = true,
           arm = true,

@@ -28,6 +28,8 @@ prints how many there are on every run.
 
 | [branch-sibling-typing-design.md](branch-sibling-typing-design.md) | current | issue #1070 刀 1：`if`、staged `if`、`match` 与列表条件元素的统一分支定型规则、覆盖边界与不做的理由。 |
 
+| [lambda-partial-expected-design.md](lambda-partial-expected-design.md) | current | issue #1094：泛型高阶函数回调内局部部分期望传播、`propagate_ret` 分离、严格闭合播种与防变量泄漏边界。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |
