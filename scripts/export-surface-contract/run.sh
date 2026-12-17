@@ -22,11 +22,29 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
+default_dawn="$root/bin/dawn"
+dawn=${DAWN_BIN:-"$default_dawn"}
 here="$root/scripts/export-surface-contract"
 cases="$here/cases"
 work=$(mktemp -d "${TMPDIR:-/tmp}/export-surface-contract.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+task_tmp="$work"
+java_cmd=java
+head_jar=
+jobs=1
+
+cleanup() {
+  local p
+  if [ -d "$work/active-pids" ]; then
+    for p in "$work/active-pids"/*; do
+      [ -f "$p" ] || continue
+      p=$(basename "$p")
+      pkill -KILL -P "$p" 2>/dev/null || true
+      kill -KILL "$p" 2>/dev/null || true
+    done
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 
 shard_i=1
 shard_n=1
@@ -43,19 +61,137 @@ fail() {
   exit 1
 }
 
+detect_jobs() {
+  if [ -n "${DAWN_EXPORT_SURFACE_JOBS:-}" ]; then
+    case "$DAWN_EXPORT_SURFACE_JOBS" in
+      ''|*[!0-9]*|0) fail "DAWN_EXPORT_SURFACE_JOBS must be a positive integer: $DAWN_EXPORT_SURFACE_JOBS" ;;
+    esac
+    jobs=$DAWN_EXPORT_SURFACE_JOBS
+    return 0
+  fi
+  jobs=$(python3 -c 'import os
+c = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+print(max(1, min(c, 4)))')
+}
+
+warm_compiler() {
+  if [ -z "${DAWN_BIN:-}" ]; then
+    "$dawn" --version > /dev/null
+    local resolved
+    resolved=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn" | tail -n 1)
+    [ -n "$resolved" ] || fail "could not resolve launcher java"
+    java_cmd=$resolved
+    head_jar="$root/build/dawn-selfhost.jar"
+    if [ -z "${DAWN_STD:-}" ] && [ -d "$root/std" ]; then
+      export DAWN_STD="$root/std"
+    fi
+  else
+    run_dawn "$dawn" --version > /dev/null
+  fi
+}
+
 run_dawn() {
   local compiler=$1
   shift
   case "$compiler" in
-    *.jar) java -XX:-UsePerfData -jar "$compiler" "$@" ;;
-    *) "$compiler" "$@" ;;
+    *.jar) "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$compiler" "$@" ;;
+    *)
+      if [ -n "$head_jar" ] && [ "$compiler" = "$default_dawn" ]; then
+        "$java_cmd" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$head_jar" "$@"
+      else
+        "$compiler" "$@"
+      fi
+      ;;
   esac
+}
+
+# Run `$fn "$item"` across up to `$jobs` concurrent subshells with per-task
+# isolated temp directories, fail-closed termination on first error, and
+# deterministic stdout ordering matching the input item order.
+run_parallel_tasks() {
+  local fn=$1 out_dir=$2
+  shift 2
+  local items=("$@")
+  local total=${#items[@]}
+  [ "$total" -gt 0 ] || return 0
+  mkdir -p "$out_dir" "$work/active-pids"
+  if [ "$jobs" -le 1 ] || [ "$total" -le 1 ]; then
+    local idx
+    for ((idx = 0; idx < total; idx++)); do
+      task_tmp="$out_dir/tmp-$idx"
+      mkdir -p "$task_tmp"
+      "$fn" "${items[$idx]}"
+      rm -rf "$task_tmp"
+    done
+    task_tmp="$work"
+    return 0
+  fi
+  local -a pids=()
+  local -a pid_idx=()
+  local next=0 running=0 idx rc done_pid finished_i k p
+  while [ "$next" -lt "$total" ] || [ "$running" -gt 0 ]; do
+    while [ "$running" -lt "$jobs" ] && [ "$next" -lt "$total" ]; do
+      idx=$next
+      next=$((next + 1))
+      (
+        task_tmp="$out_dir/tmp-$idx"
+        mkdir -p "$task_tmp"
+        "$fn" "${items[$idx]}"
+        rm -rf "$task_tmp"
+      ) >"$out_dir/$idx.out" 2>"$out_dir/$idx.err" &
+      p=$!
+      : > "$work/active-pids/$p"
+      pids+=("$p")
+      pid_idx+=("$idx")
+      running=$((running + 1))
+    done
+    done_pid=""
+    rc=0
+    wait -n -p done_pid "${pids[@]}" || rc=$?
+    rm -f "$work/active-pids/$done_pid"
+    local -a new_pids=() new_idx=()
+    finished_i=-1
+    for ((k = 0; k < ${#pids[@]}; k++)); do
+      if [ "${pids[$k]}" = "$done_pid" ]; then
+        finished_i=${pid_idx[$k]}
+      else
+        new_pids+=("${pids[$k]}")
+        new_idx+=("${pid_idx[$k]}")
+      fi
+    done
+    if [ "${#new_pids[@]}" -gt 0 ]; then
+      pids=("${new_pids[@]}")
+      pid_idx=("${new_idx[@]}")
+    else
+      pids=()
+      pid_idx=()
+    fi
+    running=${#pids[@]}
+    if [ "$rc" -ne 0 ]; then
+      if [ "${#pids[@]}" -gt 0 ]; then
+        for p in "${pids[@]}"; do
+          pkill -KILL -P "$p" 2>/dev/null || true
+          kill -KILL "$p" 2>/dev/null || true
+          rm -f "$work/active-pids/$p"
+        done
+        wait "${pids[@]}" 2>/dev/null || true
+      fi
+      if [ "$finished_i" -ge 0 ]; then
+        if [ -s "$out_dir/$finished_i.out" ]; then cat "$out_dir/$finished_i.out" >&2; fi
+        if [ -s "$out_dir/$finished_i.err" ]; then cat "$out_dir/$finished_i.err" >&2; fi
+      fi
+      exit "$rc"
+    fi
+  done
+  for ((idx = 0; idx < total; idx++)); do
+    if [ -s "$out_dir/$idx.out" ]; then cat "$out_dir/$idx.out"; fi
+  done
 }
 
 # every `D` line of a single-file check, tab-separated
 diags_of() {
   local compiler=$1 source=$2 out
-  out="$work/diags.$$.$RANDOM"
+  out=$(mktemp "$task_tmp/diags.XXXXXX")
   run_dawn "$compiler" __check "$source" > "$out" 2>&1 || true
   # A compiler that cannot load the bundled std prints one `error:` line and
   # no diagnostics at all. Left silent, that reads as "accepted" to
@@ -63,6 +199,7 @@ diags_of() {
   # lines come through when there is nothing else, and the two assertions
   # refuse them by name below.
   grep '^D' "$out" || grep '^error:' "$out" || true
+  rm -f "$out"
 }
 
 refuse_std_break() {
@@ -83,6 +220,7 @@ build_mutant() {
   local mutation=$1 dir="$work/$mutation"
   mkdir -p "$dir"
   cp -R "$root/selfhost" "$dir/selfhost"
+  rm -rf "$dir/selfhost/build" "$dir/selfhost/.dawn"
   ln -s "$root/packages" "$dir/packages"
   ln -s "$root/compiler-plan" "$dir/compiler-plan"
   # mutate.py's exit status, before anything is built. An anchor that has
@@ -96,11 +234,15 @@ build_mutant() {
     cat "$dir/mutate.out" >&2
     fail "$mutation: mutate.py did not apply the mutation, so no mutant was built"
   fi
-  if ! run_dawn "$dawn" build "$dir/selfhost" -o "$dir/compiler.jar" > "$dir/build.out" 2>&1; then
+  # Scope C1-only JDK_JAVA_OPTIONS to `dawn build` (which re-execs a child JVM
+  # for selfhost's ASM deps) so short-lived parallel compiler builds avoid 4x C2
+  # JIT contention without emitting JVM stderr notes into `dawn doc` JSON output.
+  if ! JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:--XX:TieredStopAtLevel=1}" \
+       run_dawn "$dawn" build "$dir/selfhost" -o "$dir/compiler.jar" > "$dir/build.out" 2>&1; then
     cat "$dir/build.out" >&2
     fail "$mutation mutant did not compile"
   fi
-  if ! java -XX:-UsePerfData -jar "$dir/compiler.jar" --version > "$dir/version.out" 2>&1; then
+  if ! "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$dir/compiler.jar" --version > "$dir/version.out" 2>&1; then
     cat "$dir/version.out" >&2
     fail "$mutation mutant compiled but could not run"
   fi
@@ -210,7 +352,7 @@ expect_diags() {
 # and "the key is gone" cannot look alike.
 doc_impls() {
   local compiler=$1 source=$2 out
-  out="$work/doc.$$.$RANDOM"
+  out=$(mktemp "$task_tmp/doc.XXXXXX")
   run_dawn "$compiler" doc "$source" > "$out" 2>&1 || {
     cat "$out" >&2
     fail "doc $source did not run"
@@ -220,6 +362,7 @@ d = json.load(open(sys.argv[1]))
 mods = d["modules"]
 assert len(mods) == 1, mods
 print("\n".join(mods[0]["impls"]))' "$out"
+  rm -f "$out"
 }
 
 expect_doc_impls() {
@@ -231,12 +374,18 @@ expect_doc_impls() {
 }
 
 expect_project_ok() {
-  run_dawn "$dawn" check "$here/$1" > "$work/p.$RANDOM" 2>&1 ||
+  local out
+  out=$(mktemp "$task_tmp/proj.XXXXXX")
+  run_dawn "$dawn" check "$here/$1" > "$out" 2>&1 || {
+    cat "$out" >&2
     fail "$1: an accepted project was rejected"
+  }
+  rm -f "$out"
 }
 
 expect_project_fails() {
-  local name=$1 message=$2 out="$work/p.$RANDOM"
+  local name=$1 message=$2 out
+  out=$(mktemp "$task_tmp/proj.XXXXXX")
   if run_dawn "$dawn" check "$here/$name" > "$out" 2>&1; then
     fail "$name: a rejected project was accepted"
   fi
@@ -244,6 +393,7 @@ expect_project_fails() {
     cat "$out" >&2
     fail "$name: missing expected diagnostic: $message"
   }
+  rm -f "$out"
 }
 
 # ---- the bundled standard library, for the StdOnly audience --------------
@@ -262,12 +412,15 @@ std_copy() {
 }
 
 check_with_std() {
-  local stddir=$1 compiler=${2:-$dawn} out="$work/std-check.$RANDOM"
+  local stddir=$1 compiler=${2:-$dawn} out
+  out=$(mktemp "$task_tmp/std-check.XXXXXX")
   run_dawn "$compiler" check --std "$stddir" "$cases/accepted.dawn" > "$out" 2>&1 && {
+    rm -f "$out"
     printf '%s\n' ok
     return 0
   }
   cat "$out"
+  rm -f "$out"
 }
 
 expect_std_refuses() {
@@ -314,91 +467,13 @@ EOF
 
 # ---- the fixture contract ------------------------------------------------
 
-run_dawn "$dawn" --version > /dev/null
-
-expect_clean accepted
-expect_clean accept_private_impl
-expect_clean accept_recursive_adt
-
-expect_diags reject_alias 1 'public alias `Published` exposes private type `Secret`'
-expect_diags reject_private_opaque 1 \
-  'public function `hidden_id` exposes private type `HiddenId`'
-expect_diags reject_opaque_arg 1 'public function `leak` exposes private type `Secret`'
-expect_diags reject_adt_arg 1 'public function `leak` exposes private type `Secret`'
-expect_diags reject_adt_field 1 'public type `Packet` exposes private type `Secret`'
-expect_diags reject_const 1 'public constant `LEAK` exposes private type `Secret`'
-expect_diags reject_trait_constraint 1 \
-  'public function `keep` exposes private trait `Hidden`'
-expect_diags reject_trait_method 1 \
-  'public trait `Reveals` method `reveal` exposes private type `Secret`'
-expect_diags reject_effect_op 1 \
-  'public effect `Reveals` operation `reveal` exposes private type `Secret`'
-expect_diags reject_private_effect 1 \
-  'public function `raise_hidden` exposes private effect `Hidden`'
-expect_diags reject_assoc_binding 1 \
-  'observable impl `HasItem[PublicBox[T]]` exposes private type `Secret`'
-expect_diags reject_impl_constraint 1 \
-  'observable impl `HasItem[Holder[T]]` exposes private trait `Hidden`'
-expect_diags reject_assoc_trait 2 \
-  'function `project` return type projection `Item` trait -> private trait `Hidden`'
-expect_diags reject_list_element 1 'function `leak` return type list element'
-expect_diags reject_map_key 1 'function `leak` parameter `m` map key'
-expect_diags reject_map_value 1 'function `leak` parameter `m` map value'
-expect_diags reject_set_element 1 'function `leak` parameter `s` set element'
-expect_diags reject_tuple_element 1 'function `leak` return type tuple element #2'
-expect_diags reject_fn_param 1 'function `leak` parameter `f` function parameter #1'
-expect_diags reject_fn_return 1 'function `leak` parameter `f` function return type'
-expect_diags unused_export 1 'public function `never_used` exposes private type `Secret`'
-
-# design §八: every occurrence, not just the first, and each on its own token
-expect_diags reject_two_occurrences 2 \
-  'function `leak` parameter `a` -> private type `Secret`' \
-  'function `leak` parameter `b` list element -> private type `Secret`'
-
-# design §六: `main`'s empty label set is main check's rule, and SEM-07 does
-# not report a second diagnostic about the same public effect
-expect_diags main_effect 1 'main cannot declare the effect `Ask`'
-
-# design §三: the surface diagnostic precedes an unrelated body diagnostic
-first=$(diags_of "$dawn" "$cases/order_before_body.dawn" | sed -n 1p)
-case "$first" in
-  *'public function `leak` exposes private type `Secret`'*) ;;
-  *) echo "$first" >&2; fail "the surface diagnostic no longer comes first" ;;
-esac
-
-# design §7.2: `dawn doc` publishes the impls a reader of this API can name.
-# The fixture registers three and publishes one, so "no filter" (three) and
-# "filter everything" (none) are both failures, and the schema is untouched.
-expect_doc_impls doc_impls 'Rank[Card]'
-
-expect_project_ok consumer
-expect_project_fails consumer_leak 'public function `imported_leak` exposes private type `Secret`'
-expect_project_fails unused_export_project \
-  'public function `never_imported` exposes private type `Secret`'
-expect_project_fails phantom_distinct \
-  'declares return type Phantom[String] but its body is Phantom[Int]'
-
-# ---- pub(pkg) (docs/package-visibility-design.md) -------------------------
-#
-# The Package audience: a pub(pkg) root answers to its package, a pub root may
-# not name a pub(pkg) identity, and `dawn doc` publishes pub alone. The
-# boundary itself is a project with a [deps] package, because a package is
-# where a module was loaded from and a single file is always the root package.
-
-expect_clean pkg_accepted
-expect_diags pkg_reject_public_leak 1 \
-  'public function `leak` exposes package-private type `Seam`'
-expect_diags pkg_reject_private_leak 1 \
-  'package-private function `bad` exposes private type `Secret`'
-expect_diags pkg_reject_impl_assoc 1 \
-  'observable impl `HasItem[Open]` exposes private type `Secret`'
-expect_project_ok pkg_foreign/lib
-expect_project_fails pkg_foreign '`seam` is package-private to package `surface_lib`'
+detect_jobs
+warm_compiler
 
 # Every name `dawn doc` publishes for one module, sorted, one per line.
 doc_names() {
   local compiler=$1 source=$2 out
-  out="$work/docn.$$.$RANDOM"
+  out=$(mktemp "$task_tmp/docn.XXXXXX")
   run_dawn "$compiler" doc "$source" > "$out" 2>&1 || {
     cat "$out" >&2
     fail "doc $source did not run"
@@ -408,6 +483,7 @@ d = json.load(open(sys.argv[1]))
 m = d["modules"][0]
 names = [x["name"] for k in ("fns", "types", "consts", "traits", "effects") for x in m[k]]
 print("\n".join(sorted(names + ["impl " + i for i in m["impls"]])))' "$out"
+  rm -f "$out"
 }
 
 doc_pkg_want='Ask
@@ -417,18 +493,108 @@ Measure
 Open
 api
 impl Measure[Open]'
-got=$(doc_names "$dawn" "$cases/doc_pkg.dawn")
-[ "$got" = "$doc_pkg_want" ] || {
-  printf '%s\n' "$got" >&2
-  fail "doc_pkg: dawn doc published a pub(pkg) item, or lost a pub one"
+
+# All 43 independent fixture assertions, dispatched across the bounded worker
+# pool while preserving every single positive and negative check verbatim.
+run_fixture_case() {
+  local first got
+  case "$1" in
+    1) expect_clean accepted ;;
+    2) expect_clean accept_private_impl ;;
+    3) expect_clean accept_recursive_adt ;;
+    4) expect_diags reject_alias 1 'public alias `Published` exposes private type `Secret`' ;;
+    5) expect_diags reject_private_opaque 1 \
+         'public function `hidden_id` exposes private type `HiddenId`' ;;
+    6) expect_diags reject_opaque_arg 1 'public function `leak` exposes private type `Secret`' ;;
+    7) expect_diags reject_adt_arg 1 'public function `leak` exposes private type `Secret`' ;;
+    8) expect_diags reject_adt_field 1 'public type `Packet` exposes private type `Secret`' ;;
+    9) expect_diags reject_const 1 'public constant `LEAK` exposes private type `Secret`' ;;
+    10) expect_diags reject_trait_constraint 1 \
+          'public function `keep` exposes private trait `Hidden`' ;;
+    11) expect_diags reject_trait_method 1 \
+          'public trait `Reveals` method `reveal` exposes private type `Secret`' ;;
+    12) expect_diags reject_effect_op 1 \
+          'public effect `Reveals` operation `reveal` exposes private type `Secret`' ;;
+    13) expect_diags reject_private_effect 1 \
+          'public function `raise_hidden` exposes private effect `Hidden`' ;;
+    14) expect_diags reject_assoc_binding 1 \
+          'observable impl `HasItem[PublicBox[T]]` exposes private type `Secret`' ;;
+    15) expect_diags reject_impl_constraint 1 \
+          'observable impl `HasItem[Holder[T]]` exposes private trait `Hidden`' ;;
+    16) expect_diags reject_assoc_trait 2 \
+          'function `project` return type projection `Item` trait -> private trait `Hidden`' ;;
+    17) expect_diags reject_list_element 1 'function `leak` return type list element' ;;
+    18) expect_diags reject_map_key 1 'function `leak` parameter `m` map key' ;;
+    19) expect_diags reject_map_value 1 'function `leak` parameter `m` map value' ;;
+    20) expect_diags reject_set_element 1 'function `leak` parameter `s` set element' ;;
+    21) expect_diags reject_tuple_element 1 'function `leak` return type tuple element #2' ;;
+    22) expect_diags reject_fn_param 1 'function `leak` parameter `f` function parameter #1' ;;
+    23) expect_diags reject_fn_return 1 'function `leak` parameter `f` function return type' ;;
+    24) expect_diags unused_export 1 'public function `never_used` exposes private type `Secret`' ;;
+    25)
+      # design §八: every occurrence, not just the first, and each on its own token
+      expect_diags reject_two_occurrences 2 \
+        'function `leak` parameter `a` -> private type `Secret`' \
+        'function `leak` parameter `b` list element -> private type `Secret`' ;;
+    26)
+      # design §六: `main`'s empty label set is main check's rule, and SEM-07 does
+      # not report a second diagnostic about the same public effect
+      expect_diags main_effect 1 'main cannot declare the effect `Ask`' ;;
+    27)
+      # design §三: the surface diagnostic precedes an unrelated body diagnostic
+      first=$(diags_of "$dawn" "$cases/order_before_body.dawn" | sed -n 1p)
+      case "$first" in
+        *'public function `leak` exposes private type `Secret`'*) ;;
+        *) echo "$first" >&2; fail "the surface diagnostic no longer comes first" ;;
+      esac ;;
+    28)
+      # design §7.2: `dawn doc` publishes the impls a reader of this API can name.
+      # The fixture registers three and publishes one, so "no filter" (three) and
+      # "filter everything" (none) are both failures, and the schema is untouched.
+      expect_doc_impls doc_impls 'Rank[Card]' ;;
+    29) expect_project_ok consumer ;;
+    30) expect_project_fails consumer_leak 'public function `imported_leak` exposes private type `Secret`' ;;
+    31) expect_project_fails unused_export_project \
+          'public function `never_imported` exposes private type `Secret`' ;;
+    32) expect_project_fails phantom_distinct \
+          'declares return type Phantom[String] but its body is Phantom[Int]' ;;
+    33)
+      # ---- pub(pkg) (docs/package-visibility-design.md) -------------------------
+      #
+      # The Package audience: a pub(pkg) root answers to its package, a pub root may
+      # not name a pub(pkg) identity, and `dawn doc` publishes pub alone. The
+      # boundary itself is a project with a [deps] package, because a package is
+      # where a module was loaded from and a single file is always the root package.
+      expect_clean pkg_accepted ;;
+    34) expect_diags pkg_reject_public_leak 1 \
+          'public function `leak` exposes package-private type `Seam`' ;;
+    35) expect_diags pkg_reject_private_leak 1 \
+          'package-private function `bad` exposes private type `Secret`' ;;
+    36) expect_diags pkg_reject_impl_assoc 1 \
+          'observable impl `HasItem[Open]` exposes private type `Secret`' ;;
+    37) expect_project_ok pkg_foreign/lib ;;
+    38) expect_project_fails pkg_foreign '`seam` is package-private to package `surface_lib`' ;;
+    39)
+      got=$(doc_names "$dawn" "$cases/doc_pkg.dawn")
+      [ "$got" = "$doc_pkg_want" ] || {
+        printf '%s\n' "$got" >&2
+        fail "doc_pkg: dawn doc published a pub(pkg) item, or lost a pub one"
+      } ;;
+    40) expect_std_ok "$root/std" ;;
+    41) expect_std_ok "$internal_pub_std" ;;
+    42) expect_std_refuses "$world_std" \
+          'public function `surface_contract_world_array` exposes standard-library-internal type `Array`' ;;
+    43) expect_std_refuses "$internal_std" \
+          'exposes private type `SurfaceContractSecret`' ;;
+    *) fail "unknown fixture case $1" ;;
+  esac
 }
 
-expect_std_ok "$root/std"
-expect_std_ok "$internal_pub_std"
-expect_std_refuses "$world_std" \
-  'public function `surface_contract_world_array` exposes standard-library-internal type `Array`'
-expect_std_refuses "$internal_std" \
-  'exposes private type `SurfaceContractSecret`'
+fixture_ids=(
+  1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
+  23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43
+)
+run_parallel_tasks run_fixture_case "$work/fixtures" "${fixture_ids[@]}"
 
 echo "PASS  public surfaces name only what their audience can name"
 
@@ -489,8 +655,8 @@ mutant_std_refuses() {
 mutant_breaks_std() {
   local mutation=$1 message=$2 mutant out
   mutant=$(build_mutant "$mutation")
-  out="$work/breaks.$RANDOM"
-  if java -XX:-UsePerfData -jar "$mutant" __check "$cases/accepted.dawn" > "$out" 2>&1; then
+  out=$(mktemp "$task_tmp/breaks.XXXXXX")
+  if "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$mutant" __check "$cases/accepted.dawn" > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the bundled std still loads"
   fi
@@ -498,17 +664,19 @@ mutant_breaks_std() {
     cat "$out" >&2
     fail "$mutation: std broke for another reason"
   }
+  rm -f "$out"
   echo "PASS  $mutation compiles, then makes the bundled std unloadable"
 }
 
 mutant_diverges() {
   local mutation=$1 name=$2 mutant out
   mutant=$(build_mutant "$mutation")
-  out="$work/diverge.$RANDOM"
-  if timeout 120 java -XX:-UsePerfData -jar "$mutant" __check "$cases/$name.dawn" > "$out" 2>&1; then
+  out=$(mktemp "$task_tmp/diverge.XXXXXX")
+  if timeout 120 "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$mutant" __check "$cases/$name.dawn" > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the recursive type still checks once"
   fi
+  rm -f "$out"
   echo "PASS  $mutation compiles, then turns $name red"
 }
 
@@ -530,8 +698,8 @@ mutant_doc_publishes() {
 mutant_lsp_offers_internal_std() {
   local mutation=$1 mutant out
   mutant=$(build_mutant "$mutation")
-  out="$work/lsp-use.$RANDOM"
-  if python3 "$root/scripts/lsp-use-completion.py" java -XX:-UsePerfData -jar "$mutant" lsp > "$out" 2>&1; then
+  out=$(mktemp "$task_tmp/lsp-use.XXXXXX")
+  if python3 "$root/scripts/lsp-use-completion.py" "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$mutant" lsp > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the completion list still answers to the audience"
   fi
@@ -539,6 +707,7 @@ mutant_lsp_offers_internal_std() {
     cat "$out" >&2
     fail "$mutation: the use-completion oracle broke for another reason"
   }
+  rm -f "$out"
   echo "PASS  $mutation compiles, then turns the completion audience red"
 }
 
@@ -563,7 +732,7 @@ mutant_reorders() {
 mutant_moves_to_importer() {
   local mutation=$1 mutant out
   mutant=$(build_mutant "$mutation")
-  out="$work/importer.$RANDOM"
+  out=$(mktemp "$task_tmp/importer.XXXXXX")
   if ! run_dawn "$mutant" check "$here/unused_export_project" > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the unimported export is still refused"
@@ -572,6 +741,7 @@ mutant_moves_to_importer() {
     cat "$out" >&2
     fail "$mutation: the imported leak is not refused either -- the pass is simply gone"
   fi
+  rm -f "$out"
   echo "PASS  $mutation compiles, then turns the exporter contract red"
 }
 
@@ -624,11 +794,12 @@ run_mutant() {
     opaque-args-existential)
       local mutant out
       mutant=$(build_mutant "$1")
-      out="$work/phantom.$RANDOM"
+      out=$(mktemp "$task_tmp/phantom.XXXXXX")
       if ! run_dawn "$mutant" check "$here/phantom_distinct" > "$out" 2>&1; then
         cat "$out" >&2
         fail "$1: the phantom instances are still distinct"
       fi
+      rm -f "$out"
       echo "PASS  $1 compiles, then turns phantom_distinct red" ;;
     skip-adt-args)
       mutant_drops "$1" reject_adt_arg 'public function `leak`' ;;
@@ -703,11 +874,12 @@ Sketch[Card]' ;;
       # checker corpus's cross-package case no longer matches its golden
       local mutant out corpus
       mutant=$(build_mutant "$1")
-      out="$work/pkgvis.$RANDOM"
+      out=$(mktemp "$task_tmp/pkgvis.XXXXXX")
       if ! run_dawn "$mutant" check "$here/pkg_foreign" > "$out" 2>&1; then
         cat "$out" >&2
         fail "$1: the dependent project is still refused"
       fi
+      rm -f "$out"
       corpus="$root/scripts/checker-corpus/cases/package_visibility"
       if diags_of "$mutant" "$corpus.d/entry.dawn" |
         sed 's|\t[^\t]*/\([^\t/]*\)\t|\t\1\t|' | cmp -s - "$corpus.expected"; then
@@ -731,23 +903,30 @@ Sketch[Card]' ;;
   esac
 }
 
+run_mutant_task() {
+  run_mutant "$1"
+  rm -rf "$work/$1"
+}
+
 n=0
-ran=0
+selected_mutants=()
 for mutation in "${mutants[@]}"; do
   if [ -n "$only" ]; then
     if [ "$mutation" = "$only" ]; then
-      run_mutant "$mutation"
-      ran=$((ran + 1))
+      selected_mutants+=("$mutation")
     fi
     n=$((n + 1))
     continue
   fi
   if [ $(( n % shard_n )) -eq $(( shard_i - 1 )) ]; then
-    run_mutant "$mutation"
-    ran=$((ran + 1))
+    selected_mutants+=("$mutation")
   fi
   n=$((n + 1))
 done
+ran=${#selected_mutants[@]}
+if [ "$ran" -gt 0 ]; then
+  run_parallel_tasks run_mutant_task "$work/mutants" "${selected_mutants[@]}"
+fi
 
 # Two of the design's mutants have no witness in today's language, and the
 # walker keeps their branches anyway:
