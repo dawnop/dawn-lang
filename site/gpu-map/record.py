@@ -79,7 +79,8 @@ CUT_AT = "# Trace `name` twice and answer the record, or panic if the two runs d
 # (old, new, how many times old must occur)
 EDITS = [
     ("use tileir/bytecode.{encode, bytecode_version}\n", "\n", 1),
-    ("use std/io.{with_fs_real, write_bytes, write_file}\n", "\n", 1),
+    ("use std/io.{with_fs_real, write_bytes, write_file, read_file}\n", "\n", 1),
+    ("use std/fmt\n", "\n", 1),
     ("use std/bytes.{to_hex}\n", "\n", 1),
 
 ]
