@@ -4,6 +4,18 @@ Newest first. The name stays `sha2` at major 2: the v2-in-name rule asks the
 name to end in its major, and the `2` of SHA-2 already does. A major 3 would
 have to decide the name again.
 
+## 2.1.0 (2026-12-17)
+
+Purely additive release exposing raw 32-byte digests and HMAC-SHA256:
+
+- `sha2/sha256`: added `finish_bytes(d: Digest) -> Bytes` and
+  `digest(b: Bytes) -> Bytes`; `finish` now formats `finish_bytes` via
+  `std/bytes.to_hex`.
+- `sha2/hmac`: added `hmac_sha256(key: Bytes, msg: Bytes) -> Bytes`,
+  `hmac_sha256_hex(key: Bytes, msg: Bytes) -> String`, and
+  `equal(a: Bytes, b: Bytes) -> Bool` (constant-trip-count comparison without
+  early exit on byte or length mismatch).
+
 ## 2.0.1 (2026-10-05)
 
 About 7 times faster on the native backend and 2 times on the JVM, with the

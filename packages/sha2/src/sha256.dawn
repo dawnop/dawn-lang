@@ -36,8 +36,6 @@
 # before they are shifted, so there is no sign bit in them to propagate.
 
 use std/bytes
-use std/char
-use std/str
 
 const MASK: Int = 0xFFFFFFFF
 
@@ -250,9 +248,7 @@ pub fn update(d: Digest, b: Bytes) -> Digest = {
   DigestState { h = hs, buf = bytes.slice(b, i, n), total = state.total + n }
 }
 
-## The digest as 64 lower-case hex digits. The state is not consumed -- it is a
-## value, so `finish` can be called on a prefix and feeding can go on.
-pub fn finish(d: Digest) -> String = {
+fn finish_words(d: Digest) -> List[Int] = {
   # see `update`: the fields come off an explicitly typed binding, not off `d`
   let state: DigestState = d
   # the 0x80 byte, zeros up to 56 bytes into a block, then the bit count
@@ -271,33 +267,24 @@ pub fn finish(d: Digest) -> String = {
     hs = compress(hs, tail, off)
     off = off + 64
   }
-  var out = ""
-  for hw in hs {
-    out = out ++ word_hex(hw)
-  }
-  out
+  hs
 }
+
+## The digest as 32 raw bytes in big-endian word order. The state is not
+## consumed: it is a value, so `finish_bytes` can be called on a prefix and
+## feeding can go on.
+pub fn finish_bytes(d: Digest) -> Bytes =
+  bytes.pack_ints(finish_words(d), 4, bytes.Big)
+
+## The digest of `b` alone as 32 raw bytes.
+pub fn digest(b: Bytes) -> Bytes = finish_bytes(update(new(), b))
+
+## The digest as 64 lower-case hex digits. The state is not consumed -- it is a
+## value, so `finish` can be called on a prefix and feeding can go on.
+pub fn finish(d: Digest) -> String = bytes.to_hex(finish_bytes(d))
 
 ## The digest of `b` alone.
 pub fn hex(b: Bytes) -> String = finish(update(new(), b))
-
-fn word_hex(w: Int) -> String = {
-  var out = ""
-  var shift = 28
-  while shift >= 0 {
-    out = out ++ digit((w >>> shift) & 0xF)
-    shift = shift - 4
-  }
-  out
-}
-
-# `char.code` in, `char.of` out: `Char` is opaque over `Int` outside std/char,
-# so a digit table walked by adding an offset converts at both ends. `v` is a
-# nibble, so the answer is always one of `0-9a-f`.
-fn digit(v: Int) -> String = {
-  let n = if v < 10 { char.code('0') + v } else { char.code('a') + v - 10 }
-  str.from_char(char.of(n).expect("a hex digit"))
-}
 
 # The known answers are FIPS 180-2's own examples, not another implementation's
 # output: an oracle that is a second implementation can only certify agreement.
@@ -349,4 +336,38 @@ test "a block may straddle any number of updates" {
     assert finish(three) == want
     cut = cut + 1
   }
+}
+
+test "raw bytes digest and finish_bytes agree with hex in big-endian order" {
+  let v0 = bytes.utf8("")
+  let v1 = bytes.utf8("abc")
+  let v2 = bytes.utf8("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+
+  let d0 = digest(v0)
+  let d1 = digest(v1)
+  let d2 = digest(v2)
+  assert len(d0) == 32
+  assert len(d1) == 32
+  assert len(d2) == 32
+  assert bytes.to_hex(d0) == hex(v0)
+  assert bytes.to_hex(d1) == hex(v1)
+  assert bytes.to_hex(d2) == hex(v2)
+  assert d0 == bytes.from_hex(hex(v0)).expect("valid hex")
+  assert d1 == bytes.from_hex(hex(v1)).expect("valid hex")
+  assert d2 == bytes.from_hex(hex(v2)).expect("valid hex")
+
+  # Big-endian byte order: first and last bytes match the hex endpoints.
+  assert bytes.at(d0, 0) == 0xE3
+  assert bytes.at(d0, 31) == 0x55
+  assert bytes.at(d1, 0) == 0xBA
+  assert bytes.at(d1, 31) == 0xAD
+
+  # Non-consuming incremental finish_bytes: calling it on a prefix leaves the
+  # digest value intact for further updates.
+  let p1 = update(new(), bytes.utf8("ab"))
+  let raw1 = finish_bytes(p1)
+  let p2 = update(p1, bytes.utf8("c"))
+  assert finish_bytes(p1) == raw1
+  assert raw1 == digest(bytes.utf8("ab"))
+  assert finish_bytes(p2) == d1
 }
