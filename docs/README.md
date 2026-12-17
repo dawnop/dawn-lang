@@ -397,4 +397,5 @@ GitHub URL——那套实现不在 main。
 - [GPU N1a：F16 输入、F32 累加 GEMM](gpu-n1a-f16-gemm-design.md)
 - [GPU N1b：F32 输入、F32 累加 GEMM](gpu-n1b-f32-gemm-design.md)
 - [GPU N2：GEMM 计划实证对账与 N4 split-K 判据（已测量）](gpu-n2-gemm-plan-design.md)
-- [GPU N3：residual + RMSNorm 数值 oracle 提案（proposed）](gpu-residual-rmsnorm-oracle-design.md)
+- [GPU N3：residual + RMSNorm 数值 oracle 提案（historical）](gpu-residual-rmsnorm-oracle-design.md)
+- [GPU N3：RMSNorm 核与三卡数值及性能契约](gpu-n3-rmsnorm-design.md)
