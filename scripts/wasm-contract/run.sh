@@ -26,6 +26,7 @@
 #   ./scripts/wasm-contract/run.sh
 #   DAWN_WASM_CC=/path/to/wasi-sdk/bin/clang ./scripts/wasm-contract/run.sh
 #   DAWNC_BIN=/path/to/dawnc ./scripts/wasm-contract/run.sh   # reuse a driver
+#   DAWN_WASM_CONTRACT_JOBS=4 ./scripts/wasm-contract/run.sh # bounded parallelism
 #
 # Needs: clang 20 or newer with a wasm32 sysroot + lld + wasi-libc + the
 # wasm32 compiler-rt (Debian/Ubuntu: apt install clang-20 lld wasi-libc
@@ -67,8 +68,33 @@ if [ -n "$DAWNC" ]; then
 fi
 here="$root/scripts/wasm-contract"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  rm -rf "$work"
+}
+trap cleanup EXIT
 
+detect_jobs() {
+  local raw="${DAWN_WASM_CONTRACT_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_WASM_CONTRACT_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_WASM_CONTRACT_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+jobs="$(detect_jobs)"
 fail=0
 
 # ---- toolchain preflight: missing pieces are named, never silent ----------
@@ -108,6 +134,48 @@ if [ -z "$DAWNC" ]; then
   DAWNC="$(dawn_resolve_native_driver "$root" "$work/dawnc")"
 fi
 
+# Bounded worker pool: each job runs in its own isolated temp directory and
+# records its status file, so stdout is printed in exact original order.
+pool_pids=()
+pool_limit="$jobs"
+pool_wait_one() {
+  local pid="${pool_pids[0]}"
+  wait "$pid" || true
+  pool_pids=("${pool_pids[@]:1}")
+}
+pool_launch() {
+  if [ "$pool_limit" -le 1 ]; then
+    "$@" || true
+    return
+  fi
+  while [ "${#pool_pids[@]}" -ge "$pool_limit" ]; do
+    pool_wait_one
+  done
+  "$@" &
+  pool_pids+=("$!")
+}
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" || true
+  done
+  pool_pids=()
+}
+
+# Start the read-only math-contract wasm leg alongside the corpus when >= 2
+# cores are available so its independent 45s sequence overlaps the builds.
+math_pid=""
+if [ "$skip_math_jvm_diff" -eq 0 ] && [ "$jobs" -ge 2 ]; then
+  mkdir -p "$work/math-tmp"
+  (
+    export TMPDIR="$work/math-tmp"
+    python3 "$root/scripts/math-contract/run.py" --wasm --driver "$DAWNC"
+  ) >"$work/math.log" 2>&1 &
+  math_pid="$!"
+  pool_limit=$((jobs - 1))
+  [ "$pool_limit" -lt 1 ] && pool_limit=1
+fi
+
 # The manual builds below (negative controls) must be the same compile
 # `dawnc build --target wasm` runs, or they would test a pipeline nobody
 # ships. One spelling, used everywhere -- including the exception tag's own
@@ -127,20 +195,149 @@ wasm_c_build() { # <out.wasm> <main.c> <dawn_rt.c> <shim.o> <include-dir> <tag.o
     -o "$1" "$2" "$3" "$4" "$6" -lm
 }
 
-# ---- both targets, one oracle: the native run's bytes ----------------------
-# Every wasm run also reports the leak ledger; zero is the only green.
-for prog in hello stress failure imm random std_math; do
+# ---- Phase 1: independent corpus builds, uncaught leg, and prep -----------
+run_native_prog() { # <prog> <src>
+  local prog="$1" src="$2"
+  local tdir="$work/t-nat-$prog"
+  mkdir -p "$tdir"
+  if TMPDIR="$tdir" "$DAWNC" build "$src" -o "$work/$prog.native" 2>"$work/$prog.cc-err"; then
+    if "$work/$prog.native" >"$work/$prog.native.out"; then
+      printf '0\n' >"$work/$prog.native.status"
+    else
+      printf 'run-fail\n' >"$work/$prog.native.status"
+    fi
+  else
+    printf 'build-fail\n' >"$work/$prog.native.status"
+  fi
+}
+
+run_wasm_prog() { # <prog> <src>
+  local prog="$1" src="$2"
+  local tdir="$work/t-wasm-$prog"
+  mkdir -p "$tdir"
+  if TMPDIR="$tdir" "$DAWNC" build --target wasm "$src" -o "$work/$prog.wasm" 2>"$work/$prog.wasm-err"; then
+    if DAWN_RC_BALANCE=1 node --no-warnings "$here/runwasi.mjs" "$work/$prog.wasm" \
+      >"$work/$prog.wasm.out" 2>"$work/$prog.wasm.err"; then
+      printf '0\n' >"$work/$prog.wasm.status"
+    else
+      printf 'run-fail\n' >"$work/$prog.wasm.status"
+    fi
+  else
+    printf 'build-fail\n' >"$work/$prog.wasm.status"
+  fi
+}
+
+run_uncaught_native() {
+  local prog=failure_uncaught rc=0
+  local tdir="$work/t-nat-$prog"
+  mkdir -p "$tdir"
+  if ! TMPDIR="$tdir" "$DAWNC" build "$here/$prog.dawn" -o "$work/$prog.native" 2>"$work/$prog.cc-err"; then
+    printf 'build-fail\n' >"$work/$prog.native.status"
+    return
+  fi
+  set +e
+  "$work/$prog.native" >"$work/$prog.native.out" 2>"$work/$prog.native.err"
+  rc=$?
+  set -e
+  printf '%s\n' "$rc" >"$work/$prog.native.status"
+}
+
+run_uncaught_wasm() {
+  local prog=failure_uncaught rc=0
+  local tdir="$work/t-wasm-$prog"
+  mkdir -p "$tdir"
+  if ! TMPDIR="$tdir" "$DAWNC" build --target wasm "$here/$prog.dawn" -o "$work/$prog.wasm" 2>"$work/$prog.wasm-err"; then
+    printf 'build-fail\n' >"$work/$prog.wasm.status"
+    return
+  fi
+  set +e
+  node --no-warnings "$here/runwasi.mjs" "$work/$prog.wasm" \
+    >"$work/$prog.wasm.out" 2>"$work/$prog.wasm.err"
+  rc=$?
+  set -e
+  printf '%s\n' "$rc" >"$work/$prog.wasm.status"
+}
+
+run_prep_emitc() { # <label> <src> <out>
+  local label="$1" src="$2" out="$3"
+  local tdir="$work/t-emit-$label"
+  mkdir -p "$tdir"
+  if TMPDIR="$tdir" "$DAWNC" emitc "$src" -o "$out" 2>"$work/emit-$label.err"; then
+    printf '0\n' >"$work/emit-$label.status"
+  else
+    printf '1\n' >"$work/emit-$label.status"
+  fi
+}
+
+run_prep_shim() {
+  local tdir="$work/t-shim"
+  mkdir -p "$tdir"
+  if TMPDIR="$tdir" wasm_shim_build "$root/runtime/c/dawn_rt_wasi_eh.cc" "$work/eh.o" 2>"$work/eh.err"; then
+    printf '0\n' >"$work/eh.status"
+  else
+    printf '1\n' >"$work/eh.status"
+  fi
+}
+
+run_prep_tag() {
+  local tdir="$work/t-tag"
+  mkdir -p "$tdir"
+  if TMPDIR="$tdir" wasm_tag_build "$root/runtime/c/dawn_rt_wasi_tag.c" "$work/tag.o" 2>"$work/tag.err"; then
+    printf '0\n' >"$work/tag.status"
+  else
+    printf '1\n' >"$work/tag.status"
+  fi
+}
+
+run_neg_missing_cc() {
+  local tdir="$work/t-missing-cc" rc=0
+  mkdir -p "$tdir"
+  set +e
+  TMPDIR="$tdir" DAWN_WASM_CC=/nonexistent/clang "$DAWNC" build --target wasm "$here/hello.dawn" \
+    -o "$work/never.wasm" >"$work/diag.out" 2>"$work/diag.err"
+  rc=$?
+  set -e
+  printf '%s\n' "$rc" >"$work/diag.status"
+}
+
+progs=(hello stress failure imm random std_math)
+for prog in "${progs[@]}"; do
   src="$here/$prog.dawn"
   [ "$prog" != imm ] || src="$root/scripts/imm-contract/imm.dawn"
   [ "$prog" != std_math ] || src="$root/scripts/spike-native/std_math.dawn"
-  "$DAWNC" build "$src" -o "$work/$prog.native" 2>"$work/$prog.cc-err" ||
-    { echo "FAIL: native build of $prog broke:" >&2; cat "$work/$prog.cc-err" >&2; exit 1; }
-  "$work/$prog.native" >"$work/$prog.native.out"
+  pool_launch run_native_prog "$prog" "$src"
+  pool_launch run_wasm_prog "$prog" "$src"
+done
+pool_launch run_uncaught_native
+pool_launch run_uncaught_wasm
+pool_launch run_prep_emitc failure "$here/failure.dawn" "$work/failure.c"
+pool_launch run_prep_emitc imm "$root/scripts/imm-contract/imm.dawn" "$work/imm.c"
+pool_launch run_prep_shim
+pool_launch run_prep_tag
+pool_launch run_neg_missing_cc
+pool_drain
 
-  "$DAWNC" build --target wasm "$src" -o "$work/$prog.wasm" 2>"$work/$prog.wasm-err" ||
-    { echo "FAIL: wasm build of $prog broke:" >&2; cat "$work/$prog.wasm-err" >&2; exit 1; }
-  DAWN_RC_BALANCE=1 node --no-warnings "$here/runwasi.mjs" "$work/$prog.wasm" \
-    >"$work/$prog.wasm.out" 2>"$work/$prog.wasm.err"
+# ---- verify Phase 1 outputs in exact original order -----------------------
+for prog in "${progs[@]}"; do
+  nat_st="$(cat "$work/$prog.native.status")"
+  if [ "$nat_st" = build-fail ]; then
+    echo "FAIL: native build of $prog broke:" >&2
+    cat "$work/$prog.cc-err" >&2
+    exit 1
+  elif [ "$nat_st" != 0 ]; then
+    echo "FAIL: native run of $prog exited non-zero" >&2
+    exit 1
+  fi
+  wasm_st="$(cat "$work/$prog.wasm.status")"
+  if [ "$wasm_st" = build-fail ]; then
+    echo "FAIL: wasm build of $prog broke:" >&2
+    cat "$work/$prog.wasm-err" >&2
+    exit 1
+  elif [ "$wasm_st" != 0 ]; then
+    echo "FAIL: wasm run of $prog exited non-zero:" >&2
+    cat "$work/$prog.wasm.err" >&2
+    exit 1
+  fi
 
   if cmp -s "$work/$prog.native.out" "$work/$prog.wasm.out"; then
     echo "OK   $prog: wasm stdout == native stdout ($(wc -c <"$work/$prog.wasm.out") bytes)"
@@ -168,19 +365,18 @@ done
 
 # ---- the uncaught leg: report, exit 1, no landing machinery involved -------
 prog=failure_uncaught
-"$DAWNC" build "$here/$prog.dawn" -o "$work/$prog.native" 2>"$work/$prog.cc-err" ||
-  { echo "FAIL: native build of $prog broke:" >&2; cat "$work/$prog.cc-err" >&2; exit 1; }
-set +e
-"$work/$prog.native" >"$work/$prog.native.out" 2>"$work/$prog.native.err"
-native_rc=$?
-set -e
-"$DAWNC" build --target wasm "$here/$prog.dawn" -o "$work/$prog.wasm" 2>"$work/$prog.wasm-err" ||
-  { echo "FAIL: wasm build of $prog broke:" >&2; cat "$work/$prog.wasm-err" >&2; exit 1; }
-set +e
-node --no-warnings "$here/runwasi.mjs" "$work/$prog.wasm" \
-  >"$work/$prog.wasm.out" 2>"$work/$prog.wasm.err"
-wasm_rc=$?
-set -e
+native_rc="$(cat "$work/$prog.native.status")"
+if [ "$native_rc" = build-fail ]; then
+  echo "FAIL: native build of $prog broke:" >&2
+  cat "$work/$prog.cc-err" >&2
+  exit 1
+fi
+wasm_rc="$(cat "$work/$prog.wasm.status")"
+if [ "$wasm_rc" = build-fail ]; then
+  echo "FAIL: wasm build of $prog broke:" >&2
+  cat "$work/$prog.wasm-err" >&2
+  exit 1
+fi
 if [ "$native_rc" = 1 ] && [ "$wasm_rc" = 1 ] &&
   cmp -s "$work/$prog.native.out" "$work/$prog.wasm.out" &&
   grep -q '^panic: UNCAUGHT-' "$work/$prog.native.err" &&
@@ -191,30 +387,85 @@ else
   fail=1
 fi
 
-# ---- negative control 1: the wasi failure runtime is load-bearing ----------
-# Remove the shadow-stack registration from the runtime source and the wasm
-# link must go red (every emitted frame with owned locals calls it) --
-# otherwise this script would also pass over a runtime whose wasi block
-# quietly stopped being compiled at all.
-"$DAWNC" emitc "$here/failure.dawn" -o "$work/failure.c"
-wasm_shim_build "$root/runtime/c/dawn_rt_wasi_eh.cc" "$work/eh.o"
-wasm_tag_build "$root/runtime/c/dawn_rt_wasi_tag.c" "$work/tag.o"
+for prep in emit-failure emit-imm eh tag; do
+  if [ "$(cat "$work/$prep.status")" != 0 ]; then
+    echo "FAIL: wasm prep step $prep failed:" >&2
+    cat "$work/$prep.err" >&2
+    exit 1
+  fi
+done
+
+# ---- Phase 2: negative controls and production mutants in parallel ---------
+# Prepare maimed runtime sources first and verify every anchor matched.
 sed '/^void dawn_wasi_own_push(void \*frame) {$/,/^}$/d' \
   "$root/runtime/c/dawn_rt.c" >"$work/dawn_rt_maimed.c"
+neg1_stale=0
 if ! grep -q dawn_wasi_own_push "$root/runtime/c/dawn_rt.c"; then
+  neg1_stale=1
+fi
+
+sed 's/if (fr\[i\] != NULL) dawn_drop(fr\[i\]);/(void)fr[i];/' \
+  "$root/runtime/c/dawn_rt.c" >"$work/dawn_rt_noclean.c"
+mut_a_stale=0
+cmp -s "$root/runtime/c/dawn_rt.c" "$work/dawn_rt_noclean.c" && mut_a_stale=1
+
+sed 's/dawn_unwind_target != \&h/1/' \
+  "$root/runtime/c/dawn_rt.c" >"$work/dawn_rt_nomatch.c"
+mut_b_stale=0
+cmp -s "$root/runtime/c/dawn_rt.c" "$work/dawn_rt_nomatch.c" && mut_b_stale=1
+
+cp "$root/scripts/imm-contract/imm.expect" "$work/imm.native.out"
+sed 's/  if (dawn_rc_leak | (p == NULL) | dawn_is_imm(p)) {/  if (dawn_is_imm(p)) { DAWN_LEDGER_DEATH(); }\n  if (dawn_rc_leak | (p == NULL) | dawn_is_imm(p)) {/' \
+  "$root/runtime/c/dawn_rt.c" >"$work/dawn_rt_immledger.c"
+mut_c_stale=0
+cmp -s "$root/runtime/c/dawn_rt.c" "$work/dawn_rt_immledger.c" && mut_c_stale=1
+
+run_neg1() {
+  local tdir="$work/t-neg1"
+  mkdir -p "$tdir"
+  if TMPDIR="$tdir" wasm_c_build "$work/maimed.wasm" "$work/failure.c" "$work/dawn_rt_maimed.c" \
+    "$work/eh.o" "$root/runtime/c" "$work/tag.o" 2>/dev/null; then
+    printf 'linked\n' >"$work/neg1.status"
+  else
+    printf 'ok\n' >"$work/neg1.status"
+  fi
+}
+
+run_mutant_job() { # <name> <maimed dawn_rt.c> [program, default failure]
+  local name="$1" rt="$2" prog="${3:-failure}" mrc=0
+  local tdir="$work/t-mut-$name"
+  mkdir -p "$tdir"
+  if ! TMPDIR="$tdir" wasm_c_build "$work/$name.wasm" "$work/$prog.c" "$rt" \
+    "$work/eh.o" "$root/runtime/c" "$work/tag.o" 2>"$work/$name.cc-err"; then
+    printf 'compile-fail\n' >"$work/$name.status"
+    return
+  fi
+  set +e
+  DAWN_RC_BALANCE=1 node --no-warnings "$here/runwasi.mjs" "$work/$name.wasm" \
+    >"$work/$name.out" 2>"$work/$name.err"
+  mrc=$?
+  set -e
+  printf '%s\n' "$mrc" >"$work/$name.status"
+}
+
+[ "$neg1_stale" -eq 0 ] && pool_launch run_neg1
+[ "$mut_a_stale" -eq 0 ] && pool_launch run_mutant_job noclean "$work/dawn_rt_noclean.c" failure
+[ "$mut_b_stale" -eq 0 ] && pool_launch run_mutant_job nomatch "$work/dawn_rt_nomatch.c" failure
+[ "$mut_c_stale" -eq 0 ] && pool_launch run_mutant_job immledger "$work/dawn_rt_immledger.c" imm
+pool_drain
+
+# ---- report negative controls and mutants in exact original order ----------
+if [ "$neg1_stale" -ne 0 ]; then
   echo "FAIL: negative control is stale -- dawn_wasi_own_push is gone from dawn_rt.c" >&2
   fail=1
-elif wasm_c_build "$work/maimed.wasm" "$work/failure.c" "$work/dawn_rt_maimed.c" \
-  "$work/eh.o" "$root/runtime/c" "$work/tag.o" 2>/dev/null; then
+elif [ "$(cat "$work/neg1.status")" = linked ]; then
   echo "FAIL: a runtime missing the shadow-stack push still linked -- the contract is blind" >&2
   fail=1
 else
   echo "OK   negative control: removing the shadow-stack push reds the wasm link"
 fi
 
-# ---- negative control 2: a missing toolchain is diagnosed, not mumbled ------
-if DAWN_WASM_CC=/nonexistent/clang "$DAWNC" build --target wasm "$here/hello.dawn" \
-  -o "$work/never.wasm" >"$work/diag.out" 2>"$work/diag.err"; then
+if [ "$(cat "$work/diag.status")" = 0 ]; then
   echo "FAIL: --target wasm with a nonexistent compiler exited 0" >&2
   fail=1
 elif ! grep -q "wasi-sdk" "$work/diag.err"; then
@@ -225,22 +476,20 @@ else
   echo "OK   negative control: a missing wasm toolchain names what to install"
 fi
 
-# ---- production mutants: the failure checks must be able to go red ---------
-# Each mutant is a real wrong runtime, built with the shipping pipeline and
-# held against the same three checks the ordinary leg uses (stdout bytes,
-# exit code, rc-balance). A mutant that passes all three means the contract
-# has no teeth and this script must say so.
-run_mutant() { # <name> <maimed dawn_rt.c> [program, default failure]
-  local name="$1" rt="$2" prog="${3:-failure}" mrc
-  wasm_c_build "$work/$name.wasm" "$work/$prog.c" "$rt" \
-    "$work/eh.o" "$root/runtime/c" "$work/tag.o" 2>"$work/$name.cc-err" ||
-    { echo "FAIL: mutant $name did not even compile:" >&2
-      head -5 "$work/$name.cc-err" >&2; fail=1; return; }
-  set +e
-  DAWN_RC_BALANCE=1 node --no-warnings "$here/runwasi.mjs" "$work/$name.wasm" \
-    >"$work/$name.out" 2>"$work/$name.err"
-  mrc=$?
-  set -e
+check_mutant_result() { # <name> <stale_flag> <stale_msg> [program]
+  local name="$1" stale="$2" stale_msg="$3" prog="${4:-failure}" mrc
+  if [ "$stale" -ne 0 ]; then
+    echo "FAIL: $stale_msg" >&2
+    fail=1
+    return
+  fi
+  mrc="$(cat "$work/$name.status")"
+  if [ "$mrc" = compile-fail ]; then
+    echo "FAIL: mutant $name did not even compile:" >&2
+    head -5 "$work/$name.cc-err" >&2
+    fail=1
+    return
+  fi
   if [ "$mrc" = 0 ] && cmp -s "$work/$prog.native.out" "$work/$name.out" &&
     grep -q '^rc-balance: 0$' "$work/$name.err"; then
     echo "FAIL: mutant $name passed every check -- the failure contract is toothless" >&2
@@ -251,51 +500,27 @@ run_mutant() { # <name> <maimed dawn_rt.c> [program, default failure]
   fi
 }
 
-# Mutant A: the raise walk stops releasing what the discarded frames held.
-# The program still answers correctly -- this is precisely the leak stdout
-# cannot see, and rc-balance is the check that must catch it.
-sed 's/if (fr\[i\] != NULL) dawn_drop(fr\[i\]);/(void)fr[i];/' \
-  "$root/runtime/c/dawn_rt.c" >"$work/dawn_rt_noclean.c"
-if cmp -s "$root/runtime/c/dawn_rt.c" "$work/dawn_rt_noclean.c"; then
-  echo "FAIL: mutant A is stale -- the raise walk's drop line moved" >&2
-  fail=1
-else
-  run_mutant noclean "$work/dawn_rt_noclean.c"
-fi
+check_mutant_result noclean "$mut_a_stale" "mutant A is stale -- the raise walk's drop line moved" failure
+check_mutant_result nomatch "$mut_b_stale" "mutant B is stale -- the landing identity test moved" failure
+check_mutant_result immledger "$mut_c_stale" "mutant C is stale -- the drop's immediate guard moved" imm
 
-# Mutant B: no landing ever matches its handler. Every caught failure is
-# thrown onward past its target; the run cannot end well, and stdout or the
-# exit code is the check that must catch it.
-sed 's/dawn_unwind_target != \&h/1/' \
-  "$root/runtime/c/dawn_rt.c" >"$work/dawn_rt_nomatch.c"
-if cmp -s "$root/runtime/c/dawn_rt.c" "$work/dawn_rt_nomatch.c"; then
-  echo "FAIL: mutant B is stale -- the landing identity test moved" >&2
-  fail=1
-else
-  run_mutant nomatch "$work/dawn_rt_nomatch.c"
+if [ "$fail" != 0 ]; then
+  if [ -n "$math_pid" ]; then
+    wait "$math_pid" || true
+  fi
+  exit 1
 fi
-
-# Mutant C: the ledger accounts for a tagged immediate (docs/native-immediates-design.md,
-# P16). An immediate is not an object: it is never born into the ledger, so a
-# drop of one that dies in it drives the balance negative. imm.dawn holds Ints
-# and Bools in every erased position (31-bit immediates on wasm32), so
-# rc-balance is the check that must catch it; failure.dawn drops none.
-"$DAWNC" emitc "$root/scripts/imm-contract/imm.dawn" -o "$work/imm.c"
-cp "$root/scripts/imm-contract/imm.expect" "$work/imm.native.out"
-sed 's/  if (dawn_rc_leak | (p == NULL) | dawn_is_imm(p)) {/  if (dawn_is_imm(p)) { DAWN_LEDGER_DEATH(); }\n  if (dawn_rc_leak | (p == NULL) | dawn_is_imm(p)) {/' \
-  "$root/runtime/c/dawn_rt.c" >"$work/dawn_rt_immledger.c"
-if cmp -s "$root/runtime/c/dawn_rt.c" "$work/dawn_rt_immledger.c"; then
-  echo "FAIL: mutant C is stale -- the drop's immediate guard moved" >&2
-  fail=1
-else
-  run_mutant immledger "$work/dawn_rt_immledger.c" imm
-fi
-
-if [ "$fail" != 0 ]; then exit 1; fi
 echo "wasm contract ok (hello, stress, failure, imm, std_math, failure_uncaught, 5 negative controls)"
 
 # K4 uses this gate's existing native driver and pinned SDK for both real
 # compiler constant artifacts, including linked software fma on wasm.
 if [ "$skip_math_jvm_diff" -eq 0 ]; then
-  python3 "$root/scripts/math-contract/run.py" --wasm --driver "$DAWNC"
+  if [ -n "$math_pid" ]; then
+    math_rc=0
+    wait "$math_pid" || math_rc=$?
+    cat "$work/math.log"
+    [ "$math_rc" -eq 0 ] || exit "$math_rc"
+  else
+    python3 "$root/scripts/math-contract/run.py" --wasm --driver "$DAWNC"
+  fi
 fi

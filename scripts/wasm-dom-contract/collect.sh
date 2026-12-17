@@ -43,6 +43,47 @@ if [ ! -x "$dawn" ]; then
   exit 1
 fi
 
+detect_jobs() {
+  local raw="${DAWN_WASM_CONTRACT_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_WASM_CONTRACT_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_WASM_CONTRACT_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+jobs="$(detect_jobs)"
+
+# Warm bin/dawn once and reuse its exact java + built JAR directly across
+# parallel test workers to skip repeated SHA-256 stamps and C2 warmup.
+dawn_cmd=("$dawn")
+if [ "$dawn" = "$root/bin/dawn" ]; then
+  if [ -n "${DAWN_WASM_DOM_JAVA:-}" ] && [ -n "${DAWN_WASM_DOM_SJAR:-}" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
+    java_bin="$DAWN_WASM_DOM_JAVA"
+    sjar="$DAWN_WASM_DOM_SJAR"
+  else
+    "$dawn" --version >/dev/null || exit 1
+    java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")" || exit 1
+    sjar="$root/build/dawn-selfhost.jar"
+  fi
+  if [ -n "$java_bin" ] && [ -f "$sjar" ]; then
+    export DAWN_STD="${DAWN_STD:-$root/std}"
+    dawn_cmd=("$java_bin" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$sjar")
+  fi
+fi
+
 # The fixture is copied rather than run in place, because every mutant below
 # is an edit to it. Its `[deps]` are relative to where it sits, so they are
 # rewritten to absolute paths into the real tree: the packages are read, never
@@ -55,18 +96,38 @@ plant() { # <dir>
   sed -i "s|\"\.\./\.\./\.\./packages/|\"$root/packages/|" "$1/dawn.toml"
 }
 
-fixture="$work/base"
-plant "$fixture"
+# Packages are read-only for the search collector mutants (only search.dawn is
+# edited), so symlinking packages avoids copying the whole packages/ tree 4x.
+plant_search() { # <dir>
+  rm -rf "$1"
+  mkdir -p "$1/examples/projects"
+  ln -s "$root/packages" "$1/packages"
+  cp -r "$root/examples/projects/tea_dom_search" "$1/examples/projects/tea_dom_search"
+}
 
-if "$dawn" test "$fixture" >"$work/base.txt" 2>&1; then
-  echo "OK   collector: $(grep -c '^PASS  collect ::' "$work/base.txt") assertions"
-else
-  echo "FAIL: the collector assertions are red before any mutant was applied:" >&2
-  cat "$work/base.txt" >&2
-  exit 1
-fi
-
-fail=0
+pool_pids=()
+pool_running=0
+pool_launch() {
+  if [ "$jobs" -le 1 ]; then
+    "$@" || true
+    return
+  fi
+  while [ "$pool_running" -ge "$jobs" ]; do
+    wait -n || true
+    pool_running=$((pool_running - 1))
+  done
+  "$@" &
+  pool_pids+=("$!")
+  pool_running=$((pool_running + 1))
+}
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" || true
+  done
+  pool_pids=()
+  pool_running=0
+}
 
 # name | sed program over the fixture's src/collect.dawn
 mutants=(
@@ -97,68 +158,104 @@ mutants=(
   'cell-seeded|s|var acc: List\[Node\[Int\]\] = \[\]|var acc: List[Node[Int]] = [text("ghost")]|'
 )
 
-holes=0
-killed=0
-for m in "${mutants[@]}"; do
-  name="${m%%|*}"
-  prog="${m#*|}"
-  tree="$work/$name"
+prod=(
+  'groups-leak-into-outer|s|        emit(section(g, rows))|        for w in rows { emit(w) }|'
+  'every-entry-emitted|s|    if r > 0 \&\& k.group >= 0 {|    if k.group >= 0 {|'
+  'selection-cell-crosstalk|s|      if len(hits) == sel {|      if len(hits) == sel + 1 {|'
+)
+
+run_base() {
+  local fixture="$work/base"
+  plant "$fixture"
+  if "${dawn_cmd[@]}" test "$fixture" >"$work/base.txt" 2>&1; then
+    printf '0\n' >"$work/base.status"
+  else
+    printf '1\n' >"$work/base.status"
+  fi
+}
+
+run_fixture_mutant() { # <name> <sed-prog>
+  local name="$1" prog="$2" tree="$work/$1" target before
   plant "$tree"
   target="$tree/src/collect.dawn"
   before="$(md5sum "$target")"
   sed -i "$prog" "$target"
   if [ "$before" = "$(md5sum "$target")" ]; then
-    echo "NOT APPLIED: $name (the sed matched nothing; the mutant is vacuous)"
-    holes=$((holes + 1))
-    continue
+    printf 'not-applied\n' >"$work/$name.status"
+    return
   fi
-  if "$dawn" test "$tree" >"$work/$name.txt" 2>&1; then
-    echo "HOLE: $name survived, the assertions do not see it"
-    holes=$((holes + 1))
+  if "${dawn_cmd[@]}" test "$tree" >"$work/$name.txt" 2>&1; then
+    printf 'survived\n' >"$work/$name.status"
   else
-    echo "killed: $name"
-    killed=$((killed + 1))
+    printf 'killed\n' >"$work/$name.status"
   fi
-done
-
-# ---- the same three verdicts, on a production collector --------------------
-#
-# The fixture above is the shape under test; examples/projects/tea_dom_search
-# is the first application that ships it. The two are not the same evidence.
-# The fixture's collector exists to be broken, so its assertions were written
-# knowing what the mutants would be; the panel's were written to describe a
-# search result list, and whether they *also* see a broken collector is a
-# question with an answer rather than an assumption.
-#
-# Three mutants, one per verdict, each an edit to a file that ships:
-#
-#   groups-leak-into-outer   the inner installation's rows are handed to the
-#                            outer one instead of the section that holds them.
-#                            The rows are all still there, in order, with the
-#                            right classes -- there are simply no sections.
-#   every-entry-emitted      the filter stops filtering: `matches` keeps an
-#                            entry that scored zero, so a query answers with
-#                            every entry the panel draws, ranked last.
-#   selection-cell-crosstalk the two cells in one handler stop agreeing: the
-#                            ordinal `chosen` is decided by is one past the
-#                            one the rows are numbered with, so Enter goes to
-#                            the row below the highlighted one. Nothing about
-#                            the list moves, which is why this is its own
-#                            verdict and not a variant of the first two.
-#
-# The project's `[deps]` are relative, so the copy keeps the layout that makes
-# them resolve, exactly as scripts/wasm-dom-contract/flags.sh does for its own
-# guest leg.
-plant_search() { # <dir>
-  rm -rf "$1"
-  mkdir -p "$1/examples/projects"
-  cp -r "$root/packages" "$1/"
-  cp -r "$root/examples/projects/tea_dom_search" "$1/examples/projects/tea_dom_search"
 }
 
-search_base="$work/search-base"
-plant_search "$search_base"
-if "$dawn" test "$search_base/examples/projects/tea_dom_search" >"$work/search.txt" 2>&1; then
+run_search_base() {
+  local search_base="$work/search-base"
+  plant_search "$search_base"
+  if "${dawn_cmd[@]}" test "$search_base/examples/projects/tea_dom_search" >"$work/search.txt" 2>&1; then
+    printf '0\n' >"$work/search.status"
+  else
+    printf '1\n' >"$work/search.status"
+  fi
+}
+
+run_prod_mutant() { # <name> <sed-prog>
+  local name="$1" prog="$2" tree="$work/prod-$1" target before
+  plant_search "$tree"
+  target="$tree/examples/projects/tea_dom_search/src/search.dawn"
+  before="$(md5sum "$target")"
+  sed -i "$prog" "$target"
+  if [ "$before" = "$(md5sum "$target")" ]; then
+    printf 'not-applied\n' >"$work/$name.status"
+    return
+  fi
+  if "${dawn_cmd[@]}" test "$tree/examples/projects/tea_dom_search" >"$work/$name.txt" 2>&1; then
+    printf 'survived\n' >"$work/$name.status"
+  else
+    printf 'killed\n' >"$work/$name.status"
+  fi
+}
+
+# Schedule larger tea_dom_search tasks first (LPT) alongside fixture tasks.
+pool_launch run_search_base
+for m in "${prod[@]}"; do
+  pool_launch run_prod_mutant "${m%%|*}" "${m#*|}"
+done
+pool_launch run_base
+for m in "${mutants[@]}"; do
+  pool_launch run_fixture_mutant "${m%%|*}" "${m#*|}"
+done
+pool_drain
+
+if [ "$(cat "$work/base.status")" = 0 ]; then
+  echo "OK   collector: $(grep -c '^PASS  collect ::' "$work/base.txt") assertions"
+else
+  echo "FAIL: the collector assertions are red before any mutant was applied:" >&2
+  cat "$work/base.txt" >&2
+  exit 1
+fi
+
+fail=0
+holes=0
+killed=0
+for m in "${mutants[@]}"; do
+  name="${m%%|*}"
+  case "$(cat "$work/$name.status")" in
+    not-applied)
+      echo "NOT APPLIED: $name (the sed matched nothing; the mutant is vacuous)"
+      holes=$((holes + 1)) ;;
+    survived)
+      echo "HOLE: $name survived, the assertions do not see it"
+      holes=$((holes + 1)) ;;
+    killed)
+      echo "killed: $name"
+      killed=$((killed + 1)) ;;
+  esac
+done
+
+if [ "$(cat "$work/search.status")" = 0 ]; then
   echo "OK   panel collector: $(grep -c '^PASS  search ::' "$work/search.txt") assertions"
 else
   echo "FAIL: the search panel's assertions are red before any mutant was applied:" >&2
@@ -166,32 +263,19 @@ else
   exit 1
 fi
 
-prod=(
-  'groups-leak-into-outer|s|        emit(section(g, rows))|        for w in rows { emit(w) }|'
-  'every-entry-emitted|s|    if r > 0 \&\& k.group >= 0 {|    if k.group >= 0 {|'
-  'selection-cell-crosstalk|s|      if len(hits) == sel {|      if len(hits) == sel + 1 {|'
-)
-
 for m in "${prod[@]}"; do
   name="${m%%|*}"
-  prog="${m#*|}"
-  tree="$work/prod-$name"
-  plant_search "$tree"
-  target="$tree/examples/projects/tea_dom_search/src/search.dawn"
-  before="$(md5sum "$target")"
-  sed -i "$prog" "$target"
-  if [ "$before" = "$(md5sum "$target")" ]; then
-    echo "NOT APPLIED: $name (the sed matched nothing; the mutant is vacuous)"
-    holes=$((holes + 1))
-    continue
-  fi
-  if "$dawn" test "$tree/examples/projects/tea_dom_search" >"$work/$name.txt" 2>&1; then
-    echo "HOLE: $name survived, the panel's assertions do not see it"
-    holes=$((holes + 1))
-  else
-    echo "killed: $name"
-    killed=$((killed + 1))
-  fi
+  case "$(cat "$work/$name.status")" in
+    not-applied)
+      echo "NOT APPLIED: $name (the sed matched nothing; the mutant is vacuous)"
+      holes=$((holes + 1)) ;;
+    survived)
+      echo "HOLE: $name survived, the panel's assertions do not see it"
+      holes=$((holes + 1)) ;;
+    killed)
+      echo "killed: $name"
+      killed=$((killed + 1)) ;;
+  esac
 done
 
 total=$((${#mutants[@]} + ${#prod[@]}))

@@ -68,6 +68,7 @@
 #   ./scripts/wasm-dom-contract/run.sh
 #   ./scripts/wasm-dom-contract/run.sh --record        # re-record all transcripts
 #   DAWNC_BIN=/path/to/dawnc ./scripts/wasm-dom-contract/run.sh
+#   DAWN_WASM_CONTRACT_JOBS=4 ./scripts/wasm-dom-contract/run.sh
 #
 # Needs the same toolchain as scripts/wasm-contract (clang 20 or newer with a
 # wasm32 sysroot, lld, wasi-libc, wasm32 compiler-rt) plus node >= 20. The
@@ -88,45 +89,91 @@ trap 'rm -rf "$work"' EXIT
 record=0
 [ "${1:-}" = "--record" ] && record=1
 
+detect_jobs() {
+  local raw="${DAWN_WASM_CONTRACT_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_WASM_CONTRACT_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_WASM_CONTRACT_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+jobs="$(detect_jobs)"
+export DAWN_WASM_CONTRACT_JOBS="$jobs"
+
+# Warm bin/dawn once so collect.sh, flags.sh, and retained.sh share the exact
+# java binary and freshly verified selfhost JAR without repeating SHA-256 stamps.
+if [ -z "${DAWN_BIN:-}" ] && [ -x "$root/bin/dawn" ]; then
+  "$root/bin/dawn" --version >/dev/null
+  DAWN_WASM_DOM_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+  DAWN_WASM_DOM_SJAR="$root/build/dawn-selfhost.jar"
+  if [ -n "$DAWN_WASM_DOM_JAVA" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
+    export DAWN_WASM_DOM_JAVA DAWN_WASM_DOM_SJAR
+  fi
+fi
+
+pool_pids=()
+pool_running=0
+pool_launch() {
+  if [ "$jobs" -le 1 ]; then
+    "$@" || true
+    return
+  fi
+  while [ "$pool_running" -ge "$jobs" ]; do
+    wait -n || true
+    pool_running=$((pool_running - 1))
+  done
+  "$@" &
+  pool_pids+=("$!")
+  pool_running=$((pool_running + 1))
+}
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" || true
+  done
+  pool_pids=()
+  pool_running=0
+}
+
 # ---- the node-only checks, first, because they need nothing but node ------
-# Neither application below keys its children, so `insert`/`remove`/`move`
-# never appear in either transcript. keyed-ops.sh drives the bridge with the
-# patch lists a keyed application would produce, and carries its own mutants.
-# props.sh does the same for `value`/`checked`, whose failure mode is a live
-# value that has stopped following the model while every byte in the transcript
-# stays right. payload.sh does it for `key`, a checkbox, a listener whose kind
-# changed and the `preventDefault` decision, none of which either application
-# below asks for. foreign.sh does it for the custom-element lifecycle, which
-# neither application reaches because neither mounts a foreign element.
-# remote.sh does it for the worker host (remote.mjs, worker.mjs): both
-# transcripts drive the synchronous host, where a turn cannot be queued, an
-# address cannot go stale and a reply cannot land behind the reader's typing.
-#
-# fetch.sh does it for the host half of a `Fetch` command (the executor, the
-# worker, the page's queue, app.mjs): the guest only describes the request, so
-# nothing a transcript records shows whether the host did it, and in what order.
-#
-# collect.sh is the odd one out: it needs bin/dawn rather than node, and what
-# it is about is the construction of a child list rather than the bridge. A
-# transcript is handed a finished node, so how the node was built is invisible
-# to it; the collector the counter's view now uses is held there instead, and
-# so is the search panel's -- a fixture's assertions were written knowing what
-# would be broken, and an application's were not.
-#
-# flags.sh has a leg on each side. Both applications below start from a
-# constant model, so their transcripts read the same whether the bridge sends
-# an init's `flags` field, drops it, or invents one -- there is nothing in
-# either tree a flag could move. It drives `Reactor.init` and `mount` with
-# node, and replays examples/projects/tea_dom_flags with bin/dawn against the
-# session scripts/example-main-contract/registry.json already pins.
-"$(dirname "${BASH_SOURCE[0]}")/keyed-ops.sh"
-"$(dirname "${BASH_SOURCE[0]}")/props.sh"
-"$(dirname "${BASH_SOURCE[0]}")/payload.sh"
-"$(dirname "${BASH_SOURCE[0]}")/foreign.sh"
-"$(dirname "${BASH_SOURCE[0]}")/remote.sh"
-"$(dirname "${BASH_SOURCE[0]}")/fetch.sh"
-"$(dirname "${BASH_SOURCE[0]}")/collect.sh"
-"$(dirname "${BASH_SOURCE[0]}")/flags.sh"
+# Run the six independent node-only harnesses in parallel, then print their
+# logs in exact original order.
+run_sub_script() { # <name>
+  local name="$1"
+  if "$here/$name.sh" >"$work/sub-$name.log" 2>&1; then
+    printf '0\n' >"$work/sub-$name.status"
+  else
+    printf '1\n' >"$work/sub-$name.status"
+  fi
+}
+
+node_subs=(keyed-ops props payload foreign remote fetch)
+for sub in "${node_subs[@]}"; do
+  pool_launch run_sub_script "$sub"
+done
+pool_drain
+for sub in "${node_subs[@]}"; do
+  cat "$work/sub-$sub.log"
+  if [ "$(cat "$work/sub-$sub.status")" != 0 ]; then
+    exit 1
+  fi
+done
+
+"$here/collect.sh"
+"$here/flags.sh"
 
 fail=0
 demo="$root/examples/projects/tea_dom_counter_contract"
@@ -157,14 +204,6 @@ if [ -z "$DAWNC" ]; then
 fi
 case "$DAWNC" in /*) ;; *) DAWNC="$root/$DAWNC" ;; esac
 
-build() { # <project> <out.wasm>
-  "$DAWNC" build --target wasm --reactor "$1" -o "$2" 2>"$work/build.err" || {
-    echo "FAIL: the reactor build broke for $1:" >&2
-    cat "$work/build.err" >&2
-    exit 1
-  }
-}
-
 # ---- guest-retained init state -------------------------------------------
 # This has to follow driver resolution: unlike the six preflight checks above,
 # its wasm half builds both a base reactor and the production mutants. Recording
@@ -173,18 +212,167 @@ retained_args=()
 [ "$record" -eq 1 ] && retained_args+=(--record)
 DAWNC_BIN="$DAWNC" "$here/retained.sh" "${retained_args[@]}"
 
-# ---- the reactor is a reactor --------------------------------------------
-# A command module would export `_start` and abort after one turn. This is
-# what makes the whole session below possible, so it is checked rather than
-# assumed: nothing else in the transcript can tell the two apart.
-build "$demo" "$work/counter.wasm"
-build "$todo_demo" "$work/todo.wasm"
-exports="$(node --no-warnings -e '
-  const fs = require("fs");
-  WebAssembly.compile(fs.readFileSync(process.argv[1])).then((m) => {
-    console.log(WebAssembly.Module.exports(m).map((e) => e.name).sort().join(","));
-  });
-' "$work/counter.wasm")"
+build_reactor_job() { # <label> <project> <out.wasm>
+  local label="$1" proj="$2" out="$3"
+  local tdir="$work/t-build-$label"
+  mkdir -p "$tdir"
+  if TMPDIR="$tdir" "$DAWNC" build --target wasm --reactor "$proj" -o "$out" 2>"$work/$label.build-err"; then
+    printf '0\n' >"$work/$label.build-status"
+  else
+    printf '1\n' >"$work/$label.build-status"
+  fi
+}
+
+# Minimal mutant tree helper: copy only what each mutant modifies (packages/tea-dom
+# for bridge/wire/reactor edits, or the target example for todo edits) and symlink
+# untouched packages instead of duplicating selfhost/runtime/std/examples/bin 9x.
+plant_mutant_tree() { # <dest> <mode: js|counter|todo>
+  local dest="$1" mode="$2" p base
+  rm -rf "$dest"
+  mkdir -p "$dest/scripts" "$dest/packages"
+  cp -r "$here" "$dest/scripts/wasm-dom-contract"
+  if [ "$mode" = js ]; then
+    cp -r "$root/packages/tea-dom" "$dest/packages/tea-dom"
+    return
+  fi
+  for p in "$root/packages"/*; do
+    base="$(basename "$p")"
+    if [ "$mode" = counter ] && [ "$base" = tea-dom ]; then
+      cp -r "$p" "$dest/packages/tea-dom"
+    else
+      ln -s "$p" "$dest/packages/$base"
+    fi
+  done
+  mkdir -p "$dest/examples/projects"
+  if [ "$mode" = counter ]; then
+    cp -r "$demo" "$dest/examples/projects/tea_dom_counter_contract"
+  else
+    cp -r "$todo_demo" "$dest/examples/projects/tea_dom_todo"
+  fi
+}
+
+run_rebuild_mutant_job() { # <name> <case: counter|todo> <what>
+  local name="$1" which_case="$2" what="$3"
+  local mtree="$work/mtree-$name" tdir="$work/t-mut-$name" proj script exp_file rc=0
+  mkdir -p "$tdir"
+  if [ "$which_case" = counter ]; then
+    proj="examples/projects/tea_dom_counter_contract"
+    script="transcript.mjs"
+    exp_file="$expected"
+  else
+    proj="examples/projects/tea_dom_todo"
+    script="transcript-todo.mjs"
+    exp_file="$todo_expected"
+  fi
+  plant_mutant_tree "$mtree" "$which_case"
+  if ! python3 "$here/mutate.py" "$name" "$mtree" 2>"$work/$name.mutate-err"; then
+    printf 'stale\n' >"$work/$name.status"
+    return
+  fi
+  if ! TMPDIR="$tdir" "$DAWNC" build --target wasm --reactor "$mtree/$proj" \
+    -o "$work/$name.wasm" 2>"$work/$name.build-err"; then
+    printf 'no-build\n' >"$work/$name.status"
+    return
+  fi
+  set +e
+  node --no-warnings "$mtree/scripts/wasm-dom-contract/$script" \
+    "$work/$name.wasm" >"$work/$name.out" 2>"$work/$name.err"
+  rc=$?
+  set -e
+  if [ "$rc" != 0 ]; then
+    printf 'run-fail\n' >"$work/$name.status"
+  elif cmp -s "$exp_file" "$work/$name.out"; then
+    printf 'survived\n' >"$work/$name.status"
+  else
+    printf 'killed\n' >"$work/$name.status"
+  fi
+}
+
+run_js_mutant_job() { # <name> <what>
+  local name="$1" rc=0
+  local mtree="$work/mtree-$name"
+  plant_mutant_tree "$mtree" js
+  if ! python3 "$here/mutate.py" "$name" "$mtree" 2>"$work/$name.mutate-err"; then
+    printf 'stale\n' >"$work/$name.status"
+    return
+  fi
+  set +e
+  node --no-warnings "$mtree/scripts/wasm-dom-contract/transcript.mjs" \
+    "$work/counter.wasm" >"$work/$name.out" 2>"$work/$name.err"
+  rc=$?
+  set -e
+  if [ "$rc" != 0 ]; then
+    printf 'run-fail\n' >"$work/$name.status"
+  elif cmp -s "$expected" "$work/$name.out"; then
+    printf 'survived\n' >"$work/$name.status"
+  else
+    printf 'killed\n' >"$work/$name.status"
+  fi
+}
+
+# ---- build base reactors (and all 4 independent wasm-rebuild mutants) -----
+pool_launch build_reactor_job counter "$demo" "$work/counter.wasm"
+pool_launch build_reactor_job todo "$todo_demo" "$work/todo.wasm"
+if [ "$record" = 0 ]; then
+  pool_launch run_rebuild_mutant_job setself-payload counter "set-self ships its children"
+  pool_launch run_rebuild_mutant_job no-catch counter "the panic catch at the boundary is removed"
+  pool_launch run_rebuild_mutant_job todo-msg todo "a payload lands in the wrong field"
+  pool_launch run_rebuild_mutant_job todo-filter todo "the done filter admits everything"
+fi
+pool_drain
+
+if [ "$(cat "$work/counter.build-status")" != 0 ]; then
+  echo "FAIL: the reactor build broke for $demo:" >&2
+  cat "$work/counter.build-err" >&2
+  exit 1
+fi
+if [ "$(cat "$work/todo.build-status")" != 0 ]; then
+  echo "FAIL: the reactor build broke for $todo_demo:" >&2
+  cat "$work/todo.build-err" >&2
+  exit 1
+fi
+
+# ---- the reactor is a reactor, plateau, transcripts & 5 JS mutants --------
+run_exports_job() {
+  node --no-warnings -e '
+    const fs = require("fs");
+    WebAssembly.compile(fs.readFileSync(process.argv[1])).then((m) => {
+      console.log(WebAssembly.Module.exports(m).map((e) => e.name).sort().join(","));
+    });
+  ' "$work/counter.wasm" >"$work/exports.txt"
+}
+
+run_plateau_job() {
+  if node --no-warnings "$here/plateau.mjs" "$work/counter.wasm" >"$work/plateau.log" 2>&1; then
+    printf '0\n' >"$work/plateau.status"
+  else
+    printf '1\n' >"$work/plateau.status"
+  fi
+}
+
+run_transcript_job() { # <label> <script> <wasm> <out>
+  local label="$1" script="$2" wasm="$3" out="$4"
+  if node --no-warnings "$here/$script" "$wasm" >"$out" 2>"$work/$label.err"; then
+    printf '0\n' >"$work/$label.status"
+  else
+    printf '1\n' >"$work/$label.status"
+  fi
+}
+
+pool_launch run_exports_job
+pool_launch run_plateau_job
+pool_launch run_transcript_job counter transcript.mjs "$work/counter.wasm" "$work/actual.txt"
+pool_launch run_transcript_job todo transcript-todo.mjs "$work/todo.wasm" "$work/todo-actual.txt"
+if [ "$record" = 0 ]; then
+  pool_launch run_js_mutant_job truncate-off-by-one "truncate keeps one child too many"
+  pool_launch run_js_mutant_job patch-kind "set-self interpreted as replace"
+  pool_launch run_js_mutant_job patch-order "patches applied in reverse"
+  pool_launch run_js_mutant_job event-address "the recovered address is reversed"
+  pool_launch run_js_mutant_job payload-ignores-kind "the host sends a value whatever the listener asked for"
+fi
+pool_drain
+
+exports="$(cat "$work/exports.txt")"
 if [ "$exports" = "_initialize,dawn_turn,memory" ]; then
   echo "OK   reactor: exports are $exports (no _start)"
 else
@@ -192,20 +380,19 @@ else
   fail=1
 fi
 
-# ---- the reactor settles --------------------------------------------------
-# A reactor is the one shape in the tree that never exits, so it is the one
-# shape where "allocated and never freed" stops being a decided cost and
-# becomes an unbounded one. Everything else here reads what crossed the
-# boundary; this reads whether the module stops growing. plateau.mjs says
-# what the three gates that already measure memory each have a good reason
-# not to see.
-if ! node --no-warnings "$here/plateau.mjs" "$work/counter.wasm"; then
+cat "$work/plateau.log"
+if [ "$(cat "$work/plateau.status")" != 0 ]; then
   fail=1
 fi
 
-# ---- the transcripts ------------------------------------------------------
-node --no-warnings "$here/transcript.mjs" "$work/counter.wasm" >"$work/actual.txt"
-node --no-warnings "$here/transcript-todo.mjs" "$work/todo.wasm" >"$work/todo-actual.txt"
+if [ "$(cat "$work/counter.status")" != 0 ]; then
+  cat "$work/counter.err" >&2
+  exit 1
+fi
+if [ "$(cat "$work/todo.status")" != 0 ]; then
+  cat "$work/todo.err" >&2
+  exit 1
+fi
 
 if [ "$record" = 1 ]; then
   cp "$work/actual.txt" "$expected"
@@ -228,174 +415,33 @@ check_transcript() { # <label> <expected> <actual>
 check_transcript counter "$expected" "$work/actual.txt"
 check_transcript todo "$todo_expected" "$work/todo-actual.txt"
 
-# ---- mutants --------------------------------------------------------------
-# Each one edits a copy of the tree, rebuilds what needs rebuilding, and must
-# fail the transcript. The edit is checked for having applied: an edit that
-# matched nothing would otherwise report a clean tree as a killed mutant,
-# which is the way a mutant harness goes quietly blind. The edits live in
-# mutate.py, one registered mutation per mutant name, each a literal that must
-# match exactly once, so mutation-anchor-preflight.py proves them before any
-# build, not only when this script reaches them.
-mutant_tree="$work/tree"
-
-reset_tree() {
-  rm -rf "$mutant_tree"
-  mkdir -p "$mutant_tree"
-  # Only what a build and a run read. Copying rather than editing in place is
-  # what keeps a killed mutant from being left behind in the working tree.
-  cp -r "$root/packages" "$root/examples" "$root/scripts" "$root/std" \
-    "$root/selfhost" "$root/runtime" "$root/bin" "$mutant_tree/"
-}
-
-# Which case the mutants below are held to. `case_of` switches all four at
-# once, because a mutant driven with one case's wasm and another case's
-# transcript reds for the wrong reason and reports a covered assertion.
-case_project="examples/projects/tea_dom_counter_contract"
-case_script="transcript.mjs"
-case_expected="$expected"
-case_wasm="$work/counter.wasm"
-
-case_of() { # <counter|todo>
-  case "$1" in
-    counter)
-      case_project="examples/projects/tea_dom_counter_contract"
-      case_script="transcript.mjs"
-      case_expected="$expected"
-      case_wasm="$work/counter.wasm"
-      ;;
-    todo)
-      case_project="examples/projects/tea_dom_todo"
-      case_script="transcript-todo.mjs"
-      case_expected="$todo_expected"
-      case_wasm="$work/todo.wasm"
-      ;;
-    *)
-      echo "FAIL: no such transcript case: $1" >&2
-      exit 1
-      ;;
+report_mutant() { # <name> <what>
+  local name="$1" what="$2"
+  case "$(cat "$work/$name.status")" in
+    stale)
+      echo "FAIL: a mutant is stale -- $(cat "$work/$name.mutate-err")" >&2
+      fail=1 ;;
+    no-build)
+      echo "OK   mutant $name goes red (it does not even build): $what" ;;
+    run-fail)
+      echo "OK   mutant $name goes red (it fails to run): $what" ;;
+    survived)
+      echo "FAIL: mutant $name produced the expected transcript -- $what is not covered" >&2
+      fail=1 ;;
+    killed)
+      echo "OK   mutant $name goes red: $what" ;;
   esac
 }
 
-run_mutant() { # <name> <needs-rebuild: yes|no> <what it breaks>
-  local name="$1" rebuild="$2" what="$3" out rc
-  if [ "$rebuild" = yes ]; then
-    "$DAWNC" build --target wasm --reactor "$mutant_tree/$case_project" \
-      -o "$work/$name.wasm" 2>"$work/$name.build-err" || {
-      echo "OK   mutant $name goes red (it does not even build): $what"
-      return
-    }
-  else
-    cp "$case_wasm" "$work/$name.wasm"
-  fi
-  set +e
-  out="$(node --no-warnings "$mutant_tree/scripts/wasm-dom-contract/$case_script" \
-    "$work/$name.wasm" 2>"$work/$name.err")"
-  rc=$?
-  set -e
-  if [ "$rc" != 0 ]; then
-    echo "OK   mutant $name goes red (it fails to run): $what"
-  elif [ "$out" = "$(cat "$case_expected")" ]; then
-    echo "FAIL: mutant $name produced the expected transcript -- $what is not covered" >&2
-    fail=1
-  else
-    echo "OK   mutant $name goes red: $what"
-  fi
-}
-
-mutate() { # <name> -- apply mutate.py's edit to the mutant tree
-  if ! python3 "$here/mutate.py" "$1" "$mutant_tree" 2>"$work/$1.mutate-err"; then
-    echo "FAIL: a mutant is stale -- $(cat "$work/$1.mutate-err")" >&2
-    fail=1
-    return 1
-  fi
-}
-
-# A1: the patch interpreter gets one op slightly wrong. `truncate` keeps one
-# child too many, which no crash and no exception reports: the document is
-# simply not the one the model describes, and only the tree line says so.
-reset_tree
-mutate truncate-off-by-one &&
-  run_mutant truncate-off-by-one no "truncate keeps one child too many"
-
-# A2: the patch interpreter loses one op kind outright. `set-self` becomes a
-# whole `replace`, which is what a bridge that never read `apply`'s definition
-# would do: every element under the address rebuilt, every listener and every
-# piece of element state thrown away.
-reset_tree
-mutate patch-kind &&
-  run_mutant patch-kind no "set-self interpreted as replace"
-
-# B: the patch interpreter reorders. `diff` emits patches in an order that
-# applies without index fixups, and reversing that order is the mutant the
-# "in-order application" paragraph of tea_core/diff.dawn is about.
-reset_tree
-mutate patch-order &&
-  run_mutant patch-order no "patches applied in reverse"
-
-# C: events routed to the wrong handler. The address walk pushes instead of
-# unshifting, so a click reports its path root-last: the wrong element, and
-# for a nested button an address that resolves to nothing at all.
-reset_tree
-mutate event-address &&
-  run_mutant event-address no "the recovered address is reversed"
-
-# D: the wire stops honouring locality. `set-self` ships the whole subtree
-# instead of the node's own data. Nothing about the *document* changes -- the
-# bridge ignores what it is not supposed to read -- so only the reply line
-# moves, which is exactly why the reply lines are in the transcript.
-reset_tree
-mutate setself-payload &&
-  run_mutant setself-payload yes "set-self ships its children"
-
-# E: the host stops honouring the kind the guest declared and reads a value
-# off every event. Every listener in both applications asks for nothing, so
-# what this produces is a `payload` field on requests that must not have one --
-# and the guest refuses the turn rather than ignoring the extra, which is what
-# makes the refusal visible here instead of at the first application that
-# declares a payload for one listener and gets it on all of them.
-reset_tree
-mutate payload-ignores-kind &&
-  run_mutant payload-ignores-kind no "the host sends a value whatever the listener asked for"
-
-# F: the failure landing is taken away. `serve` calls `turn` directly, so the
-# application's deliberate panic is nobody's to catch: on wasm it unwinds out
-# of `dawn_turn` and the host is left holding an aborted instance. This is the
-# run-level mutant, and the one that says knife 3's failure runtime is what
-# the `boom` line depends on.
-reset_tree
-mutate no-catch &&
-  run_mutant no-catch yes "the panic catch at the boundary is removed"
-
-# ---- mutants for the todo case -------------------------------------------
-# Both live in the application rather than in the bridge, because what the
-# second transcript adds is application shape the counter has none of: a
-# focus that decides where a keystroke lands, and a filter that decides which
-# rows exist. A bridge mutant is already covered above and would red both
-# transcripts; these red only this one, which is the evidence that the second
-# case is carrying assertions of its own.
-case_of todo
-
-# G: the payload stops being routed to the field it belongs to. The row
-# editor's listener names the composer's message, so what is typed into a row
-# lands in the draft and the row can never be retitled -- the same failure the
-# palette's `focus` mutant used to pin, moved to where the routing now lives.
-# It is an application mutant on purpose: the listener's function is the
-# guest-side half of the payload, and a bridge mutant would red both
-# transcripts and say nothing about this one.
-#
-# It is also the mutant that says the quotient `Eq[On[M]]` did not cost the
-# gate anything here: the two listeners are equal, so the patch stream is
-# unmoved, and what reds is the model and the document.
-reset_tree
-mutate todo-msg &&
-  run_mutant todo-msg yes "a payload lands in the wrong field"
-
-# H: the filter stops filtering. `done` shows every row, so the list the
-# reconciler is handed is the wrong length and the turn that empties it never
-# empties it.
-reset_tree
-mutate todo-filter &&
-  run_mutant todo-filter yes "the done filter admits everything"
+report_mutant truncate-off-by-one "truncate keeps one child too many"
+report_mutant patch-kind "set-self interpreted as replace"
+report_mutant patch-order "patches applied in reverse"
+report_mutant event-address "the recovered address is reversed"
+report_mutant setself-payload "set-self ships its children"
+report_mutant payload-ignores-kind "the host sends a value whatever the listener asked for"
+report_mutant no-catch "the panic catch at the boundary is removed"
+report_mutant todo-msg "a payload lands in the wrong field"
+report_mutant todo-filter "the done filter admits everything"
 
 if [ "$fail" != 0 ]; then exit 1; fi
 echo "wasm dom contract ok (2 transcripts + 3 plateaus + 9 mutants, plus retained state and its seam/production mutants, the keyed ops, the props, the payloads, the foreign elements, the worker host, the collector and the flags)"
