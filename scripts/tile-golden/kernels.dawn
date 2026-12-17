@@ -5824,6 +5824,14 @@ fn trace(name: String) -> TileProg = match name {
   "causal_softmax_bf16_large" -> causal_softmax_record("causal_softmax_bf16_large", BF16, BF16, Generic, softmax_shapes()[4])
   "causal_softmax_f16_tail" -> causal_softmax_record("causal_softmax_f16_tail", F16, F32, Generic, softmax_shapes()[7])
   "causal_softmax_f32_large" -> causal_softmax_record("causal_softmax_f32_large", F32, F32, Generic, softmax_shapes()[5])
+  "rope_half_bf16" -> rope_half_record("rope_half_bf16", BF16, F32, Generic, rope_shapes()[1])
+  "rope_half_bf16_narrow" -> rope_half_record("rope_half_bf16_narrow", BF16, BF16, Generic, rope_shapes()[0])
+  "rope_half_f16_wide" -> rope_half_record("rope_half_f16_wide", F16, F16, Generic, rope_shapes()[4])
+  "rope_half_f32_long" -> rope_half_record("rope_half_f32_long", F32, F32, Generic, rope_shapes()[5])
+  "rope_interleaved_bf16" -> rope_interleaved_record("rope_interleaved_bf16", BF16, F32, Generic, rope_shapes()[1])
+  "rope_interleaved_bf16_narrow" -> rope_interleaved_record("rope_interleaved_bf16_narrow", BF16, BF16, Generic, rope_shapes()[0])
+  "rope_interleaved_f16_wide" -> rope_interleaved_record("rope_interleaved_f16_wide", F16, F16, Generic, rope_shapes()[4])
+  "rope_interleaved_f32_tail" -> rope_interleaved_record("rope_interleaved_f32_tail", F32, F32, Generic, rope_shapes()[3])
   "vadd" -> {
     let (p, _e) = trace3("vadd", In(F64, run_of(128)), In(F64, run_of(128)), Out(F64, run_of(128)), vadd)
     p
@@ -7569,6 +7577,185 @@ pub fn softmax_shapes() -> List[SoftmaxShape] = [
   SoftmaxShape { rows = 3, cols = 1539 },
 ]
 
+# ---- mixed-precision RoPE Half-Split and Interleaved (GPU P0 N5) ----
+#
+# Full F32 rotary position embedding for BF16, F16 and F32 inputs with F32,
+# BF16 or F16 outputs, leaving the earlier F64 rope and llama_rope goldens
+# byte-identical. Uses 3D [bh, seq, head_dim] tensors matching fa_record so
+# both MHA and GQA run without dual-Out grid conflicts, and strided_view over
+# F32 cos/sin [max_seq, head_dim/2] tables for arbitrary unaligned pos_offset.
+pub type RoPEShape = { bh: Int, seq: Int, head_dim: Int, max_seq: Int }
+pub type RoPEPlan = { block_s: Int, hints: ByArch[EntryHints] }
+
+fn rope_is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn rope_ceil_pow2(n: Int) -> Int = {
+  var p = 1
+  while p < n { p = p * 2 }
+  p
+}
+
+fn rope_default_block_s(seq: Int) -> Int = {
+  let raw = rope_ceil_pow2(seq)
+  if raw < 16 { 16 } else if raw > 64 { 64 } else { raw }
+}
+
+pub trait RoPEElem[D] {
+  fn rope_dtype() -> Dtype[D]
+  fn rope_plan(dt: Dtype[D], arch: Arch, shape: RoPEShape) -> RoPEPlan
+}
+
+impl RoPEElem[BF16] {
+  fn rope_dtype() -> Dtype[BF16] = BF16
+  fn rope_plan(_dt: Dtype[BF16], _arch: Arch, shape: RoPEShape) -> RoPEPlan =
+    RoPEPlan { block_s = rope_default_block_s(shape.seq), hints = [] }
+}
+
+impl RoPEElem[F16] {
+  fn rope_dtype() -> Dtype[F16] = F16
+  fn rope_plan(_dt: Dtype[F16], _arch: Arch, shape: RoPEShape) -> RoPEPlan =
+    RoPEPlan { block_s = rope_default_block_s(shape.seq), hints = [] }
+}
+
+impl RoPEElem[F32] {
+  fn rope_dtype() -> Dtype[F32] = F32
+  fn rope_plan(_dt: Dtype[F32], _arch: Arch, shape: RoPEShape) -> RoPEPlan =
+    RoPEPlan { block_s = rope_default_block_s(shape.seq), hints = [] }
+}
+
+fn rope_domain(arch: Arch, selected: RoPEPlan, shape: RoPEShape, at: Loc) -> Unit = {
+  recording_policy(arch, selected.block_s, selected.hints, at = at)
+  if shape.bh <= 0 || shape.seq <= 0 {
+    panic("rope: bh and seq must be positive", at = at)
+  } else { () }
+  if shape.max_seq < shape.seq {
+    panic("rope: max_seq must be at least seq", at = at)
+  } else { () }
+  if shape.head_dim != 64 && shape.head_dim != 128 && shape.head_dim != 256 {
+    panic("rope: head_dim must be 64, 128 or 256", at = at)
+  } else { () }
+  if not rope_is_pow2(selected.block_s) || selected.block_s < 1 || selected.block_s > 128 {
+    panic("rope: block_s must be a power of two in [1, 128]", at = at)
+  } else { () }
+}
+
+# Each sign, offset, precision, layout and store decision lives in one helper
+# so scripts/tile-golden/mutate.py can target a single anchor shared across
+# both Half-Split and Interleaved bodies.
+fn rope_out_cells(bh: Int, seq: Int, head_dim: Int, block_s: Int) -> Cells =
+  cells([bh, seq, head_dim], [1, block_s, head_dim], along = [Axis(0), Axis(1), Axis(2)], squeeze = [0])
+
+fn rope_half_in_cells(bh: Int, seq: Int, head_dim: Int, block_s: Int) -> Cells =
+  cells([bh, seq, head_dim], [1, block_s, head_dim / 2], along = [Axis(0), Axis(1), Free], squeeze = [0], pad = PadZero)
+
+fn rope_interleaved_in_cells(bh: Int, seq: Int, head_dim: Int, block_s: Int) -> Cells =
+  cells([bh, seq, head_dim], [1, block_s, head_dim], along = [Axis(0), Axis(1), Axis(2)], squeeze = [0], pad = PadZero)
+
+fn rope_trig_row(pos_offset: Param[I32], block_s: Int) -> Idx !Dev =
+  tile_at(block_id(1), block_s) + idx_of(scalar(pos_offset))
+
+fn rope_trig_prep(t: Tile[F32]) -> Tile[F32] !Dev =
+  t
+
+fn rope_trig_tile(tbl: Param[F32], pos_offset: Param[I32], max_seq: Int, block_s: Int, half_d: Int) -> Tile[F32] !Dev = {
+  let zero = idx_const(0)
+  let tv = tensor_view(tbl, zero, [max_seq, half_d], [half_d, 1])
+  let sv = strided_view(tv, [block_s, half_d], [1, half_d], [0, 1], PadZero)
+  load_view(sv, [rope_trig_row(pos_offset, block_s), zero])
+}
+
+fn rope_trig_pair(cs: Param[F32], sn: Param[F32], pos_offset: Param[I32], max_seq: Int, block_s: Int,
+  half_d: Int) -> (Tile[F32], Tile[F32]) !Dev =
+  (rope_trig_prep(rope_trig_tile(cs, pos_offset, max_seq, block_s, half_d)),
+    rope_trig_prep(rope_trig_tile(sn, pos_offset, max_seq, block_s, half_d)))
+
+fn rope_rot_y0[D](_dt: Dtype[D], x0: Tile[F32], x1: Tile[F32], c: Tile[F32], s: Tile[F32]) -> Tile[F32] !Dev =
+  x0 * c - x1 * s
+
+fn rope_rot_y1[D](_dt: Dtype[D], x0: Tile[F32], x1: Tile[F32], c: Tile[F32], s: Tile[F32]) -> Tile[F32] !Dev =
+  x0 * s + x1 * c
+
+fn rope_half_store_y1[O](out: Param[O], y1: Tile[O]) -> Unit !Dev =
+  store_sub(out, [0, 1], y1)
+
+fn rope_interleaved_cat[D](y0: Tile[D], y1: Tile[D]) -> Tile[D] !Dev =
+  cat(y0, y1, 2)
+
+fn rope_half_body[D: RoPEElem, O](dt: Dtype[D], out_dt: Dtype[O], shape: RoPEShape, block_s: Int,
+  x: Param[D], cs: Param[F32], sn: Param[F32], pos_offset: Param[I32], y: Param[O]) -> Unit !Dev = {
+  let half_d = shape.head_dim / 2
+  let x0 = load_at(x, [idx_const(0)]).to(F32)
+  let x1 = load_at(x, [idx_const(1)]).to(F32)
+  let (c, s) = rope_trig_pair(cs, sn, pos_offset, shape.max_seq, block_s, half_d)
+  let y0 = rope_rot_y0(dt, x0, x1, c, s)
+  let y1 = rope_rot_y1(dt, x0, x1, c, s)
+  store_sub(y, [0, 0], y0.to(out_dt))
+  rope_half_store_y1(y, y1.to(out_dt))
+}
+
+fn rope_interleaved_body[D: RoPEElem, O](dt: Dtype[D], out_dt: Dtype[O], shape: RoPEShape, block_s: Int,
+  x: Param[D], cs: Param[F32], sn: Param[F32], pos_offset: Param[I32], y: Param[O]) -> Unit !Dev = {
+  let half_d = shape.head_dim / 2
+  let z = idx_const(0)
+  let x3 = reshape(load_cell(x).to(F32), [block_s, half_d, 2])
+  let x0 = extract(x3, [block_s, half_d, 1], [z, z, z])
+  let x1 = extract(x3, [block_s, half_d, 1], [z, z, idx_const(1)])
+  let (c2, s2) = rope_trig_pair(cs, sn, pos_offset, shape.max_seq, block_s, half_d)
+  let c = reshape(c2, [block_s, half_d, 1])
+  let s = reshape(s2, [block_s, half_d, 1])
+  let y0 = rope_rot_y0(dt, x0, x1, c, s)
+  let y1 = rope_rot_y1(dt, x0, x1, c, s)
+  store_cell(y, reshape(rope_interleaved_cat(y0, y1), [block_s, shape.head_dim]).to(out_dt))
+}
+
+fn rope_record_impl[D: RoPEElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: RoPEShape,
+  interleaved: Bool, plan: Option[RoPEPlan], at: Loc) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> rope_plan(dt, arch, shape) }
+  rope_domain(arch, selected, shape, at)
+  let block_s = selected.block_s
+  let out_c = rope_out_cells(shape.bh, shape.seq, shape.head_dim, block_s)
+  if interleaved {
+    let (p, _e) = trace5(name,
+      In(dt, rope_interleaved_in_cells(shape.bh, shape.seq, shape.head_dim, block_s)),
+      In(F32, Whole),
+      In(F32, Whole),
+      Scalar(I32),
+      Out(out, out_c),
+      (x, cs, sn, off, o) => rope_interleaved_body(dt, out, shape, block_s, x, cs, sn, off, o),
+      hints = selected.hints)
+    p
+  } else {
+    let (p, _e) = trace5(name,
+      In(dt, rope_half_in_cells(shape.bh, shape.seq, shape.head_dim, block_s)),
+      In(F32, Whole),
+      In(F32, Whole),
+      Scalar(I32),
+      Out(out, out_c),
+      (x, cs, sn, off, o) => rope_half_body(dt, out, shape, block_s, x, cs, sn, off, o),
+      hints = selected.hints)
+    p
+  }
+}
+
+pub fn rope_half_record[D: RoPEElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: RoPEShape,
+  plan: Option[RoPEPlan] = None, at: Loc = caller()) -> TileProg =
+  rope_record_impl(name, dt, out, arch, shape, false, plan, at)
+
+pub fn rope_interleaved_record[D: RoPEElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: RoPEShape,
+  plan: Option[RoPEPlan] = None, at: Loc = caller()) -> TileProg =
+  rope_record_impl(name, dt, out, arch, shape, true, plan, at)
+
+pub fn rope_shapes() -> List[RoPEShape] = [
+  RoPEShape { bh = 8, seq = 1, head_dim = 64, max_seq = 128 },
+  RoPEShape { bh = 32, seq = 17, head_dim = 128, max_seq = 256 },
+  RoPEShape { bh = 4, seq = 255, head_dim = 128, max_seq = 512 },
+  RoPEShape { bh = 4, seq = 257, head_dim = 64, max_seq = 512 },
+  RoPEShape { bh = 8, seq = 64, head_dim = 256, max_seq = 256 },
+  RoPEShape { bh = 2, seq = 1024, head_dim = 128, max_seq = 1024 },
+  RoPEShape { bh = 1, seq = 3, head_dim = 64, max_seq = 3 },
+]
+
 # Trace `name` twice and answer the record, or panic if the two runs differ.
 fn trace_twice(name: String) -> TileProg = {
   let first = trace(name)
@@ -8661,6 +8848,89 @@ fn softmax_domain_probe(which: String) -> Unit = match which {
   _ -> panic("unknown softmax domain probe: ${which}")
 }
 
+fn rope_emit[D: RoPEElem, O](dir: String, name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: RoPEShape, interleaved: Bool) -> Unit !io = {
+  let plan = rope_plan(dt, arch, shape)
+  let p = if interleaved {
+    rope_interleaved_record(name, dt, out, arch, shape, plan = Some(plan))
+  } else {
+    rope_half_record(name, dt, out, arch, shape, plan = Some(plan))
+  }
+  match with_fs_real(() => write_bytes("${dir}/${p.name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(e) -> panic("rope: cannot write ${p.name}: ${e}")
+  }
+  let layout = if interleaved { "interleaved" } else { "half" }
+  println("plan ${p.name} ${layout} ${shape.bh} ${shape.seq} ${shape.head_dim} ${shape.max_seq} ${plan.block_s}")
+}
+
+fn rope_records(arch: Arch, dir: String) -> Unit !io = {
+  let ss = rope_shapes()
+  var count = 0
+  for i in [0, 1, 2, 3, 4, 5, 6] {
+    rope_emit(dir, "rope_half_bf16_f32_s${i}", BF16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1, 4] {
+    rope_emit(dir, "rope_half_f16_f32_s${i}", F16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [1, 3, 5] {
+    rope_emit(dir, "rope_half_f32_f32_s${i}", F32, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1, 6] {
+    rope_emit(dir, "rope_half_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 4] {
+    rope_emit(dir, "rope_half_f16_f16_s${i}", F16, F16, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1, 2, 3, 4, 5, 6] {
+    rope_emit(dir, "rope_interleaved_bf16_f32_s${i}", BF16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 1, 4] {
+    rope_emit(dir, "rope_interleaved_f16_f32_s${i}", F16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [1, 3, 5] {
+    rope_emit(dir, "rope_interleaved_f32_f32_s${i}", F32, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 1, 6] {
+    rope_emit(dir, "rope_interleaved_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 4] {
+    rope_emit(dir, "rope_interleaved_f16_f16_s${i}", F16, F16, arch, ss[i], true)
+    count = count + 1
+  }
+  println("kernels ${count}")
+}
+
+fn rope_domain_probe(which: String) -> Unit = match which {
+  "zero_bh" -> { let _p = rope_half_record("p", BF16, F32, Generic, RoPEShape { bh = 0, seq = 16, head_dim = 64, max_seq = 64 }) }
+  "zero_seq" -> { let _p = rope_half_record("p", BF16, F32, Generic, RoPEShape { bh = 2, seq = 0, head_dim = 64, max_seq = 64 }) }
+  "max_seq_lt_seq" -> { let _p = rope_half_record("p", BF16, F32, Generic, RoPEShape { bh = 2, seq = 32, head_dim = 64, max_seq = 16 }) }
+  "head_dim_96" -> { let _p = rope_half_record("p", BF16, F32, Generic, RoPEShape { bh = 2, seq = 16, head_dim = 96, max_seq = 64 }) }
+  "block_non_pow2" -> {
+    let _p = rope_half_record("p", BF16, F32, Generic, RoPEShape { bh = 2, seq = 16, head_dim = 64, max_seq = 64 },
+      plan = Some(RoPEPlan { block_s = 12, hints = [] }))
+  }
+  "block_too_large" -> {
+    let _p = rope_half_record("p", BF16, F32, Generic, RoPEShape { bh = 2, seq = 16, head_dim = 64, max_seq = 64 },
+      plan = Some(RoPEPlan { block_s = 256, hints = [] }))
+  }
+  "ok_all" -> {
+    let _a = rope_half_record("a", BF16, F32, Generic, RoPEShape { bh = 2, seq = 16, head_dim = 64, max_seq = 64 })
+    let _b = rope_half_record("b", F16, F16, Generic, RoPEShape { bh = 2, seq = 16, head_dim = 128, max_seq = 64 })
+    let _c = rope_interleaved_record("c", F32, F32, Generic, RoPEShape { bh = 2, seq = 16, head_dim = 256, max_seq = 64 })
+  }
+  _ -> panic("unknown rope domain probe: ${which}")
+}
+
 pub fn main() -> Unit !io = match args() {
   ["--f16gemm-record", arch, dir] -> f16gemm_records(arch_from_name(arch), dir)
   ["--f32gemm-record", arch, dir] -> f32gemm_records(arch_from_name(arch), dir)
@@ -8668,6 +8938,8 @@ pub fn main() -> Unit !io = match args() {
   ["--rmsnorm-domain-probe", which] -> rmsnorm_domain_probe(which)
   ["--softmax-record", arch, dir] -> softmax_records(arch_from_name(arch), dir)
   ["--softmax-domain-probe", which] -> softmax_domain_probe(which)
+  ["--rope-record", arch, dir] -> rope_records(arch_from_name(arch), dir)
+  ["--rope-domain-probe", which] -> rope_domain_probe(which)
   ["--fatail-record", arch, dir] -> fatail_records(arch_from_name(arch), dir)
   ["--mmtail-record", arch, dir] -> mmtail_records(arch_from_name(arch), dir)
   ["--inbounds-witness", promised, path] -> {
