@@ -48,66 +48,74 @@ if [ ! -x "$dawn" ]; then
   exit 1
 fi
 
-fail=0
-holes=0
-killed=0
-
-# A mutant is a name in mutate.py, applied to a copy of the tree and required
-# to turn its leg red. The edit is checked for having applied: an edit that
-# matched nothing would report a clean tree as a killed mutant, which is how a
-# mutant harness goes quietly blind. mutate.py refuses an anchor that does not
-# match exactly once, and mutation-anchor-preflight.py proves each one before
-# any build, not only when this script reaches it.
-try_mutant() { # <plant fn> <check fn> <name>
-  local plant="$1" check="$2" name="$3" reason
-  "$plant" "$work/tree"
-  if ! reason="$(python3 "$here/mutate.py" "$name" "$work/tree" 2>&1)"; then
-    echo "NOT APPLIED: $name ($reason; the mutant is vacuous)"
-    holes=$((holes + 1))
+detect_jobs() {
+  local raw="${DAWN_WASM_CONTRACT_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_WASM_CONTRACT_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_WASM_CONTRACT_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
     return
   fi
-  if "$check" "$work/tree"; then
-    echo "HOLE: $name survived, the assertions do not see it"
-    holes=$((holes + 1))
-  else
-    echo "killed: $name"
-    killed=$((killed + 1))
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
   fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
 }
 
-# ---- the host half --------------------------------------------------------
+jobs="$(detect_jobs)"
+
+dawn_cmd=("$dawn")
+if [ "$dawn" = "$root/bin/dawn" ]; then
+  if [ -n "${DAWN_WASM_DOM_JAVA:-}" ] && [ -n "${DAWN_WASM_DOM_SJAR:-}" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
+    java_bin="$DAWN_WASM_DOM_JAVA"
+    sjar="$DAWN_WASM_DOM_SJAR"
+  else
+    "$dawn" --version >/dev/null || exit 1
+    java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")" || exit 1
+    sjar="$root/build/dawn-selfhost.jar"
+  fi
+  if [ -n "$java_bin" ] && [ -f "$sjar" ]; then
+    export DAWN_STD="${DAWN_STD:-$root/std}"
+    dawn_cmd=("$java_bin" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$sjar")
+  fi
+fi
+
+# Copy only packages/tea-dom (the package flags mutants edit); symlink the
+# rest of packages/ so workers avoid duplicating untouched libraries.
+plant_packages_for_tea_dom() { # <dir>
+  mkdir -p "$1/packages"
+  local p
+  for p in "$root/packages"/*; do
+    local base
+    base="$(basename "$p")"
+    if [ "$base" = tea-dom ]; then
+      cp -r "$p" "$1/packages/tea-dom"
+    else
+      ln -s "$p" "$1/packages/$base"
+    fi
+  done
+}
 
 plant_host() { # <dir>
   rm -rf "$1"
   mkdir -p "$1/scripts"
-  cp -r "$root/packages" "$1/"
+  plant_packages_for_tea_dom "$1"
   cp -r "$here" "$1/scripts/wasm-dom-contract"
 }
 
-check_host() { # <dir>
-  node --no-warnings "$1/scripts/wasm-dom-contract/flags.mjs" >/dev/null 2>&1
+plant_guest() { # <dir>
+  rm -rf "$1"
+  mkdir -p "$1/examples/projects"
+  plant_packages_for_tea_dom "$1"
+  cp -r "$root/examples/projects/tea_dom_flags" "$1/examples/projects/tea_dom_flags"
 }
-
-if node --no-warnings "$here/flags.mjs" >"$work/host.txt" 2>&1; then
-  echo "OK   host flags: $(grep -c '^OK' "$work/host.txt") assertions"
-else
-  echo "FAIL: the host flag assertions are red before any mutant was applied:" >&2
-  cat "$work/host.txt" >&2
-  exit 1
-fi
-
-# The distinction the guest depends on, dropped: a page with nothing to say
-# would send `""`, and an application that reads `Some("")` was told the page
-# said something. Assigning `undefined` instead would not be a mutant at all --
-# `JSON.stringify` drops such a key, so the line on the wire is the same one.
-try_mutant plant_host check_host absent-flag-becomes-empty
-
-# The page's option never reaches the wire. Nothing raises and every later
-# turn is unaffected, because flags are read once: the application simply
-# starts from the model it would have had if the page had said nothing.
-try_mutant plant_host check_host mount-drops-the-flags
-
-# ---- the guest half -------------------------------------------------------
 
 if ! python3 - "$root/scripts/example-main-contract/registry.json" "$work" <<'PY'
 import json
@@ -129,24 +137,121 @@ then
   exit 1
 fi
 
-# The project's `[deps]` are relative, so the copy keeps the layout that makes
-# them resolve. `packages` is copied rather than pointed at, because that is
-# what the mutants below edit.
-plant_guest() { # <dir>
-  rm -rf "$1"
-  mkdir -p "$1/examples/projects"
-  cp -r "$root/packages" "$1/"
-  cp -r "$root/examples/projects/tea_dom_flags" "$1/examples/projects/tea_dom_flags"
+pool_pids=()
+pool_running=0
+pool_launch() {
+  if [ "$jobs" -le 1 ]; then
+    "$@" || true
+    return
+  fi
+  while [ "$pool_running" -ge "$jobs" ]; do
+    wait -n || true
+    pool_running=$((pool_running - 1))
+  done
+  "$@" &
+  pool_pids+=("$!")
+  pool_running=$((pool_running + 1))
+}
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" || true
+  done
+  pool_pids=()
+  pool_running=0
 }
 
-check_guest() { # <dir>
-  "$dawn" run "$1/examples/projects/tea_dom_flags" \
+run_host_base() {
+  if node --no-warnings "$here/flags.mjs" >"$work/host.txt" 2>&1; then
+    printf '0\n' >"$work/host.status"
+  else
+    printf '1\n' >"$work/host.status"
+  fi
+}
+
+run_host_mutant() { # <name>
+  local name="$1" tree="$work/tree-$1" reason
+  plant_host "$tree"
+  if ! reason="$(python3 "$here/mutate.py" "$name" "$tree" 2>&1)"; then
+    printf 'not-applied\n' >"$work/$name.status"
+    printf '%s\n' "$reason" >"$work/$name.reason"
+    return
+  fi
+  if node --no-warnings "$tree/scripts/wasm-dom-contract/flags.mjs" >/dev/null 2>&1; then
+    printf 'survived\n' >"$work/$name.status"
+  else
+    printf 'killed\n' >"$work/$name.status"
+  fi
+}
+
+run_guest_base() {
+  local tree="$work/base"
+  plant_guest "$tree"
+  if "${dawn_cmd[@]}" run "$tree/examples/projects/tea_dom_flags" \
     <"$work/stdin.txt" >"$work/guest-actual.txt" 2>/dev/null &&
-    cmp -s "$work/guest-actual.txt" "$work/expected.txt"
+    cmp -s "$work/guest-actual.txt" "$work/expected.txt"; then
+    printf '0\n' >"$work/guest-base.status"
+  else
+    printf '1\n' >"$work/guest-base.status"
+  fi
 }
 
-plant_guest "$work/base"
-if check_guest "$work/base"; then
+run_guest_mutant() { # <name>
+  local name="$1" tree="$work/tree-$1" reason
+  plant_guest "$tree"
+  if ! reason="$(python3 "$here/mutate.py" "$name" "$tree" 2>&1)"; then
+    printf 'not-applied\n' >"$work/$name.status"
+    printf '%s\n' "$reason" >"$work/$name.reason"
+    return
+  fi
+  if "${dawn_cmd[@]}" run "$tree/examples/projects/tea_dom_flags" \
+    <"$work/stdin.txt" >"$work/$name-actual.txt" 2>/dev/null &&
+    cmp -s "$work/$name-actual.txt" "$work/expected.txt"; then
+    printf 'survived\n' >"$work/$name.status"
+  else
+    printf 'killed\n' >"$work/$name.status"
+  fi
+}
+
+# Schedule guest Dawn runs first (longer) alongside fast host node checks.
+pool_launch run_guest_base
+pool_launch run_guest_mutant flags-ignored-at-the-turn
+pool_launch run_guest_mutant flags-never-decoded
+pool_launch run_host_base
+pool_launch run_host_mutant absent-flag-becomes-empty
+pool_launch run_host_mutant mount-drops-the-flags
+pool_drain
+
+if [ "$(cat "$work/host.status")" = 0 ]; then
+  echo "OK   host flags: $(grep -c '^OK' "$work/host.txt") assertions"
+else
+  echo "FAIL: the host flag assertions are red before any mutant was applied:" >&2
+  cat "$work/host.txt" >&2
+  exit 1
+fi
+
+fail=0
+holes=0
+killed=0
+report_mutant() { # <name>
+  local name="$1"
+  case "$(cat "$work/$name.status")" in
+    not-applied)
+      echo "NOT APPLIED: $name ($(cat "$work/$name.reason"); the mutant is vacuous)"
+      holes=$((holes + 1)) ;;
+    survived)
+      echo "HOLE: $name survived, the assertions do not see it"
+      holes=$((holes + 1)) ;;
+    killed)
+      echo "killed: $name"
+      killed=$((killed + 1)) ;;
+  esac
+}
+
+report_mutant absent-flag-becomes-empty
+report_mutant mount-drops-the-flags
+
+if [ "$(cat "$work/guest-base.status")" = 0 ]; then
   echo "OK   guest flags: the pinned session replays, byte for byte"
 else
   echo "FAIL: the pinned flags session is red before any mutant was applied:" >&2
@@ -154,17 +259,8 @@ else
   exit 1
 fi
 
-# The turn stops handing the flags on. This is the mutant the whole project
-# exists for: nothing about the wire moves, the decoder still reads the field,
-# and the application is simply started from the model a page with nothing to
-# say would have got.
-try_mutant plant_guest check_guest flags-ignored-at-the-turn
-
-# The decoder stops reading the field, one level earlier: `Init` always
-# carries `None`, so every entry point above it is honest about a string that
-# was never there. Held separately because the two are one substitution apart
-# and an assertion that saw only the first would leave the wire uncovered.
-try_mutant plant_guest check_guest flags-never-decoded
+report_mutant flags-ignored-at-the-turn
+report_mutant flags-never-decoded
 
 if [ "$holes" -ne 0 ]; then
   echo "FAIL: $holes of $((holes + killed)) flag mutant(s) unaccounted for" >&2

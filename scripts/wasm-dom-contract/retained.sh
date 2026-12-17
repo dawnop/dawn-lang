@@ -72,6 +72,44 @@ if ! command -v "$cc_bin" >/dev/null; then
   exit 1
 fi
 
+detect_jobs() {
+  local raw="${DAWN_WASM_CONTRACT_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_WASM_CONTRACT_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_WASM_CONTRACT_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+jobs="$(detect_jobs)"
+
+dawn_cmd=("$dawn")
+if [ "$dawn" = "$root/bin/dawn" ]; then
+  if [ -n "${DAWN_WASM_DOM_JAVA:-}" ] && [ -n "${DAWN_WASM_DOM_SJAR:-}" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
+    java_bin="$DAWN_WASM_DOM_JAVA"
+    sjar="$DAWN_WASM_DOM_SJAR"
+  else
+    "$dawn" --version >/dev/null || exit 1
+    java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")" || exit 1
+    sjar="$root/build/dawn-selfhost.jar"
+  fi
+  if [ -n "$java_bin" ] && [ -f "$sjar" ]; then
+    dawn_cmd=("$java_bin" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$sjar")
+  fi
+fi
+
 input="$here/retained-input.txt"
 expected="$here/retained-expected.txt"
 project="$here/retained"
@@ -206,24 +244,101 @@ if [ "$(cat "$work/retained-rc.txt")" != $'retained_rc_replace PASS\nretained_rc
 fi
 echo "OK   retained C root: get/set/replace/exit ownership"
 
-run_jvm() { # <tree-root> <output>
-  "$dawn" run --std "$1/std" "$1/scripts/wasm-dom-contract/retained" \
-    <"$input" >"$2" 2>"$work/jvm.err"
+pool_pids=()
+pool_running=0
+pool_launch() {
+  if [ "$jobs" -le 1 ]; then
+    "$@" || true
+    return
+  fi
+  while [ "$pool_running" -ge "$jobs" ]; do
+    wait -n || true
+    pool_running=$((pool_running - 1))
+  done
+  "$@" &
+  pool_pids+=("$!")
+  pool_running=$((pool_running + 1))
+}
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" || true
+  done
+  pool_pids=()
+  pool_running=0
 }
 
-build_wasm() { # <tree-root> <output>
-  "$dawnc" build --std "$1/std" --target wasm --reactor \
-    "$1/scripts/wasm-dom-contract/retained" -o "$2" 2>"$work/wasm-build.err"
+run_jvm_job() { # <label> <tree-root> <output>
+  local label="$1" tree="$2" out="$3"
+  local tdir="$work/t-jvm-$label"
+  mkdir -p "$tdir"
+  if TMPDIR="$tdir" "${dawn_cmd[@]}" run --std "$tree/std" "$tree/scripts/wasm-dom-contract/retained" \
+    <"$input" >"$out" 2>"$work/$label-jvm.err"; then
+    printf '0\n' >"$work/$label-jvm.status"
+  else
+    printf '1\n' >"$work/$label-jvm.status"
+  fi
 }
 
-run_wasm() { # <tree-root> <wasm> <output>
-  node --no-warnings "$1/scripts/wasm-dom-contract/retained.mjs" \
-    "$2" "$input" >"$3" 2>"$work/wasm.err"
+run_wasm_job() { # <label> <tree-root> <wasm> <output>
+  local label="$1" tree="$2" wasm_bin="$3" out="$4"
+  local tdir="$work/t-wasm-$label"
+  mkdir -p "$tdir"
+  if ! TMPDIR="$tdir" "$dawnc" build --std "$tree/std" --target wasm --reactor \
+    "$tree/scripts/wasm-dom-contract/retained" -o "$wasm_bin" 2>"$work/$label-wasm-build.err"; then
+    printf 'build-fail\n' >"$work/$label-wasm.status"
+    return
+  fi
+  if node --no-warnings "$tree/scripts/wasm-dom-contract/retained.mjs" \
+    "$wasm_bin" "$input" >"$out" 2>"$work/$label-wasm.err"; then
+    printf '0\n' >"$work/$label-wasm.status"
+  else
+    printf 'run-fail\n' >"$work/$label-wasm.status"
+  fi
 }
 
-if ! run_jvm "$root" "$work/jvm.txt"; then
+# Copy only what this project and its compiler-visible std/tea-dom read.
+prepare_mutant() { # <name>
+  local mtree="$work/mutant-$1" p base
+  mkdir -p "$mtree/scripts/wasm-dom-contract" "$mtree/packages"
+  cp -r "$root/std" "$mtree/"
+  for p in "$root/packages"/*; do
+    base="$(basename "$p")"
+    if [ "$base" = tea-dom ]; then
+      cp -r "$p" "$mtree/packages/tea-dom"
+    else
+      ln -s "$p" "$mtree/packages/$base"
+    fi
+  done
+  cp -r "$project" "$mtree/scripts/wasm-dom-contract/retained"
+  cp "$here/retained.mjs" "$mtree/scripts/wasm-dom-contract/retained.mjs"
+  python3 "$here/mutate.py" "$1" "$mtree"
+}
+
+if [ "$record" -eq 1 ]; then
+  pool_launch run_jvm_job base "$root" "$work/jvm.txt"
+  pool_launch run_wasm_job base "$root" "$work/base.wasm" "$work/wasm.txt"
+  pool_drain
+else
+  prepare_mutant drop-retained-state
+  prepare_mutant commit-before-success
+  prepare_mutant stale-tree
+
+  # Schedule all 4 wasm reactor builds and 4 JVM runs across the worker pool.
+  pool_launch run_wasm_job base "$root" "$work/base.wasm" "$work/wasm.txt"
+  pool_launch run_wasm_job drop-retained-state "$work/mutant-drop-retained-state" "$work/drop-retained-state.wasm" "$work/drop-retained-state-wasm.txt"
+  pool_launch run_wasm_job commit-before-success "$work/mutant-commit-before-success" "$work/commit-before-success.wasm" "$work/commit-before-success-wasm.txt"
+  pool_launch run_wasm_job stale-tree "$work/mutant-stale-tree" "$work/stale-tree.wasm" "$work/stale-tree-wasm.txt"
+  pool_launch run_jvm_job base "$root" "$work/jvm.txt"
+  pool_launch run_jvm_job drop-retained-state "$work/mutant-drop-retained-state" "$work/drop-retained-state-jvm.txt"
+  pool_launch run_jvm_job commit-before-success "$work/mutant-commit-before-success" "$work/commit-before-success-jvm.txt"
+  pool_launch run_jvm_job stale-tree "$work/mutant-stale-tree" "$work/stale-tree-jvm.txt"
+  pool_drain
+fi
+
+if [ "$(cat "$work/base-jvm.status")" != 0 ]; then
   echo "FAIL: retained JVM session did not run:" >&2
-  cat "$work/jvm.err" >&2
+  cat "$work/base-jvm.err" >&2
   exit 1
 fi
 if [ "$record" -eq 0 ]; then
@@ -235,14 +350,14 @@ if [ "$record" -eq 0 ]; then
   echo "OK   retained JVM: 13 lines in one process, byte for byte"
 fi
 
-if ! build_wasm "$root" "$work/base.wasm"; then
+base_wasm_st="$(cat "$work/base-wasm.status")"
+if [ "$base_wasm_st" = build-fail ]; then
   echo "FAIL: retained wasm fixture did not build:" >&2
-  cat "$work/wasm-build.err" >&2
+  cat "$work/base-wasm-build.err" >&2
   exit 1
-fi
-if ! run_wasm "$root" "$work/base.wasm" "$work/wasm.txt"; then
+elif [ "$base_wasm_st" != 0 ]; then
   echo "FAIL: retained wasm session did not run:" >&2
-  cat "$work/wasm.err" >&2
+  cat "$work/base-wasm.err" >&2
   exit 1
 fi
 if ! cmp -s "$work/jvm.txt" "$work/wasm.txt"; then
@@ -264,46 +379,25 @@ if ! cmp -s "$expected" "$work/wasm.txt"; then
 fi
 echo "OK   retained wasm: 13 separate dawn_turn calls, byte for byte"
 
-# Copy only what this project and its compiler-visible std read. The driver is
-# outside the tree on purpose: every mutation is in production std source, not
-# in a rebuilt harness or a second implementation of the slot.
-mutant_tree=""
-prepare_mutant() { # <name>
-  mutant_tree="$work/mutant-$1"
-  mkdir -p "$mutant_tree/scripts/wasm-dom-contract"
-  cp -r "$root/std" "$root/packages" "$mutant_tree/"
-  cp -r "$project" "$mutant_tree/scripts/wasm-dom-contract/retained"
-  cp "$here/retained.mjs" "$mutant_tree/scripts/wasm-dom-contract/retained.mjs"
-}
-
-# The anchors live in mutate.py, one registered mutation per mutant name, so
-# mutation-anchor-preflight.py proves each one matches exactly once before any
-# build, not only when this script reaches its mutants.
-apply_exact_mutant() { # <name> <tree-root>
-  python3 "$here/mutate.py" "$1" "$2"
-}
-
-run_mutant() { # <name> <tree-root> <oracle: any|line-five|after-nine>
-  local name="$1"
-  local tree="$2"
-  local oracle="$3"
+verify_mutant() { # <name> <oracle: any|line-five|after-nine>
+  local name="$1" oracle="$2"
   local jvm_out="$work/$name-jvm.txt"
   local wasm_out="$work/$name-wasm.txt"
-  local wasm_bin="$work/$name.wasm"
+  local wasm_st
 
-  if ! run_jvm "$tree" "$jvm_out"; then
+  if [ "$(cat "$work/$name-jvm.status")" != 0 ]; then
     echo "FAIL: $name mutant did not run on the JVM:" >&2
-    cat "$work/jvm.err" >&2
+    cat "$work/$name-jvm.err" >&2
     exit 1
   fi
-  if ! build_wasm "$tree" "$wasm_bin"; then
+  wasm_st="$(cat "$work/$name-wasm.status")"
+  if [ "$wasm_st" = build-fail ]; then
     echo "FAIL: $name mutant did not build for wasm:" >&2
-    cat "$work/wasm-build.err" >&2
+    cat "$work/$name-wasm-build.err" >&2
     exit 1
-  fi
-  if ! run_wasm "$tree" "$wasm_bin" "$wasm_out"; then
+  elif [ "$wasm_st" != 0 ]; then
     echo "FAIL: $name mutant did not run on wasm:" >&2
-    cat "$work/wasm.err" >&2
+    cat "$work/$name-wasm.err" >&2
     exit 1
   fi
   if ! cmp -s "$jvm_out" "$wasm_out"; then
@@ -350,26 +444,8 @@ run_mutant() { # <name> <tree-root> <oracle: any|line-five|after-nine>
   echo "OK   mutant $name goes red on JVM and wasm"
 }
 
-prepare_mutant drop-retained-state
-apply_exact_mutant drop-retained-state "$mutant_tree"
-run_mutant drop-retained-state "$mutant_tree" any
-
-# Wrong on purpose: publish an uninitialised Root before calling `step`, then
-# roll it back only after `step` returns. Successful turns are unchanged, but a
-# panic skips the rollback and line 5 observes that the old state was lost.
-# The publish sits in `serve`, beside the barrier, rather than inside the
-# pure `advance` closure: that placement needed `unsafe_pure`, which is gone
-# (docs/effects-window-design.md 6), and the observable is the same.
-prepare_mutant commit-before-success
-apply_exact_mutant commit-before-success "$mutant_tree"
-run_mutant commit-before-success "$mutant_tree" line-five
-
-# Wrong on purpose: the kept tree is trusted whatever model text the host
-# hands back. Every line where the host returns what the guest last sent is
-# unchanged; the lines that hand back another model route through the wrong
-# tree.
-prepare_mutant stale-tree
-apply_exact_mutant stale-tree "$mutant_tree"
-run_mutant stale-tree "$mutant_tree" after-nine
+verify_mutant drop-retained-state any
+verify_mutant commit-before-success line-five
+verify_mutant stale-tree after-nine
 
 echo "retained state ok (JVM process + wasm instance, 2 seam mutants + 3/3 production mutants killed)"

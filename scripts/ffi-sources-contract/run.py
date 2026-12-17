@@ -5,6 +5,7 @@ Fixtures are generated in a private tree; F1's independent transcript remains
 our value/ownership oracle. Every refusal and the collection mutant precede
 the corresponding positive builds, and compiler failures must name a cause.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 
@@ -22,9 +23,21 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "scripts/ffi-sources-contract"
 F1 = ROOT / "scripts/ffi-extern-contract"
 DAWN = ROOT / "bin/dawn"
+SJAR = ROOT / "build/dawn-selfhost.jar"
 REAL_CC = shutil.which(os.environ.get("CC", "cc"))
 REAL_WCC = shutil.which(os.environ.get("DAWN_WASM_CC", "clang-20"))
 EXPECTED = (F1 / "expected.txt").read_text()
+
+
+def detect_jobs():
+    raw = os.environ.get("DAWN_FFI_CONTRACT_JOBS")
+    if raw:
+        n = int(raw)
+        if n < 1:
+            raise ValueError(f"DAWN_FFI_CONTRACT_JOBS must be >= 1: {raw}")
+        return n
+    avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    return max(1, min(avail, 4))
 
 
 def run(args, *, env=None, good=True):
@@ -32,6 +45,17 @@ def run(args, *, env=None, good=True):
     if good and r.returncode:
         raise AssertionError(f"command failed ({r.returncode}): {args}\n{r.stdout}{r.stderr}")
     return r
+
+
+def resolve_jvm_commands():
+    # Warm the selfhost JAR once, then ask bin/dawn for its exact java binary
+    # so worker tasks skip repeating the full-tree SHA-256 stamp per call.
+    run([DAWN, "--version"])
+    java = run([DAWN], env=dict(os.environ, DAWN_LAUNCHER_PRINT_JAVA="1")).stdout.strip()
+    assert java and SJAR.is_file(), (java, SJAR)
+    fast = [java, "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-jar", str(SJAR)]
+    full = [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-jar", str(SJAR)]
+    return java, fast, full
 
 
 def ok(message):
@@ -119,6 +143,18 @@ sys.exit(subprocess.call([os.environ["F2_REAL_WCC" if wasm else "F2_REAL_CC"], *
     return wrapper
 
 
+def task_env(base_env, work, name, extra=None):
+    tdir = work / ("t-" + name)
+    stage = tdir / "stage"
+    stage.mkdir(parents=True, exist_ok=True)
+    env = dict(base_env, F2_CC_LOG=str(tdir / "cc.jsonl"), TMPDIR=str(stage))
+    if not env.get("DAWN_STD"):
+        env["DAWN_STD"] = str(ROOT / "std")
+    if extra:
+        env.update(extra)
+    return env, tdir
+
+
 def entries(env):
     path = Path(env["F2_CC_LOG"])
     return [json.loads(s) for s in path.read_text().splitlines()] if path.exists() else []
@@ -134,10 +170,13 @@ def reject(driver, app, env, label, message, *, before_cc=True):
     assert r.returncode and message in r.stdout + r.stderr, (label, r.returncode, r.stdout, r.stderr)
     if before_cc:
         assert entries(env) == [], (label, entries(env))
-    ok("control: " + label + " rejected for " + message)
+    return "control: " + label + " rejected for " + message
 
 
-def controls(driver, app, mid, leaf, work, env):
+def controls(driver, base_env, work):
+    env, tdir = task_env(base_env, work, "controls")
+    app, mid, leaf = fixtures(tdir)
+    msgs = []
     m = app / "dawn.toml"
     original = m.read_text()
     for label, old, new, message in [
@@ -148,61 +187,64 @@ def controls(driver, app, mid, leaf, work, env):
         ("unknown-key", "sources =", "libs =", "unknown key `libs` in `[native]`"),
     ]:
         m.write_text(original.replace(old, new))
-        reject(driver, app, env, label, message)
+        msgs.append(reject(driver, app, env, label, message))
         m.write_text(original)
     stub = app / "src/stub.c"
     body = stub.read_text()
     stub.write_text(body + "int64_t DAWN_EXTERN(f2_mid)(void) { return 9; }\n")
-    reject(driver, app, env, "two-package-symbol", "duplicate native symbol `f2_mid`")
+    msgs.append(reject(driver, app, env, "two-package-symbol", "duplicate native symbol `f2_mid`"))
     stub.write_text(body.replace("int64_t DAWN_EXTERN(f2_root)", "bool DAWN_EXTERN(f2_root)"))
-    reject(driver, app, env, "C-signature", "inconsistent native signature for `f2_root`")
+    msgs.append(reject(driver, app, env, "C-signature", "inconsistent native signature for `f2_root`"))
     stub.write_text("/* This source defines no stub. */\n")
-    reject(driver, app, env, "missing-stub", "extern `f2_root` needs the package")
+    msgs.append(reject(driver, app, env, "missing-stub", "extern `f2_root` needs the package"))
     stub.write_text(body)
     main = app / "src/main.dawn"
     main_body = main.read_text()
     main.write_text(main_body + '\nfn conflicting(x: Float) -> Float !io = extern c "f2_root" else x\n')
-    reject(driver, app, env, "Dawn-signature", "inconsistent native signature for `f2_root`")
+    msgs.append(reject(driver, app, env, "Dawn-signature", "inconsistent native signature for `f2_root`"))
     main.write_text(main_body)
-    standalone = work / "standalone.dawn"
+    standalone = tdir / "standalone.dawn"
     standalone.write_text('# A single file has no manifest.\nfn f() -> Int !io = extern c "f2_absent" else 0\npub fn main() -> Unit !io = println(show(f()))\n')
-    reject(driver, standalone, env, "no-manifest", "extern `f2_absent` needs the package")
+    msgs.append(reject(driver, standalone, env, "no-manifest", "extern `f2_absent` needs the package"))
     for path in [app / "src/stub.c", app / "src/local.h"]:
         text = path.read_text()
-        outside = work / "outside"
+        outside = tdir / "outside"
         outside.write_text(text)
         path.unlink()
         path.symlink_to(outside)
-        reject(driver, app, env, "symlink-" + path.suffix, "symbolic link in package tree")
+        msgs.append(reject(driver, app, env, "symlink-" + path.suffix, "symbolic link in package tree"))
         path.unlink()
         path.write_text(text)
     nested = leaf / "src/nested"
     nested.rename(leaf / "saved-nested")
     nested.symlink_to(leaf / "saved-nested", target_is_directory=True)
-    reject(driver, app, env, "symlink-directory", "symbolic link in package tree")
+    msgs.append(reject(driver, app, env, "symlink-directory", "symbolic link in package tree"))
     nested.unlink()
     (leaf / "saved-nested").rename(nested)
     (mid / "src").rename(mid / "saved-src")
     (mid / "src").symlink_to(mid / "saved-src", target_is_directory=True)
-    reject(driver, app, env, "symlink-src-root", "symbolic link in native package tree")
+    msgs.append(reject(driver, app, env, "symlink-src-root", "symbolic link in native package tree"))
     (mid / "src").unlink()
     (mid / "saved-src").rename(mid / "src")
-    reject(driver, app, dict(env, F2_BREAK_HEADER="1"), "missing-staged-ffi-header", "dawn_ffi.h", before_cc=False)
+    msgs.append(reject(driver, app, dict(env, F2_BREAK_HEADER="1"), "missing-staged-ffi-header", "dawn_ffi.h", before_cc=False))
+    return msgs
 
 
-def collection_mutant(app, work, env):
-    tree = work / "omit-transitive"
+def collection_mutant(app, work, base_env, java_bin, dawn_full):
+    env, tdir = task_env(base_env, work, "omit-transitive")
+    tree = tdir / "tree"
     shutil.copytree(ROOT / "selfhost", tree / "selfhost")
     for dep in ["compiler-plan", "packages"]:
         (tree / dep).symlink_to(ROOT / dep, target_is_directory=True)
     run([sys.executable, HERE / "mutate.py", "omit-transitive", tree])
     jar = tree / "mutant.jar"
-    run([DAWN, "build", tree / "selfhost/src/nmain.dawn", "-o", jar])
+    run([*dawn_full, "build", tree / "selfhost/src/nmain.dawn", "-o", jar], env=env)
     reset_log(env)
-    r = run(["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", jar, "build", app, "-o", work / "mutant"], env=env, good=False)
+    r = run([java_bin, "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC",
+             "-jar", jar, "build", app, "-o", tdir / "mutant"], env=env, good=False)
     assert r.returncode and "extern `f1_add` needs the package" in r.stdout + r.stderr, r.stdout + r.stderr
     assert entries(env) == []
-    ok("mutant: omitting the transitive leaf collection fails its real build before cc")
+    return "mutant: omitting the transitive leaf collection fails its real build before cc"
 
 
 def transcript(result):
@@ -228,78 +270,91 @@ def compiled_sources(env, *, inline, wasm=False):
     return [p.split("/src/", 1)[1] for p in paths]
 
 
-def positives(driver, app, leaf, work, env):
-    reference_order = None
-    for label, extra, inline in [("plain", {"DAWN_NO_INLINE_RC": "1"}, False),
-                                  ("inline", {"DAWN_NO_INLINE_RC": ""}, True),
-                                  ("san", {"DAWN_NO_INLINE_RC": "1", "F2_SAN": "1"}, False),
-                                  ("san-inline", {"DAWN_NO_INLINE_RC": "", "F2_SAN": "1"}, True)]:
-        current = dict(env, **extra)
-        reset_log(env)
-        binary = work / label
-        run([driver, "build", app, "-o", binary], env=current)
-        order = compiled_sources(env, inline=inline)
-        if reference_order is None:
-            reference_order = order
-        assert order == reference_order
-        transcript(run([binary], env=current))
-        ok("native " + label + ": F1 transcript, isolated headers, stable diamond collection")
+def pos_native_variant(driver, app, work, base_env, label, extra, inline):
+    current, tdir = task_env(base_env, work, "pos-" + label, extra)
+    reset_log(current)
+    binary = tdir / label
+    run([driver, "build", app, "-o", binary], env=current)
+    order = compiled_sources(current, inline=inline)
+    transcript(run([binary], env=current))
+    return order, "native " + label + ": F1 transcript, isolated headers, stable diamond collection"
+
+
+def pos_driver_run(driver, app, work, base_env):
+    env, _ = task_env(base_env, work, "pos-run")
     reset_log(env)
     transcript(run([driver, "run", app], env=env))
     compiled_sources(env, inline=True)
-    ok("run uses the same package C source plan")
-    for target in [app, leaf]:
-        reset_log(env)
-        r = run([driver, "test", target], env=dict(env, F2_SAN="1"))
-        assert "test(s) passed" in r.stdout and "FAIL" not in r.stdout, r.stdout + r.stderr
-        assert any("/native/" in a for row in entries(env) for a in row)
-    ok("package and dependency tests compile their stubs under ASan/UBSan/LSan")
+    return "run uses the same package C source plan"
+
+
+def pos_driver_test(driver, target, label, work, base_env):
+    env, _ = task_env(base_env, work, "pos-test-" + label, {"F2_SAN": "1"})
     reset_log(env)
-    emitted = work / "manual.c"
+    r = run([driver, "test", target], env=env)
+    assert "test(s) passed" in r.stdout and "FAIL" not in r.stdout, r.stdout + r.stderr
+    assert any("/native/" in a for row in entries(env) for a in row)
+
+
+def pos_emitc(driver, app, leaf, work, base_env):
+    env, tdir = task_env(base_env, work, "pos-emitc")
+    reset_log(env)
+    emitted = tdir / "manual.c"
     r = run([driver, "emitc", app, "-o", emitted], env=env)
     assert r.stdout == "" and "DAWN_EXTERN(f1_add)" in emitted.read_text()
     for path in [app / "src/stub.c", leaf / "src/stub.c", leaf / "src/a/stub.c", leaf / "src/b/stub.c"]:
         assert "note: native source: " + str(path) in r.stderr, r.stderr
     assert "headers: " + str(leaf / "src") in r.stderr
     assert entries(env) == []
-    ok("manual emitc reports package sources and include directories without invoking cc")
+    return "manual emitc reports package sources and include directories without invoking cc"
+
+
+def pos_wasm(driver, app, work, base_env):
+    env, tdir = task_env(base_env, work, "pos-wasm")
     reset_log(env)
-    wasm = work / "path.wasm"
+    wasm = tdir / "path.wasm"
     run([driver, "build", "--target", "wasm", app, "-o", wasm], env=env)
     compiled_sources(env, inline=False, wasm=True)
     transcript(run(["node", "--no-warnings", ROOT / "scripts/wasm-contract/runwasi.mjs", wasm], env=env))
-    ok("wasm compiles every actual package stub and runs the F1 transcript")
+    return "wasm compiles every actual package stub and runs the F1 transcript"
+
+
+def pos_jvm_fallbacks(dawn_fast, work, base_env):
+    env, tdir = task_env(base_env, work, "pos-jvm")
+    app, _, leaf = fixtures(tdir)
     reset_log(env)
-    transcript(run([DAWN, "run", app], env=env))
+    transcript(run([*dawn_fast, "run", app], env=env))
     for target in [app, leaf]:
-        r = run([DAWN, "test", target], env=env)
+        r = run([*dawn_fast, "test", target], env=env)
         assert "test(s) passed" in r.stdout, r.stdout + r.stderr
     assert entries(env) == []
     c_inputs = [path for path in leaf.rglob("*.c")]
     for path in c_inputs:
         path.rename(path.with_suffix(".hidden"))
-    transcript(run([DAWN, "run", app], env=env))
+    transcript(run([*dawn_fast, "run", app], env=env))
     for path in c_inputs:
         path.with_suffix(".hidden").rename(path)
     native_only = leaf / "src/api.dawn"
     original = native_only.read_text()
     native_only.write_text(original.replace('extern c "f1_add" else fallback_int(x)', 'extern c "f1_add"'))
-    r = run([DAWN, "run", app], env=env, good=False)
+    r = run([*dawn_fast, "run", app], env=env, good=False)
     assert r.returncode and "has no fallback body and the JVM backend has no C" in r.stdout + r.stderr
     native_only.write_text(original)
     assert entries(env) == []
-    ok("JVM uses transitive package fallbacks, refuses absent fallbacks and never invokes cc")
+    return "JVM uses transitive package fallbacks, refuses absent fallbacks and never invokes cc"
 
 
-def url_contract(driver, app, leaf, work, env):
-    archive_tree = work / "archive"
+def url_contract(driver, app, leaf, work, base_env, dawn_fast):
+    env, tdir = task_env(base_env, work, "url", {"DAWN_PKG_CACHE": str(work / "cache-url")})
+    msgs = []
+    archive_tree = tdir / "archive"
     shutil.copytree(leaf, archive_tree / "packages/leaf")
-    hash = run([DAWN, "__pkghash", archive_tree], env=env).stdout.strip()
+    hash = run([*dawn_fast, "__pkghash", archive_tree], env=env).stdout.strip()
     assert hash.startswith("d1:") and len(hash) == 67, hash
-    archive = work / "sources.tar.gz"
+    archive = tdir / "sources.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(archive_tree, arcname="bundle")
-    url_app = work / "urlapp"
+    url_app = tdir / "urlapp"
     shutil.copytree(app, url_app)
     write(url_app / "dawn.toml", manifest("urlapp", ["src/stub.c"], f'''\n[deps.leaf]
 url = "{archive.as_uri()}"
@@ -323,17 +378,17 @@ pub fn main() -> Unit !io = { if number() != 7 { panic("root header") }
         original = path.read_bytes()
         path.write_bytes(original[:-1] + b" ")
         reset_log(env)
-        r = run([driver, "build", url_app, "-o", work / "rejected-url"], env=env, good=False)
+        r = run([driver, "build", url_app, "-o", tdir / "rejected-url"], env=env, good=False)
         assert entries(env) == []
         assert r.returncode and ("hash mismatch" in r.stdout + r.stderr or "does not match its own name" in r.stdout + r.stderr), r.stdout + r.stderr
         path.write_bytes(original)
-        ok("control: one byte in url " + rel + " fails the d1 lock")
+        msgs.append("control: one byte in url " + rel + " fails the d1 lock")
     before = run([driver, "version", "-m", url_app], env=env).stdout
     for rel in ["stub.c", "nested/api.h"]:
         path = archive_tree / "packages/leaf/src" / rel
         original = path.read_bytes()
         path.write_bytes(original[:-1] + b" ")
-        changed_hash = run([DAWN, "__pkghash", archive_tree], env=env).stdout.strip()
+        changed_hash = run([*dawn_fast, "__pkghash", archive_tree], env=env).stdout.strip()
         assert changed_hash != hash
         # Build information's s1/b1 check uses a path package so the changed
         # content can be read after the url lock has correctly refused it.
@@ -345,21 +400,23 @@ pub fn main() -> Unit !io = { if number() != 7 { panic("root header") }
         unchanged = run([driver, "version", "-m", url_app], env=env).stdout
         assert changed != unchanged and "s1:" in changed and "b1:" in changed, (before, changed, unchanged)
         (url_app / "dawn.toml").write_text(url_manifest)
-        ok("one byte in " + rel + " changes d1, source s1 and build b1")
+        msgs.append("one byte in " + rel + " changes d1, source s1 and build b1")
     for wasm in [False, True]:
-        out = work / ("url.wasm" if wasm else "url-native")
+        out = tdir / ("url.wasm" if wasm else "url-native")
         run([driver, "build", *(["--target", "wasm"] if wasm else []), url_app, "-o", out], env=env)
         command = ["node", "--no-warnings", ROOT / "scripts/wasm-contract/runwasi.mjs", out] if wasm else [out]
         transcript(run(command, env=env))
     reset_log(env)
-    transcript(run([DAWN, "run", url_app], env=env))
+    transcript(run([*dawn_fast, "run", url_app], env=env))
     assert entries(env) == []
-    ok("url plus subdir: same package builds and runs on native, wasm and JVM")
+    msgs.append("url plus subdir: same package builds and runs on native, wasm and JVM")
+    return msgs
 
 
 def main():
     start = time.monotonic()
-    run([DAWN, "--version"])
+    jobs = detect_jobs()
+    java_bin, dawn_fast, dawn_full = resolve_jvm_commands()
     assert REAL_CC and REAL_WCC, "native and WASI C compilers are required"
     with tempfile.TemporaryDirectory(prefix="ffi-sources.", dir=os.environ.get("TMPDIR")) as directory:
         work = Path(directory)
@@ -368,18 +425,53 @@ def main():
             driver = work / "dawnc"
             run([DAWN, "__emitc", ROOT / "selfhost/src/nmain.dawn", "--split", work / "units"])
             run([ROOT / "scripts/cc-units.sh", "-o", driver, work / "units"])
-        app, mid, leaf = fixtures(work)
+        # Read-only fixture tree shared across non-mutating native/wasm/mutant tasks.
+        ro_app, _, ro_leaf = fixtures(work / "ro")
         wrapper = compiler_wrapper(work)
-        stage = work / "stage"
-        stage.mkdir()
-        env = dict(os.environ, CC=str(wrapper), DAWN_WASM_CC=str(wrapper), F2_CC_LOG=str(work / "cc.jsonl"),
-                   F2_REAL_CC=REAL_CC, F2_REAL_WCC=REAL_WCC, DAWN_PKG_CACHE=str(work / "cache"),
-                   TMPDIR=str(stage), ASAN_OPTIONS="detect_leaks=1:halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1")
-        controls(driver, app, mid, leaf, work, env)
-        if "--no-mutant" not in sys.argv:
-            collection_mutant(app, work, env)
-        positives(driver, app, leaf, work, env)
-        url_contract(driver, app, leaf, work, env)
+        base_env = dict(os.environ, CC=str(wrapper), DAWN_WASM_CC=str(wrapper),
+                        F2_REAL_CC=REAL_CC, F2_REAL_WCC=REAL_WCC, DAWN_PKG_CACHE=str(work / "cache"),
+                        ASAN_OPTIONS="detect_leaks=1:halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1")
+        variants = [
+            ("plain", {"DAWN_NO_INLINE_RC": "1"}, False),
+            ("inline", {"DAWN_NO_INLINE_RC": ""}, True),
+            ("san", {"DAWN_NO_INLINE_RC": "1", "F2_SAN": "1"}, False),
+            ("san-inline", {"DAWN_NO_INLINE_RC": "", "F2_SAN": "1"}, True),
+        ]
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            # Start the longest build (collection_mutant) first for balanced tail latency.
+            mut_f = None if "--no-mutant" in sys.argv else pool.submit(
+                collection_mutant, ro_app, work, base_env, java_bin, dawn_full)
+            ctrl_f = pool.submit(controls, driver, base_env, work)
+            url_f = pool.submit(url_contract, driver, ro_app, ro_leaf, work, base_env, dawn_fast)
+            jvm_f = pool.submit(pos_jvm_fallbacks, dawn_fast, work, base_env)
+            variant_fs = [pool.submit(pos_native_variant, driver, ro_app, work, base_env, *v) for v in variants]
+            run_f = pool.submit(pos_driver_run, driver, ro_app, work, base_env)
+            test_app_f = pool.submit(pos_driver_test, driver, ro_app, "app", work, base_env)
+            test_leaf_f = pool.submit(pos_driver_test, driver, ro_leaf, "leaf", work, base_env)
+            emitc_f = pool.submit(pos_emitc, driver, ro_app, ro_leaf, work, base_env)
+            wasm_f = pool.submit(pos_wasm, driver, ro_app, work, base_env)
+
+            # Emit results in exact original order; any failure raises and fails closed.
+            for msg in ctrl_f.result():
+                ok(msg)
+            if mut_f is not None:
+                ok(mut_f.result())
+            reference_order = None
+            for vf in variant_fs:
+                order, msg = vf.result()
+                if reference_order is None:
+                    reference_order = order
+                assert order == reference_order
+                ok(msg)
+            ok(run_f.result())
+            test_app_f.result()
+            test_leaf_f.result()
+            ok("package and dependency tests compile their stubs under ASan/UBSan/LSan")
+            ok(emitc_f.result())
+            ok(wasm_f.result())
+            ok(jvm_f.result())
+            for msg in url_f.result():
+                ok(msg)
     print(f"ffi sources contract: OK ({time.monotonic() - start:.1f}s)", flush=True)
 
 
