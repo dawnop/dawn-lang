@@ -411,9 +411,12 @@ jobs:
   # built; locally the native driver build is about 1 minute, packages/tileir
   # 80s, std 37s and the rest 3s to 20s each. On the pinned clang 18.1.3,
   # 2026-10-05, one 16-core machine, driver build included, back to back:
-  # 317s wall (323s user) against gcc 13.3's 359s (361s user). The toolchain
-  # action adds what it adds to every job. The timeout is a runaway stop, as
-  # the header says.
+  # Runs completely without GraalVM or JDK: the stage-B native compiler is
+  # restored from a content-addressed cache and cryptographically verified
+  # against the live compilation closure, active lockchain, and pinned C
+  # compiler (or cold-built via the locked native chain on cache miss), then
+  # both sanitizer suites run under zero-Java sentinels. The timeout is a
+  # runaway stop, as the header says.
   native-asan:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -422,6 +425,10 @@ jobs:
       issues: write     # the report when the run is red
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Cold native B builds pair std and runtime/c against the locked
+          # seed commit, which a shallow checkout does not have.
+          fetch-depth: 0
 
       # CC = the pinned clang 18.1.3, as in every gates.yml job that compiles
       # C (scripts/pinned-cc.sh). Here it is also the sanitizer: clang's
@@ -434,16 +441,36 @@ jobs:
       # clang-18's compiler-rt reds here rather than going quiet.
       - name: the pinned C compiler
         run: ./scripts/pinned-cc.sh
-      - uses: ./.github/actions/dawn-toolchain
+
+      - name: native B cache key
+        id: native-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/nightly-native-b.py cache-key --github-output "$GITHUB_OUTPUT"
+
+      - name: cache verified native B
+        uses: actions/cache@v4
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ steps.native-key.outputs.cache_dir }}
+          key: nightly-native-b-v1-${{ steps.native-key.outputs.key }}
+
+      - name: verify or cold-build native B (zero Java)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/nightly-native-b.py run-zero-java -- \
+            python3 -B scripts/nightly-native-b.py ensure \
+            --dir "${{ steps.native-key.outputs.cache_dir }}" \
+            --github-env "$GITHUB_ENV"
 
       - name: std and package tests, native, under ASan and UBSan
         id: asan
         shell: bash
         run: |
           set -euo pipefail
-          ./scripts/native-asan-tests.sh > asan.txt 2>&1 || status=$?
+          python3 -B scripts/nightly-native-b.py run-zero-java -- \
+            ./scripts/native-asan-tests.sh --dawnc "$DAWNC_BIN" > asan.txt 2>&1 || status=$?
           cat asan.txt
           exit "${status:-0}"
 
@@ -454,7 +481,11 @@ jobs:
       # the push total has no room. About 50 s of CPU (six emits, seven ASan
       # builds) on the machine that wrote it.
       - name: owned-slot frame contract
-        run: ./scripts/frame-contract/run.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/nightly-native-b.py run-zero-java -- \
+            ./scripts/frame-contract/run.sh --dawnc "$DAWNC_BIN"
 
       - name: report a red native sanitizer run as an issue
         if: failure() && steps.asan.outcome == 'failure'
@@ -519,8 +550,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./scripts/native-fixpoint.sh > fixpoint.txt 2>&1 || status=$?
+          dawnc="$RUNNER_TEMP/dawnc-inline-rc"
+          ./scripts/native-fixpoint.sh --emit-stage2 "$dawnc" > fixpoint.txt 2>&1 || status=$?
           cat fixpoint.txt
+          if [ "${status:-0}" -eq 0 ]; then
+            echo "DAWNC_BIN=$dawnc" >>"$GITHUB_ENV"
+          fi
           exit "${status:-0}"
 
       - name: std and package tests, native, under ASan and UBSan, inline reference counting
@@ -528,7 +563,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./scripts/native-asan-tests.sh > asan.txt 2>&1 || status=$?
+          ./scripts/native-asan-tests.sh --dawnc "$DAWNC_BIN" > asan.txt 2>&1 || status=$?
           cat asan.txt
           exit "${status:-0}"
 

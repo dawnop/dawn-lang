@@ -15,21 +15,45 @@
 # compiler twice), so this is a milestone gate, not an every-push gate --
 # run it whenever emitc/rc/lower or the runtime change shape.
 #
-#   ./scripts/native-fixpoint.sh
+#   ./scripts/native-fixpoint.sh [--qualification] [--emit-stage2 <path>]
 set -euo pipefail
 
 # JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
+caller_pwd=$(pwd)
 cd "$(dirname "$0")/.."
 root=$(pwd)
 qualification=()
-if [ "${1:-}" = --qualification ]; then
-  qualification=(--qualification)
-  shift
-fi
-if [ "$#" -ne 0 ]; then
-  echo "usage: $0 [--qualification]" >&2
-  exit 2
+emit_stage2=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --qualification)
+      qualification=(--qualification)
+      shift ;;
+    --emit-stage2)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "usage: $0 [--qualification] [--emit-stage2 <path>]" >&2
+        exit 2
+      fi
+      emit_stage2="$2"
+      shift 2 ;;
+    --emit-stage2=*)
+      emit_stage2="${1#--emit-stage2=}"
+      if [ -z "$emit_stage2" ]; then
+        echo "usage: $0 [--qualification] [--emit-stage2 <path>]" >&2
+        exit 2
+      fi
+      shift ;;
+    *)
+      echo "usage: $0 [--qualification] [--emit-stage2 <path>]" >&2
+      exit 2 ;;
+  esac
+done
+if [ -n "$emit_stage2" ]; then
+  case "$emit_stage2" in
+    /*) ;;
+    *) emit_stage2="$caller_pwd/$emit_stage2" ;;
+  esac
 fi
 
 # Each generation's C is also written as translation units (`--split`), and
@@ -216,6 +240,15 @@ if ! cmp -s "$work/smoke.expect" "$work/smoke.out"; then
   echo "FAIL: fixed-point compiler ran the smoke program wrong" >&2
   diff "$work/smoke.expect" "$work/smoke.out" >&2
   exit 1
+fi
+
+if [ -n "$emit_stage2" ]; then
+  emit_dir="$(dirname "$emit_stage2")"
+  mkdir -p "$emit_dir"
+  tmp_emit="$(mktemp "$emit_dir/.dawnc-stage2.XXXXXX")"
+  cp "$work/dawnc-B" "$tmp_emit"
+  chmod 755 "$tmp_emit"
+  mv -f "$tmp_emit" "$emit_stage2"
 fi
 
 echo "OK: native fixed point -- the native compiler rebuilt itself byte-identically (B == C)"
