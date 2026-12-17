@@ -1,0 +1,13 @@
+# Softmax factories only offer BF16, F16 and F32 input impls. Integer inputs
+# must fail in the type checker before any recording or assembly runs.
+use std/int/i32.{I32}
+use std/narrow.{F32}
+use kernels.{Generic, SoftmaxShape, softmax_record, causal_softmax_record}
+
+pub fn no_i32_softmax() -> Unit = {
+  let _p = softmax_record("s", I32, F32, Generic, SoftmaxShape { rows = 4, cols = 64 })
+}
+
+pub fn no_i32_causal_softmax() -> Unit = {
+  let _p = causal_softmax_record("s", I32, F32, Generic, SoftmaxShape { rows = 4, cols = 64 })
+}
