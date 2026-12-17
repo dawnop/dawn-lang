@@ -567,6 +567,7 @@ kernels=(
   gemm_f16 gemm_f16_sm90 gemm_f16_sm100 gemm_scale_f16 gemm_bias_relu_f16 gemm_f16_tail gemm_f16_tail_sm90 gemm_f16_tail_sm100 gemm_scale_f16_tail gemm_bias_relu_f16_tail gemm_f16_m_tail gemm_f16_n_tail gemm_f16_k_tail gemm_f16_short_k
   gemm_f32 gemm_f32_sm90 gemm_f32_sm100 gemm_scale_f32 gemm_bias_relu_f32 gemm_f32_tail gemm_f32_tail_sm90 gemm_f32_tail_sm100 gemm_scale_f32_tail gemm_bias_relu_f32_tail gemm_f32_m_tail gemm_f32_n_tail gemm_f32_k_tail gemm_f32_short_k
   rmsnorm_bf16 rmsnorm_bf16_tail rmsnorm_f16_tail rmsnorm_f32_large fused_rmsnorm_bf16_tail fused_rmsnorm_bf16_large fused_rmsnorm_f16_tail fused_rmsnorm_f32_large
+  softmax_bf16 softmax_bf16_tail softmax_f16_tail softmax_f32_large causal_softmax_bf16_tail causal_softmax_bf16_large causal_softmax_f16_tail causal_softmax_f32_large
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -740,6 +741,7 @@ mutants=(
   f16gemm-acc-f16 f16gemm-k-floor f16gemm-bias-after-convert f16gemm-relu-before-bias f16gemm-scale-dropped f16gemm-no-pad f16gemm-out-roundup f16gemm-bias-short
   f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-narrowed f32gemm-carry-zeroed
   rmsnorm-type-rejections rmsnorm-div-padded-d rmsnorm-drop-eps rmsnorm-eps-outside-sqrt rmsnorm-narrow-acc rmsnorm-drop-gamma rmsnorm-early-narrow rmsnorm-drop-residual rmsnorm-out-roundup rmsnorm-pad-posinf rmsnorm-no-pad rmsnorm-use-rsqrt
+  softmax-type-rejections softmax-no-max-subtract softmax-pad-zero softmax-pad-posinf softmax-no-pad softmax-online-drop-alpha softmax-online-zero-alpha softmax-causal-drop-mask softmax-causal-strict-lt softmax-causal-drop-offset softmax-narrow-acc softmax-out-roundup
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -3697,6 +3699,67 @@ if run_item rmsnorm-no-pad; then
 fi
 if run_item rmsnorm-use-rsqrt; then
   gemm_mutant rmsnorm-use-rsqrt fused_rmsnorm_bf16_tail
+fi
+
+if run_item softmax-type-rejections; then
+  # Softmax refuses unsupported integer inputs at check time and invalid
+  # shape or block parameters at recording time.
+  project "$work/softmax-rejected" "$root/packages/tileir"
+  mv "$work/softmax-rejected/src/main.dawn" "$work/softmax-rejected/src/kernels.dawn"
+  cp "$here/softmax-rejected.dawn" "$work/softmax-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/softmax-rejected" > "$work/softmax-rejected.out" 2>&1; then
+    fail "softmax-type-rejections: invalid Softmax input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/softmax-rejected.out" > "$work/softmax-rejected.errors"
+  cmp -s "$here/softmax-rejected.expected" "$work/softmax-rejected.errors" || {
+    diff -u "$here/softmax-rejected.expected" "$work/softmax-rejected.errors" >&2 || true
+    fail "softmax-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/softmax-domain" "$root/packages/tileir"
+  for probe in zero_rows zero_cols cols_over_limit block_non_pow2 block_too_small block_too_large; do
+    if "$root/bin/dawn" run "$work/softmax-domain" -- --softmax-domain-probe "$probe" > "$work/softmax-domain.$probe.out" 2>&1; then
+      fail "softmax-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/softmax-domain" -- --softmax-domain-probe ok_all > "$work/softmax-domain.ok.out" 2>&1 || {
+    cat "$work/softmax-domain.ok.out" >&2
+    fail "softmax-type-rejections: legal BF16/F16/F32 positive controls failed"
+  }
+  echo "PASS  softmax factory: I32 input and invalid shape/block domains refused; legal BF16/F16/F32 accepted"
+fi
+
+if run_item softmax-no-max-subtract; then
+  gemm_mutant softmax-no-max-subtract causal_softmax_bf16_large
+fi
+if run_item softmax-pad-zero; then
+  gemm_mutant softmax-pad-zero causal_softmax_bf16_large
+fi
+if run_item softmax-pad-posinf; then
+  gemm_mutant softmax-pad-posinf causal_softmax_bf16_large
+fi
+if run_item softmax-no-pad; then
+  gemm_mutant softmax-no-pad causal_softmax_bf16_large
+fi
+if run_item softmax-online-drop-alpha; then
+  gemm_mutant softmax-online-drop-alpha causal_softmax_bf16_large
+fi
+if run_item softmax-online-zero-alpha; then
+  gemm_mutant softmax-online-zero-alpha causal_softmax_bf16_large
+fi
+if run_item softmax-causal-drop-mask; then
+  gemm_mutant softmax-causal-drop-mask causal_softmax_bf16_large
+fi
+if run_item softmax-causal-strict-lt; then
+  gemm_mutant softmax-causal-strict-lt causal_softmax_bf16_large
+fi
+if run_item softmax-causal-drop-offset; then
+  gemm_mutant softmax-causal-drop-offset causal_softmax_bf16_large
+fi
+if run_item softmax-narrow-acc; then
+  gemm_mutant softmax-narrow-acc causal_softmax_bf16_large
+fi
+if run_item softmax-out-roundup; then
+  gemm_mutant softmax-out-roundup causal_softmax_bf16_large
 fi
 
 if run_item gemm-bias-after-convert; then

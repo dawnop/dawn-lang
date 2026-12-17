@@ -5816,6 +5816,14 @@ fn trace(name: String) -> TileProg = match name {
   "fused_rmsnorm_bf16_large" -> fused_rmsnorm_record("fused_rmsnorm_bf16_large", BF16, BF16, Generic, rmsnorm_shapes()[4])
   "fused_rmsnorm_f16_tail" -> fused_rmsnorm_record("fused_rmsnorm_f16_tail", F16, F16, Generic, rmsnorm_shapes()[1])
   "fused_rmsnorm_f32_large" -> fused_rmsnorm_record("fused_rmsnorm_f32_large", F32, F32, Generic, rmsnorm_shapes()[5])
+  "softmax_bf16" -> softmax_record("softmax_bf16", BF16, F32, Generic, softmax_shapes()[2])
+  "softmax_bf16_tail" -> softmax_record("softmax_bf16_tail", BF16, BF16, Generic, softmax_shapes()[3])
+  "softmax_f16_tail" -> softmax_record("softmax_f16_tail", F16, F16, Generic, softmax_shapes()[1])
+  "softmax_f32_large" -> softmax_record("softmax_f32_large", F32, F32, Generic, softmax_shapes()[6])
+  "causal_softmax_bf16_tail" -> causal_softmax_record("causal_softmax_bf16_tail", BF16, F32, Generic, softmax_shapes()[3])
+  "causal_softmax_bf16_large" -> causal_softmax_record("causal_softmax_bf16_large", BF16, BF16, Generic, softmax_shapes()[4])
+  "causal_softmax_f16_tail" -> causal_softmax_record("causal_softmax_f16_tail", F16, F32, Generic, softmax_shapes()[7])
+  "causal_softmax_f32_large" -> causal_softmax_record("causal_softmax_f32_large", F32, F32, Generic, softmax_shapes()[5])
   "vadd" -> {
     let (p, _e) = trace3("vadd", In(F64, run_of(128)), In(F64, run_of(128)), Out(F64, run_of(128)), vadd)
     p
@@ -7387,6 +7395,180 @@ pub fn rmsnorm_shapes() -> List[RmsNormShape] = [
   RmsNormShape { rows = 4, dim = 2 },
 ]
 
+# ---- mixed-precision row Softmax and causal Softmax (GPU P0 N4) ----
+#
+# Full F32 reduction and normalization for BF16, F16 and F32 inputs with F32,
+# BF16 or F16 outputs, leaving the earlier F64 softmax/attn_softmax/idx_softmax
+# goldens byte-identical. Single-CTA per row: single-pass store_cell when
+# cols <= block, and two-pass online (m, l) rescaling with d_range + host-
+# unrolled store_sub when cols > block.
+pub type SoftmaxShape = { rows: Int, cols: Int }
+pub type SoftmaxPlan = { block: Int, hints: ByArch[EntryHints] }
+
+fn softmax_is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn softmax_ceil_pow2(n: Int) -> Int = {
+  var p = 1
+  while p < n { p = p * 2 }
+  p
+}
+
+fn softmax_default_block(cols: Int) -> Int = {
+  let raw = softmax_ceil_pow2(cols)
+  if raw < 64 { 64 } else if raw > 1024 { 1024 } else { raw }
+}
+
+fn softmax_out_tile(cols: Int, block: Int) -> Int = {
+  let c = softmax_ceil_pow2(cols)
+  if c < block { block } else { c }
+}
+
+pub trait SoftmaxElem[D] {
+  fn softmax_dtype() -> Dtype[D]
+  fn softmax_plan(dt: Dtype[D], arch: Arch, cols: Int) -> SoftmaxPlan
+}
+
+impl SoftmaxElem[BF16] {
+  fn softmax_dtype() -> Dtype[BF16] = BF16
+  fn softmax_plan(_dt: Dtype[BF16], _arch: Arch, cols: Int) -> SoftmaxPlan =
+    SoftmaxPlan { block = softmax_default_block(cols), hints = [] }
+}
+
+impl SoftmaxElem[F16] {
+  fn softmax_dtype() -> Dtype[F16] = F16
+  fn softmax_plan(_dt: Dtype[F16], _arch: Arch, cols: Int) -> SoftmaxPlan =
+    SoftmaxPlan { block = softmax_default_block(cols), hints = [] }
+}
+
+impl SoftmaxElem[F32] {
+  fn softmax_dtype() -> Dtype[F32] = F32
+  fn softmax_plan(_dt: Dtype[F32], _arch: Arch, cols: Int) -> SoftmaxPlan =
+    SoftmaxPlan { block = softmax_default_block(cols), hints = [] }
+}
+
+fn softmax_domain(arch: Arch, selected: SoftmaxPlan, shape: SoftmaxShape, at: Loc) -> Unit = {
+  recording_policy(arch, 1, selected.hints, at = at)
+  if shape.rows <= 0 || shape.cols <= 0 {
+    panic("softmax: rows and cols must be positive", at = at)
+  } else { () }
+  if shape.cols > 16384 {
+    panic("softmax: cols exceeds the 16384 single-CTA limit", at = at)
+  } else { () }
+  if not softmax_is_pow2(selected.block) || selected.block < 64 || selected.block > 2048 {
+    panic("softmax: block must be a power of two in [64, 2048]", at = at)
+  } else { () }
+}
+
+# Each arithmetic, causal masking and padding decision lives in a single helper
+# so scripts/tile-golden/mutate.py can target one anchor shared across both the
+# single-pass and two-pass bodies.
+fn softmax_in_cells(rows: Int, cols: Int, block: Int) -> Cells =
+  cells([rows, cols], [1, block], along = [Axis(0), Free], pad = PadNegInf)
+
+fn softmax_out_cells(rows: Int, cols: Int, out_tile: Int) -> Cells =
+  cells([rows, cols], [1, out_tile])
+
+fn softmax_causal_limit(offset: Param[I32]) -> Tile[I32] !Dev =
+  add_i(idx_as_tile(block_id(0)), scalar(offset))
+
+fn softmax_causal_mask(col_j: Tile[I32], limit: Tile[I32]) -> Tile[Bool] !Dev =
+  le_i(col_j, limit)
+
+fn softmax_apply_causal(raw: Tile[F32], k: Idx, block: Int, offset: Param[I32]) -> Tile[F32] !Dev = {
+  let col_j = coord(k * idx_const(block), [1, block], 1, 1)
+  let limit = softmax_causal_limit(offset)
+  select(softmax_causal_mask(col_j, limit), raw, f_const(F32, f32(-INFINITY)))
+}
+
+fn softmax_shift(t: Tile[F32], m: Tile[F32]) -> Tile[F32] !Dev =
+  t - m
+
+fn softmax_chunk_sum[D](_dt: Dtype[D], ex: Tile[F32], block: Int) -> Tile[F32] !Dev =
+  reduce_sum(reshape(ex, [block]), dim = 0)
+
+fn softmax_online_add[D](_dt: Dtype[D], l: Tile[F32], alpha: Tile[F32], sum_blk: Tile[F32]) -> Tile[F32] !Dev =
+  l * alpha + sum_blk
+
+fn softmax_load_chunk[D](x: Param[D], k: Idx, block: Int, offset: Option[Param[I32]]) -> Tile[F32] !Dev = {
+  let raw = load_at(x, [k]).to(F32)
+  match offset {
+    Some(off) -> softmax_apply_causal(raw, k, block, off)
+    None -> raw
+  }
+}
+
+fn softmax_body[D: SoftmaxElem, O](dt: Dtype[D], out_dt: Dtype[O], shape: SoftmaxShape, block: Int,
+  x: Param[D], offset: Option[Param[I32]], y: Param[O]) -> Unit !Dev = {
+  let chunks = k_blocks(shape.cols, block)
+  if chunks == 1 {
+    let t = softmax_load_chunk(x, idx_const(0), block, offset)
+    let m = reduce_max(reshape(t, [block]), dim = 0)
+    let ex = exp(softmax_shift(t, m))
+    let l = softmax_chunk_sum(dt, ex, block)
+    store_cell(y, (ex / l).to(out_dt))
+  } else {
+    var m = f_const(F32, f32(-INFINITY))
+    var l = f_const(F32, f32(0.0))
+    for k in d_range(0, chunks) {
+      let t = softmax_load_chunk(x, k, block, offset)
+      let m_blk = reduce_max(reshape(t, [block]), dim = 0)
+      let m_new = max(m, m_blk)
+      let alpha = exp(m - m_new)
+      let p_blk = exp(softmax_shift(t, m_new))
+      let sum_blk = softmax_chunk_sum(dt, p_blk, block)
+      l = softmax_online_add(dt, l, alpha, sum_blk)
+      m = m_new
+    }
+    for j in range(0, chunks) {
+      let t = softmax_load_chunk(x, idx_const(j), block, offset)
+      let p = (exp(softmax_shift(t, m)) / l).to(out_dt)
+      store_sub(y, [0, j], p)
+    }
+  }
+}
+
+pub fn softmax_record[D: SoftmaxElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: SoftmaxShape,
+  plan: Option[SoftmaxPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> softmax_plan(dt, arch, shape.cols) }
+  softmax_domain(arch, selected, shape, at)
+  let block = selected.block
+  let out_tile = softmax_out_tile(shape.cols, block)
+  let (p, _e) = trace2(name,
+    In(dt, softmax_in_cells(shape.rows, shape.cols, block)),
+    Out(out, softmax_out_cells(shape.rows, shape.cols, out_tile)),
+    (x, y) => softmax_body(dt, out, shape, block, x, None, y),
+    hints = selected.hints)
+  p
+}
+
+pub fn causal_softmax_record[D: SoftmaxElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: SoftmaxShape,
+  plan: Option[SoftmaxPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> softmax_plan(dt, arch, shape.cols) }
+  softmax_domain(arch, selected, shape, at)
+  let block = selected.block
+  let out_tile = softmax_out_tile(shape.cols, block)
+  let (p, _e) = trace3(name,
+    In(dt, softmax_in_cells(shape.rows, shape.cols, block)),
+    Scalar(I32),
+    Out(out, softmax_out_cells(shape.rows, shape.cols, out_tile)),
+    (x, off, y) => softmax_body(dt, out, shape, block, x, Some(off), y),
+    hints = selected.hints)
+  p
+}
+
+pub fn softmax_shapes() -> List[SoftmaxShape] = [
+  SoftmaxShape { rows = 1, cols = 1 },
+  SoftmaxShape { rows = 4, cols = 255 },
+  SoftmaxShape { rows = 65, cols = 256 },
+  SoftmaxShape { rows = 17, cols = 257 },
+  SoftmaxShape { rows = 8, cols = 3072 },
+  SoftmaxShape { rows = 4, cols = 4096 },
+  SoftmaxShape { rows = 4, cols = 5120 },
+  SoftmaxShape { rows = 3, cols = 1539 },
+]
+
 # Trace `name` twice and answer the record, or panic if the two runs differ.
 fn trace_twice(name: String) -> TileProg = {
   let first = trace(name)
@@ -8392,11 +8574,100 @@ fn rmsnorm_domain_probe(which: String) -> Unit = match which {
   _ -> panic("unknown rmsnorm domain probe: ${which}")
 }
 
+fn softmax_emit[D: SoftmaxElem, O](dir: String, name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: SoftmaxShape, causal: Bool) -> Unit !io = {
+  let plan = softmax_plan(dt, arch, shape.cols)
+  let out_tile = softmax_out_tile(shape.cols, plan.block)
+  let p = if causal {
+    causal_softmax_record(name, dt, out, arch, shape, plan = Some(plan))
+  } else {
+    softmax_record(name, dt, out, arch, shape, plan = Some(plan))
+  }
+  match with_fs_real(() => write_bytes("${dir}/${p.name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(e) -> panic("softmax: cannot write ${p.name}: ${e}")
+  }
+  let cflag = if causal { 1 } else { 0 }
+  println("plan ${p.name} ${shape.rows} ${shape.cols} ${plan.block} ${out_tile} ${cflag}")
+}
+
+fn softmax_records(arch: Arch, dir: String) -> Unit !io = {
+  let ss = softmax_shapes()
+  var count = 0
+  for i in [0, 1, 2, 3, 4, 5, 6, 7] {
+    softmax_emit(dir, "softmax_pure_bf16_f32_s${i}", BF16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [1, 5, 7] {
+    softmax_emit(dir, "softmax_pure_f16_f32_s${i}", F16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [2, 4, 6] {
+    softmax_emit(dir, "softmax_pure_f32_f32_s${i}", F32, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1, 3, 4] {
+    softmax_emit(dir, "softmax_pure_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1, 5] {
+    softmax_emit(dir, "softmax_pure_f16_f16_s${i}", F16, F16, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1, 2, 3, 4, 5, 6, 7] {
+    softmax_emit(dir, "softmax_causal_bf16_f32_s${i}", BF16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [1, 5] {
+    softmax_emit(dir, "softmax_causal_f16_f32_s${i}", F16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [2, 4] {
+    softmax_emit(dir, "softmax_causal_f32_f32_s${i}", F32, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 3] {
+    softmax_emit(dir, "softmax_causal_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 1] {
+    softmax_emit(dir, "softmax_causal_f16_f16_s${i}", F16, F16, arch, ss[i], true)
+    count = count + 1
+  }
+  println("kernels ${count}")
+}
+
+fn softmax_domain_probe(which: String) -> Unit = match which {
+  "zero_rows" -> { let _p = softmax_record("p", BF16, F32, Generic, SoftmaxShape { rows = 0, cols = 64 }) }
+  "zero_cols" -> { let _p = softmax_record("p", BF16, F32, Generic, SoftmaxShape { rows = 4, cols = 0 }) }
+  "cols_over_limit" -> { let _p = softmax_record("p", BF16, F32, Generic, SoftmaxShape { rows = 4, cols = 16385 }) }
+  "block_non_pow2" -> {
+    let _p = softmax_record("p", BF16, F32, Generic, SoftmaxShape { rows = 4, cols = 256 },
+      plan = Some(SoftmaxPlan { block = 96, hints = [] }))
+  }
+  "block_too_small" -> {
+    let _p = softmax_record("p", BF16, F32, Generic, SoftmaxShape { rows = 4, cols = 256 },
+      plan = Some(SoftmaxPlan { block = 32, hints = [] }))
+  }
+  "block_too_large" -> {
+    let _p = softmax_record("p", BF16, F32, Generic, SoftmaxShape { rows = 4, cols = 4096 },
+      plan = Some(SoftmaxPlan { block = 4096, hints = [] }))
+  }
+  "ok_all" -> {
+    let _a = softmax_record("a", BF16, F32, Generic, SoftmaxShape { rows = 4, cols = 256 })
+    let _b = softmax_record("b", F16, F16, Generic, SoftmaxShape { rows = 4, cols = 256 })
+    let _c = causal_softmax_record("c", F32, F32, Generic, SoftmaxShape { rows = 4, cols = 3072 })
+  }
+  _ -> panic("unknown softmax domain probe: ${which}")
+}
+
 pub fn main() -> Unit !io = match args() {
   ["--f16gemm-record", arch, dir] -> f16gemm_records(arch_from_name(arch), dir)
   ["--f32gemm-record", arch, dir] -> f32gemm_records(arch_from_name(arch), dir)
   ["--rmsnorm-record", arch, dir] -> rmsnorm_records(arch_from_name(arch), dir)
   ["--rmsnorm-domain-probe", which] -> rmsnorm_domain_probe(which)
+  ["--softmax-record", arch, dir] -> softmax_records(arch_from_name(arch), dir)
+  ["--softmax-domain-probe", which] -> softmax_domain_probe(which)
   ["--fatail-record", arch, dir] -> fatail_records(arch_from_name(arch), dir)
   ["--mmtail-record", arch, dir] -> mmtail_records(arch_from_name(arch), dir)
   ["--inbounds-witness", promised, path] -> {
