@@ -3170,6 +3170,12 @@ fn postfix_tail(p: P, st: St, initial: Expr, nb: Bool) -> PR[Expr] = {
         }
       }
     } else if k == LPAREN {
+      # An `if` without a final `else` always has type `Unit` (spec §4.6), so
+      # a following `(` cannot be a call on it (#887). Stopping here reports a
+      # stray `}` inserted before a call's arguments at the `(` instead of
+      # swallowing the arguments and failing lines later, while keeping
+      # `{ g }(1)` and `if c { f } else { g }(1)` valid.
+      if is_unit_if(e) { return Ok((st1, e)) }
       # Application is a general postfix (SYN-02): every `(` after an
       # expression parses here -- `f(x)` and `Circle(1.0)` no longer have
       # special cases of their own, and `make()(1)`,
@@ -3239,6 +3245,21 @@ fn postfix_tail(p: P, st: St, initial: Expr, nb: Bool) -> PR[Expr] = {
   Ok((st1, e))
 }
 
+## Whether `e` is an `if` (or `else if` chain) without a final `else`.
+## Such an expression always evaluates to `Unit` and can never be called.
+fn is_unit_if(e: Expr) -> Bool = match e {
+  EIf(_, _, None, _, _) -> true
+  EIf(_, _, Some(els), _, _) -> is_unit_if(els)
+  _ -> false
+}
+
+fn is_non_header_operand(p: P, st: St) -> Bool = {
+  var back = st.pos - 1
+  while back > 0 && p.toks[back].kind == NEWLINE { back = back - 1 }
+  let after = if back >= 0 { p.toks[back].kind } else { EOF }
+  after == FATARROW || after == LARROW
+}
+
 ## A block where an `if`/`while`/`for` header or a `match` scrutinee wanted an
 ## operand (#550). A block is an expression, so `for x in {` with the iterable
 ## deleted parses the loop body as the iterable, and the header then misses
@@ -3253,15 +3274,31 @@ fn postfix_tail(p: P, st: St, initial: Expr, nb: Bool) -> PR[Expr] = {
 ## (`with x <- { ... }`, also parsed with `nb`) is no header at all.
 fn header_block_operand(p: P, st: St) -> PR[Expr] = {
   let (st1, b) = block_expr(p, st)?
-  var back = st.pos - 1
-  while back > 0 && p.toks[back].kind == NEWLINE { back = back - 1 }
-  let after = if back >= 0 { p.toks[back].kind } else { EOF }
-  let not_header = after == FATARROW || after == LARROW
-  if not_header || not ends_header_early(p, st1) { return Ok((st1, b)) }
+  if is_non_header_operand(p, st) || not ends_header_early(p, st1) {
+    return Ok((st1, b))
+  }
   let brace = cur(p, st)
   Err((st1, pd_h("expected an expression before `{`", brace.lo, brace.hi,
     "in an `if`, `while`, `for` or `match` header this `{` opens the body, " ++
       "so the expression before it is missing")))
+}
+
+## An `if` or `match` inside a header expression whose own body swallowed the
+## enclosing header's body (#887). Same rule as `header_block_operand`: when
+## nothing follows that can continue or open the outer header, report at the
+## inner keyword and keep `st1` so the consumed body is not reported twice.
+fn header_branch_operand(p: P, st: St, is_if: Bool) -> PR[Expr] = {
+  let res = if is_if { if_expr(p, st) } else { match_expr(p, st) }
+  let (st1, e) = res?
+  if is_non_header_operand(p, st) || not ends_header_early(p, st1) {
+    return Ok((st1, e))
+  }
+  let kw = cur(p, st)
+  let name = if is_if { "if" } else { "match" }
+  Err((st1, pd_h(
+    "expected `{` for the enclosing header; this `" ++ name ++ "` consumed its body",
+    kw.lo, kw.hi,
+    "parenthesise an `" ++ name ++ "` inside a header expression, as in `(" ++ name ++ " ...)`")))
 }
 
 ## Whether a header stops at `st`, where only its body's `{` or more of its
@@ -3320,9 +3357,9 @@ fn primary_expr(p: P, st: St, nb: Bool) -> PR[Expr] = {
       Ok((st1, EVar(name.text, name.lo, name.hi)))
     }
   } else if k == IF {
-    if_expr(p, st)
+    if nb { header_branch_operand(p, st, true) } else { if_expr(p, st) }
   } else if k == MATCH {
-    match_expr(p, st)
+    if nb { header_branch_operand(p, st, false) } else { match_expr(p, st) }
   } else if k == RETURN {
     let st1 = adv1(p, st)
     if is_bare_return_boundary(kind_of(p, st1)) {
