@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 
-from cold import HERE, ROOT, apply, owned, run, run_in_slots
+from cold import HERE, ROOT, apply, detect_heavy_jobs, owned, run, run_in_slots
 from lsp_memo_coverage import PLAN, read_plan, record
 
 CACHE = ("lsp/server", "workspace commits its module memo with its Program and drops it on conflict")
@@ -139,32 +139,49 @@ def main():
     by_name = {subject[0]: subject for subject in subjects}
     subjects = [by_name[name] for name in partitions[args.shard]]
     with tempfile.TemporaryDirectory(prefix="dawn-lsp-module-memo-") as temp:
-        # Schedule the heavier `test` legs first (LPT) so 3-subject shards
-        # overlap their `check` legs on the 4th core while `test` runs.
-        leg_tasks = [("test", idx, name, path, source) for idx, (name, _owner, path, source) in enumerate(subjects)] + [
-            ("check", idx, name, path, source) for idx, (name, _owner, path, source) in enumerate(subjects)
-        ]
+        base = Path(temp)
+        # Run the lightweight single-JVM `check` legs first across the full
+        # worker pool, then run the multi-JVM `dawn test selfhost` legs with
+        # the bounded heavy-job cap (reusing the same slot trees) so 4-vCPU
+        # runners never run 8 concurrent JVMs into the 300s timeout.
+        check_tasks = [(idx, name, path, source) for idx, (name, _owner, path, source) in enumerate(subjects)]
 
-        def run_leg(slot_root, item):
-            kind, idx, _name, path, source = item
+        def run_check(slot_root, item):
+            idx, _name, path, source = item
             target = slot_root / "selfhost"
             try:
                 (slot_root / path).write_text(source)
-                status, output = run(kind, target)
-                return kind, idx, status, output
+                status, output = run("check", target)
+                return idx, status, output
             finally:
                 (slot_root / path).write_text(originals[path])
 
-        leg_results = run_in_slots(Path(temp), leg_tasks, run_leg)
-        by_idx = {}
-        for kind, idx, status, output in leg_results:
-            by_idx.setdefault(idx, {})[kind] = (status, output)
+        check_by_idx = {}
+        for idx, status, output in run_in_slots(base, check_tasks, run_check):
+            check_by_idx[idx] = (status, output)
 
-        for idx, (name, owner, _path, _source) in enumerate(subjects):
-            check_status, check_out = by_idx[idx]["check"]
+        for idx, (name, _owner, _path, _source) in enumerate(subjects):
+            check_status, check_out = check_by_idx[idx]
             if check_status:
                 raise RuntimeError(f"{name} did not compile\n{check_out}")
-            status, output = by_idx[idx]["test"]
+
+        def run_test(slot_root, item):
+            idx, _name, path, source = item
+            target = slot_root / "selfhost"
+            try:
+                (slot_root / path).write_text(source)
+                status, output = run("test", target, tiered_c1=False)
+                return idx, status, output
+            finally:
+                (slot_root / path).write_text(originals[path])
+
+        test_by_idx = {}
+        for idx, status, output in run_in_slots(
+                base, check_tasks, run_test, jobs=detect_heavy_jobs(len(subjects))):
+            test_by_idx[idx] = (status, output)
+
+        for idx, (name, owner, _path, _source) in enumerate(subjects):
+            status, output = test_by_idx[idx]
             if name == "positive":
                 if status or not all(re.search(owner_line("PASS", each), output, re.M)
                                      for each in (CACHE, RESOLVER, PARSES, SOURCE, POSITIONS)):
