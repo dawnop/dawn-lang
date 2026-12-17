@@ -1,0 +1,796 @@
+# Independent mixed-precision row Softmax and causal Softmax host oracle (GPU P0 N4).
+#
+# Reads kernel geometry (rows, cols, block, out_tile, causal) strictly from the
+# recorder's receipt; never copies plan constants and never calls tileref or
+# factory code. Decodes uploaded quantized bit patterns on the host and checks:
+#   - E1..E6 closed-form exact witnesses (tolerance = 0.0, bit-exact)
+#   - G_online cross-block rescaling witness (cols > block)
+#   - G_acc narrow-accumulator stagnation witnesses (BF16 257, F16 2049, F32 1-2^-12)
+#   - Fixed-seed general corpus in [-8.0, 8.0] with preregistered F64 envelope
+#     E_rel = 4 * (delta_e + delta_l + u), narrow [lo_d, hi_d] intervals, and
+#     row probability sum conservation
+#   - +Inf tail poison on every input buffer, 64 sentinel rows of -13.0 on every
+#     output buffer, and read-only input invariance.
+use std/io
+use std/gpu
+use std/gpu.{Axis, Free, Gpu, DeviceBuffer, Entry2, Entry3}
+use std/int/i32
+use std/int/i32.{I32}
+use std/narrow
+use std/narrow.{BF16, F16, F32}
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+
+const SENT_ROWS: Int = 64
+const POISON_FLOOR: Int = 65536
+const OUT_SENTINEL: Float = -13.0
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("softmax corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn imax(a: Int, b: Int) -> Int = if a > b { a } else { b }
+fn imin(a: Int, b: Int) -> Int = if a < b { a } else { b }
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+fn pow2_at_least(n: Int) -> Int = list.fold(range(0, 40), 1, (v, _i) => if v >= n { v } else { v * 2 })
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != 0.0 - INFINITY
+
+fn largest_pow2_le(n: Int) -> Int = {
+  var p = 1
+  while p * 2 <= n { p = p * 2 }
+  p
+}
+
+fn upload_bf16(xs: List[Float], poison: Int) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[BF16] = gpu.alloc(BF16, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.bf16(x)))?
+  Ok(b)
+}
+
+fn upload_f16(xs: List[Float], poison: Int) -> Result[DeviceBuffer[F16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F16] = gpu.alloc(F16, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.f16(x)))?
+  Ok(b)
+}
+
+fn upload_f32(xs: List[Float], poison: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.f32(x)))?
+  Ok(b)
+}
+
+fn out_f32(rows: Int, cols: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, (rows + SENT_ROWS) * cols)?
+  gpu.copy_from_host(b, list.map(fill((rows + SENT_ROWS) * cols, OUT_SENTINEL), x => narrow.f32(x)))?
+  Ok(b)
+}
+
+fn out_bf16(rows: Int, cols: Int) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[BF16] = gpu.alloc(BF16, (rows + SENT_ROWS) * cols)?
+  gpu.copy_from_host(b, list.map(fill((rows + SENT_ROWS) * cols, OUT_SENTINEL), x => narrow.bf16(x)))?
+  Ok(b)
+}
+
+fn out_f16(rows: Int, cols: Int) -> Result[DeviceBuffer[F16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F16] = gpu.alloc(F16, (rows + SENT_ROWS) * cols)?
+  gpu.copy_from_host(b, list.map(fill((rows + SENT_ROWS) * cols, OUT_SENTINEL), x => narrow.f16(x)))?
+  Ok(b)
+}
+
+fn dl_f32(b: DeviceBuffer[F32]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+fn dl_bf16(b: DeviceBuffer[BF16]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+fn dl_f16(b: DeviceBuffer[F16]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+fn check_readonly(name: String, got: List[Float], orig: List[Float], q: fn(Float) -> Float) -> Unit = {
+  require(len(got) >= len(orig), "${name} readonly length")
+  for i in range(0, len(orig)) {
+    require(got[i] == q(orig[i]), "${name} input mutated at live lane ${i}")
+  }
+  for i in range(len(orig), len(got)) {
+    require(got[i] == INFINITY, "${name} input poison mutated at ${i}")
+  }
+}
+
+# ---- judging helpers ----
+
+fn judge_exact(name: String, rows: Int, cols: Int, got: List[Float], want_c: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(want_c, w => w != OUT_SENTINEL), "${name} valid answer equals sentinel")
+  let want = want_c ++ fill(SENT_ROWS * cols, OUT_SENTINEL)
+  require(len(got) == len(want), "${name} readback length")
+  let live = rows * cols
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  for i in range(0, len(want)) {
+    let f = is_finite(got[i])
+    let ok = if i >= live { f && got[i] == OUT_SENTINEL } else { f && got[i] == want[i] }
+    if not ok {
+      bad = bad + 1
+      if i >= live { over = over + 1 }
+      if i < live && i % cols == cols - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < live { worst = math.max(worst, math.abs(got[i] - want[i])) }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=0.0 max-ratio=0.0", true)
+}
+
+fn judge_env(name: String, rows: Int, cols: Int, got: List[Float], want_c: List[Float], env: List[Float], sum_tols: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(want_c, w => w != OUT_SENTINEL), "${name} valid answer equals sentinel")
+  let want = want_c ++ fill(SENT_ROWS * cols, OUT_SENTINEL)
+  let live = rows * cols
+  require(len(got) == len(want) && len(env) == live && len(sum_tols) == rows, "${name} lengths")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var sum_bad = 0
+  var worst = 0.0
+  var shown = 0.0
+  var ratio = 0.0
+  for i in range(0, len(want)) {
+    let f = is_finite(got[i])
+    let bound = if i >= live { 0.0 } else { env[i] }
+    let err = if f { math.abs(got[i] - want[i]) } else { 0.0 }
+    if not f || err > bound {
+      bad = bad + 1
+      if i >= live { over = over + 1 }
+      if i < live && i % cols == cols - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < live {
+      worst = math.max(worst, err)
+      shown = math.max(shown, bound)
+      if bound > 0.0 { ratio = math.max(ratio, err / bound) }
+    }
+  }
+  for r in range(0, rows) {
+    var s = 0.0
+    var row_fin = true
+    for j in range(0, cols) {
+      let v = got[r * cols + j]
+      if not is_finite(v) { row_fin = false } else { s = s + v }
+    }
+    if not row_fin || math.abs(s - 1.0) > sum_tols[r] {
+      sum_bad = sum_bad + 1
+      bad = bad + 1
+    }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} sum-bad=${sum_bad} max-error=${worst} tolerance=${shown} max-ratio=${ratio}", false)
+}
+
+fn judge_interval(name: String, rows: Int, cols: Int, got: List[Float], ref_c: List[Float], lo_d: List[Float], hi_d: List[Float], sum_tols: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(lo_d, w => w != OUT_SENTINEL) && list.all(hi_d, w => w != OUT_SENTINEL), "${name} interval overlaps sentinel")
+  let live = rows * cols
+  require(len(got) == (rows + SENT_ROWS) * cols && len(lo_d) == live && len(hi_d) == live && len(sum_tols) == rows, "${name} lengths")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var sum_bad = 0
+  var worst = 0.0
+  var shown = 0.0
+  var ratio = 0.0
+  for i in range(0, len(got)) {
+    let f = is_finite(got[i])
+    let ok = if i >= live { f && got[i] == OUT_SENTINEL } else { f && got[i] >= lo_d[i] && got[i] <= hi_d[i] }
+    if not ok {
+      bad = bad + 1
+      if i >= live { over = over + 1 }
+      if i < live && i % cols == cols - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < live {
+      let err = math.abs(got[i] - ref_c[i])
+      let half = math.max(math.abs(hi_d[i] - ref_c[i]), math.abs(ref_c[i] - lo_d[i]))
+      worst = math.max(worst, err)
+      shown = math.max(shown, half)
+      if half > 0.0 { ratio = math.max(ratio, err / half) }
+    }
+  }
+  for r in range(0, rows) {
+    var s = 0.0
+    var row_fin = true
+    for j in range(0, cols) {
+      let v = got[r * cols + j]
+      if not is_finite(v) { row_fin = false } else { s = s + v }
+    }
+    if not row_fin || math.abs(s - 1.0) > sum_tols[r] {
+      sum_bad = sum_bad + 1
+      bad = bad + 1
+    }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} sum-bad=${sum_bad} max-error=${worst} tolerance=${shown} max-ratio=${ratio}", false)
+}
+
+# ---- independent F64 reference and corpora ----
+
+fn ref_softmax(rows: Int, cols: Int, block: Int, x: List[Float], causal: Bool, offset: Int, u_out: Float) -> (List[Float], List[Float], List[Float]) = {
+  let u = math.ldexp(1.0, -24)
+  let n = to_float(cols)
+  let gn = (n * u) / (1.0 - n * u)
+  let chunks = ceil_div(cols, block)
+  var want: List[Float] = []
+  var env: List[Float] = []
+  var sum_tols: List[Float] = []
+  for r in range(0, rows) {
+    let lim = if causal { imin(cols - 1, r + offset) } else { cols - 1 }
+    var m_ref = x[r * cols]
+    for j in range(1, lim + 1) {
+      m_ref = math.max(m_ref, x[r * cols + j])
+    }
+    var min_act = m_ref
+    for j in range(0, lim + 1) {
+      let v = x[r * cols + j]
+      if m_ref - v <= 104.0 { min_act = math.min(min_act, v) }
+    }
+    let span = m_ref - min_act
+    let delta_e = (span + 3.0) * u
+    let delta_l = delta_e + gn + to_float(chunks - 1) * (span + 4.0) * u
+    let e_rel = 4.0 * (delta_e + delta_l + u)
+    sum_tols = sum_tols ++ [n * (e_rel + u_out)]
+    var ex: List[Float] = []
+    var l_ref = 0.0
+    for j in range(0, cols) {
+      let e = if j <= lim { math.exp(x[r * cols + j] - m_ref) } else { 0.0 }
+      ex = ex ++ [e]
+      l_ref = l_ref + e
+    }
+    for j in range(0, cols) {
+      let p = if j <= lim { ex[j] / l_ref } else { 0.0 }
+      want = want ++ [p]
+      env = env ++ [if j <= lim { e_rel * p + 1.0e-6 } else { 0.0 }]
+    }
+  }
+  (want, env, sum_tols)
+}
+
+fn narrow_bounds(want: List[Float], env: List[Float], q_out: fn(Float) -> Float) -> (List[Float], List[Float]) = {
+  var lo_d: List[Float] = []
+  var hi_d: List[Float] = []
+  for i in range(0, len(want)) {
+    let lo = math.max(0.0, want[i] - env[i])
+    let hi = math.min(1.0, want[i] + env[i])
+    lo_d = lo_d ++ [q_out(lo)]
+    hi_d = hi_d ++ [q_out(hi)]
+  }
+  (lo_d, hi_d)
+}
+
+fn mk_e1(rows: Int, cols: Int, causal: Bool, offset: Int) -> (List[Float], List[Float]) = {
+  var xs: List[Float] = []
+  var want: List[Float] = []
+  for r in range(0, rows) {
+    let lim = if causal { imin(cols - 1, r + offset) } else { cols - 1 }
+    let k_act = largest_pow2_le(lim + 1)
+    let p = 1.0 / to_float(k_act)
+    for j in range(0, cols) {
+      let act = j == lim || j < k_act - 1
+      let x = if j > lim { 100.0 } else if act { 100.0 } else { -1000.0 }
+      xs = xs ++ [x]
+      want = want ++ [if j <= lim && act { p } else { 0.0 }]
+    }
+  }
+  (xs, want)
+}
+
+fn mk_e2(rows: Int, cols: Int, causal: Bool, offset: Int) -> (List[Float], List[Float]) = {
+  var xs: List[Float] = []
+  var want: List[Float] = []
+  for r in range(0, rows) {
+    let lim = if causal { imin(cols - 1, r + offset) } else { cols - 1 }
+    let k_act = if lim + 1 >= 16 { 16 } else { largest_pow2_le(lim + 1) }
+    let p = 1.0 / to_float(k_act)
+    for j in range(0, cols) {
+      let act = j == lim || j < k_act - 1
+      xs = xs ++ [if j <= lim && act { 0.0 } else { -1000.0 }]
+      want = want ++ [if j <= lim && act { p } else { 0.0 }]
+    }
+  }
+  (xs, want)
+}
+
+fn mk_e3(rows: Int, cols: Int, block: Int, causal: Bool, offset: Int) -> (List[Float], List[Float]) = {
+  let cands = [0, imin(block - 1, cols - 1), imin(block, cols - 1), cols - 1]
+  var xs: List[Float] = []
+  var want: List[Float] = []
+  for r in range(0, rows) {
+    let lim = if causal { imin(cols - 1, r + offset) } else { cols - 1 }
+    let hot = if r % 2 == 0 { -200.0 } else { 200.0 }
+    let j_star = imin(cands[r % 4], lim)
+    for j in range(0, cols) {
+      xs = xs ++ [if j == j_star { hot } else { -1200.0 }]
+      want = want ++ [if j == j_star { 1.0 } else { 0.0 }]
+    }
+  }
+  (xs, want)
+}
+
+fn mk_e4(rows: Int, cols: Int, block: Int) -> (List[Float], List[Float]) = {
+  require(cols >= 2 * block + 4, "E4 requires at least 3 chunks")
+  var xs: List[Float] = []
+  var want: List[Float] = []
+  for _r in range(0, rows) {
+    for j in range(0, cols) {
+      let act = j == 0 || j == 1 || j == block || j == block + 1 || (j >= 2 * block && j < 2 * block + 4)
+      xs = xs ++ [if act { 0.0 } else { -1000.0 }]
+      want = want ++ [if act { 0.125 } else { 0.0 }]
+    }
+  }
+  (xs, want)
+}
+
+fn mk_e5(rows: Int, cols: Int, offset: Int) -> (List[Float], List[Float]) = {
+  var xs: List[Float] = []
+  var want: List[Float] = []
+  for r in range(0, rows) {
+    let lim = imin(cols - 1, r + offset)
+    let k_act = if lim + 1 >= 16 { 16 } else { largest_pow2_le(lim + 1) }
+    let p = 1.0 / to_float(k_act)
+    for j in range(0, cols) {
+      let act = j == lim || j < k_act - 1
+      let x = if j > lim { 500.0 } else if act { 0.0 } else { -1000.0 }
+      xs = xs ++ [x]
+      want = want ++ [if j <= lim && act { p } else { 0.0 }]
+    }
+  }
+  (xs, want)
+}
+
+fn mk_e6(rows: Int, cols: Int) -> (List[Float], List[Float]) =
+  (fill(rows * cols, 0.0), fill(rows * cols, 1.0 / to_float(cols)))
+
+fn mk_g_online(rows: Int, cols: Int, block: Int) -> List[Float] = {
+  require(cols > block, "G_online requires cols > block")
+  var xs: List[Float] = []
+  for _r in range(0, rows) {
+    for j in range(0, cols) {
+      let v = if j == 0 { 0.0 }
+      else if j == block { 1.0 }
+      else if cols > 2 * block && j == 2 * block { 2.0 }
+      else { -1000.0 }
+      xs = xs ++ [v]
+    }
+  }
+  xs
+}
+
+fn mk_g_acc_bf16(rows: Int, cols: Int) -> (List[Float], List[Float]) =
+  (fill(rows * cols, 0.0), fill(rows * cols, narrow.round_f32(1.0 / to_float(cols))))
+
+fn mk_g_acc_f16(rows: Int, cols: Int) -> (List[Float], List[Float]) = {
+  require(cols >= 2049, "G_acc F16 requires cols >= 2049")
+  let p = narrow.round_f32(1.0 / 2049.0)
+  var xs: List[Float] = []
+  var want: List[Float] = []
+  for _r in range(0, rows) {
+    for j in range(0, cols) {
+      xs = xs ++ [if j < 2049 { 0.0 } else { -1000.0 }]
+      want = want ++ [if j < 2049 { p } else { 0.0 }]
+    }
+  }
+  (xs, want)
+}
+
+fn mk_g_acc_f32(rows: Int, cols: Int) -> List[Float] = {
+  let near = 1.0 - math.ldexp(1.0, -12)
+  var xs: List[Float] = []
+  for _r in range(0, rows) {
+    for j in range(0, cols) {
+      xs = xs ++ [if j == 0 { 1.0 } else if j == 1 { near } else { -1000.0 }]
+    }
+  }
+  xs
+}
+
+fn mk_general(rows: Int, cols: Int, q: fn(Float) -> Float) -> List[Float] = {
+  var xs: List[Float] = []
+  for r in range(0, rows) {
+    for j in range(0, cols) {
+      let a = 5.0 * math.sin(to_float(r * 31 + j * 13 + 5))
+      let b = 3.0 * math.cos(to_float(r * 7 + j * 19 + 2))
+      xs = xs ++ [q(a + b)]
+    }
+  }
+  xs
+}
+
+# ---- typed device launch helpers ----
+
+fn run_pure_bf16_f32(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry2[BF16, F32] = gpu.entry2(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_bf16(x, poison)?
+  let o = out_f32(rows, cols)?
+  gpu.launch_entry2(e, gpu.buffer_arg(dx), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_bf16(dx)?, x, narrow.round_bf16) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_pure_f16_f32(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry2[F16, F32] = gpu.entry2(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_f16(x, poison)?
+  let o = out_f32(rows, cols)?
+  gpu.launch_entry2(e, gpu.buffer_arg(dx), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f16(dx)?, x, narrow.round_f16) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_pure_f32_f32(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry2[F32, F32] = gpu.entry2(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_f32(x, poison)?
+  let o = out_f32(rows, cols)?
+  gpu.launch_entry2(e, gpu.buffer_arg(dx), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f32(dx)?, x, v => narrow.round_f32(v)) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_pure_bf16_bf16(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry2[BF16, BF16] = gpu.entry2(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_bf16(x, poison)?
+  let o = out_bf16(rows, cols)?
+  gpu.launch_entry2(e, gpu.buffer_arg(dx), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_bf16(dx)?, x, narrow.round_bf16) }
+  let got = dl_bf16(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_pure_f16_f16(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry2[F16, F16] = gpu.entry2(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_f16(x, poison)?
+  let o = out_f16(rows, cols)?
+  gpu.launch_entry2(e, gpu.buffer_arg(dx), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f16(dx)?, x, narrow.round_f16) }
+  let got = dl_f16(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_causal_bf16_f32(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry3[BF16, I32, F32] = gpu.entry3(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_scalar(), gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_bf16(x, poison)?
+  let o = out_f32(rows, cols)?
+  gpu.launch_entry3(e, gpu.buffer_arg(dx), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_bf16(dx)?, x, narrow.round_bf16) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_causal_f16_f32(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry3[F16, I32, F32] = gpu.entry3(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_scalar(), gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_f16(x, poison)?
+  let o = out_f32(rows, cols)?
+  gpu.launch_entry3(e, gpu.buffer_arg(dx), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f16(dx)?, x, narrow.round_f16) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_causal_f32_f32(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry3[F32, I32, F32] = gpu.entry3(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_scalar(), gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_f32(x, poison)?
+  let o = out_f32(rows, cols)?
+  gpu.launch_entry3(e, gpu.buffer_arg(dx), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f32(dx)?, x, v => narrow.round_f32(v)) }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_causal_bf16_bf16(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry3[BF16, I32, BF16] = gpu.entry3(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_scalar(), gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_bf16(x, poison)?
+  let o = out_bf16(rows, cols)?
+  gpu.launch_entry3(e, gpu.buffer_arg(dx), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_bf16(dx)?, x, narrow.round_bf16) }
+  let got = dl_bf16(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_causal_f16_f16(kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry3[F16, I32, F16] = gpu.entry3(kname, gpu.arg_in([rows, cols], [1, block], [Axis(0), Free]),
+    gpu.arg_scalar(), gpu.arg_out([rows, cols], [1, out_tile]), [])
+  let dx = upload_f16(x, poison)?
+  let o = out_f16(rows, cols)?
+  gpu.launch_entry3(e, gpu.buffer_arg(dx), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro { check_readonly(kname, dl_f16(dx)?, x, narrow.round_f16) }
+  let got = dl_f16(o)?
+  gpu.free(dx)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn launch_one(mode: String, kname: String, rows: Int, cols: Int, block: Int, out_tile: Int, poison: Int,
+  x: List[Float], causal: Bool, offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu =
+  if causal {
+    match mode {
+      "bf16->f32" -> run_causal_bf16_f32(kname, rows, cols, block, out_tile, poison, x, offset, check_ro)
+      "f16->f32" -> run_causal_f16_f32(kname, rows, cols, block, out_tile, poison, x, offset, check_ro)
+      "f32->f32" -> run_causal_f32_f32(kname, rows, cols, block, out_tile, poison, x, offset, check_ro)
+      "bf16->bf16" -> run_causal_bf16_bf16(kname, rows, cols, block, out_tile, poison, x, offset, check_ro)
+      "f16->f16" -> run_causal_f16_f16(kname, rows, cols, block, out_tile, poison, x, offset, check_ro)
+      _ -> panic("unknown softmax mode ${mode}")
+    }
+  } else {
+    match mode {
+      "bf16->f32" -> run_pure_bf16_f32(kname, rows, cols, block, out_tile, poison, x, check_ro)
+      "f16->f32" -> run_pure_f16_f32(kname, rows, cols, block, out_tile, poison, x, check_ro)
+      "f32->f32" -> run_pure_f32_f32(kname, rows, cols, block, out_tile, poison, x, check_ro)
+      "bf16->bf16" -> run_pure_bf16_bf16(kname, rows, cols, block, out_tile, poison, x, check_ro)
+      "f16->f16" -> run_pure_f16_f16(kname, rows, cols, block, out_tile, poison, x, check_ro)
+      _ -> panic("unknown softmax mode ${mode}")
+    }
+  }
+
+# ---- suite runner ----
+
+fn q_in_fn(mode: String) -> fn(Float) -> Float = match mode {
+  "bf16->f32" -> narrow.round_bf16
+  "bf16->bf16" -> narrow.round_bf16
+  "f16->f32" -> narrow.round_f16
+  "f16->f16" -> narrow.round_f16
+  _ -> v => narrow.round_f32(v)
+}
+
+fn is_narrow_out(mode: String) -> Bool = mode == "bf16->bf16" || mode == "f16->f16"
+
+fn q_out_fn(mode: String) -> fn(Float) -> Float = match mode {
+  "bf16->bf16" -> narrow.round_bf16
+  "f16->f16" -> narrow.round_f16
+  _ -> v => narrow.round_f32(v)
+}
+
+fn u_out_val(mode: String) -> Float = match mode {
+  "bf16->bf16" -> math.ldexp(1.0, -7)
+  "f16->f16" -> math.ldexp(1.0, -10)
+  _ -> math.ldexp(1.0, -24)
+}
+
+fn judge_tol(tag: String, mode: String, rows: Int, cols: Int, block: Int, x: List[Float], got: List[Float],
+  causal: Bool, offset: Int) -> (Bool, String, Bool) = {
+  let (want, env, sum_tols) = ref_softmax(rows, cols, block, x, causal, offset, u_out_val(mode))
+  if is_narrow_out(mode) {
+    let (lo_d, hi_d) = narrow_bounds(want, env, q_out_fn(mode))
+    judge_interval(tag, rows, cols, got, want, lo_d, hi_d, sum_tols)
+  } else {
+    judge_env(tag, rows, cols, got, want, env, sum_tols)
+  }
+}
+
+fn run_case_exact(kname: String, mode: String, tag: String, rows: Int, cols: Int, block: Int, out_tile: Int,
+  poison: Int, causal: Bool, offset: Int, pair: (List[Float], List[Float]), check_ro: Bool) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let (xs, want) = pair
+  let got = launch_one(mode, kname, rows, cols, block, out_tile, poison, xs, causal, offset, check_ro)?
+  Ok(judge_exact(tag, rows, cols, got, want))
+}
+
+fn run_case_tol(kname: String, mode: String, tag: String, rows: Int, cols: Int, block: Int, out_tile: Int,
+  poison: Int, causal: Bool, offset: Int, xs: List[Float], check_ro: Bool) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let got = launch_one(mode, kname, rows, cols, block, out_tile, poison, xs, causal, offset, check_ro)?
+  Ok(judge_tol(tag, mode, rows, cols, block, xs, got, causal, offset))
+}
+
+fn run_kernel_cases(kname: String, kind: String, mode: String, sidx: Int, rows: Int, cols: Int, block: Int,
+  out_tile: Int, causal: Bool) -> Result[List[(Bool, String, Bool)], ForeignError] !Gpu = {
+  let poison = imax(POISON_FLOOR, pow2_at_least(rows * cols))
+  let base = "softmax ${kind} ${mode} shape=${sidx} ${rows}x${cols}"
+  let prefill_off = imax(0, cols - rows)
+  let q_in = q_in_fn(mode)
+  var out: List[(Bool, String, Bool)] = []
+  if not causal {
+    if sidx == 0 || sidx == 2 || sidx == 5 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e1", rows, cols, block, out_tile, poison, false, 0,
+        mk_e1(rows, cols, false, 0), true)?]
+    }
+    if sidx == 1 || sidx == 3 || sidx == 4 || sidx == 6 || sidx == 7 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e2", rows, cols, block, out_tile, poison, false, 0,
+        mk_e2(rows, cols, false, 0), false)?]
+    }
+    if sidx == 1 || sidx == 2 || sidx == 4 || sidx == 5 || sidx == 6 || sidx == 7 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e3", rows, cols, block, out_tile, poison, false, 0,
+        mk_e3(rows, cols, block, false, 0), false)?]
+    }
+    if sidx == 4 || sidx == 5 || sidx == 6 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e4", rows, cols, block, out_tile, poison, false, 0,
+        mk_e4(rows, cols, block), false)?]
+      out = out ++ [run_case_tol(kname, mode, "${base} g-online", rows, cols, block, out_tile, poison, false, 0,
+        mk_g_online(rows, cols, block), false)?]
+    }
+    if sidx == 7 {
+      out = out ++ [run_case_tol(kname, mode, "${base} g-online", rows, cols, block, out_tile, poison, false, 0,
+        mk_g_online(rows, cols, block), false)?]
+    }
+    if sidx == 2 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e6", rows, cols, block, out_tile, poison, false, 0,
+        mk_e6(rows, cols), false)?]
+    }
+    if mode == "bf16->f32" && sidx == 3 {
+      out = out ++ [run_case_exact(kname, mode, "${base} g-acc-bf16", rows, cols, block, out_tile, poison, false, 0,
+        mk_g_acc_bf16(rows, cols), false)?]
+    }
+    if mode == "f16->f32" && sidx == 5 {
+      out = out ++ [run_case_exact(kname, mode, "${base} g-acc-f16", rows, cols, block, out_tile, poison, false, 0,
+        mk_g_acc_f16(rows, cols), false)?]
+    }
+    if mode == "f32->f32" && sidx == 2 {
+      out = out ++ [run_case_tol(kname, mode, "${base} g-acc-f32", rows, cols, block, out_tile, poison, false, 0,
+        mk_g_acc_f32(rows, cols), false)?]
+    }
+    out = out ++ [run_case_tol(kname, mode, "${base} general", rows, cols, block, out_tile, poison, false, 0,
+      mk_general(rows, cols, q_in), true)?]
+  } else {
+    if sidx == 0 || sidx == 2 || sidx == 5 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e1", rows, cols, block, out_tile, poison, true, 0,
+        mk_e1(rows, cols, true, 0), true)?]
+    }
+    if sidx == 1 || sidx == 3 || sidx == 7 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e2", rows, cols, block, out_tile, poison, true, prefill_off,
+        mk_e2(rows, cols, true, prefill_off), false)?]
+    }
+    if sidx == 2 || sidx == 4 || sidx == 5 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e3", rows, cols, block, out_tile, poison, true, prefill_off,
+        mk_e3(rows, cols, block, true, prefill_off), false)?]
+    }
+    if sidx == 4 || sidx == 5 || sidx == 6 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e4", rows, cols, block, out_tile, poison, true, prefill_off,
+        mk_e4(rows, cols, block), false)?]
+      out = out ++ [run_case_tol(kname, mode, "${base} g-online", rows, cols, block, out_tile, poison, true, prefill_off,
+        mk_g_online(rows, cols, block), false)?]
+    }
+    if cols > 1 {
+      out = out ++ [run_case_exact(kname, mode, "${base} e5-off0", rows, cols, block, out_tile, poison, true, 0,
+        mk_e5(rows, cols, 0), false)?]
+      if prefill_off > 0 {
+        out = out ++ [run_case_exact(kname, mode, "${base} e5-prefill", rows, cols, block, out_tile, poison, true, prefill_off,
+          mk_e5(rows, cols, prefill_off), false)?]
+      }
+    }
+    out = out ++ [run_case_tol(kname, mode, "${base} general-off0", rows, cols, block, out_tile, poison, true, 0,
+      mk_general(rows, cols, q_in), true)?]
+    if prefill_off > 0 {
+      out = out ++ [run_case_tol(kname, mode, "${base} general-prefill", rows, cols, block, out_tile, poison, true, prefill_off,
+        mk_general(rows, cols, q_in), false)?]
+    }
+  }
+  Ok(out)
+}
+
+# ---- CLI entry and cubin manifest ----
+
+type KSpec = { name: String, kind: String, mode: String, sidx: Int }
+type KRec = { spec: KSpec, rows: Int, cols: Int, block: Int, out_tile: Int, causal: Bool }
+
+fn read_cubin(path: String) -> Bytes !io =
+  match io.with_fs_real(() => io.read_bytes(path)) {
+    Ok(b) -> b
+    Err(e) -> panic("softmax_diff: cannot read ${path}: ${e.message}")
+  }
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("softmax_diff: not a number: ${s}")
+}
+
+fn spec_of(kind: String, mode: String, tag: String, sidx: Int) -> KSpec =
+  KSpec { name = "softmax_${kind}_${tag}_s${sidx}", kind = kind, mode = mode, sidx = sidx }
+
+fn expected_specs() -> List[KSpec] = {
+  var ss: List[KSpec] = []
+  for i in [0, 1, 2, 3, 4, 5, 6, 7] { ss = ss ++ [spec_of("pure", "bf16->f32", "bf16_f32", i)] }
+  for i in [1, 5, 7] { ss = ss ++ [spec_of("pure", "f16->f32", "f16_f32", i)] }
+  for i in [2, 4, 6] { ss = ss ++ [spec_of("pure", "f32->f32", "f32_f32", i)] }
+  for i in [0, 1, 3, 4] { ss = ss ++ [spec_of("pure", "bf16->bf16", "bf16_bf16", i)] }
+  for i in [0, 1, 5] { ss = ss ++ [spec_of("pure", "f16->f16", "f16_f16", i)] }
+  for i in [0, 1, 2, 3, 4, 5, 6, 7] { ss = ss ++ [spec_of("causal", "bf16->f32", "bf16_f32", i)] }
+  for i in [1, 5] { ss = ss ++ [spec_of("causal", "f16->f32", "f16_f32", i)] }
+  for i in [2, 4] { ss = ss ++ [spec_of("causal", "f32->f32", "f32_f32", i)] }
+  for i in [0, 3] { ss = ss ++ [spec_of("causal", "bf16->bf16", "bf16_bf16", i)] }
+  for i in [0, 1] { ss = ss ++ [spec_of("causal", "f16->f16", "f16_f16", i)] }
+  ss
+}
+
+fn run_all_recs(recs: List[KRec]) -> Result[List[(Bool, String, Bool)], ForeignError] !Gpu = {
+  var lines: List[(Bool, String, Bool)] = []
+  for rec in recs {
+    let part = run_kernel_cases(rec.spec.name, rec.spec.kind, rec.spec.mode, rec.spec.sidx,
+      rec.rows, rec.cols, rec.block, rec.out_tile, rec.causal)?
+    lines = lines ++ part
+  }
+  Ok(lines)
+}
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  let specs = expected_specs()
+  if len(ps) != 1 + len(specs) * 6 {
+    io.eprintln("usage: softmax_diff <arch> then, per kernel, <cubin> <rows> <cols> <block> <out_tile> <causal>")
+    io.exit(2)
+  }
+  var kernels: Map[String, Bytes] = map.empty()
+  var recs: List[KRec] = []
+  for i in range(0, len(specs)) {
+    let base = 1 + i * 6
+    let rows = int_arg(ps[base + 1])
+    let cols = int_arg(ps[base + 2])
+    let block = int_arg(ps[base + 3])
+    let out_tile = int_arg(ps[base + 4])
+    let cflag = int_arg(ps[base + 5])
+    let causal = cflag != 0
+    require(causal == (specs[i].kind == "causal"), "causal receipt mismatch for ${specs[i].name}")
+    kernels = map.insert(kernels, specs[i].name, read_cubin(ps[base]))
+    recs = recs ++ [KRec { spec = specs[i], rows = rows, cols = cols, block = block, out_tile = out_tile, causal = causal }]
+  }
+  let rlist = recs
+  let result: Result[List[(Bool, String, Bool)], ForeignError] = gpu.with_gpu_real(kernels, () => run_all_recs(rlist))
+  let lines = match result {
+    Ok(v) -> v
+    Err(e) -> panic("softmax device refused: ${e}")
+  }
+  println("  arch ${ps[0]} sentinel-rows=${SENT_ROWS}")
+  var failures = 0
+  var exact = 0
+  var tolerance = 0
+  for (ok, line, is_exact) in lines {
+    println("${if ok { "PASS" } else { "FAIL" }} ${line}")
+    if not ok { failures = failures + 1 }
+    if is_exact { exact = exact + 1 } else { tolerance = tolerance + 1 }
+  }
+  println("tiers exact=${exact} tolerance=${tolerance}")
+  println("tile-gpu-diff: ${if failures == 0 { "pass" } else { "fail" }}")
+  if failures != 0 { io.exit(1) }
+})
