@@ -45,15 +45,18 @@ failures; a build failure is not a negative control and fails the run. An
 owner spelled `test:<module> :: <name>` is a selfhost test instead, run with
 `dawn test` in the mutant's tree, which must report that test as failed.
 """
+import concurrent.futures
 import json
 import os
 
 # JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -861,40 +864,140 @@ MUTANTS = [
 TEST_OWNER = "test:"
 
 
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+
+
+def _kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _kill_all_active():
+    with _ACTIVE_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        _kill_process_group(proc)
+
+
+def detect_jobs(n_items):
+    raw = os.environ.get("DAWN_LSP_CONTRACT_JOBS", "").strip()
+    if raw:
+        try:
+            jobs = int(raw)
+        except ValueError:
+            raise RuntimeError("DAWN_LSP_CONTRACT_JOBS must be a positive integer: %s" % raw)
+        if jobs < 1:
+            raise RuntimeError("DAWN_LSP_CONTRACT_JOBS must be >= 1: %s" % raw)
+    else:
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        jobs = min(cpus, 4)
+    return max(1, min(jobs, max(1, n_items)))
+
+
+def warm_builder(dawn):
+    env = dict(os.environ)
+    env["DAWN_SEED_CHAIN"] = "jar"
+    ver = subprocess.run([dawn, "--version"], env=env, capture_output=True, text=True)
+    if ver.returncode != 0:
+        raise RuntimeError("%s --version failed\n%s%s" % (dawn, ver.stdout, ver.stderr))
+    probe_env = dict(env)
+    probe_env["DAWN_LAUNCHER_PRINT_JAVA"] = "1"
+    jp = subprocess.run([dawn], env=probe_env, capture_output=True, text=True)
+    if jp.returncode != 0 or not jp.stdout.strip():
+        raise RuntimeError("could not resolve launcher java\n%s%s" % (jp.stdout, jp.stderr))
+    head_java = jp.stdout.strip().splitlines()[-1].strip()
+    head_jar = os.path.join(ROOT, "build", "dawn-selfhost.jar")
+    base_env = dict(env)
+    base_env.setdefault("DAWN_STD", os.path.join(ROOT, "std"))
+    build_env = dict(base_env)
+    build_env.setdefault("JDK_JAVA_OPTIONS", "-XX:TieredStopAtLevel=1")
+    build_prefix = [
+        head_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+        "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", head_jar,
+    ]
+    test_prefix = [
+        head_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+        "-XX:+UseSerialGC", "-jar", head_jar,
+    ]
+    return build_prefix, build_env, test_prefix, base_env
+
+
+def _run_managed(cmd, env, timeout=300):
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, start_new_session=True,
+    )
+    with _ACTIVE_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+    return proc.returncode, out
+
+
 def mutant_tree(work, name):
     d = os.path.join(work, name)
     os.makedirs(d)
-    shutil.copytree(os.path.join(ROOT, "selfhost"), os.path.join(d, "selfhost"))
+    shutil.copytree(os.path.join(ROOT, "selfhost"), os.path.join(d, "selfhost"),
+                    ignore=shutil.ignore_patterns("build", ".dawn"))
     os.symlink(os.path.join(ROOT, "packages"), os.path.join(d, "packages"))
     os.symlink(os.path.join(ROOT, "compiler-plan"), os.path.join(d, "compiler-plan"))
     subprocess.run([sys.executable, MUTATE, name, d], check=True)
     return d
 
 
-def test_owner_red(dawn, work, name, owner):
+def test_owner_red(builder, work, name, owner, stop):
     """Run the owning selfhost test's module in the mutant's tree; True when
     that very test is reported failed. A module that does not compile is
     not a negative control."""
+    if stop.is_set():
+        return False
+    _, _, test_prefix, test_env = builder
     module, _, test = owner[len(TEST_OWNER):].partition(" :: ")
     d = mutant_tree(work, name)
-    r = subprocess.run([dawn, "test", os.path.join(d, "selfhost", "src", module + ".dawn")],
-                       capture_output=True, text=True)
-    out = r.stdout + r.stderr
-    if "test(s)" not in out:
-        sys.stderr.write(out)
-        raise SystemExit("%s: mutant's tests did not run" % name)
-    return r.returncode != 0 and ("FAIL  %s :: %s" % (module, test)) in out
+    try:
+        if stop.is_set():
+            return False
+        rc, out = _run_managed([*test_prefix, "test", os.path.join(d, "selfhost", "src", module + ".dawn")],
+                               test_env)
+        if "test(s)" not in out:
+            if stop.is_set():
+                return False
+            sys.stderr.write(out)
+            raise RuntimeError("%s: mutant's tests did not run" % name)
+        return rc != 0 and ("FAIL  %s :: %s" % (module, test)) in out
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
-def build_mutant(dawn, work, name):
+def build_mutant(builder, work, name, stop):
+    if stop.is_set():
+        return None, None
+    build_prefix, build_env, _, _ = builder
     d = mutant_tree(work, name)
+    if stop.is_set():
+        return None, None
     jar = os.path.join(d, "compiler.jar")
-    r = subprocess.run([dawn, "build", os.path.join(d, "selfhost"), "-o", jar],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.stderr.write(r.stdout + r.stderr)
-        raise SystemExit("%s: mutant did not compile" % name)
-    return ["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", jar, "lsp"]
+    rc, out = _run_managed([*build_prefix, "build", os.path.join(d, "selfhost"), "-o", jar],
+                           build_env)
+    if rc != 0:
+        if stop.is_set():
+            return None, None
+        sys.stderr.write(out)
+        raise RuntimeError("%s: mutant did not compile" % name)
+    return d, ["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", jar, "lsp"]
 
 
 def main():
@@ -918,25 +1021,50 @@ def main():
     print("\nlsp-semantic-tokens: positive OK")
     if not mutants:
         return 0
+    builder = warm_builder(dawn)
+    workers = detect_jobs(len(MUTANTS))
     work = tempfile.mkdtemp(prefix="lsp-semantic-tokens-mutants.")
+    stop = threading.Event()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
-        for name, owner in MUTANTS:
+        # Schedule the longer selfhost module test mutants first (LPT) so they
+        # overlap with the 6 mutant compiler builds on the remaining cores,
+        # while collecting and reporting results in exact MUTANTS order.
+        futs = {}
+        for idx, (name, owner) in enumerate(MUTANTS):
             if owner.startswith(TEST_OWNER):
-                if not test_owner_red(dawn, work, name, owner):
+                futs[idx] = pool.submit(test_owner_red, builder, work, name, owner, stop)
+        for idx, (name, owner) in enumerate(MUTANTS):
+            if not owner.startswith(TEST_OWNER):
+                futs[idx] = pool.submit(build_mutant, builder, work, name, stop)
+        for idx, (name, owner) in enumerate(MUTANTS):
+            if owner.startswith(TEST_OWNER):
+                if not futs[idx].result():
                     print("lsp-semantic-tokens: %s mutant left '%s' green" % (name, owner), file=sys.stderr)
+                    stop.set()
+                    _kill_all_active()
                     return 1
                 print("PASS  %s mutant turns '%s' red" % (name, owner))
                 continue
-            cmd = build_mutant(dawn, work, name)
+            d, cmd = futs[idx].result()
             print("PASS  %s mutant compiles" % name)
             del failures[:]
             contract(cmd, env)
+            shutil.rmtree(d, ignore_errors=True)
             if owner not in failures:
                 print("lsp-semantic-tokens: %s mutant left '%s' green (red: %r)"
                       % (name, owner, failures), file=sys.stderr)
+                stop.set()
+                _kill_all_active()
                 return 1
             print("PASS  %s mutant turns '%s' red" % (name, owner))
+    except BaseException:
+        stop.set()
+        _kill_all_active()
+        raise
     finally:
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(work, ignore_errors=True)
     print("\nlsp-semantic-tokens: OK")
     return 0
