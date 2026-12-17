@@ -1039,6 +1039,20 @@ lockchain.set_chain(sys.argv[2], "native", "contract")
   chain_lock "$chain_nohist"
   rm -rf "$chain_nohist/scripts/native-seed-history"
   expect_refusal "a lock without its history is refused" "$chain_nohist" "does not verify"
+  # A native-default lock routed directly to `launch` still verifies before
+  # touching Java or the generation cache when tampered after the prefix.
+  chain_native_tamper=$(chain_root chain-native-tampered)
+  chain_lock "$chain_native_tamper" &&
+    python3 -B -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from native_seed import lockchain
+lockchain.set_chain(sys.argv[2], "native", "contract")
+' "$chain_native_tamper/scripts" "$chain_native_tamper/scripts" || bad "cannot install the tampered native-default lock"
+  sed 's/"kind":"native-seed-lock"/"kind": "native-seed-lock"/' "$chain_native_tamper/scripts/native-seed-lock.json" > "$work/tampered-native-lock"
+  cat "$work/tampered-native-lock" > "$chain_native_tamper/scripts/native-seed-lock.json"
+  expect_refusal "a tampered native-default lock is refused" "$chain_native_tamper" "does not verify"
+  expect_refusal "a tampered native-default lock is refused with explicit jar too" "$chain_native_tamper" "does not verify" DAWN_SEED_CHAIN=jar
 
   # each assertion above has a mutant of the launcher that must turn it red
   chain_mutant_red() { # mutant-name expected-to-hold-function-and-args...

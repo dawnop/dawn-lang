@@ -118,6 +118,105 @@ def deployments(work):
     print('OK deployment is explicitly JVM-only and never requires Python', flush=True)
 
 
+def single_python_native_launch(work):
+    from native_seed import lockchain
+    root = work / 'single-python'
+    (root / 'bin').mkdir(parents=True)
+    (root / 'scripts/seedjar.sh').parent.mkdir(parents=True)
+    launcher_text = (ROOT / 'bin/dawn').read_text()
+    if MUTANT == 'double-python':
+        anchor = '\'{"chain":"native",\'*) CHAIN_DEFAULT=native ;;'
+        if launcher_text.count(anchor) != 1:
+            raise AssertionError('single-python mutation anchor must match exactly once')
+        launcher_text = launcher_text.replace(anchor, '\'{"chain":"native",\'*) CHAIN_DEFAULT= ;;', 1)
+    (root / 'bin/dawn').write_text(launcher_text)
+    (root / 'bin/dawn').chmod(0o755)
+    (root / 'scripts/seedjar.sh').write_text('')
+    (root / 'scripts/native-seed-lock.json').write_text('{"chain":"native","sequence":3}\n')
+    (root / 'scripts/native-seed-chain.py').write_text(
+        'import sys\n'
+        'if sys.argv[1:2] == ["default"]:\n'
+        '    print("native")\n'
+        'elif sys.argv[1:2] == ["launch"]:\n'
+        '    print(" ".join(sys.argv[1:]))\n'
+        'else:\n'
+        '    raise SystemExit(2)\n'
+    )
+    shims = work / 'single-python-shims'
+    shims.mkdir()
+    py_calls = work / 'single-python.py.calls'
+    java_calls = work / 'single-python.java.calls'
+    (shims / 'python3').write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "$PY_CALLS"\nexec {sys.executable} "$@"\n'
+    )
+    (shims / 'python3').chmod(0o755)
+    (shims / 'java').write_text('#!/bin/sh\necho java >> "$JAVA_CALLS"\nexit 97\n')
+    (shims / 'java').chmod(0o755)
+    base_env = {
+        'PATH': str(shims) + ':/usr/bin:/bin',
+        'HOME': str(work),
+        'PY_CALLS': str(py_calls),
+        'JAVA_CALLS': str(java_calls),
+    }
+    for label, extra in (('default native lock', {}), ('explicit native chain', {'DAWN_SEED_CHAIN': 'native'})):
+        py_calls.unlink(missing_ok=True)
+        java_calls.unlink(missing_ok=True)
+        run = subprocess.run([str(root / 'bin/dawn'), '--version'],
+                             env=dict(base_env, **extra), capture_output=True, text=True)
+        assert run.returncode == 0 and run.stdout.strip() == 'launch -- --version', (label, run.returncode, run.stdout, run.stderr)
+        assert not java_calls.exists(), label + ' touched java'
+        recorded = py_calls.read_text().splitlines()
+        assert len(recorded) == 1, f'{label} spawned {len(recorded)} python3 processes: {recorded}'
+        assert 'launch -- --version' in recorded[0], recorded
+
+    # Real lock verification must still fail closed on a tampered native-prefix
+    # lock without creating build/native-toolchain or calling java, in one Python.
+    for kind in ('tampered', 'revoked', 'no-history'):
+        case_root = work / ('single-python-' + kind)
+        (case_root / 'bin').mkdir(parents=True)
+        lock_file = case_root / 'scripts/native-seed-lock.json'
+        lock_dir = lock_file.parent
+        lock_dir.mkdir(parents=True)
+        (case_root / 'bin/dawn').write_text(launcher_text)
+        (case_root / 'bin/dawn').chmod(0o755)
+        (case_root / 'scripts/seedjar.sh').write_text('')
+        for name in ('scripts/native-seed-chain.py', 'scripts/fetch_transport_core.py',
+                     'scripts/repo_env.py', 'scripts/repo.env',
+                     'scripts/native-seed-candidate-v0.104.0.json'):
+            shutil.copy2(ROOT / name, case_root / name)
+        shutil.copytree(ROOT / 'scripts/native_seed', case_root / 'scripts/native_seed')
+        lockchain.initial(lock_dir, case_root / 'scripts/native-seed-candidate-v0.104.0.json',
+                          c.digest(b'contract fixture, not a qualification receipt\n'))
+        lockchain.set_chain(lock_dir, 'native', 'single-python-contract')
+        if kind == 'tampered':
+            raw = lock_file.read_text()
+            assert raw.startswith('{"chain":"native",')
+            lock_file.write_text(raw.replace('"kind":"native-seed-lock"', '"kind": "native-seed-lock"', 1))
+        elif kind == 'revoked':
+            loaded = lockchain.load(lock_dir)
+            (case_root / 'scripts/native-seed-revoked.txt').write_text(
+                loaded.lock['seed']['sha256'] + ' revoked\n'
+            )
+        else:
+            shutil.rmtree(case_root / 'scripts/native-seed-history')
+        py_calls.unlink(missing_ok=True)
+        java_calls.unlink(missing_ok=True)
+        run = subprocess.run([str(case_root / 'bin/dawn'), '--version'],
+                             env=base_env, capture_output=True, text=True)
+        assert run.returncode != 0, (kind, run.stdout, run.stderr)
+        assert 'does not verify' in run.stderr and 'no fallback to jar' in run.stderr, (kind, run.stderr)
+        assert not java_calls.exists(), kind + ' touched java'
+        assert not (case_root / 'build/native-toolchain').exists(), kind + ' created cache dir'
+        assert len(py_calls.read_text().splitlines()) == 1, kind + ' spawned more than one python3'
+        # Explicit DAWN_SEED_CHAIN=jar over the same tampered native lock must
+        # also refuse without touching java.
+        java_calls.unlink(missing_ok=True)
+        jar_run = subprocess.run([str(case_root / 'bin/dawn'), '--version'],
+                                 env=dict(base_env, DAWN_SEED_CHAIN='jar'), capture_output=True, text=True)
+        assert jar_run.returncode != 0 and 'does not verify' in jar_run.stderr and not java_calls.exists(), (kind, jar_run.stderr)
+    print('OK native-default launch uses a single python3 exec and fails closed on tampered native locks', flush=True)
+
+
 
 def refused(action, code):
     try:
@@ -468,6 +567,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='native-launcher-test-') as work:
         work = Path(work)
         deployments(work)
+        single_python_native_launch(work)
         live_inputs(work)
         from native_seed.stat_cache_test import run as stat_controls
         stat_controls(work)
@@ -479,7 +579,7 @@ def main():
         dependency_controls(work)
         caches(work)
     if '--selftest' in sys.argv:
-        for mutant in ('java', 'dirty', 'fallback', 'marker', 'elf', 'locking', 'ctime', 'racy', 'cache-integrity', 'probe-clang', 'probe-gcc', 'probe-recipe', 'probe-racy', 'dep-included', 'dep-shadow', 'dep-unused', 'index-integrity', 'index-link', 'index-missing'):
+        for mutant in ('java', 'double-python', 'dirty', 'fallback', 'marker', 'elf', 'locking', 'ctime', 'racy', 'cache-integrity', 'probe-clang', 'probe-gcc', 'probe-recipe', 'probe-racy', 'dep-included', 'dep-shadow', 'dep-unused', 'index-integrity', 'index-link', 'index-missing'):
             run = subprocess.run([sys.executable, '-B', __file__, '--mutant', mutant],
                                  capture_output=True, text=True, timeout=60)
             assert run.returncode != 0 and ('AssertionError' in run.stderr), mutant + ' survived\n' + run.stdout + run.stderr
