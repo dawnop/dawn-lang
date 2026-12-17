@@ -4,13 +4,33 @@
 # The public leg checks the rendered call shapes and nearest-frame cap. Four
 # source mutants then compile and execute a private copy of selfhost: each must
 # fail the unit test that owns the rule, rather than merely stop compiling.
+#
+#   ./scripts/comptime-trace-contract/run.sh                    # everything
+#   ./scripts/comptime-trace-contract/run.sh --only remove-frame-cap
+#
+# Performance notes (zero test pruning or semantic weakening):
+# - Warm ./bin/dawn once and resolve its exact JDK via DAWN_LAUNCHER_PRINT_JAVA
+#   when DAWN_BIN is not overridden, avoiding repeated full-tree stamp walks.
+# - Run the 4 independent selfhost mutant builds and full test suites in
+#   parallel through a bounded worker pool (default min(sched_affinity, 4),
+#   overridable via DAWN_COMPTIME_TRACE_JOBS), isolating each mutant's
+#   `/tmp/dawn-selfhost-*` test scratch prefix and TMPDIR so concurrent runs
+#   cannot race on shared paths or leave files in /tmp.
+# - Use -XX:TieredStopAtLevel=1 on the compiler driver JVM to avoid C2 thread
+#   contention during concurrent selfhost compilations; `dawn test` still spawns
+#   each mutant's `dawn$TestMain` in a fresh child JVM with default runtime flags.
 set -euo pipefail
 
 # JVM CLI regression oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+custom_dawn=0
+if [ -n "${DAWN_BIN:-}" ]; then
+  custom_dawn=1
+fi
 dawn=${DAWN_BIN:-"$root/bin/dawn"}
+case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
 here="$root/scripts/comptime-trace-contract"
 work=$(mktemp -d "${TMPDIR:-/tmp}/comptime-trace-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -20,10 +40,43 @@ fail() {
   exit 1
 }
 
+only=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --only)
+      shift
+      [ $# -gt 0 ] || fail "--only needs a mutant name"
+      only=$1
+      ;;
+    *)
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+if [ -n "${DAWN_COMPTIME_TRACE_JOBS:-}" ]; then
+  case "$DAWN_COMPTIME_TRACE_JOBS" in
+    *[!0-9]*|0)
+      fail "DAWN_COMPTIME_TRACE_JOBS must be a positive integer, got '$DAWN_COMPTIME_TRACE_JOBS'"
+      ;;
+  esac
+fi
+
 require() {
   local needle=$1 file=$2
   grep -Fq "$needle" "$file" || fail "missing diagnostic text: $needle"
 }
+
+# Warm the launcher once so build/dawn-selfhost.jar is current before workers start.
+"$dawn" --version > /dev/null
+
+dawn_java=
+dawn_jar=
+if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+  dawn_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")
+  dawn_jar="$root/build/dawn-selfhost.jar"
+fi
 
 # The budget is a knob, not a claim: it has to land the FUEL const's failure
 # with the lambda `map` calls on top of the chain, and how many steps that
@@ -46,8 +99,15 @@ require() {
 # Measured, not reasoned: the window that satisfies every needle below is
 # 203-205, and this is its middle.
 cp "$here/trace.dawn" "$work/trace.dawn"
-if "$dawn" run --comptime-fuel=204 "$work/trace.dawn" > "$work/trace.out" 2>&1; then
-  fail "the diagnostic fixture unexpectedly compiled"
+if [ "$custom_dawn" -eq 0 ] && [ -n "$dawn_jar" ]; then
+  if "$dawn_java" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+      -jar "$dawn_jar" run --comptime-fuel=204 "$work/trace.dawn" > "$work/trace.out" 2>&1; then
+    fail "the diagnostic fixture unexpectedly compiled"
+  fi
+else
+  if "$dawn" run --comptime-fuel=204 "$work/trace.dawn" > "$work/trace.out" 2>&1; then
+    fail "the diagnostic fixture unexpectedly compiled"
+  fi
 fi
 
 require 'raise it with --comptime-fuel, or simplify the computation' "$work/trace.out"
@@ -82,85 +142,200 @@ if frames != expected:
 PY
 echo "PASS  comptime diagnostics preserve hints and bounded call identities"
 
-mutate() {
-  local name=$1 source=$2
-  python3 - "$name" "$source" <<'PY'
+cp -R "$root/compiler-plan" "$work/compiler-plan"
+ln -s "$root/packages" "$work/packages"
+
+selfhost_dir="$root/selfhost"
+
+python3 -B - \
+  "$selfhost_dir" "$work" "$dawn" "$dawn_java" "$dawn_jar" "$custom_dawn" "$only" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 
-name, source = sys.argv[1:]
-path = Path(source)
-text = path.read_text()
+(
+    selfhost_dir,
+    work,
+    dawn_bin,
+    dawn_java,
+    dawn_jar,
+    custom_dawn_str,
+    only,
+) = sys.argv[1:8]
 
-def replace_once(old: str, new: str) -> None:
-    global text
-    count = text.count(old)
-    if count != 1:
-        raise SystemExit(f"mutation anchor occurs {count} times: {old!r}")
-    text = text.replace(old, new)
+custom_dawn = custom_dawn_str == "1"
 
-if name == "overwrite-direct-hint":
-    start = text.index("fn call_named(")
-    end = text.index("# ---- intrinsics", start)
-    section = text[start:end]
-    old = "      call_cfun(icx, st1, env, cf, frame, no_caps, args)"
-    new = """      match call_cfun(icx, st1, env, cf, frame, no_caps, args) {
+MUTANTS = [
+    (
+        "overwrite-direct-hint",
+        "a standard helper keeps the fuel hint beside its inner and outer frames",
+    ),
+    (
+        "omit-default-frame",
+        "dynamic, impl, and default failures each carry their real frame",
+    ),
+    (
+        "omit-impl-frame",
+        "dynamic, impl, and default failures each carry their real frame",
+    ),
+    (
+        "remove-frame-cap",
+        "comptime call chains retain the nearest sixteen frames",
+    ),
+]
+
+SCRATCH_FILES = [
+    "src/lsp/server.dawn",
+    "src/driver/analyze.dawn",
+    "src/driver/stdlib.dawn",
+    "src/doc.dawn",
+]
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def resolve_jobs() -> int:
+    raw = os.environ.get("DAWN_COMPTIME_TRACE_JOBS", "")
+    if raw:
+        if not raw.isdigit() or int(raw) < 1:
+            fail(f"DAWN_COMPTIME_TRACE_JOBS must be a positive integer, got '{raw}'")
+        return int(raw)
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except AttributeError:
+        avail = os.cpu_count() or 1
+    return max(1, min(avail, 4))
+
+
+def mutate_interp(name: str, path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+
+    def replace_once(old: str, new: str) -> None:
+        nonlocal text
+        count = text.count(old)
+        if count != 1:
+            raise SystemExit(f"mutation anchor occurs {count} times: {old!r}")
+        text = text.replace(old, new)
+
+    if name == "overwrite-direct-hint":
+        start = text.index("fn call_named(")
+        end = text.index("# ---- intrinsics", start)
+        section = text[start:end]
+        old = "      call_cfun(icx, st1, env, cf, frame, no_caps, args)"
+        new = """      match call_cfun(icx, st1, env, cf, frame, no_caps, args) {
         Ok(value) -> Ok(value)
         Err(err) -> {
           let (st2, env2, ctl) = err
           match ctl {
             KErr(failure) -> Err((st2, env2, KErr(CtFailure {
               ..failure,
-              hint = \"raised inside the standard library function `\" ++ name ++ \"`\"
+              hint = "raised inside the standard library function `" ++ name ++ "`"
             })))
             _ -> Err(err)
           }
         }
       }"""
-    if section.count(old) != 1:
-        raise SystemExit("call_named mutation anchor drifted")
-    text = text[:start] + section.replace(old, new) + text[end:]
-elif name == "omit-default-frame":
-    replace_once(
-        "  let frame = FDefault(owner, trait_frame_name(icx, tid), tid, method)",
-        "  let frame = FDirect(owner, method)",
-    )
-elif name == "omit-impl-frame":
-    replace_once(
-        "  let frame = FImpl(owner, trait_frame_name(icx, tid), tid, ty_key(subject), m)",
-        "  let frame = FDirect(owner, m)",
-    )
-elif name == "remove-frame-cap":
-    replace_once("const MAX_FAILURE_FRAMES: Int = 16", "const MAX_FAILURE_FRAMES: Int = 100000")
-else:
-    raise SystemExit(f"unknown mutation: {name}")
+        if section.count(old) != 1:
+            raise SystemExit("call_named mutation anchor drifted")
+        text = text[:start] + section.replace(old, new) + text[end:]
+    elif name == "omit-default-frame":
+        replace_once(
+            "  let frame = FDefault(owner, trait_frame_name(icx, tid), tid, method)",
+            "  let frame = FDirect(owner, method)",
+        )
+    elif name == "omit-impl-frame":
+        replace_once(
+            "  let frame = FImpl(owner, trait_frame_name(icx, tid), tid, ty_key(subject), m)",
+            "  let frame = FDirect(owner, m)",
+        )
+    elif name == "remove-frame-cap":
+        replace_once(
+            "const MAX_FAILURE_FRAMES: Int = 16",
+            "const MAX_FAILURE_FRAMES: Int = 100000",
+        )
+    else:
+        raise SystemExit(f"unknown mutation: {name}")
 
-path.write_text(text)
+    path.write_text(text, encoding="utf-8")
+
+
+def isolate_scratch_paths(mutant_dir: Path, scratch_root: Path) -> None:
+    prefix = f'"{scratch_root}/dawn-selfhost-'
+    for rel in SCRATCH_FILES:
+        p = mutant_dir / rel
+        text = p.read_text(encoding="utf-8")
+        if '"/tmp/dawn-selfhost-' in text:
+            p.write_text(text.replace('"/tmp/dawn-selfhost-', prefix), encoding="utf-8")
+
+
+def run_mutant(name: str, expected: str) -> tuple[str, int, str]:
+    mdir = Path(work) / f"mutant-{name}"
+    scratch = Path(work) / f"tmp-{name}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(selfhost_dir, mdir)
+    mutate_interp(name, mdir / "src/ir/interp.dawn")
+    isolate_scratch_paths(mdir, scratch)
+
+    env = os.environ.copy()
+    env["TMPDIR"] = str(scratch)
+
+    if not custom_dawn and dawn_jar:
+        cmd = [
+            dawn_java,
+            "-XX:-UsePerfData",
+            "-XX:TieredStopAtLevel=1",
+            f"-Djava.io.tmpdir={scratch}",
+            "-jar",
+            dawn_jar,
+            "test",
+            str(mdir),
+        ]
+    else:
+        cmd = [dawn_bin, "test", str(mdir)]
+
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        env=env,
+    )
+    shutil.rmtree(mdir, ignore_errors=True)
+    shutil.rmtree(scratch, ignore_errors=True)
+    return name, proc.returncode, proc.stdout
+
+
+def main() -> None:
+    if only:
+        selected = [(n, e) for n, e in MUTANTS if n == only]
+        if not selected:
+            fail(f"--only names no mutant: {only}")
+    else:
+        selected = list(MUTANTS)
+
+    jobs = min(resolve_jobs(), len(selected))
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = [(name, expected, pool.submit(run_mutant, name, expected)) for name, expected in selected]
+        for name, expected, fut in futs:
+            _, rc, out = fut.result()
+            if rc == 0:
+                fail(f"{name} mutant stayed green")
+            failed_expected = any(
+                ln.startswith("FAIL  ") and expected in ln for ln in out.splitlines()
+            )
+            if not failed_expected:
+                sys.stderr.write(out)
+                fail(f"{name} mutant missed its intended selfhost test")
+            print(f"PASS  {name} mutant turns its comptime trace test red", flush=True)
+
+
+if __name__ == "__main__":
+    main()
 PY
-}
-
-expect_mutant_red() {
-  local name=$1 expected=$2 mutant="$work/mutant-$1"
-  cp -R "$root/selfhost" "$mutant"
-  mutate "$name" "$mutant/src/ir/interp.dawn"
-  if "$dawn" test "$mutant" > "$mutant.out" 2>&1; then
-    fail "$name mutant stayed green"
-  fi
-  if ! grep -Fq "$expected" "$mutant.out"; then
-    cat "$mutant.out" >&2
-    fail "$name mutant missed its intended selfhost test"
-  fi
-  echo "PASS  $name mutant turns its comptime trace test red"
-}
-
-cp -R "$root/compiler-plan" "$work/compiler-plan"
-ln -s "$root/packages" "$work/packages"
-
-expect_mutant_red overwrite-direct-hint \
-  'a standard helper keeps the fuel hint beside its inner and outer frames'
-expect_mutant_red omit-default-frame \
-  'dynamic, impl, and default failures each carry their real frame'
-expect_mutant_red omit-impl-frame \
-  'dynamic, impl, and default failures each carry their real frame'
-expect_mutant_red remove-frame-cap \
-  'comptime call chains retain the nearest sixteen frames'
