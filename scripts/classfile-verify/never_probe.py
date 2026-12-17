@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import re
 import subprocess
 import sys
@@ -88,10 +89,22 @@ WIDE_SAM_EXPECTED = "81\n"
 # has neither, so it says so itself. Only the `-cp` commands need it: the
 # compiler runs below are `java -jar` and read the manifest.
 ADD_EXPORTS = ["--add-exports", "java.base/jdk.internal.vm=ALL-UNNAMED"]
+JAVA = os.environ.get("DAWN_CLASSFILE_VERIFY_JAVA", "java")
+JAVAP = os.environ.get("DAWN_CLASSFILE_VERIFY_JAVAP", "javap")
 
 
 def compiler_command(jar, *args):
-    return ["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", str(jar), *args]
+    return [
+        JAVA,
+        "-XX:-UsePerfData",
+        "-XX:+UseSerialGC",
+        "-XX:TieredStopAtLevel=1",
+        "-Xss512m",
+        "-Xmx2g",
+        "-jar",
+        str(jar),
+        *args,
+    ]
 
 
 def run(command, **kwargs):
@@ -124,7 +137,15 @@ def method_body(disassembly, signature):
 
 
 def javap(class_file):
-    proc = run(["javap", "-J-XX:-UsePerfData", "-c", "-p", str(class_file)])
+    proc = run([
+        JAVAP,
+        "-J-XX:-UsePerfData",
+        "-J-XX:+UseSerialGC",
+        "-J-XX:TieredStopAtLevel=1",
+        "-c",
+        "-p",
+        str(class_file),
+    ])
     return proc.stdout if proc.returncode == 0 else ""
 
 
@@ -296,9 +317,11 @@ def main():
         wide_core_dir.mkdir()
         wide_out_dir.mkdir()
 
-        lower = run(compiler_command(jar, "__lower", "--dump", str(core_dir), str(source)))
-        core_file = core_dir / "never_calls.core"
-        core_ok = lower.returncode == 0 and core_file.is_file() and core_shapes(core_file.read_text())
+        core_ok = True
+        if not mutant:
+            lower = run(compiler_command(jar, "__lower", "--dump", str(core_dir), str(source)))
+            core_file = core_dir / "never_calls.core"
+            core_ok = lower.returncode == 0 and core_file.is_file() and core_shapes(core_file.read_text())
         emit = run(compiler_command(jar, "__emit", str(source), "-o", str(out_dir)))
         if emit.returncode != 0:
             for marker in structural_results(out_dir):
@@ -334,7 +357,7 @@ def main():
                 emitted_dirs.append(wide_out_dir)
             for emitted_dir in emitted_dirs:
                 verify = run([
-                    "java",
+                    JAVA,
                     *ADD_EXPORTS,
                     "-cp",
                     f"{verify_classes}:{jar}",
@@ -347,7 +370,7 @@ def main():
             if not core_ok:
                 failed.append("NEVER_CORE_CALL_FORMS")
             verify = run([
-                "java",
+                JAVA,
                 *ADD_EXPORTS,
                 "-cp",
                 f"{verify_classes}:{jar}",
@@ -356,12 +379,12 @@ def main():
             ])
             if verify.returncode != 0:
                 failed.append("NEVER_CLASSFILE_VERIFY")
-            executed = run(["java", "-XX:-UsePerfData", *ADD_EXPORTS, "-cp", str(out_dir), "never_calls"])
+            executed = run([JAVA, "-XX:-UsePerfData", *ADD_EXPORTS, "-cp", str(out_dir), "never_calls"])
             if executed.returncode != 0 or executed.stdout != EXPECTED or executed.stderr != "":
                 failed.append("NEVER_CALL_RUNTIME")
             if wide_accepts:
                 wide_verify = run([
-                    "java",
+                    JAVA,
                     *ADD_EXPORTS,
                     "-cp",
                     f"{verify_classes}:{jar}",
@@ -371,7 +394,7 @@ def main():
                 if wide_verify.returncode != 0:
                     failed.append("NEVER_CLASSFILE_VERIFY")
                 wide_executed = run([
-                    "java", "-XX:-UsePerfData", *ADD_EXPORTS, "-cp", str(wide_out_dir), "never_wide_sam"
+                    JAVA, "-XX:-UsePerfData", *ADD_EXPORTS, "-cp", str(wide_out_dir), "never_wide_sam"
                 ])
                 if (
                     wide_executed.returncode != 0

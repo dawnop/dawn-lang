@@ -83,6 +83,119 @@ esac
 
 ./bin/dawn --version > /dev/null
 
+java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
+javap_bin="$(dirname "$java_bin")/javap"
+if [ ! -x "$javap_bin" ]; then
+  javap_bin="javap"
+fi
+export DAWN_CLASSFILE_VERIFY_JAVA="$java_bin"
+export DAWN_CLASSFILE_VERIFY_JAVAP="$javap_bin"
+
+# Compiler-only JVM flags: C1 + SerialGC measured fastest under 4-way
+# concurrency while emitting byte-identical classfiles. Verify,
+# ControlFreightCheck, and emitted-program executions keep their original flags.
+compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
+run_dawn() {
+  DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+}
+
+detect_cpus() {
+  if command -v nproc > /dev/null 2>&1; then
+    nproc
+  elif command -v getconf > /dev/null 2>&1; then
+    getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4
+  else
+    echo 4
+  fi
+}
+
+if [ -n "${DAWN_CLASSFILE_VERIFY_JOBS:-}" ]; then
+  case "$DAWN_CLASSFILE_VERIFY_JOBS" in
+    ''|*[!0-9]*|0)
+      echo "FAIL: DAWN_CLASSFILE_VERIFY_JOBS must be a positive integer, got '$DAWN_CLASSFILE_VERIFY_JOBS'" >&2
+      exit 2
+      ;;
+  esac
+  verify_jobs="$DAWN_CLASSFILE_VERIFY_JOBS"
+else
+  verify_jobs="$(detect_cpus)"
+  if [ "$verify_jobs" -gt 8 ]; then
+    verify_jobs=8
+  fi
+  if [ "$verify_jobs" -lt 1 ]; then
+    verify_jobs=1
+  fi
+fi
+
+if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || \
+    { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 3 ]; }; then
+  has_wait_n=1
+else
+  has_wait_n=0
+fi
+
+pool_pids=()
+
+pool_wait_one() {
+  while [ "${#pool_pids[@]}" -ge "$verify_jobs" ]; do
+    if [ "$has_wait_n" = 1 ]; then
+      wait -n 2>/dev/null || true
+    else
+      sleep 0.1
+    fi
+    local alive=() pid
+    for pid in "${pool_pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive+=("$pid")
+      fi
+    done
+    pool_pids=("${alive[@]}")
+  done
+}
+
+# Run each task inside an inner strict subshell so `set -euo pipefail` stays
+# active, while the outer subshell always records the exact exit status to
+# `$dir/rc`. Callers drain and inspect every `.rc` in declaration order.
+pool_spawn() {
+  local dir=$1
+  shift
+  mkdir -p "$dir"
+  pool_wait_one
+  (
+    set +e
+    ( set -euo pipefail; "$@" ) > "$dir/out" 2> "$dir/err"
+    printf '%s\n' "$?" > "$dir/rc"
+  ) &
+  pool_pids+=("$!")
+}
+
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  pool_pids=()
+}
+
+task_replay() {
+  local dir=$1
+  local label=$2
+  local rc=""
+  if [ -f "$dir/rc" ]; then
+    rc="$(cat "$dir/rc")"
+  fi
+  if [ -s "$dir/out" ]; then
+    cat "$dir/out"
+  fi
+  if [ -s "$dir/err" ]; then
+    cat "$dir/err" >&2
+  fi
+  if [ "$rc" != 0 ]; then
+    echo "FAIL: task $label exited with status ${rc:-missing}" >&2
+    return 1
+  fi
+}
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -129,12 +242,12 @@ new_never_mutant() {
 }
 
 build_never_mutant() {
-  if ! ./bin/dawn build "$never_mutant/selfhost" -o "$never_mutant/compiler.jar" \
+  if ! run_dawn build "$never_mutant/selfhost" -o "$never_mutant/compiler.jar" \
       > "$never_mutant/build.out" 2>&1; then
     cat "$never_mutant/build.out" >&2
     never_die "$1 mutant did not compile"
   fi
-  if ! java -XX:-UsePerfData -jar "$never_mutant/compiler.jar" --version \
+  if ! "$java_bin" -XX:-UsePerfData -jar "$never_mutant/compiler.jar" --version \
       > "$never_mutant/version.out" 2>&1; then
     cat "$never_mutant/version.out" >&2
     never_die "$1 mutant jar did not answer --version"
@@ -158,88 +271,177 @@ expect_never_marker() {
   echo "PASS  $name compiles, then turns only $marker red"
 }
 
+run_statement_mutant_task() {
+  new_never_mutant omit-statement-fallthrough
+  build_never_mutant omit-statement-fallthrough
+  if python3 scripts/classfile-verify/statement_probe.py "$never_mutant/compiler.jar" "$work" \
+      > "$never_mutant/probe.out" 2>&1; then
+    never_die "statement fallthrough mutant stayed green"
+  fi
+  if ! grep -qx 'ASSERT: NEVER_STATEMENT_FLOW' "$never_mutant/probe.out"; then
+    cat "$never_mutant/probe.out" >&2
+    never_die "statement fallthrough mutant missed its owning assertion"
+  fi
+  echo "PASS  statement fallthrough mutant compiles, then fails NEVER_STATEMENT_FLOW"
+}
+
+run_never_mutant_task() {
+  local name=$1
+  local marker=$2
+  local probe_mode=${3:---mutant}
+  new_never_mutant "$name"
+  build_never_mutant "$name"
+  expect_never_marker "$name" "$marker" "$probe_mode"
+}
+
 run_never_mutants() {
+  local tasks_dir="$work/never-tasks"
+  local ordered_tasks=()
+  local specs=(
+    "reject-wide-sam-bottom:NEVER_WIDE_SAM_ACCEPTANCE:--mutant"
+    "use-pop-for-wide-bottom:NEVER_WIDE_SAM_ADAPTER_TERMINATION:--mutant"
+    "omit-direct-bottom:NEVER_DIRECT_CALL_TERMINATION:--mutant"
+    "omit-dynamic-bottom:NEVER_DYNAMIC_CALL_TERMINATION:--mutant"
+    "omit-impl-bottom:NEVER_IMPL_CALL_TERMINATION:--mutant"
+    "omit-default-bottom:NEVER_DEFAULT_CALL_TERMINATION:--mutant"
+    "omit-trait-bottom:NEVER_TRAIT_CALL_TERMINATION:--mutant"
+    "omit-dictionary-bottom:NEVER_DICTIONARY_TERMINATION:--mutant"
+    "omit-closure-bottom:NEVER_CLOSURE_TERMINATION:--mutant"
+    "omit-sam-bridge-bottom:NEVER_SAM_BRIDGE_TERMINATION:--mutant"
+    "omit-sam-adapter-bottom:NEVER_SAM_ADAPTER_TERMINATION:--mutant"
+    "return-from-object-sam-adapter:NEVER_SAM_ADAPTER_TERMINATION:--verified-mutant"
+    "return-from-wide-sam-adapter:NEVER_WIDE_SAM_ADAPTER_TERMINATION:--verified-mutant"
+  )
 
-python3 "$never_probe" "$root/build/dawn-selfhost.jar" "$work"
+  # Launch longest tasks first (13 Never mutants, then statement mutant, then
+  # clean probes) to minimize tail idle time; replay in declaration order.
+  local spec name marker probe_mode
+  for spec in "${specs[@]}"; do
+    IFS=: read -r name marker probe_mode <<< "$spec"
+    pool_spawn "$tasks_dir/$name" run_never_mutant_task "$name" "$marker" "$probe_mode"
+  done
+  pool_spawn "$tasks_dir/omit-statement-fallthrough" run_statement_mutant_task
+  pool_spawn "$tasks_dir/clean-never" python3 "$never_probe" "$root/build/dawn-selfhost.jar" "$work"
+  pool_spawn "$tasks_dir/clean-statement" python3 scripts/classfile-verify/statement_probe.py "$root/build/dawn-selfhost.jar" "$work"
+  pool_drain
 
-python3 scripts/classfile-verify/statement_probe.py "$root/build/dawn-selfhost.jar" "$work"
-new_never_mutant omit-statement-fallthrough
-build_never_mutant omit-statement-fallthrough
-if python3 scripts/classfile-verify/statement_probe.py "$never_mutant/compiler.jar" "$work" \
-    > "$never_mutant/probe.out" 2>&1; then
-  never_die "statement fallthrough mutant stayed green"
-fi
-if ! grep -qx 'ASSERT: NEVER_STATEMENT_FLOW' "$never_mutant/probe.out"; then
-  cat "$never_mutant/probe.out" >&2
-  never_die "statement fallthrough mutant missed its owning assertion"
-fi
-echo "PASS  statement fallthrough mutant compiles, then fails NEVER_STATEMENT_FLOW"
+  ordered_tasks=(clean-never clean-statement omit-statement-fallthrough)
+  for spec in "${specs[@]}"; do
+    IFS=: read -r name _ _ <<< "$spec"
+    ordered_tasks+=("$name")
+  done
 
-new_never_mutant reject-wide-sam-bottom
-build_never_mutant reject-wide-sam-bottom
-expect_never_marker reject-wide-sam-bottom NEVER_WIDE_SAM_ACCEPTANCE
+  local failed=0 t
+  for t in "${ordered_tasks[@]}"; do
+    if ! task_replay "$tasks_dir/$t" "$t"; then
+      failed=1
+    fi
+  done
+  if [ "$failed" != 0 ]; then
+    exit 1
+  fi
+}
 
-new_never_mutant use-pop-for-wide-bottom
-build_never_mutant use-pop-for-wide-bottom
-expect_never_marker use-pop-for-wide-bottom NEVER_WIDE_SAM_ADAPTER_TERMINATION
+build_operand_mutant() {
+  local operand_started
+  operand_started=$(date +%s)
+  build_never_mutant "$1"
+  echo "TIME: $1 compiler build $(( $(date +%s) - operand_started ))s"
+}
 
-new_never_mutant omit-direct-bottom
-build_never_mutant omit-direct-bottom
-expect_never_marker omit-direct-bottom NEVER_DIRECT_CALL_TERMINATION
+expect_operand_frame_failure() {
+  local fixture="$1"
+  local output="$never_mutant/$(basename "$fixture").out"
+  if "$java_bin" "${compiler_jvm_opts[@]}" -jar "$never_mutant/compiler.jar" __emit \
+      --std "$root/std" "$fixture" -o "$never_mutant/emit" > "$output" 2>&1; then
+    never_die "LOOP_OPERAND_STACK: the unspilled emitter accepted $fixture"
+  fi
+  if ! grep -q 'java.lang.ArrayIndexOutOfBoundsException' "$output" || \
+      ! grep -q 'org.objectweb.asm.Frame.merge' "$output"; then
+    cat "$output" >&2
+    never_die "LOOP_OPERAND_STACK: $fixture failed for a different reason"
+  fi
+}
 
-new_never_mutant omit-dynamic-bottom
-build_never_mutant omit-dynamic-bottom
-expect_never_marker omit-dynamic-bottom NEVER_DYNAMIC_CALL_TERMINATION
+run_corpus_entry_task() {
+  local t="$1"
+  local out="$work/emit/${t//\//_}"
+  mkdir -p "$out"
+  run_dawn __emit "$t" -o "$out" > /dev/null
+  # the toolchain jar (and its lib/) sit on the parent class path: selfhost's
+  # own classes reference the vendored ASM and coursier types
+  "$java_bin" -XX:-UsePerfData "${add_exports[@]}" -cp "$work:$root/build/dawn-selfhost.jar" Verify "$out" \
+    | sed "s|^|  $t: |"
+}
 
-new_never_mutant omit-impl-bottom
-build_never_mutant omit-impl-bottom
-expect_never_marker omit-impl-bottom NEVER_IMPL_CALL_TERMINATION
+run_operand_mutant_task() {
+  local name="$1"
+  local fixture="$2"
+  new_never_mutant "$name"
+  build_operand_mutant "$name"
+  expect_operand_frame_failure "$fixture"
+}
 
-new_never_mutant omit-default-bottom
-build_never_mutant omit-default-bottom
-expect_never_marker omit-default-bottom NEVER_DEFAULT_CALL_TERMINATION
+run_init_clean_task() {
+  local init_fixture="$1"
+  "$java_bin" "${compiler_jvm_opts[@]}" "${add_exports[@]}" \
+    -cp "$root/build/dawn-selfhost.jar:$work/operand-probe.jar" main \
+    __emit --std "$root/std" "$init_fixture" -o "$work/init-classes" > /dev/null
+  "$java_bin" -XX:-UsePerfData "${add_exports[@]}" \
+    -cp "$work:$root/build/dawn-selfhost.jar:$work/operand-probe.jar" \
+    Verify "$work/init-classes"
+  run_dawn run --cp "$work/operand-probe.jar" "$init_fixture" -- control > "$work/init-control.out"
+  diff -u scripts/classfile-verify/constructor_init_control.expect "$work/init-control.out"
+  run_dawn run --cp "$work/operand-probe.jar" "$init_fixture" > "$work/init-jumps.out"
+  diff -u scripts/classfile-verify/constructor_init.expect "$work/init-jumps.out"
+}
 
-new_never_mutant omit-trait-bottom
-build_never_mutant omit-trait-bottom
-expect_never_marker omit-trait-bottom NEVER_TRAIT_CALL_TERMINATION
+run_init_mutant_task() {
+  local init_fixture="$1"
+  new_never_mutant late-java-constructor-init
+  build_operand_mutant late-java-constructor-init
+  "$java_bin" "${compiler_jvm_opts[@]}" -jar "$never_mutant/compiler.jar" run \
+    --cp "$work/operand-probe.jar" "$init_fixture" > "$work/init-mutant.out"
+  if diff -q scripts/classfile-verify/constructor_init.expect "$work/init-mutant.out" > /dev/null; then
+    never_die "JAVA_NEW_ORDER: the delayed NEW mutant preserved initialization order"
+  fi
+  if [ "$(head -n 1 "$work/init-mutant.out")" != 'argument -1' ]; then
+    cat "$work/init-mutant.out" >&2
+    never_die "JAVA_NEW_ORDER: the mutant failed for a different reason"
+  fi
+  echo "OK: JAVA_NEW_ORDER preserves initialization before escaping argument effects"
+}
 
-new_never_mutant omit-dictionary-bottom
-build_never_mutant omit-dictionary-bottom
-expect_never_marker omit-dictionary-bottom NEVER_DICTIONARY_TERMINATION
+run_control_exec_task() {
+  run_dawn run scripts/spike-native/ctl_resume.dawn > "$work/control.out"
+  cmp scripts/spike-native/ctl_resume.expect "$work/control.out"
+  run_dawn run scripts/classfile-verify/control_foreign.dawn > "$work/control-foreign.out"
+  test "$(cat "$work/control-foreign.out")" = ok
+}
 
-new_never_mutant omit-closure-bottom
-build_never_mutant omit-closure-bottom
-expect_never_marker omit-closure-bottom NEVER_CLOSURE_TERMINATION
-
-new_never_mutant omit-sam-bridge-bottom
-build_never_mutant omit-sam-bridge-bottom
-expect_never_marker omit-sam-bridge-bottom NEVER_SAM_BRIDGE_TERMINATION
-
-new_never_mutant omit-sam-adapter-bottom
-build_never_mutant omit-sam-adapter-bottom
-expect_never_marker omit-sam-adapter-bottom NEVER_SAM_ADAPTER_TERMINATION
-
-new_never_mutant return-from-object-sam-adapter
-build_never_mutant return-from-object-sam-adapter
-expect_never_marker return-from-object-sam-adapter \
-  NEVER_SAM_ADAPTER_TERMINATION --verified-mutant
-
-new_never_mutant return-from-wide-sam-adapter
-build_never_mutant return-from-wide-sam-adapter
-expect_never_marker return-from-wide-sam-adapter \
-  NEVER_WIDE_SAM_ADAPTER_TERMINATION --verified-mutant
-
+run_loop_exec_task() {
+  local loop_fixture="$1"
+  local loop_java_fixture="$2"
+  run_dawn run "$loop_fixture" > "$work/loop-operand.out"
+  diff -u scripts/spike-native/loop_operand.expect "$work/loop-operand.out"
+  run_dawn test "$loop_java_fixture"
 }
 
 run_corpus_checks() {
-
-python3 scripts/classfile-verify/sam_values_probe.py "$root/build/dawn-selfhost.jar" "$work" --mutants
-
+local tasks_dir="$work/verify-tasks"
 fail=0
 java_tail_fixture=scripts/classfile-verify/java_tail_unit.dawn
 generic_fn_value_fixture=scripts/classfile-verify/generic_fn_value.dawn
 loop_operand_fixture=scripts/spike-native/loop_operand.dawn
 loop_operand_java_fixture=scripts/classfile-verify/loop_operand_java.dawn
+init_fixture=scripts/classfile-verify/constructor_init.dawn
+
+# NEW is an observable class-initialization boundary, not only a stack value.
+# Compile the Java probe jar upfront so both the clean check and the delayed
+# NEW mutant can run inside the same bounded worker pool.
+javac --release 21 -d "$work/operand-probe" scripts/classfile-verify/InitOrder.java
+jar cf "$work/operand-probe.jar" -C "$work/operand-probe" .
+
 # examples/interop/interop.dawn is here for check 1, and it is the only corpus entry
 # that exercises it in this direction: `Path.of` and `List.of` are static
 # methods declared on JDK *interfaces*, so the call sites emit `invokestatic`
@@ -281,16 +483,45 @@ corpus+=(scripts/classfile-verify/control_foreign.dawn scripts/classfile-verify/
 corpus+=(scripts/classfile-verify/control_erased.dawn scripts/classfile-verify/control_trait.dawn)
 corpus+=("$generic_fn_value_fixture" "$java_tail_fixture")
 corpus+=("$loop_operand_fixture" "$loop_operand_java_fixture")
+
+# Wave 1: schedule all independent selfhost mutant builds, corpus emits+Verify,
+# and standalone fixture runs across the bounded pool (longest jobs first).
+pool_spawn "$tasks_dir/sam-mutant-bytes" python3 scripts/classfile-verify/sam_values_probe.py \
+  "$root/build/dawn-selfhost.jar" "$work" --mutant-only bytes
+pool_spawn "$tasks_dir/sam-mutant-narrow" python3 scripts/classfile-verify/sam_values_probe.py \
+  "$root/build/dawn-selfhost.jar" "$work" --mutant-only narrow
+pool_spawn "$tasks_dir/mutant-unspilled-loop" run_operand_mutant_task \
+  unspilled-loop-operands "$loop_operand_fixture"
+pool_spawn "$tasks_dir/mutant-unspilled-java" run_operand_mutant_task \
+  unspilled-java-operands "$loop_operand_java_fixture"
+pool_spawn "$tasks_dir/mutant-late-init" run_init_mutant_task "$init_fixture"
+
 for t in "${corpus[@]}"; do
-  out="$work/emit/${t//\//_}"
-  mkdir -p "$out"
-  ./bin/dawn __emit "$t" -o "$out" > /dev/null
-  # the toolchain jar (and its lib/) sit on the parent class path: selfhost's
-  # own classes reference the vendored ASM and coursier types
-  if java -XX:-UsePerfData "${add_exports[@]}" -cp "$work:$root/build/dawn-selfhost.jar" Verify "$out" \
-      | sed "s|^|  $t: |"; then
-    :
-  else
+  pool_spawn "$tasks_dir/corpus-${t//\//_}" run_corpus_entry_task "$t"
+done
+
+pool_spawn "$tasks_dir/sam-clean" python3 scripts/classfile-verify/sam_values_probe.py \
+  "$root/build/dawn-selfhost.jar" "$work"
+pool_spawn "$tasks_dir/control-exec" run_control_exec_task
+pool_spawn "$tasks_dir/java-tail" run_dawn test "$java_tail_fixture"
+pool_spawn "$tasks_dir/generic-fn-value" run_dawn test "$generic_fn_value_fixture"
+pool_spawn "$tasks_dir/loop-exec" run_loop_exec_task "$loop_operand_fixture" "$loop_operand_java_fixture"
+pool_spawn "$tasks_dir/init-clean" run_init_clean_task "$init_fixture"
+pool_drain
+
+task_replay "$tasks_dir/sam-clean" "sam-clean" || exit 1
+task_replay "$tasks_dir/sam-mutant-bytes" "sam-mutant-bytes" || exit 1
+task_replay "$tasks_dir/sam-mutant-narrow" "sam-mutant-narrow" || exit 1
+
+for t in "${corpus[@]}"; do
+  local cdir="$tasks_dir/corpus-${t//\//_}"
+  if [ -s "$cdir/out" ]; then
+    cat "$cdir/out"
+  fi
+  if [ -s "$cdir/err" ]; then
+    cat "$cdir/err" >&2
+  fi
+  if [ ! -f "$cdir/rc" ] || [ "$(cat "$cdir/rc")" != 0 ]; then
     fail=1
   fi
 done
@@ -304,7 +535,7 @@ echo "OK: every emitted class links, and every reference it names resolves and i
 # The export above is needed by the corpora that reach the control runtime,
 # not by merely importing a declaration from std. Both directions are held
 # against emitted program references, independently of reach.Live's answer.
-java -XX:-UsePerfData -cp "$work" ControlFreightCheck "$work"/emit/*
+"$java_bin" -XX:-UsePerfData -cp "$work" ControlFreightCheck "$work"/emit/*
 quiet="$work/emit/examples_text_chars.dawn"
 unused="$work/emit/scripts_classfile-verify_control_unused.dawn"
 suspends="$work/emit/scripts_spike-native_ctl_resume.dawn"
@@ -341,7 +572,7 @@ for name in Ctl CtlCont CtlK; do
   rm "$missing_ctl/dawn/rt/$name.class"
 done
 for mutant in "$extra_ctl" "$missing_ctl"; do
-  if java -XX:-UsePerfData -cp "$work" ControlFreightCheck "$mutant" > "$mutant.log" 2>&1; then
+  if "$java_bin" -XX:-UsePerfData -cp "$work" ControlFreightCheck "$mutant" > "$mutant.log" 2>&1; then
     echo "FAIL: CONTROL_FREIGHT accepted artifact mutant $mutant" >&2
     exit 1
   fi
@@ -355,103 +586,48 @@ string_ctl="$work/control-string"
 mkdir -p "$signature_ctl" "$string_ctl"
 javac -cp "$suspends" -d "$signature_ctl" scripts/classfile-verify/ControlSignatureFixture.java
 javac -d "$string_ctl" scripts/classfile-verify/ControlStringFixture.java
-if java -XX:-UsePerfData -cp "$work" ControlFreightCheck "$signature_ctl" > "$signature_ctl.log" 2>&1; then
+if "$java_bin" -XX:-UsePerfData -cp "$work" ControlFreightCheck "$signature_ctl" > "$signature_ctl.log" 2>&1; then
   echo "FAIL: CONTROL_FREIGHT ignored declaration-only runtime descriptors" >&2
   exit 1
 fi
 grep -q '^CONTROL_FREIGHT FAIL:' "$signature_ctl.log"
-java -XX:-UsePerfData -cp "$work" ControlFreightCheck "$string_ctl"
+"$java_bin" -XX:-UsePerfData -cp "$work" ControlFreightCheck "$string_ctl"
 mkdir -p "$signature_ctl/dawn/rt" "$string_ctl/dawn/rt"
 for name in Ctl CtlCont CtlK; do
   cp "$suspends/dawn/rt/$name.class" "$signature_ctl/dawn/rt/$name.class"
   cp "$suspends/dawn/rt/$name.class" "$string_ctl/dawn/rt/$name.class"
 done
-java -XX:-UsePerfData -cp "$work" ControlFreightCheck "$signature_ctl"
-if java -XX:-UsePerfData -cp "$work" ControlFreightCheck "$string_ctl" > "$string_ctl.log" 2>&1; then
+"$java_bin" -XX:-UsePerfData -cp "$work" ControlFreightCheck "$signature_ctl"
+if "$java_bin" -XX:-UsePerfData -cp "$work" ControlFreightCheck "$string_ctl" > "$string_ctl.log" 2>&1; then
   echo "FAIL: CONTROL_FREIGHT treated an ordinary string as a runtime reference" >&2
   exit 1
 fi
 grep -q '^CONTROL_FREIGHT FAIL:' "$string_ctl.log"
-./bin/dawn run scripts/spike-native/ctl_resume.dawn > "$work/control.out"
-cmp scripts/spike-native/ctl_resume.expect "$work/control.out"
-./bin/dawn run scripts/classfile-verify/control_foreign.dawn > "$work/control-foreign.out"
-test "$(cat "$work/control-foreign.out")" = ok
+task_replay "$tasks_dir/control-exec" "control-exec" || exit 1
 echo "OK: both control freight mutants rejected; live suspensions still run"
 
-./bin/dawn test "$java_tail_fixture"
+task_replay "$tasks_dir/java-tail" "java-tail" || exit 1
 echo "OK: Java Unit-tail results are evaluated, discarded, and runnable"
 
 # Executed as well as verified: the return crossing has an answer. A wrapper
 # that verifies but unboxes the wrong slot is legal bytes, so the link check
 # above is not the whole of what this fixture claims.
-./bin/dawn test "$generic_fn_value_fixture"
+task_replay "$tasks_dir/generic-fn-value" "generic-fn-value" || exit 1
 echo "OK: a generic function value crosses erasure with the right answers"
 
-./bin/dawn run "$loop_operand_fixture" > "$work/loop-operand.out"
-diff -u scripts/spike-native/loop_operand.expect "$work/loop-operand.out"
-./bin/dawn test "$loop_operand_java_fixture"
+task_replay "$tasks_dir/loop-exec" "loop-exec" || exit 1
 echo "OK: loop operands preserve pending values, conversions and evaluation order"
 
 # The previous emitter must fail on the same programs, and specifically at
 # ASM frame merging: an unrelated checker/build error is not this regression.
-build_operand_mutant() {
-  local operand_started
-  operand_started=$(date +%s)
-  build_never_mutant "$1"
-  echo "TIME: $1 compiler build $(( $(date +%s) - operand_started ))s"
-}
-new_never_mutant unspilled-loop-operands
-build_operand_mutant unspilled-loop-operands
-
-expect_operand_frame_failure() {
-  local fixture="$1"
-  local output="$never_mutant/$(basename "$fixture").out"
-  if java -XX:-UsePerfData -Xss512m -jar "$never_mutant/compiler.jar" __emit \
-      --std "$root/std" "$fixture" -o "$never_mutant/emit" > "$output" 2>&1; then
-    never_die "LOOP_OPERAND_STACK: the unspilled emitter accepted $fixture"
-  fi
-  if ! grep -q 'java.lang.ArrayIndexOutOfBoundsException' "$output" || \
-      ! grep -q 'org.objectweb.asm.Frame.merge' "$output"; then
-    cat "$output" >&2
-    never_die "LOOP_OPERAND_STACK: $fixture failed for a different reason"
-  fi
-}
-expect_operand_frame_failure "$loop_operand_fixture"
-
+task_replay "$tasks_dir/mutant-unspilled-loop" "unspilled-loop-operands" || exit 1
 # The Java path is a separate obligation: keep Core preparation enabled so
 # the pure-call snapshot test cannot be what turns this mutant red.
-new_never_mutant unspilled-java-operands
-build_operand_mutant unspilled-java-operands
-expect_operand_frame_failure "$loop_operand_java_fixture"
+task_replay "$tasks_dir/mutant-unspilled-java" "unspilled-java-operands" || exit 1
 echo "OK: LOOP_OPERAND_STACK mutant reproduces the original ASM frame failure"
 
-# NEW is an observable class-initialization boundary, not only a stack value.
-# Keep the uninitialized receiver in a local across real continue/break paths,
-# and ask both the verifier and an independent Java initializer about it.
-javac --release 21 -d "$work/operand-probe" scripts/classfile-verify/InitOrder.java
-jar cf "$work/operand-probe.jar" -C "$work/operand-probe" .
-init_fixture=scripts/classfile-verify/constructor_init.dawn
-java -XX:-UsePerfData -Xss512m "${add_exports[@]}" -cp "$root/build/dawn-selfhost.jar:$work/operand-probe.jar" main \
-  __emit --std "$root/std" "$init_fixture" -o "$work/init-classes" > /dev/null
-java -XX:-UsePerfData "${add_exports[@]}" -cp "$work:$root/build/dawn-selfhost.jar:$work/operand-probe.jar" \
-  Verify "$work/init-classes"
-./bin/dawn run --cp "$work/operand-probe.jar" "$init_fixture" -- control > "$work/init-control.out"
-diff -u scripts/classfile-verify/constructor_init_control.expect "$work/init-control.out"
-./bin/dawn run --cp "$work/operand-probe.jar" "$init_fixture" > "$work/init-jumps.out"
-diff -u scripts/classfile-verify/constructor_init.expect "$work/init-jumps.out"
-
-new_never_mutant late-java-constructor-init
-build_operand_mutant late-java-constructor-init
-java -XX:-UsePerfData -Xss512m -jar "$never_mutant/compiler.jar" run --cp "$work/operand-probe.jar" \
-  "$init_fixture" > "$work/init-mutant.out"
-if diff -q scripts/classfile-verify/constructor_init.expect "$work/init-mutant.out" > /dev/null; then
-  never_die "JAVA_NEW_ORDER: the delayed NEW mutant preserved initialization order"
-fi
-if [ "$(head -n 1 "$work/init-mutant.out")" != 'argument -1' ]; then
-  cat "$work/init-mutant.out" >&2
-  never_die "JAVA_NEW_ORDER: the mutant failed for a different reason"
-fi
-echo "OK: JAVA_NEW_ORDER preserves initialization before escaping argument effects"
+task_replay "$tasks_dir/init-clean" "constructor-init" || exit 1
+task_replay "$tasks_dir/mutant-late-init" "late-java-constructor-init" || exit 1
 
 # The second mutant, and the one selftest.sh cannot be. Its fixtures live in
 # pkgA/pkgB, names the toolchain jar does not carry, so they would have stayed
@@ -464,7 +640,7 @@ echo "OK: JAVA_NEW_ORDER preserves initialization before escaping argument effec
 mut="$work/corpus-mutant"
 cp -r "$work/emit/selfhost" "$mut"
 scripts/classfile-verify/privatise.py "$mut/dawn/rt/Strings.class" join
-if java -XX:-UsePerfData "${add_exports[@]}" -cp "$work:$root/build/dawn-selfhost.jar" Verify "$mut" \
+if "$java_bin" -XX:-UsePerfData "${add_exports[@]}" -cp "$work:$root/build/dawn-selfhost.jar" Verify "$mut" \
     > /dev/null 2>&1; then
   echo "FAIL: the gate passed a corpus with a private dawn/rt/Strings.join in it," >&2
   echo "      so its verdict on the real corpora carries no information" >&2
@@ -476,16 +652,9 @@ scripts/constpool-scan.py "$work/emit"
 
 }
 
-# A method that needs more than 255 argument slots is a class the JVM will not
-# load, and `dawn build` used to print `wrote ...jar` for it. Each refused case
-# is the 256-slot twin of an accepted 255-slot one (slot_cases.py), so the
-# refusal is checked from both sides: it fires where it should, and nowhere
-# near it. A refused build must fail, write no jar, and point at the line of the
-# declaration it came from.
-run_slot_limit() {
-  local cases="$work/slot-cases"
-  python3 scripts/classfile-verify/slot_cases.py "$cases"
-  ./bin/dawn run "$cases/accept.dawn" > "$cases/accept.out" 2> "$cases/accept.err" || {
+run_slot_accept_task() {
+  local cases="$1"
+  run_dawn run "$cases/accept.dawn" > "$cases/accept.out" 2> "$cases/accept.err" || {
     cat "$cases/accept.err" >&2
     echo "FAIL: a method at exactly 255 argument slots must still compile and run" >&2
     exit 1
@@ -495,24 +664,49 @@ run_slot_limit() {
     echo "FAIL: the 255-slot programs printed something else" >&2
     exit 1
   fi
-  local name line
+}
+
+run_slot_refused_task() {
+  local cases="$1" name="$2" line="$3"
+  local src="$cases/refused/$name.dawn" jar="$cases/refused/$name.jar"
+  if run_dawn build "$src" -o "$jar" > "$cases/$name.out" 2> "$cases/$name.err"; then
+    echo "FAIL: slot case $name (256 slots) built a jar" >&2
+    exit 1
+  fi
+  if [ -e "$jar" ]; then
+    echo "FAIL: slot case $name was refused but left a jar behind" >&2
+    exit 1
+  fi
+  if ! grep -q 'JVM argument slots, but a method can take at most 255' "$cases/$name.err" || \
+      ! grep -Eq -- "--> .*$name\\.dawn:$line:" "$cases/$name.err"; then
+    cat "$cases/$name.err" >&2
+    echo "FAIL: slot case $name was not refused with a message at line $line" >&2
+    exit 1
+  fi
+}
+
+# A method that needs more than 255 argument slots is a class the JVM will not
+# load, and `dawn build` used to print `wrote ...jar` for it. Each refused case
+# is the 256-slot twin of an accepted 255-slot one (slot_cases.py), so the
+# refusal is checked from both sides: it fires where it should, and nowhere
+# near it. A refused build must fail, write no jar, and point at the line of the
+# declaration it came from.
+run_slot_limit() {
+  local cases="$work/slot-cases"
+  local tasks_dir="$work/slot-tasks"
+  python3 scripts/classfile-verify/slot_cases.py "$cases"
+  pool_spawn "$tasks_dir/accept" run_slot_accept_task "$cases"
+  local names=() name line
   while read -r name line; do
-    local src="$cases/refused/$name.dawn" jar="$cases/refused/$name.jar"
-    if ./bin/dawn build "$src" -o "$jar" > "$cases/$name.out" 2> "$cases/$name.err"; then
-      echo "FAIL: slot case $name (256 slots) built a jar" >&2
-      exit 1
-    fi
-    if [ -e "$jar" ]; then
-      echo "FAIL: slot case $name was refused but left a jar behind" >&2
-      exit 1
-    fi
-    if ! grep -q 'JVM argument slots, but a method can take at most 255' "$cases/$name.err" ||
-        ! grep -Eq -- "--> .*$name\\.dawn:$line:" "$cases/$name.err"; then
-      cat "$cases/$name.err" >&2
-      echo "FAIL: slot case $name was not refused with a message at line $line" >&2
-      exit 1
-    fi
+    names+=("$name")
+    pool_spawn "$tasks_dir/refused-$name" run_slot_refused_task "$cases" "$name" "$line"
   done < "$cases/refused.txt"
+  pool_drain
+
+  task_replay "$tasks_dir/accept" "slot-accept" || exit 1
+  for name in "${names[@]}"; do
+    task_replay "$tasks_dir/refused-$name" "slot-refused-$name" || exit 1
+  done
   echo "OK: the JVM argument-slot limit -- 255 slots build and run, 256 are refused at their declaration"
 }
 
