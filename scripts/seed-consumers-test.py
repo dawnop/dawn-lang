@@ -200,6 +200,116 @@ def preflight_controls(root):
     print('OK: distinct JAR/native/runner identities; same-version stale products and corrupt manifests refused')
 
 
+def native_driver_controls(root):
+    """Verify ELF/banner enforcement and fail-closed --dawnc refusal across all 9 scripts."""
+    contract_path = Path(__file__).with_name('native_driver_contract.py')
+    spec = importlib.util.spec_from_file_location('native_driver_contract', contract_path)
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+
+    # Reject non-ELF (bin/dawn), missing files, non-executable files, and non-dawnc ELFs.
+    launcher = root / 'bin/dawn'
+    for bad_label, bad_path, want in (
+        ('shell launcher', launcher, 'native ELF binary'),
+        ('missing file', root / 'bin/nonexistent-dawnc', 'not an executable file'),
+        ('wrong ELF banner', Path(sys.executable), 'unexpected --version banner'),
+    ):
+        try:
+            contract.verify_native_dawnc(str(bad_path))
+        except ValueError as exc:
+            assert want in str(exc), f'{bad_label}: unexpected error {exc}'
+        else:
+            raise AssertionError(f'{bad_label}: verify_native_dawnc accepted {bad_path}')
+
+    # Banner regex accepts both plain and stamped native banners, and rejects malformed ones.
+    for good_banner in (
+        'dawnc 0.107.0 (native)',
+        'dawnc 0.107.0 (native) b1:0123456789ab',
+    ):
+        assert contract.BANNER_RE.fullmatch(good_banner), good_banner
+    for bad_banner in (
+        'dawn 0.107.0 (selfhost) b1:0123456789ab',
+        'dawnc 0.107.0 (native) bogus',
+        'dawnc 0.107.0 (native) b1:1234',
+    ):
+        assert contract.BANNER_RE.fullmatch(bad_banner) is None, bad_banner
+
+    # Every one of the 9 pure-native/WASM scripts must refuse `--dawnc ./bin/dawn`
+    # with zero Java sentinel hits and no silent fallback to the JVM chain.
+    with tempfile.TemporaryDirectory(prefix='native-driver-controls-') as temporary:
+        work = Path(temporary)
+        sent_home = work / 'sentinel-jdk'
+        sent_bin = sent_home / 'bin'
+        sent_bin.mkdir(parents=True)
+        sent_log = work / 'sentinel.log'
+        for name in ('java', 'javac', 'javap', 'jar', 'jshell'):
+            tool = sent_bin / name
+            tool.write_text(
+                '#!/bin/sh\n'
+                f'printf "%s %s\\n" "$0" "$*" >> "{sent_log}"\n'
+                'exit 97\n'
+            )
+            tool.chmod(0o755)
+        env = dict(os.environ)
+        env.pop('DAWN_SEED_CHAIN', None)
+        env.pop('DAWN_SEED', None)
+        env.pop('DAWNC_BIN', None)
+        env['JAVA_HOME'] = str(sent_home)
+        env['PATH'] = str(sent_bin) + os.pathsep + env.get('PATH', '')
+
+        # Also verify the shell helper refuses bin/dawn directly.
+        helper = Path(__file__).with_name('native_driver_contract.sh')
+        res = run(
+            ['bash', '-euc', '. "$1"; dawn_resolve_native_driver "$2" "$3"',
+             '_', str(helper), str(root), str(launcher)],
+            env,
+            cwd=root,
+        )
+        assert res.returncode != 0 and 'native ELF binary' in res.stderr, res.stderr
+
+        # Exercise all 9 scripts' --dawnc refusal without silent JVM fallback.
+        shell_scripts = (
+            Path(__file__).parent / 'wasm-contract/run.sh',
+            Path(__file__).parent / 'frame-contract/run.sh',
+            Path(__file__).parent / 'ctl-live-contract/run.sh',
+            Path(__file__).parent / 'dict-owner-contract/run.sh',
+            Path(__file__).parent / 'imm-contract/run.sh',
+            Path(__file__).parent / 'rc-mode-contract/run.sh',
+            Path(__file__).with_name('native-asan-tests.sh'),
+            Path(__file__).parent / 'scalar-bench/run.sh',
+        )
+        for script in shell_scripts:
+            res = run(['bash', str(script), '--dawnc', str(launcher)], env, cwd=root)
+            assert res.returncode != 0 and 'native ELF binary' in res.stderr, (
+                script.name, res.returncode, res.stderr
+            )
+
+        slab_script = Path(__file__).parent / 'slab-bench/run.py'
+        res = run([sys.executable, '-B', str(slab_script), '--dawnc', str(launcher)], env, cwd=root)
+        assert res.returncode != 0 and 'native ELF binary' in res.stderr, (
+            'slab-bench --dawnc', res.returncode, res.stderr
+        )
+        res_both = run(
+            [sys.executable, '-B', str(slab_script), '--dawn', str(launcher), '--dawnc', str(launcher)],
+            env,
+            cwd=root,
+        )
+        assert res_both.returncode != 0 and 'mutually exclusive' in res_both.stderr, (
+            'slab-bench --dawn + --dawnc', res_both.returncode, res_both.stderr
+        )
+        slab_spec = importlib.util.spec_from_file_location('slab_bench_run', slab_script)
+        slab_mod = importlib.util.module_from_spec(slab_spec)
+        slab_spec.loader.exec_module(slab_mod)
+        clean_native, _ = slab_mod.benchmark_environment(native=True)
+        assert 'DAWN_SEED_CHAIN' not in clean_native, 'native slab-bench set DAWN_SEED_CHAIN'
+        clean_jvm, _ = slab_mod.benchmark_environment(native=False)
+        assert clean_jvm.get('DAWN_SEED_CHAIN') == 'jar', 'default slab-bench lost jar pin'
+
+        hits = sent_log.read_text().splitlines() if sent_log.exists() else []
+        assert not hits, f'Java sentinel was hit during native driver controls: {hits}'
+    print('OK: native driver ELF/banner contract and 9-script --dawnc fail-closed controls')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', type=Path, default=ROOT)
@@ -208,6 +318,7 @@ def main():
     if not args.prototype_only:
         check(args.root.resolve())
         preflight_controls(args.root.resolve())
+        native_driver_controls(args.root.resolve())
     prototype_free(args.root.resolve())
     prototype_control()
 

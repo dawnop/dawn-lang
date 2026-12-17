@@ -23,10 +23,28 @@
 #     dictionary, and the defect's own symptom is gone.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
+DAWNC="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] || { echo "error: --dawnc requires a path" >&2; exit 2; }
+      DAWNC="$2"; shift 2 ;;
+    --dawnc=*)
+      DAWNC="${1#--dawnc=}"; shift ;;
+    *)
+      echo "usage: $(basename "$0") [--dawnc <path>]" >&2
+      exit 2 ;;
+  esac
+done
+
+# JVM C emitter fallback when no native driver is supplied.
+if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "$root/scripts/native_driver_contract.sh"
+if [ -n "$DAWNC" ]; then
+  DAWNC="$(dawn_resolve_native_driver "$root" "$DAWNC")"
+fi
 here="$root/scripts/dict-owner-contract"
 prog="$here/eq_string.dawn"
 
@@ -55,7 +73,7 @@ if cmp -s "$work/std-late/modules.txt" "$work/std-early/modules.txt"; then
 fi
 
 for order in late early; do
-  "$root/bin/dawn" __emitc --std "$work/std-$order" "$prog" -o "$work/$order.c" > /dev/null
+  dawn_emitc "$root" "$DAWNC" --std "$work/std-$order" "$prog" -o "$work/$order.c" > /dev/null
   grep '^dawn_dict ' "$work/$order.c" > "$work/$order.dicts" || true
 done
 

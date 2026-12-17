@@ -14,24 +14,36 @@
 # is min and max.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd "$here/../.." && pwd)"
+DAWNC="${DAWNC_BIN:-}"
 tileiras="${TILEIRAS:-}"
 gpu_name=sm_86
 launches=2000
 reps=3
 while [ $# -gt 0 ]; do
   case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] || { echo "error: --dawnc requires a path" >&2; exit 2; }
+      DAWNC="$2"; shift ;;
+    --dawnc=*)
+      DAWNC="${1#--dawnc=}" ;;
     --tileiras) tileiras="$2"; shift ;;
     --gpu-name) gpu_name="$2"; shift ;;
     --launches) launches="$2"; shift ;;
     --reps) reps="$2"; shift ;;
-    *) echo "usage: run.sh [--tileiras <bin>] [--gpu-name sm_NN] [--launches N] [--reps R]" >&2; exit 2 ;;
+    *) echo "usage: run.sh [--dawnc <path>] [--tileiras <bin>] [--gpu-name sm_NN] [--launches N] [--reps R]" >&2; exit 2 ;;
   esac
   shift
 done
+
+# JVM C emitter fallback when no native driver is supplied.
+if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "$here/../.." && pwd)"
+. "$root/scripts/native_driver_contract.sh"
+if [ -n "$DAWNC" ]; then
+  DAWNC="$(dawn_resolve_native_driver "$root" "$DAWNC")"
+fi
 [ -n "$tileiras" ] || { echo "run.sh: no tileiras (pass --tileiras or set TILEIRAS)" >&2; exit 2; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -52,10 +64,16 @@ TOML
 cp "$here/bench.dawn" "$work/b/src/main.dawn"
 printf 'schema = 1\nname = "scalar_bench"\n' > "$work/b/dawn.toml"
 
-"$root/bin/dawn" --version > /dev/null
+if [ -z "$DAWNC" ]; then
+  "$root/bin/dawn" --version > /dev/null
+fi
 echo "tileiras: $("$tileiras" --version | sed -n 's/.*release \([0-9.]*\), V\([0-9.]*\).*/\1 V\2/p')  target: $gpu_name"
 for v in param buffer const; do
-  "$root/bin/dawn" run "$work/k" -- "$v" --bytecode "$work/bench_$v.tilebc" > /dev/null
+  if [ -n "$DAWNC" ]; then
+    "$DAWNC" run "$work/k" -- "$v" --bytecode "$work/bench_$v.tilebc" > /dev/null
+  else
+    "$root/bin/dawn" run "$work/k" -- "$v" --bytecode "$work/bench_$v.tilebc" > /dev/null
+  fi
   cp "$work/bench_$v.tilebc" "$work/b_$v.tilebc"
 done
 
@@ -76,7 +94,7 @@ done
 
 echo "-- launch time"
 "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" -c -o "$work/rt.o" "$root/runtime/c/dawn_rt.c"
-"$root/bin/dawn" __emitc --std "$root/std" "$work/b" -o "$work/b.c" > /dev/null
+dawn_emitc "$root" "$DAWNC" --std "$root/std" "$work/b" -o "$work/b.c" > /dev/null
 "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" -o "$work/b.bin" "$work/b.c" "$work/rt.o" -lm
 "$work/b.bin" "$work/bench_param.cubin" "$work/bench_buffer.cubin" "$work/bench_const.cubin" "$launches" "$reps" | tee "$work/bench.out"
 echo "-- launch time (ns per launch): median min max"

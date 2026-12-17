@@ -14,6 +14,7 @@ import csv
 import datetime as dt
 import functools
 import hashlib
+import importlib.util
 import os
 
 from pathlib import Path
@@ -344,7 +345,19 @@ def mimalloc_version(environment: dict[str, str]) -> str:
     return "unknown"
 
 
-def benchmark_environment() -> tuple[dict[str, str], list[str]]:
+def load_native_driver_contract():
+    spec = importlib.util.spec_from_file_location(
+        "native_driver_contract",
+        HERE.parent / "native_driver_contract.py",
+    )
+    if spec is None or spec.loader is None:
+        raise BenchError("could not load native_driver_contract.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def benchmark_environment(*, native: bool = False) -> tuple[dict[str, str], list[str]]:
     """Keep ambient allocator/debug knobs from silently changing a variant."""
     exact = {
         "ASAN_OPTIONS",
@@ -367,8 +380,9 @@ def benchmark_environment() -> tuple[dict[str, str], list[str]]:
             clean[key] = value
     clean["LANG"] = "C"
     clean["LC_ALL"] = "C"
-    # Allocator controls are cleared above; the emitter's chain is explicit.
-    clean["DAWN_SEED_CHAIN"] = "jar"
+    if not native:
+        # Allocator controls are cleared above; the emitter's chain is explicit.
+        clean["DAWN_SEED_CHAIN"] = "jar"
     return clean, sorted(removed)
 
 
@@ -393,6 +407,8 @@ def emit_workloads(
     corpus: Path,
     build_dir: Path,
     environment: dict[str, str],
+    *,
+    emit_subcommand: str = "__emitc",
 ) -> dict[str, Path]:
     emitted: dict[str, Path] = {}
     for workload in workloads:
@@ -401,7 +417,7 @@ def emit_workloads(
         output.parent.mkdir(parents=True, exist_ok=True)
         command = [
             dawn,
-            "__emitc",
+            emit_subcommand,
             "--std",
             corpus / "std",
             target,
@@ -933,7 +949,18 @@ def argument_parser() -> argparse.ArgumentParser:
         default=ROOT / "runtime/c",
         help="directory containing candidate dawn_rt.c and dawn_rt.h",
     )
-    parser.add_argument("--dawn", type=Path, default=ROOT / "bin/dawn")
+    parser.add_argument(
+        "--dawn",
+        type=Path,
+        default=None,
+        help="JVM launcher path (default: bin/dawn when --dawnc and DAWNC_BIN are unset)",
+    )
+    parser.add_argument(
+        "--dawnc",
+        type=Path,
+        default=None,
+        help="native ELF dawnc binary (uses `emitc` without DAWN_SEED_CHAIN=jar)",
+    )
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
     parser.add_argument(
         "--mimalloc-link",
@@ -994,6 +1021,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise BenchError("--warmups must not be negative")
     if args.timeout <= 0:
         raise BenchError("--timeout must be positive")
+
+    if args.dawn is not None and args.dawnc is not None:
+        raise BenchError("--dawn and --dawnc are mutually exclusive")
+    native_candidate: Path | None = None
+    if args.dawnc is not None:
+        native_candidate = args.dawnc
+    elif args.dawn is None and os.environ.get("DAWNC_BIN"):
+        native_candidate = Path(os.environ["DAWNC_BIN"])
+    native_driver = native_candidate is not None
+    if native_driver:
+        contract = load_native_driver_contract()
+        try:
+            resolved_dawnc, compiler_version = contract.verify_native_dawnc(
+                str(native_candidate)
+            )
+        except ValueError as exc:
+            raise BenchError(str(exc)) from exc
+        dawn = Path(resolved_dawnc)
+    else:
+        dawn = (args.dawn if args.dawn is not None else ROOT / "bin/dawn").resolve()
+        if not dawn.is_file():
+            raise BenchError(f"Dawn compiler not found: {dawn}")
+        compiler_version = ""
 
     workloads = parse_selection(args.workloads, ALL_WORKLOADS, "workload")
     variants = parse_selection(args.variants, ALL_VARIANTS, "variant")
@@ -1110,22 +1160,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             flush=True,
         )
 
-    dawn = args.dawn.resolve()
-    if not dawn.is_file():
-        raise BenchError(f"Dawn compiler not found: {dawn}")
     cc = shlex.split(args.cc)
     if not cc:
         raise BenchError("--cc must not be empty")
     if shutil.which(cc[0]) is None:
         raise BenchError(f"C compiler not found: {cc[0]}")
-    process_environment, removed_environment = benchmark_environment()
+    process_environment, removed_environment = benchmark_environment(
+        native=native_driver
+    )
     if "mimalloc" in variants:
         mi_flags, mi_source = mimalloc_flags(args.mimalloc_link, process_environment)
         mi_version = mimalloc_version(process_environment)
     else:
         mi_flags, mi_source, mi_version = [], "not-selected", "not-selected"
 
-    compiler_version = first_line([dawn, "--version"], environment=process_environment)
+    if not native_driver:
+        compiler_version = first_line([dawn, "--version"], environment=process_environment)
     cc_version = first_line([*cc, "--version"], environment=process_environment)
     eager_runtime_ids = runtime_snapshot_md5.get(
         "eager",
@@ -1225,7 +1275,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         ],
     )
 
-    emitted = emit_workloads(dawn, workloads, corpus, build_dir, process_environment)
+    emitted = emit_workloads(
+        dawn,
+        workloads,
+        corpus,
+        build_dir,
+        process_environment,
+        emit_subcommand="emitc" if native_driver else "__emitc",
+    )
     binaries = link_matrix(
         cc=cc,
         workloads=workloads,
