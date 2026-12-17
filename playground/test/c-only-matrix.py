@@ -6,11 +6,13 @@ and limits. Preserve all payload fields, map local ids through source identity,
 and report interleaved measurements rather than asserting a speed multiplier.
 Matrix mode is a regression gate; timing modes are manual acceptance tools.
 """
-import hashlib
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 import gzip
+import hashlib
 import io
+import itertools
 import json
 import os
 
@@ -25,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 
 # Correctness charges CPU work; the enclosing job owns the wall watchdog.
@@ -38,13 +41,33 @@ mode = sys.argv[3] if len(sys.argv) > 3 else 'matrix'
 assert mode in ('matrix', 'all', '0', '1', '2', '3', '4'), mode
 
 
+def matrix_workers():
+    raw = os.environ.get('DAWN_PLAY_TEST_JOBS')
+    if raw is not None and raw.strip() != '':
+        jobs = int(raw)
+        if jobs < 1:
+            raise ValueError('DAWN_PLAY_TEST_JOBS must be >= 1')
+        return jobs
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(1, min(cpus, 4))
+
+
+_cmd_seq = itertools.count()
+_cmd_lock = threading.Lock()
+
+
 def run(argv, *, timeout=180, cpu_seconds=None, **kw):
     argv = list(map(str, argv))
     if cpu_seconds is not None:
         argv = [sys.executable, str(ROOT / 'scripts/cpu-limit.py'),
                 str(cpu_seconds), '--', *argv]
         timeout = None
-    record = w / 'commands' / str(len(list((w / 'commands').iterdir())))
+    with _cmd_lock:
+        seq = next(_cmd_seq)
+    record = w / 'commands' / str(seq)
     record.mkdir()
     metadata = {'argv': argv, 'returncode': None, 'timeout': False,
                 'wall_timeout_seconds': timeout, 'cpu_limit_seconds': cpu_seconds}
@@ -113,22 +136,40 @@ with workspace() as work:
     empty.mkdir()
     env = dict(os.environ, DAWNC_BIN=dawnc, PLAY_ANSWERS=str(empty), PLAY_TIMEOUT='10')
 
-    def request(binary, code, target, answers=None):
+    def request(binary, code, target, answers=None, *, base_env=None):
         body = json.dumps({'code': code, 'target': target}).encode()
         http = b'POST /compile HTTP/1.1\r\nHost: x\r\nContent-Length: ' + str(len(body)).encode() + b'\r\n\r\n' + body
         started = time.monotonic_ns()
-        response = run([binary, 'serve'], input=http, env=env | ({'PLAY_ANSWERS': str(answers)} if answers else {}))
+        req_env = (base_env if base_env is not None else env) | ({'PLAY_ANSWERS': str(answers)} if answers else {})
+        response = run([binary, 'serve'], input=http, env=req_env)
         ms = (time.monotonic_ns() - started) / 1e6
         head, payload = response.split(b'\r\n\r\n', 1)
         assert int(head.split()[1]) == 200, response[:500]
         return json.loads(payload), payload, ms
 
+    def isolated_env(tag):
+        s_work = w / 'worker-work' / tag
+        s_slots = w / 'worker-slots' / tag
+        s_work.mkdir(parents=True, exist_ok=True)
+        s_slots.mkdir(parents=True, exist_ok=True)
+        return env | {'PLAY_WORK_ROOT': str(s_work), 'PLAY_SLOT_DIR': str(s_slots)}
+
     if mode == 'matrix':
         cold_views = {}
         samples = sorted((ROOT / 'site/play-ui/samples').glob('*.dawn'))
         supplements = [ROOT / 'playground/test' / f'{n}.dawn' for n in ('tile_vadd', 'tile_hostif', 'tile_broken')]
-        for source in samples + supplements:
+        all_sources = samples + supplements
+        warmed = w / 'warmed'
+
+        def run_warm():
+            warm_env = isolated_env('warm')
+            run([runner, 'warm', ROOT / 'site/play-ui/samples', warmed], env=warm_env,
+                cpu_seconds=FULL_WARM_CPU_SECONDS)
+
+        def run_sample(source):
             code = source.read_text()
+            s_env = isolated_env('sample-' + source.stem)
+            lines = []
             # Compare compiler artifacts before the view changes their table.
             raw = w / 'raw' / source.stem
             raw.mkdir(parents=True)
@@ -143,22 +184,20 @@ with workspace() as work:
             target = raw if project else target
             if source.stem != 'tile_broken':
                 output, cmap = raw / 'out.c', raw / 'c.dawnmap'
-                run([dawnc, 'emitc', target, '-o', output, '--map', cmap], env=env)
+                run([dawnc, 'emitc', target, '-o', output, '--map', cmap], env=s_env)
                 native = (output.read_bytes(), cmap.read_bytes())
-                run([ROOT / 'bin/dawn', '__emitc', target, '-o', output, '--map', cmap], env=env)
+                run([ROOT / 'bin/dawn', '__emitc', target, '-o', output, '--map', cmap], env=s_env)
                 assert native == (output.read_bytes(), cmap.read_bytes()), (source.stem, 'compiler C/map bytes differ')
                 classes, jmap = raw / 'classes', raw / 'jvm.dawnmap'
-                run([ROOT / 'bin/dawn', '__emit', target, '-o', classes, '--map', jmap], env=env)
-                listing = run([os.environ.get('PLAY_JAVAP', 'javap'), '-J-XX:-UsePerfData', '-J-Dstdout.encoding=UTF-8', '-c', '-p', '-s', classes / ('main.class' if project else 'prog.class')], env=env)
-                print('C artifacts ' + json.dumps({'sample': source.stem, 'form': 'project' if project else 'file',
+                run([ROOT / 'bin/dawn', '__emit', target, '-o', classes, '--map', jmap], env=s_env)
+                listing = run([os.environ.get('PLAY_JAVAP', 'javap'), '-J-XX:-UsePerfData', '-J-Dstdout.encoding=UTF-8', '-c', '-p', '-s', classes / ('main.class' if project else 'prog.class')], env=s_env)
+                lines.append('C artifacts ' + json.dumps({'sample': source.stem, 'form': 'project' if project else 'file',
                     'jvm_map_sha256': hashlib.sha256(jmap.read_bytes()).hexdigest(), 'javap_sha256': hashlib.sha256(listing).hexdigest(),
-                    'c_sha256': hashlib.sha256(native[0]).hexdigest(), 'map_sha256': hashlib.sha256(native[1]).hexdigest()}), flush=True)
-            ac, abc, _ = request(old, code, 'c')
-            aj, abj, _ = request(old, code, 'jvm')
-            bc, bbc, _ = request(runner, code, 'c')
-            bj, bbj, _ = request(runner, code, 'jvm')
-            cold_views[source, 'c'] = (bc, bbc)
-            cold_views[source, 'jvm'] = (bj, bbj)
+                    'c_sha256': hashlib.sha256(native[0]).hexdigest(), 'map_sha256': hashlib.sha256(native[1]).hexdigest()}))
+            ac, abc, _ = request(old, code, 'c', base_env=s_env)
+            aj, abj, _ = request(old, code, 'jvm', base_env=s_env)
+            bc, bbc, _ = request(runner, code, 'c', base_env=s_env)
+            bj, bbj, _ = request(runner, code, 'jvm', base_env=s_env)
             # Keep all four wire bodies losslessly in the step log, independently
             # of the human-readable identity diff. No timing field is discarded.
             evidence = {'sample': source.stem, 'source': code, 'baseline_c': abc.decode(),
@@ -166,13 +205,13 @@ with workspace() as work:
             (w / 'wire' / (source.stem + '.json')).write_text(
                 json.dumps(evidence, ensure_ascii=False) + '\n')
             packed = gzip.compress(json.dumps(evidence, ensure_ascii=False, separators=(',', ':')).encode(), mtime=0)
-            print('C evidence ' + base64.b64encode(packed).decode(), flush=True)
+            lines.append('C evidence ' + base64.b64encode(packed).decode())
             assert norm(abj) == norm(bbj), (source.stem, 'JVM paired contract changed')
 
             if not ac['ok']:
                 assert source.stem == 'tile_broken' and norm(abc) == norm(bbc), (source.stem, ac, bc)
-                print('C matrix ' + json.dumps({'sample': source.stem, 'diagnostic_equal': True}))
-                continue
+                lines.append('C matrix ' + json.dumps({'sample': source.stem, 'diagnostic_equal': True}))
+                return source, (bc, bbc), (bj, bbj), lines
             assert bc['ok'] and bc['gaps']['count'] == 0, (source.stem, 'C local gap', bc.get('gaps'))
             for field in ('src',):
                 assert ac[field] == bc[field], (source.stem, field)
@@ -197,25 +236,55 @@ with workspace() as work:
                     if old_children == new_children:
                         assert not ownership, (source.stem, ident, 'unexplained ownership difference')
                 rows.append({'identity': ident, 'paired': before, 'c': after, 'ownership_changed': ownership})
-            print('C matrix ' + json.dumps({'sample': source.stem, 'source_sha256': hashlib.sha256(code.encode()).hexdigest(),
-                  'paired': len(a), 'c': len(b), 'paired_gaps': ac['gaps'], 'c_gaps': bc['gaps'], 'rows': rows}, separators=(',', ':')), flush=True)
+            lines.append('C matrix ' + json.dumps({'sample': source.stem, 'source_sha256': hashlib.sha256(code.encode()).hexdigest(),
+                  'paired': len(a), 'c': len(b), 'paired_gaps': ac['gaps'], 'c_gaps': bc['gaps'], 'rows': rows}, separators=(',', ':')))
+            return source, (bc, bbc), (bj, bbj), lines
 
-        # A real full warm, followed by both view hits for every sidebar source.
-        warmed = w / 'warmed'
-        run([runner, 'warm', ROOT / 'site/play-ui/samples', warmed], env=env,
-            cpu_seconds=FULL_WARM_CPU_SECONDS)
+        # Schedule heaviest items first (full warm and project samples) to avoid
+        # tail stragglers on bounded worker pools, while printing all output in
+        # deterministic samples + supplements order.
+        ordered_schedule = sorted(
+            all_sources,
+            key=lambda p: (0 if 'use tileir/' in p.read_text() else 1, -p.stat().st_size, p.name),
+        )
+        workers = matrix_workers()
+        sample_results = {}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            warm_future = pool.submit(run_warm)
+            sample_futures = {source: pool.submit(run_sample, source) for source in ordered_schedule}
+            all_futures = [warm_future, *sample_futures.values()]
+            try:
+                for fut in as_completed(all_futures):
+                    fut.result()
+            except BaseException:
+                for fut in all_futures:
+                    fut.cancel()
+                raise
+            for source in all_sources:
+                _, c_view, j_view, lines = sample_futures[source].result()
+                cold_views[source, 'c'] = c_view
+                cold_views[source, 'jvm'] = j_view
+                for line in lines:
+                    print(line, flush=True)
+
         wanted = sum(3 + ('use tileir/' in p.read_text()) for p in samples)
         assert len(list(warmed.iterdir())) == wanted
         # Warm must leave the cold serving store empty. Reuse the cold bodies
         # already checked above for the identical hit/live assertions below;
         # each request is a fresh process with the same input and environment.
         assert not any(empty.iterdir()), 'warm populated the cold answer store'
-        for source in samples:
-            for target in ('c', 'jvm'):
-                code = source.read_text()
-                live, lb = cold_views[source, target]
-                hit, hb, _ = request(runner, code, target, warmed)
-                assert not live['cached'] and hit['cached'] and norm(lb) == norm(hb), (source.stem, target, 'hit/live bytes')
+
+        def check_hit(pair):
+            source, target = pair
+            code = source.read_text()
+            live, lb = cold_views[source, target]
+            hit, hb, _ = request(runner, code, target, warmed, base_env=isolated_env(f'hit-{source.stem}-{target}'))
+            assert not live['cached'] and hit['cached'] and norm(lb) == norm(hb), (source.stem, target, 'hit/live bytes')
+
+        hit_pairs = [(source, target) for source in samples for target in ('c', 'jvm')]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(check_hit, hit_pairs):
+                pass
         print(f'OK: {len(samples)} sidebar samples, {len(supplements)} project supplements, JVM byte oracle, full warm {wanted} answers, C/JVM byte-identical hits', flush=True)
 
     measurements = []
