@@ -153,7 +153,7 @@ body='fn f() -> Int = {
   let alias = 1
   alias
 }'
-d1='expected a variable name'
+d1='`alias` is a reserved word and cannot be used as a variable name'
 d2='expected an expression, found `alias`'
 
 case_dir() { # name; echoes the corpus root

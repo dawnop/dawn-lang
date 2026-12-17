@@ -2335,3 +2335,96 @@ test "an effect's calls clause binds four roles and is contextual" {
     _ -> { assert false }
   }
 }
+
+test "reserved keywords in binding positions explain they are reserved" {
+  # let and var bindings
+  for kw in ["pub", "alias", "type", "effect", "not", "fn", "match", "if", "return", "while"] {
+    let (_, d_let) = parse_module("fn f() -> Int = {\n  let " ++ kw ++ " = 3\n  0\n}")
+    assert len(d_let) > 0
+    assert d_let[0].msg == "`" ++ kw ++ "` is a reserved word and cannot be used as a variable name"
+    assert d_let[0].hint == "rename it to a non-keyword, such as `" ++ kw ++ "_val`"
+
+    let (_, d_var) = parse_module("fn f() -> Int = {\n  var " ++ kw ++ " = 3\n  0\n}")
+    assert len(d_var) > 0
+    assert d_var[0].msg == "`" ++ kw ++ "` is a reserved word and cannot be used as a variable name"
+    assert d_var[0].hint == "rename it to a non-keyword, such as `" ++ kw ++ "_val`"
+  }
+
+  # function, local function, lambda, trailing block, and handler arm parameters
+  let param_cases = [
+    ("fn f(type: Int) -> Int = 1", "type"),
+    ("fn f() -> Int = {\n  fn g(effect: Int) -> Int = 1\n  0\n}", "effect"),
+    ("fn f() -> Int = {\n  let g = (type) => 1\n  0\n}", "type"),
+    ("fn f() -> Int = {\n  let g = type => 1\n  0\n}", "type"),
+    ("fn f() -> Int = {\n  let g = not => 1\n  0\n}", "not"),
+    ("fn f() -> Int = {\n  let g = true => 1\n  0\n}", "true"),
+    ("fn f(xs: List[Int]) -> List[Int] = list.map(xs) { pub => 1 }", "pub"),
+    ("fn f() -> Int = {\n  with handle Ask {\n    ask(alias) => 1\n  }\n  0\n}", "alias")
+  ]
+  for pair in param_cases {
+    let (src, kw) = pair
+    let (_, ds) = parse_module(src)
+    assert len(ds) > 0
+    assert ds[0].msg == "`" ++ kw ++ "` is a reserved word and cannot be used as a parameter name"
+    assert ds[0].hint == "rename it to a non-keyword, such as `" ++ kw ++ "_val`"
+  }
+
+  # pattern, loop, rest, with, handler cell, and resume bindings
+  let var_cases = [
+    ("fn f(x: Option[Int]) -> Int = match x {\n  Some(alias) -> 1\n  None -> 0\n}", "alias"),
+    ("fn f(x: Int) -> Int = match x {\n  effect -> 1\n}", "effect"),
+    ("fn f(xs: List[Int]) -> Unit = {\n  for pub in xs { () }\n}", "pub"),
+    ("fn f(p: (Int, Int)) -> Int = {\n  let (pub, x) = p\n  x\n}", "pub"),
+    ("fn f(xs: List[Int]) -> Int = match xs {\n  [..pub] -> 1\n  _ -> 0\n}", "pub"),
+    ("fn f() -> Int = {\n  with alias <- g()\n  0\n}", "alias"),
+    ("fn f() -> Int = {\n  with handle Ask {\n    var effect: Int = 0\n    ask() => 1\n  }\n  0\n}", "effect"),
+    ("fn f() -> Int = {\n  with handle Ask {\n    ask() resume pub => 1\n  }\n  0\n}", "pub")
+  ]
+  for pair in var_cases {
+    let (src, kw) = pair
+    let (_, ds) = parse_module(src)
+    assert len(ds) > 0
+    assert ds[0].msg == "`" ++ kw ++ "` is a reserved word and cannot be used as a variable name"
+    assert ds[0].hint == "rename it to a non-keyword, such as `" ++ kw ++ "_val`"
+  }
+}
+
+test "non-keyword malformed bindings and contextual words keep their behavior" {
+  # malformed bindings keep their existing diagnostics
+  let (_, d_let_eq) = parse_module("fn f() -> Int = {\n  let = 1\n  0\n}")
+  assert len(d_let_eq) > 0
+  assert d_let_eq[0].msg == "expected a variable name"
+
+  let (_, d_param_eq) = parse_module("fn f( = 1")
+  assert len(d_param_eq) > 0
+  assert d_param_eq[0].msg == "expected a parameter name, found `=`"
+
+  let (_, d_param_int) = parse_module("fn f(3: Int) -> Int = 1")
+  assert len(d_param_int) > 0
+  assert d_param_int[0].msg == "expected a parameter name, found `3`"
+
+  let (_, d_lam_int) = parse_module("fn f() -> Int = {\n  let g = (1) => 1\n  0\n}")
+  assert len(d_lam_int) > 0
+  assert d_lam_int[0].msg == "invalid parameter list before `=>`: expected a parameter name, found `1`"
+
+  let (_, d_pat_bar) = parse_module("fn f(x: Int) -> Int = match x { | -> 0 }")
+  assert len(d_pat_bar) > 0
+  assert d_pat_bar[0].msg == "expected a pattern"
+
+  # literal let pattern still parses cleanly for the checker to reject as refutable
+  let (_, d_let_lit) = parse_module("fn f(x: Int) -> Int = {\n  let 3 = x\n  0\n}")
+  assert d_let_lit == []
+
+  # contextual `in` and boolean literal patterns remain valid
+  let (_, d_in_match) = parse_module("fn f(x: Option[Int]) -> Int = match x {\n  Some(in) -> in\n  None -> 0\n}")
+  assert d_in_match == []
+
+  let (_, d_in_for) = parse_module("fn f(xs: List[Int]) -> Unit = {\n  for in in xs { () }\n}")
+  assert d_in_for == []
+
+  let (_, d_bool_pat) = parse_module("fn f(b: Bool) -> Int = match b {\n  true -> 1\n  false -> 0\n}")
+  assert d_bool_pat == []
+
+  let (_, d_list_rest_bool) = parse_module("fn f(xs: List[Bool]) -> Int = match xs {\n  [.., true] -> 1\n  _ -> 0\n}")
+  assert d_list_rest_bool == []
+}
