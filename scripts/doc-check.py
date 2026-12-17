@@ -248,6 +248,7 @@ gone blind, and this repository has been bitten by that difference.
   ./scripts/doc-check.py
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import hashlib
 import os
@@ -256,6 +257,7 @@ import os
 os.environ["DAWN_SEED_CHAIN"] = "jar"
 import pathlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -265,6 +267,55 @@ import repo_env  # scripts/repo_env.py, the reader of scripts/repo.env
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DAWN = ROOT / "bin" / "dawn"
+SELFHOST_JAR = ROOT / "build" / "dawn-selfhost.jar"
+
+_DAWN_CMD_PREFIX: list[str] | None = None
+_DAWN_JAVA: str | None = None
+
+
+def doc_check_workers() -> int:
+    """Bounded worker count for independent example runs (adapts to 4-vCPU CI)."""
+    raw = os.environ.get("DAWN_DOC_CHECK_JOBS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+        except ValueError:
+            n = 1
+        return max(1, n)
+    return min(max(os.cpu_count() or 1, 1), 8)
+
+
+def _launcher_compile_jvm_opts() -> list[str]:
+    given = os.environ.get("DAWN_JVM_OPTS", "").strip()
+    if given:
+        return shlex.split(given)
+    try:
+        text = DAWN.read_text(encoding="utf-8")
+        m = re.search(r'^DAWN_JVM_OPTS="\$\{DAWN_JVM_OPTS:-([^}"]*)\}"$', text, re.M)
+        if m:
+            return shlex.split(m.group(1))
+    except OSError:
+        pass
+    return ["-Xss512m", "-Xmx2g", "-XX:+UseSerialGC"]
+
+
+def dawn_java() -> str | None:
+    global _DAWN_JAVA
+    if _DAWN_JAVA:
+        return _DAWN_JAVA
+    probe = run_example([str(DAWN)], cwd=ROOT,
+                        env=dict(os.environ, DAWN_LAUNCHER_PRINT_JAVA="1"))
+    if probe is None or probe.returncode != 0 or not probe.stdout.strip():
+        return None
+    _DAWN_JAVA = probe.stdout.strip()
+    return _DAWN_JAVA
+
+
+def dawn_cmd(*args: str) -> list[str]:
+    """Run a subcommand on the warmed selfhost JAR, or via bin/dawn if unwarmed."""
+    if _DAWN_CMD_PREFIX is not None:
+        return [*_DAWN_CMD_PREFIX, *args]
+    return [str(DAWN), *args]
 
 
 def tracked_markdown(root: pathlib.Path) -> set[pathlib.Path]:
@@ -798,7 +849,7 @@ def run_tileir_sample(src: pathlib.Path):
         (pathlib.Path(tmp) / "src" / "main.dawn").write_text(
             src.read_text(encoding="utf-8"), encoding="utf-8")
         (pathlib.Path(tmp) / "dawn.toml").write_text(tileir_manifest(), encoding="utf-8")
-        return run_example([str(DAWN), "run", tmp], cwd=ROOT)
+        return run_example(dawn_cmd("run", tmp), cwd=ROOT)
 
 
 def check_flash_runtime_guards(text: str) -> list[str]:
@@ -822,24 +873,31 @@ def check_flash_runtime_guards(text: str) -> list[str]:
         (work / "src/main.dawn").write_text(text.replace(anchor, replacement), encoding="utf-8")
         (work / "dawn.toml").write_text(tileir_manifest(), encoding="utf-8")
         jar = work / "guard.jar"
-        built = run_example([str(DAWN), "build", str(work), "-o", str(jar)], cwd=ROOT)
+        built = run_example(dawn_cmd("build", str(work), "-o", str(jar)), cwd=ROOT)
         if built is None:
             return ["flash_attn: runtime guard fixture build timed out"]
         if built.returncode != 0:
             detail = (built.stderr or built.stdout).strip().splitlines()
             return ["flash_attn: runtime guard fixture did not build: " + (detail[0] if detail else str(built.returncode))]
-        probe = run_example([str(DAWN)], cwd=ROOT,
-                            env=dict(os.environ, DAWN_LAUNCHER_PRINT_JAVA="1"))
-        if probe is None or probe.returncode != 0 or not probe.stdout.strip():
+        java = dawn_java()
+        if not java:
             return ["flash_attn: runtime guard probe has no matching JVM"]
-        java = probe.stdout.strip()
-        bad = []
-        for mode, oracle in [("nan", "non-finite result"), ("inf", "non-finite result"),
-                             ("wrong", "mixed precision tolerance")]:
-            ran = run_example([java, "-XX:-UsePerfData", "-Xss512m", "-Xmx256m",
-                               "-jar", str(jar), mode], cwd=ROOT)
-            if ran is None or ran.returncode != 1 or oracle not in ran.stderr:
-                bad.append(f"flash_attn: {mode} must fail at the runtime numerical guard")
+        cases = [("nan", "non-finite result"), ("inf", "non-finite result"),
+                 ("wrong", "mixed precision tolerance")]
+        with ThreadPoolExecutor(max_workers=min(len(cases), doc_check_workers())) as pool:
+            futs = [
+                (mode, oracle, pool.submit(
+                    run_example,
+                    [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx256m", "-jar", str(jar), mode],
+                    cwd=ROOT,
+                ))
+                for mode, oracle in cases
+            ]
+            bad = []
+            for mode, oracle, fut in futs:
+                ran = fut.result()
+                if ran is None or ran.returncode != 1 or oracle not in ran.stderr:
+                    bad.append(f"flash_attn: {mode} must fail at the runtime numerical guard")
         return bad
 
 
@@ -2154,9 +2212,9 @@ pub fn main() -> Unit !io = infers_io()
         work = pathlib.Path(tmp)
         for name, source in sources.items():
             (work / name).write_text(source, encoding="utf-8")
-        explicit = run_example([str(DAWN), "check", str(work / "explicit_return.dawn")],
+        explicit = run_example(dawn_cmd("check", str(work / "explicit_return.dawn")),
                                cwd=ROOT)
-        inferred = run_example([str(DAWN), "check", str(work / "double_omission.dawn")],
+        inferred = run_example(dawn_cmd("check", str(work / "double_omission.dawn")),
                                cwd=ROOT)
     if explicit is None or inferred is None:
         return ["effect inference probe did not finish within the example timeout"], 0
@@ -4766,7 +4824,7 @@ def check_blocks(path: pathlib.Path, text: str,
             src.write_text(body, encoding="utf-8")
         key = (mode, tuple(deps), body)
         if key not in _RUN_CACHE:
-            cmd = [str(DAWN), "run" if mode == "run" else "check", str(src)]
+            cmd = dawn_cmd("run" if mode == "run" else "check", str(src))
             _RUN_CACHE[key] = run_example(cmd)
         r = _RUN_CACHE[key]
         if r is None:
@@ -4910,37 +4968,11 @@ def check_fence_policy(path: pathlib.Path, text: str) -> tuple[list[str], int]:
     return bad, seen
 
 
-def check_site_pages() -> tuple[list[str], int]:
-    """The website's whole programs, run and held to the output recorded beside
-    them.
-
-    The front page's hero, its three concept cards and its install line, the
-    GPU section's project, and the five starter files the Playground opens
-    with. They are the first Dawn anybody sees, and until 2026-08-05 nothing
-    in this repository compiled any of them -- the Playground's `traits`
-    sample had been rejected by the compiler since v0.43.0 without one gate
-    noticing.
-
-    A program is a `<stem>.dawn` beside its `<stem>.out`, or a
-    `<stem>.project` beside its `<stem>.out`: one line naming a project
-    directory, for a program that needs a package and so cannot be one file
-    (the GPU section's, which is `examples/projects/gpu_fake` and depends on
-    packages/tileir). The pointer is the one the generator reads too
-    (site/src/gen/home.dawn), so the code on the page, the program run here
-    and the output compared are all named by the same line. An `.out` with
-    neither beside it is red: it would be output the site can show and
-    nothing runs.
-
-    `dawn run` alone would only be half the check: these programs print their
-    result, and one that still compiles while quietly answering something else
-    is exactly the failure a reader cannot detect and a compiler gate would not
-    either. stdout is compared byte for byte.
-
-    stderr is deliberately not compared. None of these programs writes to it,
-    and a non-zero exit is reported with the first line of whatever they did
-    write, which is the diagnostic a reader needs."""
+def _prepare_site_pages() -> tuple[list[str], int, list]:
+    """Collect the website's whole programs and run static presence checks."""
     bad: list[str] = []
     seen = 0
+    specs = []
     for directory in SITE_PROGRAMS:
         programs = []
         for src in sorted(directory.glob("*.dawn")):
@@ -4968,29 +5000,87 @@ def check_site_pages() -> tuple[list[str], int]:
                 bad.append(f"{rel}: no {expected_file.name} beside it (a program "
                            f"the website ships records the output it prints)")
                 continue
-            if (named == src and TILEIR_USE in src.read_text(encoding="utf-8")):
-                r = run_tileir_sample(src)
-            else:
-                r = run_example([str(DAWN), "run", str(src)], cwd=ROOT)
-            if r is None:
-                bad.append(f"{rel}: did not finish within {EXAMPLE_TIMEOUT}s "
+            src_text = src.read_text(encoding="utf-8") if named == src else None
+            is_tileir = src_text is not None and TILEIR_USE in src_text
+            is_pinned = named == src and named.parent == SITE_PROGRAMS[1] and named.stem in PINNED_SAMPLES
+            is_flash = is_pinned and named.stem == "flash_attn"
+            specs.append((named, src, rel, expected_file, src_text, is_tileir, is_pinned, is_flash))
+    return bad, seen, specs
+
+
+def _evaluate_site_pages(bad: list[str], seen: int, specs: list,
+                         run_results: dict, guard_results: dict) -> tuple[list[str], int]:
+    out_bad = list(bad)
+    for named, src, rel, expected_file, src_text, _is_tileir, is_pinned, is_flash in specs:
+        r = run_results[named]
+        if r is None:
+            out_bad.append(f"{rel}: did not finish within {EXAMPLE_TIMEOUT}s "
                            f"(a program the website ships must terminate)")
-                continue
-            if r.returncode != 0:
-                head = (r.stderr or r.stdout).strip().splitlines()
-                detail = head[0] if head else f"exit {r.returncode}"
-                bad.append(f"{rel}: does not run: {detail}")
-                continue
-            expected = expected_file.read_text(encoding="utf-8")
-            if r.stdout != expected:
-                bad.append(f"{rel}: printed {r.stdout!r}, but "
+            continue
+        if r.returncode != 0:
+            head = (r.stderr or r.stdout).strip().splitlines()
+            detail = head[0] if head else f"exit {r.returncode}"
+            out_bad.append(f"{rel}: does not run: {detail}")
+            continue
+        expected = expected_file.read_text(encoding="utf-8")
+        if r.stdout != expected:
+            out_bad.append(f"{rel}: printed {r.stdout!r}, but "
                            f"{expected_file.relative_to(ROOT)} (which the site "
                            f"shows) says {expected!r}")
-            if named == src and named.parent == SITE_PROGRAMS[1] and named.stem in PINNED_SAMPLES:
-                bad += check_pinned_sample(named.stem, named, expected_file)
-                if named.stem == "flash_attn":
-                    bad += check_flash_runtime_guards(src.read_text(encoding="utf-8"))
-    return bad, seen
+        if is_pinned:
+            out_bad += check_pinned_sample(named.stem, named, expected_file)
+            if is_flash:
+                out_bad += guard_results[named]
+    return out_bad, seen
+
+
+def check_site_pages() -> tuple[list[str], int]:
+    bad, seen, specs = _prepare_site_pages()
+    run_results = {}
+    guard_results = {}
+    for named, src, _rel, _exp, src_text, is_tileir, _is_pinned, is_flash in specs:
+        run_results[named] = (
+            run_tileir_sample(src) if is_tileir
+            else run_example(dawn_cmd("run", str(src)), cwd=ROOT)
+        )
+        if is_flash and run_results[named] is not None and run_results[named].returncode == 0:
+            guard_results[named] = check_flash_runtime_guards(src_text)
+    return _evaluate_site_pages(bad, seen, specs, run_results, guard_results)
+
+
+def _collect_unique_block_jobs(texts: dict[pathlib.Path, str],
+                               work: pathlib.Path) -> list[tuple[int, tuple[str, tuple[str, ...], str], list[str]]]:
+    """Prepare each distinct checked block once and order longest jobs first."""
+    seen: set[tuple[str, tuple[str, ...], str]] = set()
+    jobs: list[tuple[int, tuple[str, tuple[str, ...], str], list[str]]] = []
+    idx = 0
+    for path in DOCS:
+        for info, body, _line in fences(texts[path]):
+            words = info.split()
+            if not words or words[0] != "dawn":
+                continue
+            deps, why = block_deps(words)
+            if why is not None:
+                continue
+            mode = words[1] if len(words) > 1 else None
+            if mode not in ("run", "compile"):
+                continue
+            key = (mode, tuple(deps), body)
+            if key in seen or key in _RUN_CACHE:
+                continue
+            seen.add(key)
+            idx += 1
+            if deps:
+                src = deps_project(work / f"unique_block_{idx}", deps, body)
+                priority = 1
+            else:
+                src = work / f"unique_block_{idx}.dawn"
+                src.write_text(body, encoding="utf-8")
+                priority = 2 if mode == "run" else 3
+            cmd = dawn_cmd("run" if mode == "run" else "check", str(src))
+            jobs.append((priority, key, cmd))
+    jobs.sort(key=lambda item: item[0])
+    return jobs
 
 
 def warm_toolchain() -> list[str]:
@@ -5009,13 +5099,27 @@ def warm_toolchain() -> list[str]:
     So the build gets its own step with no bound on it, and a toolchain that
     will not build is one named failure instead of a cascade of wrong ones.
     """
+    global _DAWN_CMD_PREFIX
     p = subprocess.run([str(ROOT / "bin" / "dawn"), "--version"],
                        capture_output=True, text=True, cwd=ROOT)
-    if p.returncode == 0:
-        return []
-    detail = (p.stderr or p.stdout).strip() or f"exit status {p.returncode}"
-    return ["the toolchain would not build, so no example could have run:\n"
-            + detail]
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout).strip() or f"exit status {p.returncode}"
+        return ["the toolchain would not build, so no example could have run:\n"
+                + detail]
+    # Once the launcher has verified/built build/dawn-selfhost.jar, resolve the
+    # exact JVM binary once so subsequent example runs skip redundant launcher
+    # shell + full-tree stamp re-hashing. Each doc-check compiler invocation is
+    # a 1-3s one-shot compile; C1-only tiering (-XX:TieredStopAtLevel=1) avoids
+    # C2/Graal JIT thread contention across parallel workers without altering
+    # emitted bytecode or child JVM flags.
+    java = dawn_java()
+    if java and SELFHOST_JAR.is_file():
+        jvm_opts = _launcher_compile_jvm_opts()
+        if not os.environ.get("DAWN_JVM_OPTS", "").strip():
+            jvm_opts = [*jvm_opts, "-XX:TieredStopAtLevel=1"]
+        _DAWN_CMD_PREFIX = [java, *jvm_opts, "-XX:-UsePerfData",
+                            "-jar", str(SELFHOST_JAR)]
+    return []
 
 
 def main() -> None:
@@ -5043,108 +5147,156 @@ def main() -> None:
     texts = {p: p.read_text(encoding="utf-8") for p in DOCS}
     anchors = {p: anchor_index(t) for p, t in texts.items()}
     sections = {p: section_index(t) for p, t in texts.items()}
-    bad, indexed_seen = check_index_coverage(texts)
-    problems += bad
-    bad, pages_seen = check_site_pages()
-    problems += bad
-    bad, transl_seen = check_translations()
-    problems += bad
-    bad, contracts_seen = check_spec_contracts(texts)
-    problems += bad
-    bad, n = check_spec_contracts_selftest(texts)
-    problems += bad
-    selftests_seen += n
-    bad, n = check_effect_inference_probe()
-    problems += bad
-    selftests_seen += n
-    bad, policies_seen = check_repository_contracts()
-    problems += bad
-    bad, n = check_fixed_issue_claims()
-    problems += bad
-    policies_seen += n
-    bad, n = check_fixed_issue_claims_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_repository_contracts_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = keyword_inventory_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_add_exports()
-    problems += bad
-    policies_seen += n
-    bad, n = check_add_exports_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_named_effect_status()
-    problems += bad
-    policies_seen += n
-    bad, n = check_named_effect_status_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_analyze_env_table()
-    problems += bad
-    policies_seen += n
-    bad, n = check_analyze_env_table_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_emitc_entries()
-    problems += bad
-    policies_seen += n
-    bad, n = check_emitc_entries_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_markdown_section_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_sections_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_status_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = refresh_translation_digest_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_tracked_documents_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, audit_seen = check_audit_status()
-    problems += bad
-    bad, n = check_audit_indexes()
-    problems += bad
-    audit_seen += n
-    bad, n = check_audit_anchors()
-    problems += bad
-    audit_seen += n
-    bad, n = check_audit_anchors_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_index_lifecycle()
-    problems += bad
-    indexed_seen += n
-    bad, n = check_index_lifecycle_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_index_lifecycle_block()
-    problems += bad
-    indexed_seen += n
-    bad, n = check_index_lifecycle_block_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_historical_audit_status_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_current_audit_status_selftest()
-    problems += bad
-    selftests_seen += n
-    bad, n = check_audit_index_status_selftest()
-    problems += bad
-    selftests_seen += n
 
     with tempfile.TemporaryDirectory() as tmp:
         work = pathlib.Path(tmp)
+        site_bad_pre, pages_seen, site_specs = _prepare_site_pages()
+        block_jobs = _collect_unique_block_jobs(texts, work)
+
+        # Schedule all independent JVM runs (site pages, flash guards, effect
+        # probe, and unique doc blocks) into one bounded pool in LPT order while
+        # the main thread runs the fast in-process text/contract/audit checks.
+        with ThreadPoolExecutor(max_workers=doc_check_workers()) as pool:
+            site_futs = {}
+            guard_futs = {}
+            for named, src, _rel, _exp, src_text, is_tileir, _is_pinned, is_flash in site_specs:
+                if is_flash:
+                    guard_futs[named] = pool.submit(check_flash_runtime_guards, src_text)
+                    site_futs[named] = pool.submit(run_tileir_sample, src)
+            for named, src, _rel, _exp, _src_text, is_tileir, _is_pinned, is_flash in site_specs:
+                if is_flash:
+                    continue
+                if is_tileir or named != src:
+                    site_futs[named] = pool.submit(
+                        run_tileir_sample if is_tileir else run_example,
+                        src if is_tileir else dawn_cmd("run", str(src)),
+                        **({} if is_tileir else {"cwd": ROOT}),
+                    )
+            block_futs = {}
+            for priority, key, cmd in block_jobs:
+                if priority <= 1:
+                    block_futs[key] = pool.submit(run_example, cmd)
+            for named, src, _rel, _exp, _src_text, is_tileir, _is_pinned, is_flash in site_specs:
+                if named not in site_futs:
+                    site_futs[named] = pool.submit(
+                        run_example, dawn_cmd("run", str(src)), cwd=ROOT,
+                    )
+            for priority, key, cmd in block_jobs:
+                if key not in block_futs:
+                    block_futs[key] = pool.submit(run_example, cmd)
+            probe_fut = pool.submit(check_effect_inference_probe)
+
+            # Fast in-process checks overlap with background JVM runs while
+            # preserving exact deterministic problem ordering below.
+            idx_bad, indexed_seen = check_index_coverage(texts)
+            pre_probe_bad: list[str] = []
+            bad, transl_seen = check_translations()
+            pre_probe_bad += bad
+            bad, contracts_seen = check_spec_contracts(texts)
+            pre_probe_bad += bad
+            bad, n = check_spec_contracts_selftest(texts)
+            pre_probe_bad += bad
+            selftests_seen += n
+
+            post_probe_bad: list[str] = []
+            bad, policies_seen = check_repository_contracts()
+            post_probe_bad += bad
+            bad, n = check_fixed_issue_claims()
+            post_probe_bad += bad
+            policies_seen += n
+            bad, n = check_fixed_issue_claims_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_repository_contracts_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = keyword_inventory_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_add_exports()
+            post_probe_bad += bad
+            policies_seen += n
+            bad, n = check_add_exports_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_named_effect_status()
+            post_probe_bad += bad
+            policies_seen += n
+            bad, n = check_named_effect_status_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_analyze_env_table()
+            post_probe_bad += bad
+            policies_seen += n
+            bad, n = check_analyze_env_table_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_emitc_entries()
+            post_probe_bad += bad
+            policies_seen += n
+            bad, n = check_emitc_entries_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_markdown_section_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_sections_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_status_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = refresh_translation_digest_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_tracked_documents_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, audit_seen = check_audit_status()
+            post_probe_bad += bad
+            bad, n = check_audit_indexes()
+            post_probe_bad += bad
+            audit_seen += n
+            bad, n = check_audit_anchors()
+            post_probe_bad += bad
+            audit_seen += n
+            bad, n = check_audit_anchors_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_index_lifecycle()
+            post_probe_bad += bad
+            indexed_seen += n
+            bad, n = check_index_lifecycle_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_index_lifecycle_block()
+            post_probe_bad += bad
+            indexed_seen += n
+            bad, n = check_index_lifecycle_block_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_historical_audit_status_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_current_audit_status_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+            bad, n = check_audit_index_status_selftest()
+            post_probe_bad += bad
+            selftests_seen += n
+
+            site_results = {named: fut.result() for named, fut in site_futs.items()}
+            guard_results = {named: fut.result() for named, fut in guard_futs.items()}
+            probe_bad, probe_n = probe_fut.result()
+            selftests_seen += probe_n
+            for key, fut in block_futs.items():
+                _RUN_CACHE[key] = fut.result()
+
+        site_bad, pages_seen = _evaluate_site_pages(
+            site_bad_pre, pages_seen, site_specs, site_results, guard_results,
+        )
+        problems += idx_bad + site_bad + pre_probe_bad + probe_bad + post_probe_bad
+
         for path in DOCS:
             text = texts[path]
             problems += check_links(path, text, anchors)
