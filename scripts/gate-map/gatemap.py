@@ -217,6 +217,7 @@ and the residue is written down in unseen.txt where somebody can read it.
 """
 
 import argparse
+from bisect import bisect_left
 from functools import lru_cache
 import json
 import posixpath
@@ -255,6 +256,10 @@ MIN_LITERAL = 14
 # way a path argument does, so it is resolved like one. This is CLI vocabulary,
 # not a path list: every value is required to be a directory that exists.
 CLI_TARGET_ALIASES = {"--stdlib": "std"}
+CLI_TARGET_ALIAS_RES = tuple(
+    (re.compile(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])"), target)
+    for flag, target in CLI_TARGET_ALIASES.items()
+)
 
 # The tree files this checker reads as evidence, named once so that rules D
 # and F, rule A/B's attribution and the structural checks all mean the same
@@ -452,11 +457,13 @@ class Tree:
         # keyed by token, and per tree because the file list is what a token
         # resolves against
         self.resolved = {}
+        self._script_exec_cache = {}
         self.dirs = set()
         for f in self.files:
             parts = f.split("/")
             for i in range(1, len(parts)):
                 self.dirs.add("/".join(parts[:i]))
+        self._dirs_sorted = sorted(self.dirs)
 
     def mutate(self, files=None, overrides=None):
         """A sibling tree differing in a file list and/or some file contents."""
@@ -487,7 +494,12 @@ class Tree:
     def under(self, prefix):
         if prefix in self.fileset:
             return [prefix]
-        return [f for f in self.files if f.startswith(prefix + "/")]
+        if prefix not in self.dirs:
+            return []
+        head = prefix + "/"
+        lo = bisect_left(self.files, head)
+        hi = bisect_left(self.files, prefix + "0", lo)
+        return self.files[lo:hi]
 
 
 class Gate:
@@ -582,6 +594,7 @@ def gates_of(tree):
     return gates
 
 
+@lru_cache(maxsize=4096)
 def strip_comments(text):
     """Whole-line comments only.
 
@@ -745,8 +758,26 @@ def resolve(cand, tree):
     return hit
 
 
+@lru_cache(maxsize=4096)
+def _glob_matcher(pattern):
+    """Compile a segment-wise glob pattern into (prefix, depth, segment regexes)."""
+    import fnmatch as _fn
+
+    segs = pattern.split("/")
+    lit = []
+    for seg in segs:
+        if "*" in seg or "?" in seg or "[" in seg:
+            break
+        lit.append(seg)
+    prefix = "/".join(lit) + "/" if lit else ""
+    return prefix, len(segs), tuple(re.compile(_fn.translate(seg)) for seg in segs)
+
+
 def _resolve(cand, tree):
-    cand = re.sub(r"^\./", "", cand.strip("\"'")).rstrip("/.,;:\"'")
+    cand = cand.strip("\"'")
+    if cand.startswith("./"):
+        cand = cand[2:]
+    cand = cand.rstrip("/.,;:\"'")
     if not cand:
         return set()
     if "*" in cand:
@@ -761,8 +792,30 @@ def _resolve(cand, tree):
             return set()
         # `packages/*/dawn.toml`, `examples/*/`: a shell glob is how several gates state their input, so expand it
         # rather than dropping it.
-        hit = {f for f in tree.files if fnmatch_path(f, cand)}
-        hit |= {d for d in tree.dirs if fnmatch_path(d, cand)}
+        prefix, depth, seg_res = _glob_matcher(cand)
+        slashes = depth - 1
+        if prefix:
+            stop = prefix[:-1] + "0"
+            lo_f = bisect_left(tree.files, prefix)
+            hi_f = bisect_left(tree.files, stop, lo_f)
+            cand_files = tree.files[lo_f:hi_f]
+            lo_d = bisect_left(tree._dirs_sorted, prefix)
+            hi_d = bisect_left(tree._dirs_sorted, stop, lo_d)
+            cand_dirs = tree._dirs_sorted[lo_d:hi_d]
+        else:
+            cand_files = tree.files
+            cand_dirs = tree._dirs_sorted
+        hit = set()
+        for f in cand_files:
+            if f.count("/") == slashes:
+                parts = f.split("/")
+                if all(r.match(a) for a, r in zip(parts, seg_res)):
+                    hit.add(f)
+        for d in cand_dirs:
+            if d.count("/") == slashes:
+                parts = d.split("/")
+                if all(r.match(a) for a, r in zip(parts, seg_res)):
+                    hit.add(d)
         return hit
     return {cand} if tree.exists(cand) else set()
 
@@ -778,6 +831,29 @@ def fnmatch_path(path, pattern):
     return all(_fn.fnmatchcase(a, b) for a, b in zip(p, q))
 
 
+SH_VAR_PREFIX = re.compile(r"\$\{?\w+\}?/")
+
+
+@lru_cache(maxsize=4096)
+def _extract_path_tokens(text, bare):
+    tokens = set()
+    bare_words = set()
+    aliases = set()
+    for line in text.splitlines():
+        if "$" in line:
+            line = SH_VAR_PREFIX.sub("", line)
+        tokens.update(PATH_TOKEN.findall(line))
+        if not bare or PRINTS_ONLY.match(line):
+            continue
+        for word in BARE_TOKEN.findall(line):
+            if "/" not in word:
+                bare_words.add(word)
+        for pat, target in CLI_TARGET_ALIAS_RES:
+            if pat.search(line):
+                aliases.add(target)
+    return frozenset(tokens), frozenset(bare_words), frozenset(aliases)
+
+
 def path_tokens(text, tree, bare=False):
     """Every token in `text` that names a file or directory in `tree`.
 
@@ -788,28 +864,48 @@ def path_tokens(text, tree, bare=False):
     way), but a word like `site` also occurs as ordinary English, so it is
     admitted only from lines that are not pure output.
     """
+    tokens, bare_words, aliases = _extract_path_tokens(text, bare)
     found = set()
-    for line in text.splitlines():
-        # `"$root/scripts/delete-contract/run.sh"` names a path; the variable
-        # in front of it is how a shell script spells "the repository". Without
-        # this, three gates that call another gate's script through $root
-        # looked as if they called nothing, and the scripts they call were
-        # recorded as watched by nobody.
-        line = re.sub(r"\$\{?\w+\}?/", "", line)
-        for token in PATH_TOKEN.findall(line):
-            found |= resolve(token, tree)
-        if not bare or PRINTS_ONLY.match(line):
-            continue
-        for word in BARE_TOKEN.findall(line):
-            if word in tree.dirs and "/" not in word:
+    for token in tokens:
+        found |= resolve(token, tree)
+    if bare:
+        for word in bare_words:
+            if word in tree.dirs:
                 found.add(word)
-        for flag, target in CLI_TARGET_ALIASES.items():
-            if re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", line):
-                found |= resolve(target, tree)
+        for target in aliases:
+            found |= resolve(target, tree)
     return found
 
 
 SH_ROOT_PREFIX = re.compile(r"\$\{?\w*(?:ROOT|root|Root)\}?/")
+SH_DAWN_RE = re.compile(r"(bin/dawn|\$\{?dawn\}?|\$\{?DAWN\w*\}?)")
+SH_ARRAY_RE = re.compile(r"\+?=\(([^)]*)\)")
+
+
+@lru_cache(maxsize=4096)
+def _extract_shell_targets(text):
+    bare_words = set()
+    aliases = set()
+    for line in text.splitlines():
+        if PRINTS_ONLY.match(line):
+            continue
+        contexts = []
+        if SH_DAWN_RE.search(line):
+            contexts.append(line)
+        if "=(" in line:
+            contexts += SH_ARRAY_RE.findall(line)
+        if not contexts:
+            continue
+        for context in contexts:
+            if "$" in context:
+                context = SH_ROOT_PREFIX.sub("", context)
+            for word in BARE_TOKEN.findall(context):
+                if "/" not in word:
+                    bare_words.add(word)
+        for pat, target in CLI_TARGET_ALIAS_RES:
+            if pat.search(line):
+                aliases.add(target)
+    return frozenset(bare_words), frozenset(aliases)
 
 
 def shell_targets(text, tree):
@@ -822,31 +918,10 @@ def shell_targets(text, tree):
     of units. `package-tests.sh` is the reason for the second; its whole
     exemption list is the line `units+=(playground)`.
     """
-    found = set()
-    for line in text.splitlines():
-        if PRINTS_ONLY.match(line):
-            continue
-        contexts = []
-        if re.search(r"(bin/dawn|\$\{?dawn\}?|\$\{?DAWN\w*\}?)", line):
-            contexts.append(line)
-        contexts += re.findall(r"\+?=\(([^)]*)\)", line)
-        for context in contexts:
-            # `"$DAWN_BIN" run "$ROOT/playground"` hands the toolchain the
-            # top-level `playground`, spelled through the variable the script
-            # names the repository with. playground/test/contract.sh boots the
-            # runner exactly so, and read with the slash in front the word was
-            # nobody's, so a change to the runner's source selected no job
-            # that runs it. Only a ROOT-like name, as python_inputs takes:
-            # `$tmp/std` is a scratch copy, not the tree's std.
-            context = SH_ROOT_PREFIX.sub("", context)
-            for word in BARE_TOKEN.findall(context):
-                if word in tree.dirs and "/" not in word:
-                    found.add(word)
-        for flag, target in CLI_TARGET_ALIASES.items():
-            if contexts and re.search(
-                r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", line
-            ):
-                found |= resolve(target, tree)
+    bare_words, aliases = _extract_shell_targets(text)
+    found = {word for word in bare_words if word in tree.dirs}
+    for target in aliases:
+        found |= resolve(target, tree)
     return found
 
 
@@ -864,8 +939,14 @@ def python_inputs(text, tree):
     found = set()
     for kind, prefix, pattern in python_input_patterns(text):
         if kind == "rglob":
+            if prefix:
+                lo = bisect_left(tree.files, prefix)
+                hi = bisect_left(tree.files, prefix[:-1] + "0", lo) if prefix.endswith("/") else len(tree.files)
+                candidates = tree.files[lo:hi]
+            else:
+                candidates = tree.files
             found |= {
-                f for f in tree.files if f.startswith(prefix)
+                f for f in candidates if (not prefix or f.startswith(prefix))
                 and fnmatch_path(f.rsplit("/", 1)[-1], pattern)
             }
         else:
@@ -873,7 +954,7 @@ def python_inputs(text, tree):
     return found
 
 
-def _py_repo_root_names(tree_ast):
+def _py_repo_root_names(tree_ast, text=None):
     """The ids of the `Name` nodes that statically denote the repository root.
 
     A bare name denotes the repository when it ends in "root" AND resolves to an
@@ -886,6 +967,8 @@ def _py_repo_root_names(tree_ast):
     to anything but a `__file__`-derived value, shadows the module's ROOT and
     is a variable directory, not a declared input.
     """
+    if text is not None and "__file__" not in text:
+        return set()
     import ast
 
     opaque = ast.Constant(None)
@@ -893,14 +976,20 @@ def _py_repo_root_names(tree_ast):
     def derived_in(assigns, outer):
         """Names bound in one scope to a `__file__`-derived value."""
         good = set()
+        value_names = {
+            name: [
+                frozenset(n.id for n in ast.walk(v) if isinstance(n, ast.Name))
+                for v in values
+            ]
+            for name, values in assigns.items()
+        }
         changed = True
         while changed:
             changed = False
-            for name, values in assigns.items():
+            for name, name_sets in value_names.items():
                 if name in good:
                     continue
-                for v in values:
-                    names = {n.id for n in ast.walk(v) if isinstance(n, ast.Name)}
+                for names in name_sets:
                     if "__file__" in names or any(
                         n in good or (n in outer and n not in assigns) for n in names
                     ):
@@ -980,21 +1069,22 @@ def _py_repo_root_names(tree_ast):
     return roots
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=4096)
 def python_input_patterns(text):
     """Parse once per script body; resolve paths against each Tree separately.
 
     A mutant may add or remove files without editing the glob's source. Only
     syntax is reusable across those trees, never the expanded input paths.
     """
+    if "root" not in text.lower():
+        return ()
     import ast
 
-    try:
-        tree_ast = ast.parse(text)
-    except SyntaxError:
+    tree_ast = _py_parse(text)
+    if tree_ast is None:
         return ()
 
-    repo_roots = _py_repo_root_names(tree_ast)
+    repo_roots = _py_repo_root_names(tree_ast, text)
 
     def joined(node):
         """`ROOT / "a" / "b"` -> "a/b"; a bare ROOT-like name -> "".
@@ -1133,7 +1223,7 @@ _PROSE_CALLS = frozenset((
 _PROSE_KEYWORDS = frozenset(("help", "description", "epilog", "usage", "prog"))
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=4096)
 def python_code_lines(text):
     """The string literals a Python script uses as values, one line per
     statement, or () when the text does not parse.
@@ -1230,7 +1320,7 @@ _PROCESS_MODULE_CALLS = {
 }
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=4096)
 def python_process_literals(text):
     """The string literals handed to a call that starts a process
     (`subprocess.*`, `os.system`, `os.exec*`, `os.spawn*`, and those names
@@ -1247,29 +1337,22 @@ def python_process_literals(text):
     if tree_ast is None:
         return ()
     bare = set()
+    assign_nodes = {}
+    calls = []
     for node in ast.walk(tree_ast):
         if isinstance(node, ast.ImportFrom) and node.level == 0:
             allowed = _PROCESS_MODULE_CALLS.get(node.module or "", ())
             for alias in node.names:
                 if allowed is None or alias.name in allowed:
                     bare.add(alias.asname or alias.name)
-
-    def strings(node):
-        return [
-            sub.value for sub in ast.walk(node)
-            if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
-        ]
-
-    assigned = {}
-    for node in ast.walk(tree_ast):
-        targets = []
-        if isinstance(node, ast.Assign):
-            targets = [t for t in node.targets if isinstance(t, ast.Name)]
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            targets = [node.target]
-        if targets and getattr(node, "value", None) is not None:
-            for t in targets:
-                assigned.setdefault(t.id, []).extend(strings(node.value))
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    assign_nodes.setdefault(t.id, []).append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            assign_nodes.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, ast.Call):
+            calls.append(node)
 
     def starts_process(func):
         # A loader that executes a file is a launch too: list-elems-contract's
@@ -1286,15 +1369,34 @@ def python_process_literals(text):
                 return allowed is None or func.attr in allowed
         return False
 
+    proc_calls = [c for c in calls if starts_process(c.func)]
+    if not proc_calls:
+        return ()
+
+    def strings(node):
+        return [
+            sub.value for sub in ast.walk(node)
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+        ]
+
+    assigned_cache = {}
+
+    def assigned_strings(name):
+        res = assigned_cache.get(name)
+        if res is None:
+            res = []
+            for val in assign_nodes.get(name, ()):
+                res.extend(strings(val))
+            assigned_cache[name] = res
+        return res
+
     found = []
-    for node in ast.walk(tree_ast):
-        if not (isinstance(node, ast.Call) and starts_process(node.func)):
-            continue
+    for node in proc_calls:
         for arg in list(node.args) + [k.value for k in node.keywords]:
             found += strings(arg)
             for sub in ast.walk(arg):
-                if isinstance(sub, ast.Name):
-                    found += assigned.get(sub.id, [])
+                if isinstance(sub, ast.Name) and sub.id in assign_nodes:
+                    found += assigned_strings(sub.id)
     return tuple(found)
 
 
@@ -1499,6 +1601,19 @@ def npm_script(words, tree, workdir):
     return body if isinstance(body, str) else None
 
 
+@lru_cache(maxsize=4096)
+def _extract_command_segments(text):
+    segments = []
+    for segment in SEGMENT_SPLIT.split(text):
+        if "$" in segment:
+            segment = SH_VAR_PREFIX.sub("", segment)
+        rest = COMMAND_PREFIX.sub("", segment)
+        words = tuple(rest.strip().split())
+        if words:
+            segments.append(words)
+    return tuple(segments)
+
+
 def executed_scripts(text, tree, workdir=None, seen=None):
     """Scripts this text *runs*, as opposed to ones it mentions.
 
@@ -1515,23 +1630,19 @@ def executed_scripts(text, tree, workdir=None, seen=None):
     """
     found = set()
     seen = set() if seen is None else seen
-    for segment in SEGMENT_SPLIT.split(text):
-        segment = re.sub(r"\$\{?\w+\}?/", "", segment)
-        rest = COMMAND_PREFIX.sub("", segment)
-        words = rest.strip().split()
-        if not words:
-            continue
-        body = npm_script(words, tree, workdir)
-        if body is not None:
-            if body in seen:
+    for words in _extract_command_segments(text):
+        if words[0] == "npm":
+            body = npm_script(words, tree, workdir)
+            if body is not None:
+                if body in seen:
+                    continue
+                found |= executed_scripts(body, tree, workdir, seen | {body})
                 continue
-            found |= executed_scripts(body, tree, workdir, seen | {body})
-            continue
-        cands = {words[0]}
+        cands = (words[0],)
         if workdir:
             joined = _join(workdir, words[0].strip("\"'"))
-            if joined:
-                cands.add(joined)
+            if joined and joined != words[0]:
+                cands = (words[0], joined)
         for cand in cands:
             for path in resolve(cand, tree):
                 if is_script(path, tree):
@@ -1550,7 +1661,8 @@ def unresolved_commands(text, tree):
     """
     bad = []
     for segment in SEGMENT_SPLIT.split(text):
-        segment = re.sub(r"\$\{?\w+\}?/", "", segment)
+        if "$" in segment:
+            segment = SH_VAR_PREFIX.sub("", segment)
         rest = COMMAND_PREFIX.sub("", segment).strip()
         word = rest.split()[:1]
         if not word:
@@ -1623,21 +1735,27 @@ def gate_scripts(gate, tree, transitive=True):
         scripts.add(script)
         if script in UNSCRAPED:
             continue
-        body = strip_comments(tree.read(script))
-        cwd = shell_cwd(script, body)
-        if Path(script).suffix == ".py":
-            # Read from the syntax tree, never as prose: a docstring that
-            # names a script is not a command (#521).
-            found = python_executed_scripts(tree.read(script), tree)
-        else:
-            found = executed_scripts(body, tree, cwd)
-        if Path(script).suffix != ".sh":
-            # Only a shell script is read in its own language here. Over
-            # JavaScript the shell reader also takes prose for commands, so
-            # what it finds there is followed under scripts/ alone, as it
-            # always was. Python keeps the same bound: lifting it would add
-            # edges rather than remove false ones.
-            found = {s for s in found if s.startswith("scripts/")}
+        found = tree._script_exec_cache.get(script)
+        if found is None:
+            suffix = Path(script).suffix
+            if suffix == ".py":
+                # Read from the syntax tree, never as prose: a docstring that
+                # names a script is not a command (#521).
+                found = python_executed_scripts(tree.read(script), tree)
+            else:
+                body = strip_comments(tree.read(script))
+                cwd = shell_cwd(script, body)
+                found = executed_scripts(body, tree, cwd)
+            if suffix != ".sh":
+                # Only a shell script is read in its own language here. Over
+                # JavaScript the shell reader also takes prose for commands, so
+                # what it finds there is followed under scripts/ alone, as it
+                # always was. Python keeps the same bound: lifting it would add
+                # edges rather than remove false ones.
+                found = frozenset(s for s in found if s.startswith("scripts/"))
+            else:
+                found = frozenset(found)
+            tree._script_exec_cache[script] = found
         frontier |= found
     return scripts
 
@@ -1713,7 +1831,7 @@ def _join(base, segment):
     return joined
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=4096)
 def _py_parse(text):
     import ast
 
@@ -1740,7 +1858,7 @@ class _Reach:
         self.code |= other.code
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=4096)
 def _py_shape(text):
     """What a harness module's own text says, before any import is followed:
     its parent links, units, imports and literal tables. A pure function of
@@ -1757,14 +1875,17 @@ def _py_shape(text):
         return None
     shape = SimpleNamespace(ast=tree_ast, defs=set(), units={})
     parents = {}
-    for node in ast.walk(tree_ast):
-        for child in ast.iter_child_nodes(node):
-            parents[id(child)] = node
-    shape.parents = parents
-    # Top-level units: each def or class, the `__main__` guard, and the
-    # rest of the module, which an import always executes.
-    shape.unit_of = {}
+    unit_of = {}
+    unit_exprs = {}
+    imports = []
+    syspath_nodes = set()
+    syspath_exprs = []
+    assigns = []
+    loop_literals = {}
+    literal_returns = {}
+
     for stmt in tree_ast.body:
+        parents[id(stmt)] = tree_ast
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             unit = stmt.name
             shape.defs.add(stmt.name)
@@ -1777,77 +1898,90 @@ def _py_shape(text):
             unit = "<main>"
         else:
             unit = "<module>"
-        for node in ast.walk(stmt):
-            shape.unit_of[id(node)] = unit
         shape.units.setdefault(unit, []).append(stmt)
-    shape.imports = []
-    shape.syspath_nodes = set()
-    for node in ast.walk(tree_ast):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                shape.imports.append((shape.unit_of.get(id(node)), alias.name,
-                                     None, node.lineno))
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            names = [a.name for a in node.names]
-            shape.imports.append((shape.unit_of.get(id(node)), node.module,
-                                 None if "*" in names else names, node.lineno))
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in ("insert", "append")
-            and isinstance(node.func.value, ast.Attribute)
-            and node.func.value.attr == "path"
-            and isinstance(node.func.value.value, ast.Name)
-            and node.func.value.value.id == "sys"
-        ):
-            for arg in node.args:
-                for sub in ast.walk(arg):
-                    shape.syspath_nodes.add(id(sub))
-    # Loop variables over a literal tuple, so `HERE / n for n in ("A",
-    # "B")` names A and B rather than reading as a computed join.
-    shape.loop_literals = {}
-    for node in ast.walk(tree_ast):
-        gens = []
-        if isinstance(node, ast.For):
-            gens.append((node.target, node.iter))
-        elif isinstance(node, ast.comprehension):
-            gens.append((node.target, node.iter))
-        for target, it in gens:
-            if (
-                isinstance(target, ast.Name)
-                and isinstance(it, (ast.Tuple, ast.List))
-                and it.elts
-                and all(
-                    isinstance(e, ast.Constant) and isinstance(e.value, str)
-                    for e in it.elts
+        u_exprs = unit_exprs.setdefault(unit, [])
+        is_top_fn = isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+        fn_returns = [] if is_top_fn else None
+
+        for node in ast.walk(stmt):
+            unit_of[id(node)] = unit
+            for child in ast.iter_child_nodes(node):
+                parents[id(child)] = node
+            if isinstance(node, ast.expr):
+                u_exprs.append(node)
+            if is_top_fn and isinstance(node, ast.Return):
+                fn_returns.append(node)
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imports.append((unit, alias.name, None, node.lineno))
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [a.name for a in node.names]
+                imports.append((unit, node.module, None if "*" in names else names, node.lineno))
+            elif isinstance(node, ast.Assign):
+                names = tuple(t.id for t in node.targets if isinstance(t, ast.Name))
+                if names:
+                    assigns.append((names, node.value))
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name):
+                    assigns.append(((node.target.id,), node.value))
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in ("insert", "append")
+                    and isinstance(func.value, ast.Attribute)
+                    and func.value.attr == "path"
+                    and isinstance(func.value.value, ast.Name)
+                    and func.value.value.id == "sys"
+                ):
+                    for arg in node.args:
+                        for sub in ast.walk(arg):
+                            sid = id(sub)
+                            if sid not in syspath_nodes:
+                                syspath_nodes.add(sid)
+                                if isinstance(sub, ast.expr):
+                                    syspath_exprs.append(sub)
+            elif isinstance(node, (ast.For, ast.comprehension)):
+                target, it = node.target, node.iter
+                if (
+                    isinstance(target, ast.Name)
+                    and isinstance(it, (ast.Tuple, ast.List))
+                    and it.elts
+                    and all(
+                        isinstance(e, ast.Constant) and isinstance(e.value, str)
+                        for e in it.elts
+                    )
+                ):
+                    loop_literals.setdefault(target.id, set()).update(
+                        e.value for e in it.elts
+                    )
+
+        if is_top_fn and fn_returns:
+            values = set()
+            for ret in fn_returns:
+                options = (
+                    [ret.value.body, ret.value.orelse]
+                    if isinstance(ret.value, ast.IfExp) else [ret.value]
                 )
-            ):
-                shape.loop_literals.setdefault(target.id, set()).update(
-                    e.value for e in it.elts
-                )
-    # Top-level functions whose every `return` is a string literal (or a
-    # conditional between two), so `HERE / matrix_name(scope)` names
-    # what matrix_name can return rather than reading as computed.
-    shape.literal_returns = {}
-    for stmt in tree_ast.body:
-        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        values = set()
-        returns = [n for n in ast.walk(stmt) if isinstance(n, ast.Return)]
-        for ret in returns:
-            options = (
-                [ret.value.body, ret.value.orelse]
-                if isinstance(ret.value, ast.IfExp) else [ret.value]
-            )
-            if not all(
-                isinstance(o, ast.Constant) and isinstance(o.value, str)
-                for o in options
-            ):
-                values = None
-                break
-            values |= {o.value for o in options}
-        if returns and values:
-            shape.literal_returns[stmt.name] = values
+                if not all(
+                    isinstance(o, ast.Constant) and isinstance(o.value, str)
+                    for o in options
+                ):
+                    values = None
+                    break
+                values |= {o.value for o in options}
+            if values:
+                literal_returns[stmt.name] = values
+
+    shape.parents = parents
+    shape.unit_of = unit_of
+    shape.unit_exprs = {u: tuple(ns) for u, ns in unit_exprs.items()}
+    shape.imports = imports
+    shape.syspath_nodes = syspath_nodes
+    shape.syspath_exprs = tuple(syspath_exprs)
+    shape.assigns = tuple(assigns)
+    shape.loop_literals = loop_literals
+    shape.literal_returns = literal_returns
     return shape
 
 
@@ -1869,28 +2003,28 @@ class _PyModule:
         self.parents = shape.parents
         self.unit_of = shape.unit_of
         self.units = shape.units
+        self.unit_exprs = shape.unit_exprs
         self.defs = shape.defs
         self.imports = shape.imports
         self.syspath_nodes = shape.syspath_nodes
+        self.syspath_exprs = shape.syspath_exprs
+        self.assigns = shape.assigns
         self.loop_literals = shape.loop_literals
         self.literal_returns = shape.literal_returns
         self.module_files = {}
 
     def resolve_imports(self, reader):
         """Bind imported names, then this module's own path names."""
-        import ast
-
         if self.error:
             return
         search = [self.dir]
         # sys.path entries need the env, and the env needs the imports; a
         # first pass over local bindings is enough for every spelling here.
         self._bind()
-        for node in ast.walk(self.ast):
-            if id(node) in self.syspath_nodes and isinstance(node, ast.expr):
-                for path in self.value(node) or ():
-                    if path in reader.tree.dirs and path not in search:
-                        search.append(path)
+        for node in self.syspath_exprs:
+            for path in self.value(node) or ():
+                if path in reader.tree.dirs and path not in search:
+                    search.append(path)
         for unit, module, names, _line in self.imports:
             rel = module.replace(".", "/") + ".py"
             target = next(
@@ -1909,22 +2043,24 @@ class _PyModule:
         self._bind()
 
     def _bind(self):
-        import ast
-
         for _ in range(3):
-            for node in ast.walk(self.ast):
-                if isinstance(node, ast.Assign):
-                    targets, value = node.targets, node.value
-                elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                    targets, value = [node.target], node.value
-                else:
-                    continue
+            changed = False
+            for names, value in self.assigns:
                 paths = self.value(value)
                 if not paths:
                     continue
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        self.env[target.id] = self.env.get(target.id, frozenset()) | paths
+                for name in names:
+                    prev = self.env.get(name)
+                    if prev is None:
+                        self.env[name] = paths
+                        changed = True
+                    else:
+                        merged = prev | paths
+                        if len(merged) != len(prev):
+                            self.env[name] = merged
+                            changed = True
+            if not changed:
+                break
 
     def value(self, node):
         """-> the repository paths an expression can denote, or None."""
@@ -2051,60 +2187,56 @@ class _PyModule:
 
         reads, whole, refs = {}, {}, set()
         tree = reader.tree
-        stmts = self.units.get(unit, [])
-        for stmt in stmts:
-            for node in ast.walk(stmt):
-                line = getattr(node, "lineno", 0)
-                if isinstance(node, ast.Name) and node.id in self.defs:
-                    refs.add(node.id)
-                if not isinstance(node, ast.expr):
-                    continue
-                parent = self.parents.get(id(node))
-                if isinstance(node, ast.JoinedStr):
-                    self._computed(node, line, reads, whole, tree)
-                    continue
-                if (
-                    isinstance(node, ast.Constant)
-                    and isinstance(node.value, str)
-                    and not isinstance(parent, ast.JoinedStr)
-                ):
-                    # A literal used as a join segment is the join's business.
-                    joined = isinstance(parent, ast.BinOp) and parent.right is node
-                    called = isinstance(parent, ast.Call) and isinstance(
-                        parent.func, ast.Attribute
-                    ) and parent.func.attr in ("with_name", "with_suffix", "joinpath", "join")
-                    if not joined and not called and not isinstance(parent, ast.Expr):
-                        self._literal(node.value, line, reads, whole, tree)
-                    continue
-                if id(node) in self.syspath_nodes:
-                    continue
-                if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
-                    continue
-                paths = self.value(node)
-                if not paths:
-                    continue
-                # Only the outermost expression that is still a path counts:
-                # `HERE` inside `HERE / "x"` is the join's base, and
-                # `Path(__file__)` inside `.with_name("x")` is the call's.
-                if self._inner(node):
-                    continue
-                binding = isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is node
-                walker = (
-                    isinstance(parent, ast.Attribute)
-                    and parent.attr in ("glob", "rglob", "iterdir", "walk", "with_name",
-                                        "with_suffix", "joinpath")
-                )
-                for path in paths:
-                    if path == self.dir or (walker and path == self.script):
-                        if binding and path == self.dir:
-                            continue
-                        whole.setdefault(
-                            self.dir,
-                            f"{self.script}:{line} uses its directory as a value "
-                            f"(`{ast.unparse(parent if walker else node)[:60]}`)",
-                        )
-                    elif _inside(path, self.dir) and tree.exists(path):
-                        reads.setdefault(path, line)
+        for node in self.unit_exprs.get(unit, ()):
+            line = getattr(node, "lineno", 0)
+            if isinstance(node, ast.Name) and node.id in self.defs:
+                refs.add(node.id)
+            parent = self.parents.get(id(node))
+            if isinstance(node, ast.JoinedStr):
+                self._computed(node, line, reads, whole, tree)
+                continue
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and not isinstance(parent, ast.JoinedStr)
+            ):
+                # A literal used as a join segment is the join's business.
+                joined = isinstance(parent, ast.BinOp) and parent.right is node
+                called = isinstance(parent, ast.Call) and isinstance(
+                    parent.func, ast.Attribute
+                ) and parent.func.attr in ("with_name", "with_suffix", "joinpath", "join")
+                if not joined and not called and not isinstance(parent, ast.Expr):
+                    self._literal(node.value, line, reads, whole, tree)
+                continue
+            if id(node) in self.syspath_nodes:
+                continue
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                continue
+            paths = self.value(node)
+            if not paths:
+                continue
+            # Only the outermost expression that is still a path counts:
+            # `HERE` inside `HERE / "x"` is the join's base, and
+            # `Path(__file__)` inside `.with_name("x")` is the call's.
+            if self._inner(node):
+                continue
+            binding = isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is node
+            walker = (
+                isinstance(parent, ast.Attribute)
+                and parent.attr in ("glob", "rglob", "iterdir", "walk", "with_name",
+                                    "with_suffix", "joinpath")
+            )
+            for path in paths:
+                if path == self.dir or (walker and path == self.script):
+                    if binding and path == self.dir:
+                        continue
+                    whole.setdefault(
+                        self.dir,
+                        f"{self.script}:{line} uses its directory as a value "
+                        f"(`{ast.unparse(parent if walker else node)[:60]}`)",
+                    )
+                elif _inside(path, self.dir) and tree.exists(path):
+                    reads.setdefault(path, line)
         return reads, whole, refs
 
     def _inner(self, node):
@@ -2281,6 +2413,8 @@ class HarnessReader:
     )
     SH_USE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
     SH_SEGMENT = re.compile(r"/([\w.@+,=-]+(?:/[\w.@+,=-]+)*)(/?)(.?)")
+    SH_REF = re.compile(r"^\$\{?(\w+)\}?(?:/([\w.@+/-]+))?/?$")
+    SH_LIT_DIR = re.compile(r"(?:\./)?[\w.@+-]+(?:/[\w.@+-]+)*/?")
 
     def _reach_sh(self, script, out, stack):
         tree = self.tree
@@ -2301,12 +2435,12 @@ class HarnessReader:
                 if self_dir:
                     value = _up(directory, self_dir.group(1).count("/.."))
                 else:
-                    ref = re.match(r"^\$\{?(\w+)\}?(?:/([\w.@+/-]+))?/?$", rhs)
+                    ref = self.SH_REF.match(rhs)
                     if ref and ref.group(1) in env:
                         value = next(iter(env[ref.group(1)]))
                         if ref.group(2):
                             value = _join(value, ref.group(2))
-                    elif re.fullmatch(r"(?:\./)?[\w.@+-]+(?:/[\w.@+-]+)*/?", rhs):
+                    elif self.SH_LIT_DIR.fullmatch(rhs):
                         literal = _join("", rhs)
                         if literal is not None and literal in tree.dirs:
                             value = literal
@@ -2414,6 +2548,7 @@ class Map:
         # gate id -> the script files rule A says its steps run (rule I reads
         # them for a subcommand launch)
         self.code = {}
+        self._gate_owner_cache = {}
         self._build()
 
     def add(self, path, obs):
@@ -2801,13 +2936,22 @@ class Map:
         A gate that runs the script from its own step wins over one that
         reaches it through another script.
         """
+        if script in self._gate_owner_cache:
+            return self._gate_owner_cache[script]
+        found = None
         for direct_only in (True, False):
             for gate in self.gates:
                 pool = self.direct if direct_only else self.owned
                 for owned in pool.get(gate.id, ()):
                     if script == owned or script.startswith(owned + "/"):
-                        return gate
-        return None
+                        found = gate
+                        break
+                if found is not None:
+                    break
+            if found is not None:
+                break
+        self._gate_owner_cache[script] = found
+        return found
 
     def _rule_e(self):
         for src, script, literal in couplings(self.tree):
@@ -3239,38 +3383,93 @@ def has_parameters(sig):
     return ":" in sig[sig.find("(") + 1 : sig.find(")")]
 
 
+@lru_cache(maxsize=4096)
+def _script_fn_names(body):
+    return frozenset(SCRIPT_FN_NAME.findall(body))
+
+
+@lru_cache(maxsize=4096)
+def _dawn_signatures(text):
+    sigs = []
+    for m in DAWN_SIGNATURE.finditer(text):
+        sig = signature_text(text, m.start())
+        if sig is not None and has_parameters(sig):
+            sigs.append((m.group("name"), sig))
+    return tuple(sigs)
+
+
 def signature_couplings(tree):
     """(source, gate script, signature) for every declaration a gate script
     spells out in full."""
     scripts = {}
+    named = set()
     for f in tree.files:
         if f.startswith("scripts/") and Path(f).suffix in (".sh", ".py"):
-            scripts[f] = tree.read(f)
+            body = tree.read(f)
+            scripts[f] = body
+            named |= _script_fn_names(body)
+    if not named:
+        return []
     roots = tuple(r + "/" for r in source_roots(tree))
-    blob = "\n".join(scripts.values())
-    named = set(SCRIPT_FN_NAME.findall(blob))
+    by_name = {}
+    for script, body in scripts.items():
+        for name in _script_fn_names(body):
+            by_name.setdefault(name, []).append((script, body))
     out = []
     for f in tree.files:
         if not f.endswith(".dawn") or not f.startswith(roots):
             continue
-        text = tree.read(f)
-        sigs = set()
-        for m in DAWN_SIGNATURE.finditer(text):
-            if m.group("name") not in named:
-                continue
-            sig = signature_text(text, m.start())
-            if sig is not None and has_parameters(sig):
-                sigs.add(sig)
-        for sig in sorted(sigs):
-            if sig not in blob:
-                continue
-            for script, body in scripts.items():
+        sigs = sorted({
+            sig for name, sig in _dawn_signatures(tree.read(f))
+            if name in named
+        })
+        for sig in sigs:
+            m = DAWN_SIGNATURE.match(sig)
+            candidates = by_name.get(m.group("name"), ()) if m else scripts.items()
+            for script, body in candidates:
                 if sig in body:
                     out.append((f, script, sig))
     return out
 
 
-@lru_cache(maxsize=1024)
+_COUPLING_TOKEN = re.compile(r"[A-Za-z0-9_]{2,}")
+
+
+@lru_cache(maxsize=4096)
+def _dawn_interesting_literals(text):
+    return tuple(sorted({
+        m.group(1) for m in DAWN_LITERAL.finditer(text)
+        if interesting_literal(m.group(1))
+    }))
+
+
+@lru_cache(maxsize=4096)
+def _script_token_profile(body):
+    toks = frozenset(_COUPLING_TOKEN.findall(body))
+    pref4 = frozenset(t[:4] for t in toks if len(t) >= 4)
+    suff4 = frozenset(t[-4:] for t in toks if len(t) >= 4)
+    return toks, pref4, suff4
+
+
+@lru_cache(maxsize=16384)
+def _literal_anchor_keys(lit):
+    interiors = []
+    prefs4 = []
+    suffs4 = []
+    n = len(lit)
+    for m in _COUPLING_TOKEN.finditer(lit):
+        tok = m.group(0)
+        s0, e0 = m.start(), m.end()
+        if s0 > 0 and e0 < n:
+            interiors.append(tok)
+        elif s0 > 0 and len(tok) >= 4:
+            prefs4.append(tok[:4])
+        elif e0 < n and len(tok) >= 4:
+            suffs4.append(tok[-4:])
+    return tuple(interiors), tuple(prefs4), tuple(suffs4)
+
+
+@lru_cache(maxsize=4096)
 def literal_matches(body, literals):
     """Reuse a script's matches across sibling mutant trees by content.
 
@@ -3281,32 +3480,97 @@ def literal_matches(body, literals):
     return frozenset(lit for lit in literals if lit in body)
 
 
-def couplings(tree):
-    """(source, gate script, literal) for every string constant a Dawn module
-    builds that a gate script also spells out."""
-    scripts = {}
-    for f in tree.files:
-        if f.startswith("scripts/") and Path(f).suffix in (".sh", ".py"):
-            scripts[f] = tree.read(f)
-    roots = tuple(r + "/" for r in source_roots(tree))
-    sources = {}
-    for f in tree.files:
-        if not f.endswith(".dawn") or not f.startswith(roots):
-            continue
-        text = tree.read(f)
-        sources[f] = sorted({m.group(1) for m in DAWN_LITERAL.finditer(text)
-                             if interesting_literal(m.group(1))})
-    literals = tuple(sorted({lit for lits in sources.values() for lit in lits}))
+@lru_cache(maxsize=32)
+def _couplings_from_content(scripts_items, sources_items):
+    tok_to_scripts = {}
+    pref4_to_scripts = {}
+    suff4_to_scripts = {}
+    for idx, (_f, body) in enumerate(scripts_items):
+        toks, pref4, suff4 = _script_token_profile(body)
+        for tok in toks:
+            tok_to_scripts.setdefault(tok, set()).add(idx)
+        for p in pref4:
+            pref4_to_scripts.setdefault(p, set()).add(idx)
+        for s in suff4:
+            suff4_to_scripts.setdefault(s, set()).add(idx)
+    lit_set = set()
+    for _f, lits in sources_items:
+        lit_set.update(lits)
     owners = {}
-    for script, body in scripts.items():
-        for lit in literal_matches(body, literals):
-            owners.setdefault(lit, []).append(script)
+    fallback = []
+    for lit in sorted(lit_set):
+        interiors, prefs4, suffs4 = _literal_anchor_keys(lit)
+        sets = []
+        impossible = False
+        for tok in interiors:
+            cands = tok_to_scripts.get(tok)
+            if not cands:
+                impossible = True
+                break
+            sets.append(cands)
+        if not impossible:
+            for p in prefs4:
+                cands = pref4_to_scripts.get(p)
+                if not cands:
+                    impossible = True
+                    break
+                sets.append(cands)
+        if not impossible:
+            for s in suffs4:
+                cands = suff4_to_scripts.get(s)
+                if not cands:
+                    impossible = True
+                    break
+                sets.append(cands)
+        if impossible:
+            continue
+        if sets:
+            if len(sets) == 1:
+                cands = sets[0]
+            else:
+                sets.sort(key=len)
+                cands = sets[0].intersection(*sets[1:])
+            if cands:
+                matched = [
+                    idx for idx in cands if lit in scripts_items[idx][1]
+                ]
+                if matched:
+                    matched.sort()
+                    owners[lit] = tuple(scripts_items[idx][0] for idx in matched)
+        else:
+            fallback.append(lit)
+    if fallback:
+        blob = chr(0).join(body for _, body in scripts_items)
+        for lit in fallback:
+            if lit in blob:
+                matched_scripts = tuple(
+                    script for script, body in scripts_items if lit in body
+                )
+                if matched_scripts:
+                    owners[lit] = matched_scripts
     out = []
-    for f, lits in sources.items():
+    for f, lits in sources_items:
         for lit in lits:
             for script in owners.get(lit, ()):
                 out.append((f, script, lit))
-    return out
+    return tuple(out)
+
+
+def couplings(tree):
+    """(source, gate script, literal) for every string constant a Dawn module
+    builds that a gate script also spells out."""
+    scripts_items = tuple(
+        (f, tree.read(f))
+        for f in tree.files
+        if f.startswith("scripts/") and Path(f).suffix in (".sh", ".py")
+    )
+    roots = tuple(r + "/" for r in source_roots(tree))
+    sources_items = tuple(
+        (f, _dawn_interesting_literals(tree.read(f)))
+        for f in tree.files
+        if f.endswith(".dawn") and f.startswith(roots)
+    )
+    return list(_couplings_from_content(scripts_items, sources_items))
 
 
 # ---------------------------------------------------------------------------
@@ -5451,6 +5715,41 @@ def selftest_content_caches():
         failures.append("Python pattern cache reused another tree's file list")
     if python_inputs(script.replace('"probe"', '"elsewhere"'), after) != {"elsewhere", "elsewhere/value.dawn"}:
         failures.append("Python pattern cache reused a different script body")
+    if path_tokens("probe/*.dawn", before) != {"probe/old.dawn"}:
+        failures.append("clean glob token cache probe failed")
+    if path_tokens("probe/*.dawn", after) != {"probe/new.dawn"}:
+        failures.append("glob token cache reused another tree's file list")
+    # Couplings index must see interior-token, boundary-token, and punctuation-only
+    # fallback literals, and must invalidate when either the script or source changes.
+    c_tree = Tree(
+        ROOT,
+        files=["selfhost/src/probe.dawn", "scripts/probe-gate.sh"],
+        overrides={
+            "selfhost/src/probe.dawn": (
+                'let a = "anchored middle token"\n'
+                'let b = "boundaryone boundarytwo"\n'
+                'let c = "::: --- ::: ---"\n'
+            ),
+            "scripts/probe-gate.sh": (
+                'echo "anchored middle token"\n'
+                'echo "xboundaryone boundarytwoy"\n'
+                'echo "::: --- ::: ---"\n'
+            ),
+        },
+    )
+    want_c = [
+        ("selfhost/src/probe.dawn", "scripts/probe-gate.sh", "::: --- ::: ---"),
+        ("selfhost/src/probe.dawn", "scripts/probe-gate.sh", "anchored middle token"),
+        ("selfhost/src/probe.dawn", "scripts/probe-gate.sh", "boundaryone boundarytwo"),
+    ]
+    if couplings(c_tree) != want_c:
+        failures.append(f"couplings index missed anchored/boundary/fallback literals: {couplings(c_tree)}")
+    c_mut_script = c_tree.mutate(overrides={"scripts/probe-gate.sh": 'echo "nothing"\n'})
+    if couplings(c_mut_script):
+        failures.append("couplings cache survived a script body change")
+    c_mut_src = c_tree.mutate(overrides={"selfhost/src/probe.dawn": 'let a = "other sentence here"\n'})
+    if couplings(c_mut_src):
+        failures.append("couplings cache survived a source literal change")
     for failure in failures:
         print(f"SELFTEST FAIL: {failure}", file=sys.stderr)
     if not failures:
