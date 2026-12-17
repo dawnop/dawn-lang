@@ -38,168 +38,326 @@ export DAWN_SEED_CHAIN=jar
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/mem-contract"
 
+if [ -n "${DAWN_MEM_CONTRACT_JOBS:-}" ]; then
+  case "$DAWN_MEM_CONTRACT_JOBS" in
+    *[!0-9]*|0)
+      echo "FAIL: DAWN_MEM_CONTRACT_JOBS must be a positive integer, got '$DAWN_MEM_CONTRACT_JOBS'" >&2
+      exit 1
+      ;;
+  esac
+fi
+
 "$root/bin/dawn" --version > /dev/null
+dawn_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
 jar="$root/build/dawn-selfhost.jar"
+cc_bin="${CC:-cc}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# ---- JVM -------------------------------------------------------------------
-java -XX:-UsePerfData -Xss512m -jar "$jar" run "$here/probe.dawn" > "$work/jvm_out.txt"
-if ! diff -u "$here/expected.txt" "$work/jvm_out.txt"; then
-  echo "FAIL: the JVM run of the I64Buf probe disagrees with expected.txt" >&2
-  exit 1
-fi
-echo "PASS  JVM values, panics and workloads"
+# Keep explicit references to all inputs visible for static gate dependency tracing.
+probe_src="$here/probe.dawn"
+expected_txt="$here/expected.txt"
+order_src="$here/order.dawn"
+kernel_src="$here/kernel.dawn"
+rt_c="$root/runtime/c/dawn_rt.c"
+rt_inc="$root/runtime/c"
 
-# ---- native ----------------------------------------------------------------
-cc_bin="${CC:-cc}"
-java -XX:-UsePerfData -Xss512m -jar "$jar" __emitc "$here/probe.dawn" -o "$work/probe.c"
-cflags=(-std=c11 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread
-  -Wall -Wextra -Werror
-  -Wno-unused-variable -Wno-unused-but-set-variable
-  -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality
-  -I "$root/runtime/c")
+python3 -B - \
+  "$dawn_java" "$jar" "$cc_bin" "$work" \
+  "$probe_src" "$expected_txt" "$order_src" "$kernel_src" "$rt_c" "$rt_inc" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import difflib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
 
-"$cc_bin" "${cflags[@]}" -O2 -o "$work/probe_native" "$work/probe.c" "$root/runtime/c/dawn_rt.c" -lm
-if ! timeout 60 "$work/probe_native" > "$work/native_out.txt"; then
-  echo "FAIL: the native I64Buf probe failed or took over 60s" >&2
-  exit 1
-fi
-if ! diff -u "$here/expected.txt" "$work/native_out.txt"; then
-  echo "FAIL: the native build of the I64Buf probe disagrees with expected.txt" >&2
-  exit 1
-fi
-echo "PASS  native values, panics and workloads"
+(
+    dawn_java,
+    jar,
+    cc_bin,
+    work_str,
+    probe_src,
+    expected_txt,
+    order_src,
+    kernel_src,
+    rt_c,
+    rt_inc,
+) = sys.argv[1:11]
 
-# ---- native under the sanitizers -------------------------------------------
-# fail closed on a compiler that cannot sanitize: a leg that silently built
-# without them would be green about nothing
-printf 'int main(void) { return 0; }\n' > "$work/san_probe.c"
-if ! "$cc_bin" -fsanitize=address,undefined -o "$work/san_probe" "$work/san_probe.c" \
-  > "$work/san_probe.err" 2>&1 || ! "$work/san_probe"; then
-  cat "$work/san_probe.err" >&2
-  echo "FAIL: $cc_bin cannot build and run with -fsanitize=address,undefined" >&2
-  exit 1
-fi
-"$cc_bin" "${cflags[@]}" -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-  -o "$work/probe_asan" "$work/probe.c" "$root/runtime/c/dawn_rt.c" -lm
-if ! ASAN_OPTIONS=detect_leaks=1 timeout 120 "$work/probe_asan" \
-    > "$work/asan_out.txt" 2> "$work/asan_err.txt"; then
-  cat "$work/asan_err.txt" >&2
-  echo "FAIL: the sanitized native I64Buf probe reported an error" >&2
-  exit 1
-fi
-if ! diff -u "$here/expected.txt" "$work/asan_out.txt"; then
-  echo "FAIL: the sanitized native I64Buf probe disagrees with expected.txt" >&2
-  exit 1
-fi
-echo "PASS  native under ASan, LeakSanitizer and UBSan"
+work = Path(work_str)
+expected_bytes = Path(expected_txt).read_text(encoding="utf-8")
 
-# ---- the hot path stays inline ----------------------------------------------
-"$cc_bin" "${cflags[@]}" -O2 -S -o "$work/probe.s" "$work/probe.c"
-refs="$(grep -c 'dawn_\(i64\|f64\)buf_\(at\|set\|len\)' "$work/probe.s" || true)"
-if [ "$refs" != "0" ]; then
-  grep 'dawn_\(i64\|f64\)buf_\(at\|set\|len\)' "$work/probe.s" | head -5 >&2
-  echo "FAIL: dawn_i64buf_at/set/len or the f64buf twin left a symbol behind in the probe's assembly ($refs lines)." >&2
-  echo "      They are static inline in dawn_rt.h so a buffer loop pays no call per access;" >&2
-  echo "      out of line they cost 1.7x on bcrypt (docs/mem-buffer-design.md 6.1)." >&2
-  exit 1
-fi
-echo "PASS  at, set and len compile inline"
+PROBE_JVM = [
+    dawn_java,
+    "-XX:-UsePerfData",
+    "-Xss512m",
+    "-XX:+UseSerialGC",
+    "-XX:TieredStopAtLevel=1",
+    "-jar",
+    jar,
+]
+CFLAGS = [
+    "-std=c11",
+    "-fwrapv",
+    "-fexceptions",
+    "-fno-strict-aliasing",
+    "-ffp-contract=off",
+    "-pthread",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wno-unused-variable",
+    "-Wno-unused-but-set-variable",
+    "-Wno-unused-parameter",
+    "-Wno-unused-label",
+    "-Wno-parentheses-equality",
+    "-I",
+    rt_inc,
+]
 
-# ---- Core keeps the order of reads and writes ---------------------------------
-# A `Mem` call is not a pure call. Core has no dead-code or common-subexpression
-# pass today; if one arrives it must leave order.dawn's four calls alone: two
-# reads of one slot with a write between them, and a read nobody uses.
-java -XX:-UsePerfData -Xss512m -jar "$jar" __lower --dump "$work/core" "$here/order.dawn" > /dev/null
-python3 - "$work/core/order.core" <<'PY'
-import re, sys
-text = open(sys.argv[1]).read()
-body = text.split("fn order.order", 1)[1].split("\nfn ", 1)[0]
-calls = re.findall(r"call direct std/mem\.(\w+)", body)
-want = ["at", "set", "at", "at"]
-if calls != want:
-    print(f"FAIL: Core for order.dawn calls {calls}, want {want}", file=sys.stderr)
-    print("      a read or a write was merged, moved or dropped (docs/mem-buffer-design.md 9, K3)", file=sys.stderr)
-    sys.exit(1)
+
+def resolve_jobs() -> int:
+    raw = os.environ.get("DAWN_MEM_CONTRACT_JOBS", "")
+    if raw:
+        if not raw.isdigit() or int(raw) < 1:
+            print(f"FAIL: DAWN_MEM_CONTRACT_JOBS must be a positive integer, got '{raw}'", file=sys.stderr)
+            raise SystemExit(1)
+        return int(raw)
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except AttributeError:
+        avail = os.cpu_count() or 1
+    return max(1, min(avail, 4))
+
+
+def fail(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def check_diff(got: str, label: str) -> None:
+    if got != expected_bytes:
+        diff = "".join(
+            difflib.unified_diff(
+                expected_bytes.splitlines(keepends=True),
+                got.splitlines(keepends=True),
+                fromfile=expected_txt,
+                tofile=label,
+            )
+        )
+        sys.stdout.write(diff)
+        fail(label)
+
+
+def borrow_check_errors(c_path: Path) -> list[str]:
+    text = c_path.read_text(encoding="utf-8")
+    want = [
+        ("dawn_std_2mem__at", True),
+        ("dawn_std_2mem__set", True),
+        ("dawn_kernel__feistel", True),
+        ("dawn_kernel__rounds", False),
+        ("dawn_kernel__schedule", False),
+        ("dawn_kernel__init", False),
+    ]
+    errs: list[str] = []
+    for name, bare in want:
+        m = re.search(r"^[^\n]*\b" + name + r"\(([^\n)]*)\) \{\n(.*?)^\}", text, re.S | re.M)
+        if not m:
+            errs.append(f"FAIL: no definition of {name} in the emitted C")
+            continue
+        last = m.group(1).split(",")[-1].split()[-1]
+        body = m.group(2)
+        if not re.fullmatch(r"v\d+", last):
+            errs.append(f"FAIL: {name} takes its evidence as `{last}`: owned, not borrowed")
+            continue
+        if bare:
+            hits = re.findall(r"dawn_dup|dawn_drop|DAWN_OWN_FRAME|dawn_own\[", body)
+        else:
+            hits = re.findall(
+                r"dawn_(?:dup|drop|take)\([(\w*&\s]*\b" + last + r"\b|dawn_own\[\d+\] = [(\w*&\s]*\b" + last + r"\s*;",
+                body,
+            )
+        if hits:
+            errs.append(f"FAIL: {name} counts its evidence `{last}` ({len(hits)} operations)")
+    return errs
+
+
+def leg_jvm_probe() -> str:
+    r = subprocess.run([*PROBE_JVM, "run", probe_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        fail("the JVM run of the I64Buf probe failed")
+    check_diff(r.stdout, "the JVM run of the I64Buf probe disagrees with expected.txt")
+    return "PASS  JVM values, panics and workloads"
+
+
+def leg_emit_probe() -> Path:
+    probe_c = work / "probe.c"
+    r = subprocess.run([*PROBE_JVM, "__emitc", probe_src, "-o", str(probe_c)], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        fail("failed to emit C for probe.dawn")
+    return probe_c
+
+
+def leg_native_probe(probe_c: Path) -> str:
+    exe = work / "probe_native"
+    r = subprocess.run([cc_bin, *CFLAGS, "-O2", "-o", str(exe), str(probe_c), rt_c, "-lm"], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        fail("failed to compile native I64Buf probe")
+    try:
+        run_r = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        fail("the native I64Buf probe failed or took over 60s")
+    if run_r.returncode != 0:
+        sys.stderr.write(run_r.stderr)
+        fail("the native I64Buf probe failed or took over 60s")
+    check_diff(run_r.stdout, "the native build of the I64Buf probe disagrees with expected.txt")
+    return "PASS  native values, panics and workloads"
+
+
+def leg_asan_probe(probe_c: Path) -> str:
+    san_c = work / "san_probe.c"
+    san_exe = work / "san_probe"
+    san_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    chk = subprocess.run([cc_bin, "-fsanitize=address,undefined", "-o", str(san_exe), str(san_c)], capture_output=True, text=True)
+    if chk.returncode != 0 or subprocess.run([str(san_exe)], capture_output=True).returncode != 0:
+        sys.stderr.write(chk.stdout + chk.stderr)
+        fail(f"{cc_bin} cannot build and run with -fsanitize=address,undefined")
+
+    exe = work / "probe_asan"
+    bld = subprocess.run(
+        [cc_bin, *CFLAGS, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+         "-o", str(exe), str(probe_c), rt_c, "-lm"],
+        capture_output=True,
+        text=True,
+    )
+    if bld.returncode != 0:
+        sys.stderr.write(bld.stdout + bld.stderr)
+        fail("failed to compile sanitized native I64Buf probe")
+
+    env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=1"}
+    try:
+        run_r = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, timeout=120)
+    except subprocess.TimeoutExpired:
+        fail("the sanitized native I64Buf probe timed out")
+    if run_r.returncode != 0:
+        sys.stderr.write(run_r.stderr)
+        fail("the sanitized native I64Buf probe reported an error")
+    check_diff(run_r.stdout, "the sanitized native I64Buf probe disagrees with expected.txt")
+    return "PASS  native under ASan, LeakSanitizer and UBSan"
+
+
+def leg_inline_asm(probe_c: Path) -> str:
+    asm = work / "probe.s"
+    r = subprocess.run([cc_bin, *CFLAGS, "-O2", "-S", "-o", str(asm), str(probe_c)], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        fail("failed to compile probe.c to assembly")
+    pat = re.compile(r"dawn_(?:i64|f64)buf_(?:at|set|len)")
+    matches = [ln for ln in asm.read_text(encoding="utf-8").splitlines() if pat.search(ln)]
+    if matches:
+        for ln in matches[:5]:
+            print(ln, file=sys.stderr)
+        print(
+            f"FAIL: dawn_i64buf_at/set/len or the f64buf twin left a symbol behind in the probe's assembly ({len(matches)} lines).",
+            file=sys.stderr,
+        )
+        print("      They are static inline in dawn_rt.h so a buffer loop pays no call per access;", file=sys.stderr)
+        print("      out of line they cost 1.7x on bcrypt (docs/mem-buffer-design.md 6.1).", file=sys.stderr)
+        raise SystemExit(1)
+    return "PASS  at, set and len compile inline"
+
+
+def leg_core_order() -> str:
+    core_dir = work / "core"
+    r = subprocess.run([*PROBE_JVM, "__lower", "--dump", str(core_dir), order_src], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        fail("failed to lower order.dawn")
+    text = (core_dir / "order.core").read_text(encoding="utf-8")
+    body = text.split("fn order.order", 1)[1].split("\nfn ", 1)[0]
+    calls = re.findall(r"call direct std/mem\.(\w+)", body)
+    want = ["at", "set", "at", "at"]
+    if calls != want:
+        print(f"FAIL: Core for order.dawn calls {calls}, want {want}", file=sys.stderr)
+        print("      a read or a write was merged, moved or dropped (docs/mem-buffer-design.md 9, K3)", file=sys.stderr)
+        raise SystemExit(1)
+    run_r = subprocess.run([*PROBE_JVM, "run", order_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    got = run_r.stdout.rstrip("\n")
+    if run_r.returncode != 0 or got != "7":
+        fail(f"order.dawn printed '{got}', want 7 (first read 0, second read 7)")
+    return "PASS  Core keeps reads and writes in order"
+
+
+def leg_kernel_borrow() -> str:
+    kernel_c = work / "kernel.c"
+    r = subprocess.run([*PROBE_JVM, "__emitc", kernel_src, "-o", str(kernel_c)], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        fail("failed to emit C for kernel.dawn")
+    errs = borrow_check_errors(kernel_c)
+    if errs:
+        for e in errs:
+            print(e, file=sys.stderr)
+        raise SystemExit(1)
+    exe = work / "kernel_native"
+    bld = subprocess.run([cc_bin, *CFLAGS, "-O2", "-o", str(exe), str(kernel_c), rt_c, "-lm"], capture_output=True, text=True)
+    if bld.returncode != 0:
+        sys.stderr.write(bld.stdout + bld.stderr)
+        fail("failed to compile kernel.c")
+    jvm_r = subprocess.run([*PROBE_JVM, "run", kernel_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    nat_r = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    want_k = jvm_r.stdout.rstrip("\n")
+    got_k = nat_r.stdout.rstrip("\n")
+    if jvm_r.returncode != 0 or nat_r.returncode != 0 or got_k != want_k:
+        fail(f"the native kernel printed '{got_k}', the JVM '{want_k}'")
+    return "PASS  Mem evidence is borrowed in the generated C"
+
+
+def leg_kernel_neg() -> str:
+    owned_c = work / "kernel_owned.c"
+    env = {**os.environ, "DAWN_RC_MODE_FLIPS": "kernel:feistel:4:3=both"}
+    r = subprocess.run([*PROBE_JVM, "__emitc", kernel_src, "-o", str(owned_c)], capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout + r.stderr)
+        fail("failed to emit owned-evidence negative control for kernel.dawn")
+    errs = borrow_check_errors(owned_c)
+    if not errs:
+        fail("the evidence-borrow check passed on C that passes the evidence owned")
+    if not any("dawn_kernel__feistel" in e for e in errs):
+        for e in errs:
+            print(e, file=sys.stderr)
+        fail("the negative control went red, but not on the flipped function")
+    return "PASS  the evidence-borrow check goes red on owned evidence"
+
+
+def main() -> None:
+    jobs = resolve_jobs()
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        f_emit = pool.submit(leg_emit_probe)
+        f_jvm = pool.submit(leg_jvm_probe)
+        f_order = pool.submit(leg_core_order)
+        f_kernel = pool.submit(leg_kernel_borrow)
+        f_neg = pool.submit(leg_kernel_neg)
+
+        probe_c = f_emit.result()
+        f_native = pool.submit(leg_native_probe, probe_c)
+        f_asan = pool.submit(leg_asan_probe, probe_c)
+        f_inline = pool.submit(leg_inline_asm, probe_c)
+
+        ordered = [f_jvm, f_native, f_asan, f_inline, f_order, f_kernel, f_neg]
+        for fut in ordered:
+            print(fut.result(), flush=True)
+
+
+if __name__ == "__main__":
+    main()
 PY
-got="$(java -XX:-UsePerfData -Xss512m -jar "$jar" run "$here/order.dawn")"
-if [ "$got" != "7" ]; then
-  echo "FAIL: order.dawn printed '$got', want 7 (first read 0, second read 7)" >&2
-  exit 1
-fi
-echo "PASS  Core keeps reads and writes in order"
-
-# ---- effect evidence is passed by borrow ---------------------------------------
-# Every `!Mem` function takes the handler's evidence as a hidden parameter. If
-# the native backend passes it owned, each `mem.at` costs a dup, an own-frame
-# and a drop, all out-of-line runtime calls: 6.3x a version without evidence on
-# a bcrypt-shaped kernel (docs/mem-buffer-design.md 10, 2). The output stays
-# right, so this reads the C. A borrowed parameter is spelled `v<N>` in a
-# definition's header and an owned one `p<N>`; the evidence is the last
-# parameter, and it must be borrowed, never named by a dup, a drop or an
-# own-slot store. The buffer accessors and the Feistel helper, which have no
-# reason to count anything, must have no counting at all. (The tail-recursive
-# drivers do hold their buffer owned, for the self-jump's sake, and that is
-# not what is pinned here.)
-borrow_check() {
-  python3 - "$1" <<'PY'
-import re, sys
-text = open(sys.argv[1]).read()
-want = [("dawn_std_2mem__at", True), ("dawn_std_2mem__set", True),
-        ("dawn_kernel__feistel", True), ("dawn_kernel__rounds", False),
-        ("dawn_kernel__schedule", False), ("dawn_kernel__init", False)]
-bad = 0
-for name, bare in want:
-    m = re.search(r"^[^\n]*\b" + name + r"\(([^\n)]*)\) \{\n(.*?)^\}", text, re.S | re.M)
-    if not m:
-        print(f"FAIL: no definition of {name} in the emitted C", file=sys.stderr)
-        bad = 1
-        continue
-    last = m.group(1).split(",")[-1].split()[-1]
-    body = m.group(2)
-    if not re.fullmatch(r"v\d+", last):
-        print(f"FAIL: {name} takes its evidence as `{last}`: owned, not borrowed", file=sys.stderr)
-        bad = 1
-        continue
-    if bare:
-        hits = re.findall(r"dawn_dup|dawn_drop|DAWN_OWN_FRAME|dawn_own\[", body)
-    else:
-        hits = re.findall(r"dawn_(?:dup|drop|take)\([(\w*&\s]*\b" + last + r"\b|dawn_own\[\d+\] = [(\w*&\s]*\b" + last + r"\s*;", body)
-    if hits:
-        print(f"FAIL: {name} counts its evidence `{last}` ({len(hits)} operations)", file=sys.stderr)
-        bad = 1
-sys.exit(bad)
-PY
-}
-
-java -XX:-UsePerfData -Xss512m -jar "$jar" __emitc "$here/kernel.dawn" -o "$work/kernel.c"
-borrow_check "$work/kernel.c"
-"$cc_bin" "${cflags[@]}" -O2 -o "$work/kernel_native" "$work/kernel.c" "$root/runtime/c/dawn_rt.c" -lm
-want_k="$(java -XX:-UsePerfData -Xss512m -jar "$jar" run "$here/kernel.dawn")"
-got_k="$("$work/kernel_native")"
-if [ "$got_k" != "$want_k" ]; then
-  echo "FAIL: the native kernel printed '$got_k', the JVM '$want_k'" >&2
-  exit 1
-fi
-echo "PASS  Mem evidence is borrowed in the generated C"
-
-# The negative control: force the kernel's own evidence parameter owned (the
-# coherent flip of rc-mode-contract, `both`) and the same check has to go red,
-# or a regex that stopped matching would pass this section for ever.
-DAWN_RC_MODE_FLIPS="kernel:feistel:4:3=both" \
-  java -XX:-UsePerfData -Xss512m -jar "$jar" __emitc "$here/kernel.dawn" -o "$work/kernel_owned.c"
-if borrow_check "$work/kernel_owned.c" 2> "$work/borrow_neg.err"; then
-  echo "FAIL: the evidence-borrow check passed on C that passes the evidence owned" >&2
-  exit 1
-fi
-if ! grep -q 'dawn_kernel__feistel' "$work/borrow_neg.err"; then
-  cat "$work/borrow_neg.err" >&2
-  echo "FAIL: the negative control went red, but not on the flipped function" >&2
-  exit 1
-fi
-echo "PASS  the evidence-borrow check goes red on owned evidence"
 
 # Domain identity is observable independently of the allocation handlers' bodies.
 python3 "$here/scope.py" --selftest

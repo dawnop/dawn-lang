@@ -18,6 +18,7 @@ import os
 os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -79,16 +80,71 @@ def wrapper(work):
     path = work / "cc-wrapper"
     write(path, '''#!/usr/bin/env python3
 # The driver still chooses every input and option; add instrumentation to all TUs.
-import json, os, subprocess, sys
+import fcntl, hashlib, json, os, subprocess, sys
+from pathlib import Path
+
 args = sys.argv[1:]
 with open(os.environ["F3_CC_LOG"], "a") as f:
     f.write(json.dumps(args) + "\\n")
-flags = []
+san_flags = []
 if os.environ.get("F3_SAN"):
-    flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=undefined", "-g"]
+    san_flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=undefined", "-g"]
+link_flags = []
 if "-c" not in args and os.environ.get("F3_LOADER_OBJECT"):
-    flags += [os.environ["F3_LOADER_OBJECT"], "-Wl,--wrap=dlopen,--wrap=dlsym"]
-sys.exit(subprocess.call([os.environ["F3_REAL_CC"], *flags, *args]))
+    link_flags = [os.environ["F3_LOADER_OBJECT"], "-Wl,--wrap=dlopen,--wrap=dlsym"]
+
+cache_root = os.environ.get("F3_RT_OBJ_CACHE")
+rewritten_args = list(args)
+if cache_root and "-c" not in args:
+    rt_indices = [i for i, a in enumerate(args) if os.path.basename(a) == "dawn_rt.c"]
+    if len(rt_indices) == 1:
+        rt_idx = rt_indices[0]
+        rt_c = Path(args[rt_idx])
+        if rt_c.is_file():
+            rt_dir = rt_c.parent
+            compile_flags = []
+            norm_flags = []
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a == "-o" and i + 1 < len(args):
+                    i += 2
+                    continue
+                if a == "-I" and i + 1 < len(args):
+                    inc = args[i + 1]
+                    compile_flags.extend(["-I", inc])
+                    norm_flags.extend(["-I", "<rt_dir>" if Path(inc) == rt_dir else inc])
+                    i += 2
+                    continue
+                if a == "-pthread" or (a.startswith(("-std=", "-O", "-f", "-D", "-W", "-g", "--target=", "-m")) and not a.startswith("-Wl,")):
+                    compile_flags.append(a)
+                    norm_flags.append(a)
+                i += 1
+            h = hashlib.sha256()
+            h.update(json.dumps([os.environ["F3_REAL_CC"], san_flags, norm_flags]).encode())
+            for hdr_name in ("dawn_rt.c", "dawn_rt.h", "dawn_ffi.h"):
+                hp = rt_dir / hdr_name
+                if hp.is_file():
+                    h.update(b"\\0" + hdr_name.encode() + b"\\0")
+                    h.update(hp.read_bytes())
+            key = h.hexdigest()
+            cdir = Path(cache_root)
+            cdir.mkdir(parents=True, exist_ok=True)
+            cached = cdir / (key + ".o")
+            with open(cdir / (key + ".lock"), "w") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                if not cached.is_file():
+                    tmp_obj = cdir / (key + ".tmp.o")
+                    cmd = [os.environ["F3_REAL_CC"], *san_flags, *compile_flags, "-c", str(rt_c), "-o", str(tmp_obj)]
+                    rc = subprocess.call(cmd)
+                    if rc != 0:
+                        if tmp_obj.exists():
+                            tmp_obj.unlink()
+                        sys.exit(rc)
+                    tmp_obj.replace(cached)
+            rewritten_args[rt_idx] = str(cached)
+
+sys.exit(subprocess.call([os.environ["F3_REAL_CC"], *san_flags, *link_flags, *rewritten_args]))
 ''')
     path.chmod(0o755)
     return path
@@ -170,14 +226,27 @@ def native(driver, work, cache, env, jobs=1):
     simple = prepare(cache / "downloads", work)
     probe = work / "sql_gate.so"
     loader = work / "loader.o"
-    run([CC, "-shared", "-fPIC", "-I", work, HERE / "sql_gate.c", "-o", probe])
-    run([CC, "-c", HERE / "loader.c", "-o", loader])
-    env = dict(env, F3_LOADER_OBJECT=str(loader))
-    plain = engine(work, cache, False)
-    san = engine(work, cache, True)
     baseline_source = work / "baseline-source"
     prepare_engine(cache / "downloads", baseline_source, "baseline")
-    baseline = engine(baseline_source, cache, False, "baseline")
+    if jobs > 1:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            f_probe = pool.submit(run, [CC, "-shared", "-fPIC", "-I", work, HERE / "sql_gate.c", "-o", probe])
+            f_loader = pool.submit(run, [CC, "-c", HERE / "loader.c", "-o", loader])
+            f_plain = pool.submit(engine, work, cache, False)
+            f_san = pool.submit(engine, work, cache, True)
+            f_base = pool.submit(engine, baseline_source, cache, False, "baseline")
+            f_probe.result()
+            f_loader.result()
+            plain = f_plain.result()
+            san = f_san.result()
+            baseline = f_base.result()
+    else:
+        run([CC, "-shared", "-fPIC", "-I", work, HERE / "sql_gate.c", "-o", probe])
+        run([CC, "-c", HERE / "loader.c", "-o", loader])
+        plain = engine(work, cache, False)
+        san = engine(work, cache, True)
+        baseline = engine(baseline_source, cache, False, "baseline")
+    env = dict(env, F3_LOADER_OBJECT=str(loader))
     # The two loader failures are standalone executions of the actual open entry.
     tree = work / "loader-failures"
     shutil.copytree(PACKAGE, tree)
@@ -249,14 +318,25 @@ pub fn main() -> Unit !io = match sq_open(":memory:", false) {
     assert r.stderr.startswith("sqlite cleanup: sqlite.invalid_handle: ") and r.stderr.count("\n") == 1, r.stderr
     ok("panic cleanup failure is reported while the original panic survives")
     # Only after proving each detector can turn red do we accept the originals.
-    for label, library, sanitized, inline in [("plain", None, False, False), ("baseline", baseline, False, False), ("inline", plain, False, True),
-                                                ("san", san, True, False), ("san-inline", san, True, True)]:
+    positives = [
+        ("plain", None, False, False),
+        ("baseline", baseline, False, False),
+        ("inline", plain, False, True),
+        ("san", san, True, False),
+        ("san-inline", san, True, True),
+    ]
+
+    def positive_case(item):
+        label, library, sanitized, inline = item
         tree, pkg = native_package(work, "positive-" + label, simple, probe)
         binary = tree / "program"
         current = build(driver, pkg, binary, env, inline=inline, sanitized=sanitized)
         r = execute(binary, current, loader, library)
         assert r.stdout == "sqlite native: OK\n" and r.stderr == "", (r.stdout, r.stderr)
-        ok("native " + label + ": values, handles, cleanup, transactions, WAL/BUSY and real simple FTS")
+        return "native " + label + ": values, handles, cleanup, transactions, WAL/BUSY and real simple FTS"
+
+    for message in ordered_cases(positives, jobs, positive_case):
+        ok(message)
 
 
 def fallback_package(work, name):
@@ -299,13 +379,14 @@ pub fn main() -> Unit !io = {
     return tree, pkg, "sqlite unsupported: " + str(len(entries)) + " entries OK\n"
 
 
-def backends(driver, work, env):
+def backends(driver, work, env, host_cmd=None):
+    dawn_cmd = list(host_cmd) if host_cmd else [DAWN]
     for mutant in ["jvm-success", "wasi-success"]:
         tree, pkg, expected = fallback_package(work, mutant)
         run([sys.executable, HERE / "mutate.py", mutant, tree])
         if mutant == "jvm-success":
             jar = tree / "fallback.jar"
-            run([DAWN, "build", pkg / "src/sqlite.dawn", "-o", jar], env=env)
+            run([*dawn_cmd, "build", pkg / "src/sqlite.dawn", "-o", jar], env=env)
             r = run(["java", "-XX:-UsePerfData", "-jar", jar], env=env, good=False)
             cause = "sqlite_busy_timeout: unsupported entry returned Ok"
         else:
@@ -317,7 +398,7 @@ def backends(driver, work, env):
         ok("negative control " + mutant + ": " + cause)
     tree, pkg, expected = fallback_package(work, "unsupported")
     Path(env["F3_CC_LOG"]).write_text("")
-    r = run([DAWN, "run", pkg / "src/sqlite.dawn"], env=env)
+    r = run([*dawn_cmd, "run", pkg / "src/sqlite.dawn"], env=env)
     assert r.stdout == expected and r.stderr == "", (r.stdout, r.stderr)
     assert Path(env["F3_CC_LOG"]).read_text() == "", "JVM must not invoke cc"
     ok("JVM: every extern and public operation returns stable unsupported without cc")
@@ -326,13 +407,14 @@ def backends(driver, work, env):
     r = run(["node", "--no-warnings", ROOT / "scripts/wasm-contract/runwasi.mjs", wasm], env=env)
     assert r.stdout == expected and r.stderr == "", (r.stdout, r.stderr)
     ok("WASI: compile the real stub and execute every unsupported entry")
-    url_consumer(driver, work, env)
+    url_consumer(driver, work, env, host_cmd=dawn_cmd)
 
 
-def url_consumer(driver, work, env):
+def url_consumer(driver, work, env, host_cmd=None):
+    dawn_cmd = list(host_cmd) if host_cmd else [DAWN]
     archive_tree = work / "archive-tree"
     shutil.copytree(PACKAGE, archive_tree / "packages/sqlite")
-    hash = run([DAWN, "__pkghash", archive_tree], env=env).stdout.strip()
+    hash = run([*dawn_cmd, "__pkghash", archive_tree], env=env).stdout.strip()
     archive = work / "package.tar.gz"
     with tarfile.open(archive, "w:gz") as tf:
         tf.add(archive_tree, arcname="archive")
@@ -371,6 +453,10 @@ def main():
     args = parser.parse_args()
     start = time.monotonic()
     run([DAWN, "--version"])
+    dawn_java = run([DAWN], env={**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"}).stdout.strip()
+    host_jar = ROOT / "build/dawn-selfhost.jar"
+    host_build_cmd = [dawn_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:TieredStopAtLevel=1", "-jar", host_jar]
+    host_probe_cmd = [dawn_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", host_jar]
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "dawn/sqlite-contract"
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sqlite-contract.", dir=os.environ.get("TMPDIR")) as directory:
@@ -378,17 +464,23 @@ def main():
         driver = os.environ.get("DAWNC_BIN")
         if not driver:
             jar = work / "nmain.jar"
-            run([DAWN, "build", ROOT / "selfhost/src/nmain.dawn", "-o", jar])
+            run([*host_build_cmd, "build", ROOT / "selfhost/src/nmain.dawn", "-o", jar])
             driver = work / "dawnc"
-            write(driver, '#!/bin/sh\nexec java -XX:-UsePerfData -Djava.io.tmpdir="$TMPDIR" -Xss512m -Xmx2g -jar "' + str(jar) + '" "$@"\n')
+            write(
+                driver,
+                "#!/bin/sh\n"
+                f'exec {shlex.quote(dawn_java)} -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 '
+                f'-Djava.io.tmpdir="$TMPDIR" -Xss512m -Xmx2g -jar {shlex.quote(str(jar))} "$@"\n',
+            )
             driver.chmod(0o755)
         env = dict(os.environ, CC=str(wrapper(work)), F3_REAL_CC=CC, F3_CC_LOG=str(work / "cc.jsonl"),
+                   F3_RT_OBJ_CACHE=str(work / "rt-obj-cache"),
                    DAWN_PKG_CACHE=str(work / "pkg-cache"), ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
                    UBSAN_OPTIONS="halt_on_error=1")
         if not args.backends:
             native(driver, work, cache, env, args.native_jobs)
         if not args.native:
-            backends(driver, work, env)
+            backends(driver, work, env, host_cmd=host_probe_cmd)
     print(f"sqlite contract: OK ({time.monotonic() - start:.2f}s)", flush=True)
 
 
