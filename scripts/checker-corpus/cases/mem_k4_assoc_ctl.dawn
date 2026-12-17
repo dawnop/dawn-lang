@@ -1,0 +1,14 @@
+# checker.dawn: K4a `!e: fn` conservatively rejects unreduced associated effects `!T.E`.
+use std/mem
+
+trait Runner[T] {
+  effect E
+  fn step(x: T) -> Int !T.E
+}
+
+fn run_assoc[T: Runner](x: T) -> Int !T.E = mem.with_mem([@s] () => {
+  let b = mem.new(1)
+  let n = step(x)
+  mem.set(b, 0, n)
+  mem.at(b, 0)
+})

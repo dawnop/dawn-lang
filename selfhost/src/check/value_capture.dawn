@@ -8,9 +8,9 @@ use check/capture
 use check/capture.{Scope, Params}
 use check/data_capture
 use check/environment
-use check/environment.{Node, Location, Graph}
+use check/environment.{Node, Location, Graph, Solution}
 use check/cx.{Cx, Frame, cerr_h, owner_off, cx_new}
-use check/types.{Ty, TyVar, TyAdt, TyI64Buf, EffVar, EvidenceRole, ScopedLabelSlot, VariableSlot, AssociatedSlot,
+use check/types.{Ty, TyVar, TyAdt, TyI64Buf, EffVar, Sym, erased_ev_ty, EvidenceRole, LabelSlot, ScopedLabelSlot, VariableSlot, AssociatedSlot,
   evidence_role_key }
 use check/tast.{WitRef, WForward, WConcrete, WApply, TExpr, XLocal, XLambda, XCtor, XListLit, XTupleLit, XIf,
   XMatch, XBlock, XField, XEvRead, XCallBuiltin, TLEExpr, TLESpread, TLEIf, tex_ty, x_lo, x_hi }
@@ -69,7 +69,10 @@ fn frozen_origin(cx: Cx, role: EvidenceRole, lo: Int, hi: Int) -> environment.No
         result = Node { ..result, value = [capture.Region(region)] }
       } }
     }
-    VariableSlot(_) | AssociatedSlot(_, _, _) -> { result = Node { ..result, known = false } }
+    AssociatedSlot(_, app, _) -> {
+      result = Node { ..result, value = capture.trait_support(app), known = false }
+    }
+    VariableSlot(_) -> { result = Node { ..result, known = false } }
     _ -> ()
   }
   let key = evidence_role_key(role)
@@ -125,6 +128,79 @@ pub(pkg) fn expression(cx: Cx, expr: TExpr, frozen: Bool) -> environment.Node = 
   }
   for child in children { result = merge_nodes(result, expression(cx, child, frozen)) }
   result
+}
+
+## Walk a frozen evidence pack while skipping the current handler installation's
+## own label and symbol, so an outer handler of the same name is never read.
+fn frozen_expr(cx: Cx, expr: TExpr, skip_label: Option[Int], skip_sym: Option[Int]) -> environment.Node = {
+  match expr {
+    XLocal(id, name, lo, hi, _) ->
+      if skip_sym == Some(id) {
+        return node(Some([]), name, lo, hi)
+      } else {
+        return Node { ..node(Some([]), name, lo, hi), edges = [id] }
+      }
+    XEvRead(_, role, lo, hi, _, _) -> {
+      match (role, skip_label) {
+        (LabelSlot(eid), Some(skip_id)) ->
+          if eid == skip_id { return node(Some([]), "skipped evidence", lo, hi) }
+        _ -> ()
+      }
+      return frozen_origin(cx, role, lo, hi)
+    }
+    _ -> ()
+  }
+  let ty = tex_ty(expr)
+  var result = node(data_capture.value_bound(cx.adts, cx.current_capture_params, ty), "value", x_lo(expr), x_hi(expr))
+  var children: List[TExpr] = []
+  match expr {
+    XLambda(_, _, _, captures, _, _, _, _) -> return Node { ..result, edges = captures }
+    XCtor(_, _, values, _, spread, _, _, _) -> {
+      if erased_record(cx, ty) { result = Node { ..result, value = [], known = true } }
+      children = values
+      match spread { Some(value) -> { children = children ++ [value] }, None -> () }
+    }
+    XListLit(elements, _, _, _) -> {
+      for element in elements { match element {
+        TLEExpr(value) | TLESpread(value) -> { children = children ++ [value] }
+        TLEIf(arms) -> { for arm in arms { children = children ++ [arm.body] } }
+      } }
+    }
+    XTupleLit(values, _, _, _) -> { children = values }
+    XIf(_, yes, no, _, _, _) -> {
+      children = [yes]
+      match no { Some(other) -> { children = children ++ [other] }, None -> () }
+    }
+    XMatch(_, arms, _, _, _) -> { for arm in arms { children = children ++ [arm.body] } }
+    XBlock(_, tail, _, _, _) -> { match tail { Some(value) -> { children = [value] }, None -> () } }
+    XField(target, _, _, _, _) -> {
+      if erased_record(cx, tex_ty(target)) { children = [target] }
+    }
+    XCallBuiltin(_, args, _, _, _, _, _, _) -> match ty {
+      TyVar(_, 0) -> { children = args }
+      _ -> ()
+    }
+    _ -> ()
+  }
+  for child in children { result = merge_nodes(result, frozen_expr(cx, child, skip_label, skip_sym)) }
+  result
+}
+
+## Solve the capture support retained by a frozen evidence pack (a `ctl`
+## continuation's remainder pack or a Java SAM snapshot pack).
+pub(pkg) fn frozen_evidence(
+  cx: Cx,
+  pack: TExpr,
+  skip_label: Option[Int],
+  skip_sym: Option[Int]
+) -> environment.Solution = {
+  let actual = frozen_expr(cx, pack, skip_label, skip_sym)
+  let prepared = ensure(cx, actual.edges)
+  let solved = environment.dependencies(prepared.frame.environment, actual.edges)
+  Solution {
+    value = capture.union(actual.value, solved.value),
+    known = actual.known && solved.known
+  }
 }
 
 pub(pkg) fn bind(cx: Cx, id: Int, value: TExpr, frozen: Bool) -> Cx = {
@@ -248,4 +324,49 @@ test "local value edges retain unknown origins and real resources without a type
   let resource = expression(cx, XLocal(2, "held", 8, 9, TyI64Buf(s)), false)
   assert resource.value == [] && resource.edges == [2]
   assert environment.dependencies(graph, resource.edges).value == [capture.Region(s)]
+}
+
+test "frozen_evidence skips own label while keeping scoped and outer handler evidence" {
+  let initial = cx_new(Some("model"), None)
+  let s = Scope { name = "s", id = 11 }
+  let outer_ask_sym = 10
+  let outer_tick_sym = 11
+  let own_ask_sym = 12
+  let ask_eid = 100
+  let tick_eid = 200
+  let ask_key = evidence_role_key(LabelSlot(ask_eid))
+  let tick_key = evidence_role_key(LabelSlot(tick_eid))
+  let sym_ask = Sym {
+    name = "ev\$ask", ty = erased_ev_ty(), mutable = false,
+    ev_of = Some(ask_key), dict_of = None, cell_of = None, dlo = 0, dhi = 1
+  }
+  let sym_tick = Sym {
+    name = "ev\$tick", ty = erased_ev_ty(), mutable = false,
+    ev_of = Some(tick_key), dict_of = None, cell_of = None, dlo = 0, dhi = 1
+  }
+  var syms = map.insert(initial.syms, outer_ask_sym, sym_ask)
+  syms = map.insert(syms, outer_tick_sym, sym_tick)
+  var scope_map: Map[String, Int] = map.empty()
+  scope_map = map.insert(scope_map, "ev\$ask", outer_ask_sym)
+  scope_map = map.insert(scope_map, "ev\$tick", outer_tick_sym)
+  var graph = environment.bind(environment.empty(), outer_ask_sym, node(Some([capture.Region(s)]), "outer_ask", 0, 1))
+  graph = environment.bind(graph, outer_tick_sym, node(Some([capture.Region(s)]), "outer_tick", 0, 1))
+  let cx = Cx {
+    ..initial,
+    syms = syms,
+    current_capture_params = Params { ..capture.empty_params(), scopes = [s] },
+    frame = Frame { ..initial.frame, scopes = [scope_map], environment = graph }
+  }
+  let ask_read = XEvRead(ask_key, LabelSlot(ask_eid), 0, 1, erased_ev_ty(), None)
+  let tick_read = XEvRead(tick_key, LabelSlot(tick_eid), 0, 1, erased_ev_ty(), None)
+  let mem_read = XEvRead(0, ScopedLabelSlot(300, s.id), 0, 1, erased_ev_ty(), None)
+  let own_local = XLocal(own_ask_sym, "ev\$own", 0, 1, erased_ev_ty())
+  # Skipping ask_eid ignores outer_ask_sym even though it is in scope
+  assert frozen_evidence(cx, ask_read, Some(ask_eid), Some(own_ask_sym)).value == []
+  assert frozen_evidence(cx, own_local, Some(ask_eid), Some(own_ask_sym)).value == []
+  # Without skip, outer_ask_sym is resolved through the graph
+  assert frozen_evidence(cx, ask_read, None, None).value == [capture.Region(s)]
+  # Different handler label and ScopedLabelSlot are preserved when skipping ask_eid
+  assert frozen_evidence(cx, tick_read, Some(ask_eid), Some(own_ask_sym)).value == [capture.Region(s)]
+  assert frozen_evidence(cx, mem_read, Some(ask_eid), Some(own_ask_sym)).value == [capture.Region(s)]
 }

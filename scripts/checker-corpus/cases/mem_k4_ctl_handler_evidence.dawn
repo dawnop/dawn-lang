@@ -1,0 +1,18 @@
+# checker.dawn: K4b continuation `k` retains frozen evidence from an outer
+# in-scope handler capturing a scoped buffer (`Tick`), while skipping its own
+# `LabelSlot(Ask)` so an outer handler of the same name is not misread.
+use std/mem
+
+effect Tick { fn tick() -> Int }
+
+ctl effect Ask { fn ask() -> Int }
+
+type Step = Ready(value: Int) | Waiting(next: fn(Int) -> Step)
+
+fn park_via_handler() -> Step = mem.with_mem([@s] () => {
+  let b = mem.from_list([1])
+  with handle Tick { tick() => mem.at(b, 0) }
+  with handle Ask { ask() resume k => Waiting(k) }
+  let n = ask()
+  Ready(n + tick())
+})

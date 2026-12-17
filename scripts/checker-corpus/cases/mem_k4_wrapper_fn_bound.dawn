@@ -1,0 +1,13 @@
+# checker.dawn / cx.dawn: K4a `!e: fn` rejects unconstrained effect variables
+# and alias effect arguments carrying `ctl` effects.
+use std/mem
+use std/mem.{Mem}
+
+ctl effect Ask { fn ask() -> Int }
+
+alias FnTask[!e: fn] = fn() -> Int !e
+
+fn bad_wrap[!e](body: fn[@s]() -> Int !(Mem[s] | e)) -> Int !e =
+  mem.with_mem(body)
+
+fn bad_alias(t: FnTask[!Ask]) -> Int !Ask = t()

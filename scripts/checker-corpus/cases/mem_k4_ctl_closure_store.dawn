@@ -1,0 +1,14 @@
+# checker.dawn: K4b continuation `k` carries its capture bound into wrapper closures.
+use std/mem
+
+ctl effect Ask { fn ask() -> Int }
+
+type Step = Ready(value: Int) | Pause(next: fn(Int) -> Step)
+
+fn park_wrapped() -> Step = mem.with_mem([@s] () => {
+  with handle Ask { ask() resume k => Pause(n => k(n)) }
+  let b = mem.new(1)
+  let n = ask()
+  mem.set(b, 0, n)
+  Ready(mem.at(b, 0))
+})

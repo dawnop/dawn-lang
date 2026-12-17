@@ -5051,13 +5051,13 @@ pub fn builtins() -> Map[String, Sig] = {
     #
     # Same shape as `bracket` above: `!e` is declared as well as mentioned,
     # because `sig_abi_eff` counts binders.
-    effp1(
+    callback_captures(effp1(
       Sig {
         ..bsig("discard", [ty_fn([t], u, e, capture.empty_function())], ["k"], TyUnit),
         tparams = [t, u]
       },
       e
-    ),
+    )),
     # io_* intrinsics: the console/file primitives std/io writes over. All !io.
     # The JVM backend emits them into dawn/rt/Io. read_file/write_file/list_names
     # throw on failure; std wraps them in a barrier. read_line returns Option
@@ -6486,7 +6486,7 @@ test "discard carries its continuation's row" {
   match map.get(builtins(), "discard") {
     Some(s) -> {
       assert sig_render(adts, traits, s) ==
-        "fn discard[T: ^{}, U: ^{}, !e](k: fn(T) -> U !e) -> Unit !e"
+        "fn discard[T: ^{c}, U: ^{c}, ^c, !e](k: fn(T) -> U !e ^{c}) -> Unit !e"
       # one binder, one slot: the call site fills it from `k`'s own row, and io
       # alone would fill it with nothing at all
       assert nev(sig_abi_eff(s)) == 1
