@@ -175,26 +175,27 @@ fn redeclared(cx: Cx, name: String, kind: String, lo: Int, hi: Int) -> Cx = {
   }
 }
 
-fn bind_raw(cx: Cx, name: String, sig: Sig, org: Origin) -> Cx =
+fn bind_raw(cx: Cx, name: String, sig: Sig, org: Origin, lo: Int, hi: Int) -> Cx =
   Cx {
     ..cx,
     fns = map.insert(cx.fns, name, sig),
-    fn_origin = map.insert(cx.fn_origin, name, org)
+    fn_origin = map.insert(cx.fn_origin, name, org),
+    fn_def_spans = if hi > lo { map.insert(cx.fn_def_spans, name, (lo, hi)) } else { cx.fn_def_spans }
   }
 
 fn bind_import(cx: Cx, name: String, sig: Sig, from: String, lo: Int, hi: Int) -> Cx = {
   if alias_shadows(cx, name) { return alias_shadow(cx, name, lo, hi) }
   match map.get(cx.fn_origin, name) {
-    None -> bind_raw(cx, name, sig, OImport(from))
+    None -> bind_raw(cx, name, sig, OImport(from), lo, hi)
     Some(prev) ->
       match prev {
         # a selective import may shadow a prelude name (spec §10.3)
-        OPrelude -> bind_raw(cx, name, sig, OImport(from))
+        OPrelude -> bind_raw(cx, name, sig, OImport(from), lo, hi)
         OImport(pf) ->
           # the same name from the same module is redundant, not ambiguous:
           # `use m.{E, op}` spells an operation that `use m.{E}` already brought
           if pf == from && map.get(cx.fns, name) == Some(sig) {
-            bind_raw(cx, name, sig, OImport(from))
+            bind_raw(cx, name, sig, OImport(from), lo, hi)
           } else {
             import_dup(cx, name, pf, from, Some(sig), lo, hi)
           }
@@ -209,7 +210,7 @@ fn bind_local(cx: Cx, name: String, sig: Sig, kind: String, lo: Int, hi: Int) ->
   # a name imported into any namespace, not only this one, is a clash
   if import_clashes(cx, name) { return import_clash(cx, name, lo, hi, kind) }
   match map.get(cx.fn_origin, name) {
-    None -> bind_raw(cx, name, sig, OLocal(kind))
+    None -> bind_raw(cx, name, sig, OLocal(kind), lo, hi)
     Some(prev) ->
       match prev {
         # an imported operation is registered in imported_names too, so the
@@ -220,7 +221,7 @@ fn bind_local(cx: Cx, name: String, sig: Sig, kind: String, lo: Int, hi: Int) ->
         # builtin or a std function: silently, and only in this module. The
         # trait itself is untouched -- operators and sugar reach an impl by
         # trait id, never through this table (design D1, D3, §4.4)
-        OPrelude -> bind_raw(cx, name, sig, OLocal(kind))
+        OPrelude -> bind_raw(cx, name, sig, OLocal(kind), lo, hi)
         OLocal(_) -> redeclared(cx, name, kind, lo, hi)
       }
   }
@@ -243,7 +244,7 @@ fn bind_local(cx: Cx, name: String, sig: Sig, kind: String, lo: Int, hi: Int) ->
 ## program that checks today: the new name is either unused or shadowed.
 pub(pkg) fn bind_fn(cx: Cx, name: String, sig: Sig, org: Origin, lo: Int, hi: Int) -> Cx =
   match org {
-    OPrelude -> bind_raw(cx, name, sig, org)
+    OPrelude -> bind_raw(cx, name, sig, org, 0, 0)
     OImport(from) -> bind_import(cx, name, sig, from, lo, hi)
     OLocal(kind) -> bind_local(cx, name, sig, kind, lo, hi)
   }
