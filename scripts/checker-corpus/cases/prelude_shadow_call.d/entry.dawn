@@ -1,0 +1,80 @@
+# checker.dawn: failing calls to shadowed prelude names attach a secondary
+# note pointing at the shadowing declaration or binding (#1115).
+use helper
+use helper2.{parse_int}
+
+fn join(a: Int, b: Int) -> Int = a + b
+
+fn map(x: Int) -> Int = x
+
+fn show(x: Int, y: Int) -> String = "ok"
+
+fn to_string(x: Int) -> String !io = {
+  println("side effect")
+  "ok"
+}
+
+pub effect Ask {
+  fn expect(a: Int) -> Int
+}
+
+trait Custom[A] {
+  fn unwrap_or(a: A, b: Int) -> Int
+}
+
+fn foo(a: Int) -> Int = a
+
+fn map_insert(a: Int) -> Int = a
+
+# Legal calls to shadowing definitions stay silent.
+pub fn ok_calls() -> Int = join(1, 2) + map(3) + parse_int(4) + helper.join(5, 6)
+
+# Issue #1115: builtin shadowing (mismatch, arity, pipe, UFCS).
+pub fn builtin_mismatch(xs: List[String]) -> Int = join(xs, "")
+
+pub fn builtin_arity(xs: List[String]) -> Int = join(xs)
+
+pub fn builtin_pipe(xs: List[String]) -> Int = xs |> join("")
+
+pub fn builtin_ufcs(xs: List[String]) -> Int = xs.join("")
+
+# std_fns shadowing (`std/list.map`) and selective import (`std/fmt.parse_int`).
+pub fn stdfn_shadow(xs: List[String]) -> Int = map(xs, (x: String) => x)
+
+pub fn import_shadow() -> Int = parse_int("42")
+
+# Prelude trait method shadowing (`Show.show`).
+pub fn trait_prelude_shadow() -> String = show(1)
+
+# Local effect operation and user trait method shadowing prelude builtins.
+pub fn op_shadow() -> Int !Ask = expect(Some(1), "boom")
+
+pub fn user_trait_shadow() -> Int = unwrap_or(Some(1))
+
+# Local non-function and function-value bindings shadowing prelude names.
+pub fn local_non_fn_stdfn(xs: List[String]) -> Int = {
+  let filter = 1
+  filter(xs, (x: String) => true)
+}
+
+pub fn local_non_fn_builtin(xs: List[String]) -> Int = {
+  let range = 1
+  range(0, 3)
+}
+
+pub fn local_fn_val() -> Int = {
+  let len = (a: Int, b: Int) => a + b
+  len([1, 2])
+}
+
+# Pure caller hitting an effectful local function that shadows pure prelude `to_string`.
+pub fn pure_calls_effectful_shadow() -> String = to_string(1)
+
+# Negative controls: none of these may attach a prelude-shadowing note.
+pub fn qualified_call_exempt() -> Int = helper.join("a", "b")
+
+pub fn non_prelude_exempt() -> Int = foo("x")
+
+pub fn internal_intrinsic_exempt() -> Int = map_insert("x")
+
+pub fn arg_subexpr_error_exempt(missing_val: Int) -> Int = join(missing_var, missing_val)

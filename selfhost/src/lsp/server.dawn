@@ -8221,3 +8221,31 @@ test "a resume binder keeps its arm-local identity in definition lookup" {
     assert def_probe_at(st, d, text, "k(1)", 0).def == Some((resume, resume + 1))
   }))
 }
+
+test "prelude shadow call errors publish relatedInformation to the shadowing definition" {
+  io.with_fs_real(() => io.with_env_real(() => {
+    let std = match load_std("std") {
+      Ok(sc) -> sc
+      Err(e) -> panic("std: ${std_load_error_text(e)}")
+    }
+    let text = join([
+      "fn join(a: Int, b: Int) -> Int = a + b",
+      "fn squashed(xs: List[String]) -> Int = join(xs, \"\")",
+      ""
+    ], "\n")
+    let (st, d) = untitled_state(std, "untitled:prelude-shadow", text)
+    let analysis = analysis_of(st, d).expect("analysis")
+    let rel_diags = standalone_diagnostics(d, analysis.prog, true)
+    let fold_diags = standalone_diagnostics(d, analysis.prog, false)
+    assert len(rel_diags) == 2 && len(fold_diags) == 2
+    let first_rel = render(rel_diags[0])
+    assert str.contains(first_rel, "argument type mismatch: expected Int, got List[String]")
+    assert str.contains(first_rel, "\"relatedInformation\"")
+    assert str.contains(first_rel, "`join` resolves to this local function, shadowing prelude `fn join(xs: List[String], sep: String) -> String`")
+    assert str.contains(first_rel, "\"line\":0,\"character\":3")
+    assert str.contains(first_rel, "hint: signature: fn join(a: Int, b: Int) -> Int")
+    let first_fold = render(fold_diags[0])
+    assert not str.contains(first_fold, "\"relatedInformation\"")
+    assert str.contains(first_fold, "note: `join` resolves to this local function, shadowing prelude `fn join(xs: List[String], sep: String) -> String` (line 1)")
+  }))
+}

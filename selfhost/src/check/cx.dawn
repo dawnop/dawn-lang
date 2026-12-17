@@ -33,7 +33,7 @@ use std/map
 use std/set
 use check/identity
 use check/identity.{Minted, Part, minted, minted_path, minted_show, free_pool}
-use front/token.{Diag, mk_diag, DiagOwner}
+use front/token.{Diag, Note, mk_diag, DiagOwner}
 use front/ast.{CaptureArg, TScoped, TCaptured, TKindArg, ScopeSyntax, TypeRef, TNamed, TQual, TAssoc, TTuple, TFn, EffArg}
 use check/jsig.{Jsig, jsig_refused}
 use check/tast.{WitRef}
@@ -230,6 +230,10 @@ pub(pkg) type Cx = {
   # the precedence rule reads this and nothing else (design §4.1)
   # frame-triage: module scope, kept in step with `fns`
   fn_origin: Map[String, Origin],
+  # name span of each non-prelude `fns` entry, recorded by bind_fn so a failing
+  # call to a shadowing local declaration or selective import can point at it
+  # frame-triage: module scope, kept in step with `fns` and `fn_origin`
+  fn_def_spans: Map[String, (Int, Int)],
   # the bundled std's implicit surface (PRELUDE names); local decls shadow it
   # frame-triage: module scope: the std prelude is visible everywhere
   std_fns: Map[String, Sig],
@@ -551,6 +555,7 @@ pub(pkg) fn cx_new(owner_class: Option[String], src_path: Option[String],
     traits = tables.traits,
     fns = map.empty(),
     fn_origin = map.empty(),
+    fn_def_spans = map.empty(),
     std_fns = map.empty(),
     bins = tables.bins,
     hidden_bins = tables.hidden_bins,
@@ -977,6 +982,43 @@ pub(pkg) fn cerr_o(cx: Cx, msg: String, lo: Int, hi: Int, hint: Option[String]) 
     Some(h) -> cerr_h(cx, msg, lo, hi, h)
     None -> cerr(cx, msg, lo, hi)
   }
+
+fn shift_notes_rel(ns: List[Note], base: Int) -> List[Note] = {
+  var out: List[Note] = []
+  for n in ns { out = out ++ [Note { ..n, lo = n.lo - base, hi = n.hi - base }] }
+  out
+}
+
+## Attach secondary `notes` (in absolute file coordinates) to the diagnostic
+## just appended to `cx.diags`, shifting them by `cx.owner_lo` when that
+## diagnostic is owner-relative so `check/identity.absolute` restores both.
+pub(pkg) fn with_last_notes(cx: Cx, notes: List[Note]) -> Cx = {
+  let n = len(cx.diags)
+  if n == 0 || len(notes) == 0 { return cx }
+  let last = cx.diags[n - 1]
+  let shifted = match last.owner {
+    Some(_) -> shift_notes_rel(notes, cx.owner_lo)
+    None -> notes
+  }
+  let updated = Diag { ..last, notes = last.notes ++ shifted }
+  Cx { ..cx, diags = list.take(cx.diags, n - 1) ++ [updated] }
+}
+
+## Attach secondary `notes` to every diagnostic appended at or after `from`.
+pub(pkg) fn with_notes_from(cx: Cx, from: Int, notes: List[Note]) -> Cx = {
+  let n = len(cx.diags)
+  if from >= n || len(notes) == 0 { return cx }
+  var out = list.take(cx.diags, from)
+  for i in from..n {
+    let d = cx.diags[i]
+    let shifted = match d.owner {
+      Some(_) -> shift_notes_rel(notes, cx.owner_lo)
+      None -> notes
+    }
+    out = out ++ [Diag { ..d, notes = d.notes ++ shifted }]
+  }
+  Cx { ..cx, diags = out }
+}
 
 ## Reject a function value at its written source boundary, not at runtime
 ## interface loading. Named direct calls are deliberately not checked here.
