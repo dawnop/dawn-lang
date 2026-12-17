@@ -98,6 +98,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -175,6 +176,141 @@ def table_value(path, tag):
         if len(fields) == 2 and not line.startswith("#") and fields[1] == tag:
             return fields[0]
     return None
+
+
+def read_repo_env(repo, key):
+    env_val = os.environ.get(key, "").strip()
+    if env_val:
+        return env_val
+    path = Path(repo) / "scripts/repo.env"
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key and v.strip():
+                return v.strip()
+    raise SystemExit(f"inputs: could not read {key} from scripts/repo.env")
+
+
+def is_elf_file(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def python_install_wheels(lock):
+    return [item for item in lock.get("wheels", []) if item.get("install")]
+
+
+def python_site_packages(target, py_version):
+    mm = ".".join(py_version.split(".")[:2])
+    return Path(target) / "lib" / f"python{mm}" / "site-packages"
+
+
+def extract_wheel(archive, site_packages):
+    site_packages = Path(site_packages)
+    if not site_packages.is_dir():
+        raise SystemExit(f"inputs: missing site-packages directory {site_packages}")
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            member = info.filename
+            rel = Path(member)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise SystemExit(f"inputs: unsafe wheel member {member!r} in {archive}")
+            dst = site_packages / rel
+            if info.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(dst, "wb") as out:
+                shutil.copyfileobj(src, out)
+            mode = info.external_attr >> 16
+            if mode & 0o111:
+                dst.chmod((dst.stat().st_mode | 0o755) & 0o777)
+    make_world_readable(site_packages)
+
+
+def install_python_wheels(prefix, target, py_version, lock, log):
+    wheels = python_install_wheels(lock)
+    if not wheels:
+        return
+    site_packages = python_site_packages(target, py_version)
+    for item in wheels:
+        archive = Path(prefix) / "inputs" / "downloads" / archive_name(item)
+        if not archive.is_file() or sha256_file(archive) != item["sha256"]:
+            raise SystemExit(f"inputs: wheel {archive.name} is missing or does not match the lock")
+        extract_wheel(archive, site_packages)
+        log(f"{item['name']}: installed wheel {archive.name} into {site_packages.relative_to(prefix)}")
+
+
+def check_python_wheels(target, lock):
+    wheels = python_install_wheels(lock)
+    if not wheels:
+        return []
+    py = Path(target) / "bin" / "python3"
+    if not py.is_file():
+        return [f"missing python3 binary under {target}"]
+    problems = []
+    for item in wheels:
+        mod = item.get("import_name", item["name"])
+        done = subprocess.run([str(py), "-B", "-c", f"import {mod}"],
+                              capture_output=True, text=True,
+                              env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+        if done.returncode != 0:
+            detail = done.stderr.strip() or f"exit {done.returncode}"
+            problems.append(f"python wheel '{item['name']}' (import {mod}) unavailable: {detail}")
+    return problems
+
+
+def build_native_seed(prefix, repo, log, native_seed_cache=None):
+    lock_path = Path(repo) / "scripts/native-seed-lock.json"
+    if not lock_path.is_file():
+        return []
+    native_lock = json.loads(lock_path.read_text())
+    seed = native_lock["seed"]
+    tag = seed["tag"]
+    asset = seed["asset"]
+    want_sha = seed["sha256"]
+    want_size = seed["size"]
+    native_dir = Path(prefix) / "inputs" / "native-seeds" / tag
+    native_dir.mkdir(parents=True, exist_ok=True)
+    elf = native_dir / asset
+    if not (elf.is_file() and not elf.is_symlink() and elf.stat().st_size == want_size
+            and sha256_file(elf) == want_sha and is_elf_file(elf)):
+        cache_root = Path(native_seed_cache) if native_seed_cache else git_common_dir(repo).parent / ".dawn/native-seeds"
+        cached = cache_root / tag / asset
+        part = elf.with_name(elf.name + ".part")
+        if cached.is_file() and not cached.is_symlink():
+            shutil.copy2(cached, part)
+            source_desc = str(cached)
+        else:
+            gh_repo = read_repo_env(repo, "DAWN_GITHUB_REPO")
+            url = f"https://github.com/{gh_repo}/releases/download/{tag}/{asset}"
+            subprocess.run(["curl", "-fL", "--retry", "3", "-sS", "-o", str(part), url], check=True)
+            source_desc = url
+        got_size = part.stat().st_size
+        got_sha = sha256_file(part)
+        if got_size != want_size or got_sha != want_sha or not is_elf_file(part):
+            part.unlink(missing_ok=True)
+            raise SystemExit(
+                f"inputs: native seed {tag}/{asset} from {source_desc} failed lock check "
+                f"(size {got_size}/{want_size}, sha256 {got_sha}/{want_sha}); refusing it"
+            )
+        part.chmod(0o555)
+        part.rename(elf)
+    else:
+        if not os.access(elf, os.X_OK):
+            elf.chmod(elf.stat().st_mode | 0o555)
+    make_world_readable(native_dir)
+    log(f"native-seed {tag}: {asset} matches scripts/native-seed-lock.json")
+    return [{"name": "native-seed", "version": tag, "kind": "native-seed",
+             "asset": asset, "path": elf.relative_to(prefix).as_posix(),
+             "bytes": elf.stat().st_size, "sha256": want_sha,
+             "source": "scripts/native-seed-lock.json"}]
 
 
 def archive_name(item):
@@ -312,6 +448,8 @@ def extract(item, prefix, archive, log):
                    check=True)
     if item["name"] == "graalvm":
         install_shims(tmp)
+    if item["name"] == "python":
+        install_python_wheels(prefix, tmp, item["version"], prefix_mod.load_lock(), log)
     shutil.rmtree(target, ignore_errors=True)
     tmp.rename(target)
     log(f"{item['name']}: extracted into toolchain/{item['dir']} in {time.monotonic() - t0:.1f}s")
@@ -459,22 +597,37 @@ def build(args):
     repo = Path(args.repo).resolve()
     prefix_mod.ensure_layout(prefix)
     log = lambda m: print(f"inputs: {m}", flush=True)  # noqa: E731
+    lock = prefix_mod.load_lock()
+    extra = {"conda_items": [], "fixture_items": [], "native_seed_items": []}
+    # Fetch pinned wheels before extracting Python so install-marked wheels
+    # (such as pyyaml) are unpacked into toolchain/python-3.12.3 before its
+    # tree digest is recorded in MANIFEST.
+    for item in lock.get("wheels", []):
+        archive, seconds = fetch(item, prefix, log)
+        rows = extra.setdefault(item.get("manifest_key", "conda_items"), [])
+        rows.append(download_row(item, archive, seconds, prefix))
     items = []
-    for item in prefix_mod.load_lock()["downloads"]:
+    for item in lock["downloads"]:
         archive, seconds = fetch(item, prefix, log)
         target = prefix / "toolchain" / item["dir"]
         if not target.exists():
             extract(item, prefix, archive, log)
-        extra = {}
+        extra_row = {}
         if item["name"] == "graalvm":
             install_shims(target)
-            extra["launcher_sha256"] = archive_launchers(archive)
+            extra_row["launcher_sha256"] = archive_launchers(archive)
+        if item["name"] == "python":
+            if check_python_wheels(target, lock):
+                install_python_wheels(prefix, target, item["version"], lock, log)
+            wheel_problems = check_python_wheels(target, lock)
+            if wheel_problems:
+                raise SystemExit("inputs: " + "; ".join(wheel_problems))
         tree, size, files = tree_digest(target)
         items.append(download_row(item, archive, seconds, prefix))
         items.append({"name": item["name"], "version": item["version"], "kind": "toolchain",
                       "path": target.relative_to(prefix).as_posix(), "bytes": size,
                       "files": files, "tree_sha256": tree,
-                      "source": f"extracted from {archive.name}", **extra})
+                      "source": f"extracted from {archive.name}", **extra_row})
     # The compiler's rows go under their own key, conda_items: verifiers from
     # before it entered the pack read only `items`, index every download row
     # there by the lock they carry, and hash every toolchain without
@@ -484,17 +637,11 @@ def build(args):
     # manifest_key) for the same reason: a verifier from before it indexes
     # every download row of conda_items by its own lock and would fail on a
     # package it has never heard of.
-    lock = prefix_mod.load_lock()
-    extra = {"conda_items": [], "fixture_items": []}
     # Separate rows let older branches verify the shared pack with their own lock.
     # Fixtures are archives only, never installed as production toolchains.
     for item in lock.get("fixture_archives", []):
         archive, seconds = fetch(item, prefix, log)
         extra["fixture_items"].append(download_row(item, archive, seconds, prefix))
-    conda_items = extra["conda_items"]
-    for item in lock.get("wheels", []):
-        archive, seconds = fetch(item, prefix, log)
-        conda_items.append(download_row(item, archive, seconds, prefix))
     for entry in lock.get("conda_toolchains", []):
         rows = extra.setdefault(entry.get("manifest_key", "conda_items"), [])
         packages = [package_item(**p) for p in entry["packages"]]
@@ -542,6 +689,9 @@ def build(args):
                   "seed_tree_sha256": std_want, "tree_sha256": tree_digest(std_dir)[0],
                   "source": "scripts/seed-std-checksums.txt"})
     log(f"seed {tag}: jar and std match the repository's tables")
+    extra["native_seed_items"] = build_native_seed(
+        prefix, repo, log, getattr(args, "native_seed_cache", None)
+    )
 
     coursier = prefix / "inputs" / "coursier"
     if args.refresh_coursier or not any(coursier.rglob("*.jar")):
@@ -607,12 +757,15 @@ def unreadable_by_others(path, limit=3):
 
 
 def conda_rows(manifest):
-    """MANIFEST's rows outside `items`: conda_items and each manifest_key the
-    lock's conda toolchains name (a key the MANIFEST lacks gives no rows, and
-    verify then reports that toolchain missing)."""
-    keys = ["conda_items", "fixture_items"] + [entry["manifest_key"] for entry in
-                              prefix_mod.load_lock().get("conda_toolchains", [])
-                              if entry.get("manifest_key", "conda_items") != "conda_items"]
+    """MANIFEST's rows outside `items`: conda_items, fixture_items,
+    native_seed_items, and each manifest_key the lock's wheels or conda
+    toolchains name (a key the MANIFEST lacks gives no rows, and verify then
+    reports that entry missing)."""
+    lock = prefix_mod.load_lock()
+    keys = ["conda_items", "fixture_items", "native_seed_items"] + [
+        entry["manifest_key"] for entry in lock.get("wheels", []) + lock.get("conda_toolchains", [])
+        if entry.get("manifest_key", "conda_items") != "conda_items"
+    ]
     return [row for key in dict.fromkeys(keys) for row in manifest.get(key, [])]
 
 
@@ -732,19 +885,20 @@ def install(args):
     log = lambda m: print(f"inputs: {m}", flush=True)  # noqa: E731
     manifest = json.loads((prefix / "inputs" / "MANIFEST.json").read_text())
     trees = {row["name"]: row["tree_sha256"] for row in manifest["items"] if row["kind"] == "toolchain"}
-    for item in prefix_mod.load_lock()["downloads"]:
-        archive = prefix / "inputs" / "downloads" / archive_name(item)
-        if sha256_file(archive) != item["sha256"]:
-            raise SystemExit(f"inputs: {archive.name} does not match the lock")
-        target = prefix / "toolchain" / item["dir"]
-        if target.exists() and tree_digest(target)[0] == trees.get(item["name"]):
-            log(f"{item['name']}: toolchain/{item['dir']} already matches")
-            continue
-        extract(item, prefix, archive, log)
     lock = prefix_mod.load_lock()
     for item in lock.get("wheels", []):
         if sha256_file(prefix / "inputs" / "downloads" / archive_name(item)) != item["sha256"]:
             raise SystemExit(f"inputs: {archive_name(item)} does not match the lock")
+    for item in lock["downloads"]:
+        archive = prefix / "inputs" / "downloads" / archive_name(item)
+        if sha256_file(archive) != item["sha256"]:
+            raise SystemExit(f"inputs: {archive.name} does not match the lock")
+        target = prefix / "toolchain" / item["dir"]
+        wheels_ok = True if item["name"] != "python" else not check_python_wheels(target, lock)
+        if target.exists() and wheels_ok and tree_digest(target)[0] == trees.get(item["name"]):
+            log(f"{item['name']}: toolchain/{item['dir']} already matches")
+            continue
+        extract(item, prefix, archive, log)
     rows = {row["name"]: row for row in conda_rows(manifest) if row["kind"] == "toolchain"}
     for entry in lock.get("conda_toolchains", []):
         for item in (package_item(**p) for p in entry["packages"]):
@@ -766,8 +920,9 @@ def verify(args):
         print(f"inputs verify: no {manifest_path}")
         return 1
     manifest = json.loads(manifest_path.read_text())
-    lock = pinned_archives(prefix_mod.load_lock())
-    npm_lock = {item["name"]: item for item in prefix_mod.load_lock().get("npm_caches", [])}
+    full_lock = prefix_mod.load_lock()
+    lock = pinned_archives(full_lock)
+    npm_lock = {item["name"]: item for item in full_lock.get("npm_caches", [])}
     bad = 0
     t0 = time.monotonic()
     for row in manifest["items"] + conda_rows(manifest):
@@ -789,12 +944,35 @@ def verify(args):
                 want = table_value(Path(args.repo) / "scripts/seed-checksums.txt", row["version"])
                 if got != want:
                     problems.append("not the digest scripts/seed-checksums.txt records")
+        elif row["kind"] == "native-seed":
+            if path.is_symlink() or not path.is_file():
+                problems.append("native seed must be a regular non-symlink file")
+            else:
+                if not os.access(path, os.X_OK):
+                    problems.append("native seed is not executable")
+                if not is_elf_file(path):
+                    problems.append("native seed is not an ELF binary")
+                got = sha256_file(path)
+                if got != row["sha256"]:
+                    problems.append(f"sha256 {got} differs from MANIFEST")
+                if path.stat().st_size != row["bytes"]:
+                    problems.append(f"size {path.stat().st_size} differs from MANIFEST {row['bytes']}")
+                if args.repo:
+                    nlock_path = Path(args.repo) / "scripts/native-seed-lock.json"
+                    if nlock_path.is_file():
+                        seed = json.loads(nlock_path.read_text())["seed"]
+                        if row["version"] != seed["tag"] or row.get("asset") != seed["asset"]:
+                            problems.append("does not match tag/asset in scripts/native-seed-lock.json")
+                        if got != seed["sha256"] or path.stat().st_size != seed["size"]:
+                            problems.append("not the digest/size scripts/native-seed-lock.json records")
         else:
             got = tree_digest(path, row.get("relocated"))[0]
             if got != row["tree_sha256"]:
                 problems.append(f"tree digest {got} differs from MANIFEST")
             if row["kind"] == "toolchain" and row["name"] == "graalvm":
                 problems += check_shims(path, row.get("launcher_sha256"))
+            if row["kind"] == "toolchain" and row["name"] == "python":
+                problems += check_python_wheels(path, full_lock)
             if row["kind"] == "std-seed":
                 seed_sha = seed_tree_sha(path)
                 if seed_sha != row["seed_tree_sha256"]:
@@ -841,6 +1019,20 @@ def verify(args):
     # behind the commit under test, and a job then goes to the network for the
     # seed it lacks -- which a remote node cannot reach. So the caller that
     # knows the commit says which seed it needs.
+    native_rows = [r for r in manifest.get("native_seed_items", []) if r["kind"] == "native-seed"]
+    if args.repo:
+        nlock_path = Path(args.repo) / "scripts/native-seed-lock.json"
+        if nlock_path.is_file():
+            seed = json.loads(nlock_path.read_text())["seed"]
+            if not any(r["version"] == seed["tag"] and r.get("asset") == seed["asset"]
+                       for r in native_rows):
+                print(f"FAIL native-seed {seed['tag']}/{seed['asset']} is locked in "
+                      f"scripts/native-seed-lock.json but not in MANIFEST "
+                      f"(rebuild the pack: inputs.py build --repo <a checkout at that commit>)")
+                bad += 1
+    elif not native_rows:
+        print("FAIL native-seed missing from MANIFEST (rebuild the pack: inputs.py build)")
+        bad += 1
     tag = getattr(args, "seed_tag", None)
     if tag:
         for kind in ("seed", "std-seed"):
@@ -889,11 +1081,16 @@ def lockcheck_problems(repo, lock):
                     for item in fixtures.values()]
         if lock.get("fixture_archives", []) != expected:
             problems.append("fixture_archives differs from the SQLite contract fixture lock")
+    pyyaml_rows = [w for w in lock.get("wheels", [])
+                   if w.get("name") == "pyyaml" and w.get("version") == "6.0.3"
+                   and w.get("install") is True and w.get("import_name") == "yaml"]
+    if len(pyyaml_rows) != 1 or len(pyyaml_rows[0].get("sha256", "")) != 64:
+        problems.append("inputs.lock.json must pin installable wheel pyyaml==6.0.3 (import_name=yaml)")
     return problems
 
 
 def lockcheck_selftest():
-    """The red control: a lock whose digest is one nibble off must be refused."""
+    """The red controls: wrong digests, missing pyyaml, tampered native seeds, and checkout seeding."""
     repo = HERE.parents[1]
     lock = prefix_mod.load_lock()
     if not lock.get("npm_caches"):
@@ -910,6 +1107,11 @@ def lockcheck_selftest():
     if not lockcheck_problems(repo, bad_fixtures):
         print("inputs lockcheck selftest: RED, missing fixture archives were accepted")
         return 1
+    bad_yaml = json.loads(json.dumps(lock))
+    bad_yaml["wheels"] = [w for w in bad_yaml.get("wheels", []) if w.get("name") != "pyyaml"]
+    if not lockcheck_problems(repo, bad_yaml):
+        print("inputs lockcheck selftest: RED, missing pyyaml==6.0.3 wheel was accepted")
+        return 1
     # the mode control: a 0600 file must be reported, and repaired by make_world_readable
     with tempfile.TemporaryDirectory() as tmp:
         jar = Path(tmp) / "seed.jar"
@@ -921,6 +1123,119 @@ def lockcheck_selftest():
         make_world_readable(jar)
         if unreadable_by_others(jar):
             print("inputs lockcheck selftest: RED, make_world_readable left a file closed")
+            return 1
+
+        # native-seed verify + backend_local checkout seeding controls
+        fixture_repo = Path(tmp) / "repo"
+        elf_bytes = b"\x7fELF" + b"\x00" * 60
+        elf_sha = hashlib.sha256(elf_bytes).hexdigest()
+        tag, asset = "v0.107.0", "dawnc-linux-x86_64"
+        fx_lock = fixture_repo / "scripts/native-seed-lock.json"
+        fx_lock.parent.mkdir(parents=True, exist_ok=True)
+        fx_lock.write_text(json.dumps({
+            "schema": 2,
+            "seed": {"tag": tag, "asset": asset, "sha256": elf_sha, "size": len(elf_bytes)},
+        }))
+        fx_prefix = Path(tmp) / "prefix"
+        prefix_mod.ensure_layout(fx_prefix)
+        if not (fx_prefix / "inputs/native-seeds").is_dir():
+            print("inputs lockcheck selftest: RED, prefix layout missed inputs/native-seeds")
+            return 1
+        cache_dir = Path(tmp) / "native-cache" / tag
+        cache_dir.mkdir(parents=True)
+        (cache_dir / asset).write_bytes(elf_bytes)
+        native_rows = build_native_seed(fx_prefix, fixture_repo, lambda _m: None,
+                                        native_seed_cache=cache_dir.parent)
+        if len(native_rows) != 1 or native_rows[0]["sha256"] != elf_sha:
+            print("inputs lockcheck selftest: RED, build_native_seed returned unexpected rows")
+            return 1
+        # Minimal lock mock so verify() exercises native-seed rows directly.
+        saved_load_lock = prefix_mod.load_lock
+        prefix_mod.load_lock = lambda: {
+            "schema": 1, "downloads": [], "wheels": [], "conda_toolchains": [],
+            "fixture_archives": [], "npm_caches": [],
+        }
+        try:
+            manifest_path = fx_prefix / "inputs/MANIFEST.json"
+            manifest_path.write_text(json.dumps({"schema": 1, "items": [], "native_seed_items": native_rows}))
+            if verify(argparse.Namespace(prefix=str(fx_prefix), repo=str(fixture_repo))) != 0:
+                print("inputs lockcheck selftest: RED, clean native-seed manifest failed verify")
+                return 1
+            # Missing native_seed_items in MANIFEST must fail verify.
+            manifest_path.write_text(json.dumps({"schema": 1, "items": [], "native_seed_items": []}))
+            if verify(argparse.Namespace(prefix=str(fx_prefix), repo=str(fixture_repo))) == 0:
+                print("inputs lockcheck selftest: RED, missing native-seed in MANIFEST was accepted")
+                return 1
+            # Restore manifest, then tamper ELF bytes on disk: verify must go red.
+            manifest_path.write_text(json.dumps({"schema": 1, "items": [], "native_seed_items": native_rows}))
+            elf_path = fx_prefix / "inputs/native-seeds" / tag / asset
+            elf_path.chmod(0o644)
+            elf_path.write_bytes(b"\x7fELF" + b"\x01" * 60)
+            elf_path.chmod(0o555)
+            if verify(argparse.Namespace(prefix=str(fx_prefix), repo=str(fixture_repo))) == 0:
+                print("inputs lockcheck selftest: RED, tampered native-seed ELF was accepted")
+                return 1
+            # Restore clean ELF for checkout seeding test.
+            elf_path.chmod(0o644)
+            elf_path.write_bytes(elf_bytes)
+            elf_path.chmod(0o555)
+            if verify(argparse.Namespace(prefix=str(fx_prefix), repo=str(fixture_repo))) != 0:
+                print("inputs lockcheck selftest: RED, restored native-seed failed verify")
+                return 1
+        finally:
+            prefix_mod.load_lock = saved_load_lock
+
+        # Wheel installation red/green control (without network or full python download).
+        py_root = fx_prefix / "toolchain/fake-py"
+        mm = f"{sys.version_info.major}.{sys.version_info.minor}"
+        sp = py_root / "lib" / f"python{mm}" / "site-packages"
+        (py_root / "bin").mkdir(parents=True)
+        sp.mkdir(parents=True)
+        py_wrapper = py_root / "bin/python3"
+        py_wrapper.write_text(
+            f"#!/bin/sh\nPYTHONPATH={sp} exec {sys.executable} \"$@\"\n"
+        )
+        py_wrapper.chmod(0o755)
+        whl_path = fx_prefix / "inputs/downloads/demo_yaml-1.0.0-py3-none-any.whl"
+        with zipfile.ZipFile(whl_path, "w") as zf:
+            zf.writestr("demo_yaml/__init__.py", "OK = 1\n")
+        whl_lock = {"wheels": [{
+            "name": "demo_yaml", "version": "1.0.0",
+            "url": "https://example.invalid/demo_yaml-1.0.0-py3-none-any.whl",
+            "sha256": sha256_file(whl_path), "install": True, "import_name": "demo_yaml",
+        }]}
+        if not check_python_wheels(py_root, whl_lock):
+            print("inputs lockcheck selftest: RED, missing python wheel passed check")
+            return 1
+        install_python_wheels(fx_prefix, py_root, f"{mm}.0", whl_lock, lambda _m: None)
+        if check_python_wheels(py_root, whl_lock):
+            print("inputs lockcheck selftest: RED, installed python wheel failed check")
+            return 1
+
+        # backend_local._seed_native_cache red/green control.
+        import backend_local  # noqa: E402
+        backend = object.__new__(backend_local.LocalBackend)
+        backend.prefix = fx_prefix
+        backend.seed_cache = None
+        ws = Path(tmp) / "ws"
+        ws_lock = ws / "scripts/native-seed-lock.json"
+        ws_lock.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fx_lock, ws_lock)
+        ok_seed, err_seed = backend._seed_native_cache(ws)
+        dst_elf = ws / ".dawn/native-seeds" / tag / asset
+        if not ok_seed or not dst_elf.is_file() or sha256_file(dst_elf) != elf_sha:
+            print(f"inputs lockcheck selftest: RED, _seed_native_cache failed: {err_seed}")
+            return 1
+        # Missing native seed in prefix must fail closed.
+        elf_path.chmod(0o644)
+        elf_path.unlink()
+        ws2 = Path(tmp) / "ws2"
+        ws2_lock = ws2 / "scripts/native-seed-lock.json"
+        ws2_lock.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fx_lock, ws2_lock)
+        ok_missing, _ = backend._seed_native_cache(ws2)
+        if ok_missing:
+            print("inputs lockcheck selftest: RED, missing prefix native-seed was accepted by _seed_native_cache")
             return 1
     print("inputs lockcheck selftest: green")
     return 0
@@ -934,6 +1249,7 @@ def main():
     p.add_argument("--prefix", required=True)
     p.add_argument("--repo", default=str(HERE.parents[1]))
     p.add_argument("--seed-cache")
+    p.add_argument("--native-seed-cache")
     p.add_argument("--refresh-coursier", action="store_true")
     p = sub.add_parser("install")
     p.add_argument("--prefix", required=True)

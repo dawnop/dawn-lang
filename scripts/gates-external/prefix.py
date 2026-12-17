@@ -20,7 +20,7 @@ Layout (created by `layout`):
                          conda toolchain (the C compiler, gcc-13.3.0/, and the
                          pinned clang CI's C jobs take as CC, clang-18.1.3/)
     inputs/downloads/    the archives, as downloaded
-    inputs/seeds/<tag>/  inputs/std-seeds/<tag>/  inputs/coursier/
+    inputs/seeds/<tag>/  inputs/std-seeds/<tag>/  inputs/native-seeds/<tag>/  inputs/coursier/
     inputs/MANIFEST.json what inputs.py put there, with a sha256 per item
     jobs/<sha>/          per-job checkouts and temp directories
     repos/<sha>.git      a bare repository made from a shipped git bundle (a plugin backend)
@@ -53,7 +53,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LOCK_FILE = HERE / "inputs.lock.json"
 LAYOUT = ("toolchain", "inputs/downloads", "inputs/seeds", "inputs/std-seeds",
-          "inputs/coursier", "jobs", "repos", "home", "tmp/locks", "cache", "out")
+          "inputs/native-seeds", "inputs/coursier", "jobs", "repos", "home",
+          "tmp/locks", "cache", "out")
 # Never walked by check-isolation: kernel and runtime filesystems whose
 # entries change on their own.
 PSEUDO = ("/proc", "/sys", "/dev", "/run")

@@ -61,6 +61,7 @@ the host-environment path and still does.
 import fcntl
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -437,7 +438,43 @@ class LocalBackend:
         if done.returncode != 0:
             ws.mkdir(exist_ok=True)
             return False, done.stderr.strip()
+        ok_native, err_native = self._seed_native_cache(ws)
+        if not ok_native:
+            return False, err_native
         state["checked_out"] = True
+        return True, ""
+
+    def _seed_native_cache(self, ws):
+        """Pre-populate ws/.dawn/native-seeds for offline native-chain jobs.
+
+        Jobs such as native-seed-push and site run without dawn-toolchain's
+        seed-copy step and inside a network-isolated namespace. Copying the
+        verified ELF from prefix/inputs/native-seeds directly into the
+        workspace cache lets the native launcher hit its normal cache path
+        without injecting any DAWN_NATIVE_* override variables.
+        """
+        lock_path = ws / "scripts/native-seed-lock.json"
+        if not lock_path.is_file():
+            return True, ""
+        seed = json.loads(lock_path.read_text())["seed"]
+        tag, asset = seed["tag"], seed["asset"]
+        if self.prefix:
+            src = self.prefix / "inputs/native-seeds" / tag / asset
+            if not src.is_file() or src.is_symlink():
+                return False, (
+                    f"the prefix has no native seed {tag}/{asset} under "
+                    f"inputs/native-seeds; rebuild it with inputs.py build"
+                )
+        elif self.seed_cache:
+            src = Path(self.seed_cache).parent / "native-seeds" / tag / asset
+            if not src.is_file() or src.is_symlink():
+                return True, ""
+        else:
+            return True, ""
+        dst = ws / ".dawn/native-seeds" / tag / asset
+        if not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
         return True, ""
 
     def _use_jdk(self, state):
