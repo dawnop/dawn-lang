@@ -1,0 +1,13 @@
+# RMSNorm factories only offer BF16, F16 and F32 input impls. Integer inputs
+# must fail in the type checker before any recording or assembly runs.
+use std/int/i32.{I32}
+use std/narrow.{F32}
+use kernels.{Generic, RmsNormShape, rmsnorm_record, fused_rmsnorm_record}
+
+pub fn no_i32_rmsnorm() -> Unit = {
+  let _p = rmsnorm_record("r", I32, F32, Generic, RmsNormShape { rows = 4, dim = 64 })
+}
+
+pub fn no_i32_fused_rmsnorm() -> Unit = {
+  let _p = fused_rmsnorm_record("r", I32, F32, Generic, RmsNormShape { rows = 4, dim = 64 })
+}

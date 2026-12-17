@@ -5808,6 +5808,14 @@ fn trace(name: String) -> TileProg = match name {
   "read_layout_mqa" -> read_layout_record(name, 3, 1)
   "read_repeat" -> read_layout_record(name, 6, 2, axis = 0)
   "read_mask" -> read_mask_record()
+  "rmsnorm_bf16" -> rmsnorm_record("rmsnorm_bf16", BF16, F32, Generic, rmsnorm_shapes()[2])
+  "rmsnorm_bf16_tail" -> rmsnorm_record("rmsnorm_bf16_tail", BF16, BF16, Generic, rmsnorm_shapes()[3])
+  "rmsnorm_f16_tail" -> rmsnorm_record("rmsnorm_f16_tail", F16, F32, Generic, rmsnorm_shapes()[1])
+  "rmsnorm_f32_large" -> rmsnorm_record("rmsnorm_f32_large", F32, F32, Generic, rmsnorm_shapes()[6])
+  "fused_rmsnorm_bf16_tail" -> fused_rmsnorm_record("fused_rmsnorm_bf16_tail", BF16, F32, Generic, rmsnorm_shapes()[3])
+  "fused_rmsnorm_bf16_large" -> fused_rmsnorm_record("fused_rmsnorm_bf16_large", BF16, BF16, Generic, rmsnorm_shapes()[4])
+  "fused_rmsnorm_f16_tail" -> fused_rmsnorm_record("fused_rmsnorm_f16_tail", F16, F16, Generic, rmsnorm_shapes()[1])
+  "fused_rmsnorm_f32_large" -> fused_rmsnorm_record("fused_rmsnorm_f32_large", F32, F32, Generic, rmsnorm_shapes()[5])
   "vadd" -> {
     let (p, _e) = trace3("vadd", In(F64, run_of(128)), In(F64, run_of(128)), Out(F64, run_of(128)), vadd)
     p
@@ -7189,6 +7197,196 @@ fn read_mask_record() -> TileProg = {
   p
 }
 
+# ---- RMSNorm and fused residual+RMSNorm factory (GPU P0 N3) ----
+#
+# One CTA per row, F32 reduction and IEEE nearest-even sqrt/div throughout,
+# single-pass store_cell when dim <= block and two-pass d_range + host-unrolled
+# store_sub when dim > block (covering LLM hidden sizes up to 16384 without
+# changing packages/tileir). Existing F64 rms_norm / fused_rms_norm / llama_rms
+# goldens remain untouched.
+
+pub type RmsNormShape = { rows: Int, dim: Int }
+pub type RmsNormPlan = { block: Int, hints: ByArch[EntryHints] }
+
+pub trait RmsNormElem[D] {
+  fn rms_dtype() -> Dtype[D]
+  fn rms_plan(dt: Dtype[D], arch: Arch, dim: Int) -> RmsNormPlan
+}
+
+fn rmsnorm_ceil_pow2(n: Int) -> Int =
+  list.fold(range(0, 20), 1, (v, _i) => if v >= n { v } else { v * 2 })
+
+fn rmsnorm_is_pow2(n: Int) -> Bool = n > 0 && rmsnorm_ceil_pow2(n) == n
+
+fn rmsnorm_default_block(dim: Int) -> Int = {
+  let p = rmsnorm_ceil_pow2(dim)
+  if p < 64 { 64 } else if p > 1024 { 1024 } else { p }
+}
+
+fn rmsnorm_default_plan(dim: Int) -> RmsNormPlan =
+  RmsNormPlan { block = rmsnorm_default_block(dim), hints = [] }
+
+fn rmsnorm_out_tile(dim: Int, block: Int) -> Int = {
+  let p = rmsnorm_ceil_pow2(dim)
+  if p > block { p } else { block }
+}
+
+impl RmsNormElem[BF16] {
+  fn rms_dtype() -> Dtype[BF16] = BF16
+  fn rms_plan(_dt: Dtype[BF16], _arch: Arch, dim: Int) -> RmsNormPlan = rmsnorm_default_plan(dim)
+}
+
+impl RmsNormElem[F16] {
+  fn rms_dtype() -> Dtype[F16] = F16
+  fn rms_plan(_dt: Dtype[F16], _arch: Arch, dim: Int) -> RmsNormPlan = rmsnorm_default_plan(dim)
+}
+
+impl RmsNormElem[F32] {
+  fn rms_dtype() -> Dtype[F32] = F32
+  fn rms_plan(_dt: Dtype[F32], _arch: Arch, dim: Int) -> RmsNormPlan = rmsnorm_default_plan(dim)
+}
+
+fn rmsnorm_domain(arch: Arch, selected: RmsNormPlan, shape: RmsNormShape, at: Loc) -> Unit = {
+  recording_policy(arch, 1, selected.hints, at = at)
+  if shape.rows <= 0 || shape.dim <= 0 {
+    panic("rmsnorm: rows and dim must be positive", at = at)
+  } else { () }
+  if shape.dim > 16384 {
+    panic("rmsnorm: dim exceeds the 16384 single-CTA limit", at = at)
+  } else { () }
+  if not rmsnorm_is_pow2(selected.block) || selected.block < 64 || selected.block > 2048 {
+    panic("rmsnorm: block must be a power of two in [64, 2048]", at = at)
+  } else { () }
+}
+
+# Each arithmetic and geometry decision lives in one helper so the negative
+# controls in scripts/tile-golden/mutate.py can target a single anchor shared
+# by both the single-pass and two-pass bodies.
+fn rmsnorm_chunk_sq[D](_dt: Dtype[D], h: Tile[F32], block: Int) -> Tile[F32] !Dev =
+  reduce_sum(reshape(h * h, [block]), dim = 0)
+
+fn rmsnorm_denom(dim: Int, _out_tile: Int) -> Tile[F32] !Dev =
+  f_const(F32, f32(to_float(dim)))
+
+fn rmsnorm_rms(sq: Tile[F32], dim: Int, out_tile: Int, eps: Param[F32]) -> Tile[F32] !Dev =
+  sqrt(sq / rmsnorm_denom(dim, out_tile) + scalar(eps))
+
+fn rmsnorm_apply[D](_dt: Dtype[D], h: Tile[F32], rms: Tile[F32], g: Tile[F32]) -> Tile[F32] !Dev =
+  (h / rms) * g
+
+fn rmsnorm_residual[D](x: Tile[D], res: Tile[D]) -> Tile[F32] !Dev =
+  x.to(F32) + res.to(F32)
+
+fn rmsnorm_in_cells(rows: Int, dim: Int, block: Int) -> Cells =
+  cells([rows, dim], [1, block], along = [Axis(0), Free], pad = PadZero)
+
+fn rmsnorm_gamma_cells(dim: Int, block: Int) -> Cells =
+  cells([1, dim], [1, block], along = [Free, Free], pad = PadZero)
+
+fn rmsnorm_out_cells(rows: Int, dim: Int, out_tile: Int) -> Cells =
+  cells([rows, dim], [1, out_tile])
+
+fn rmsnorm_body[D: RmsNormElem, O](dt: Dtype[D], out_dt: Dtype[O], shape: RmsNormShape, block: Int, out_tile: Int,
+  x: Param[D], gamma: Param[F32], eps: Param[F32], out: Param[O]) -> Unit !Dev = {
+  let chunks = k_blocks(shape.dim, block)
+  if chunks == 1 {
+    let z = idx_const(0)
+    let h = load_at(x, [z]).to(F32)
+    let sq = rmsnorm_chunk_sq(dt, h, block)
+    let rms = rmsnorm_rms(sq, shape.dim, out_tile, eps)
+    let y = rmsnorm_apply(dt, h, rms, load_at(gamma, [z, z]))
+    store_cell(out, y.to(out_dt))
+  } else {
+    var sq = f_const(F32, f32(0.0))
+    for k in d_range(0, chunks) {
+      let h = load_at(x, [k]).to(F32)
+      sq = sq + rmsnorm_chunk_sq(dt, h, block)
+    }
+    let rms = rmsnorm_rms(sq, shape.dim, out_tile, eps)
+    let z = idx_const(0)
+    for j in range(0, chunks) {
+      let k = idx_const(j)
+      let h = load_at(x, [k]).to(F32)
+      let y = rmsnorm_apply(dt, h, rms, load_at(gamma, [z, k]))
+      store_sub(out, [0, j], y.to(out_dt))
+    }
+  }
+}
+
+fn fused_rmsnorm_body[D: RmsNormElem, O](dt: Dtype[D], out_dt: Dtype[O], shape: RmsNormShape, block: Int, out_tile: Int,
+  x: Param[D], res: Param[D], gamma: Param[F32], eps: Param[F32], out: Param[O]) -> Unit !Dev = {
+  let chunks = k_blocks(shape.dim, block)
+  if chunks == 1 {
+    let z = idx_const(0)
+    let h = rmsnorm_residual(load_at(x, [z]), load_at(res, [z]))
+    let sq = rmsnorm_chunk_sq(dt, h, block)
+    let rms = rmsnorm_rms(sq, shape.dim, out_tile, eps)
+    let y = rmsnorm_apply(dt, h, rms, load_at(gamma, [z, z]))
+    store_cell(out, y.to(out_dt))
+  } else {
+    var sq = f_const(F32, f32(0.0))
+    for k in d_range(0, chunks) {
+      let h = rmsnorm_residual(load_at(x, [k]), load_at(res, [k]))
+      sq = sq + rmsnorm_chunk_sq(dt, h, block)
+    }
+    let rms = rmsnorm_rms(sq, shape.dim, out_tile, eps)
+    let z = idx_const(0)
+    for j in range(0, chunks) {
+      let k = idx_const(j)
+      let h = rmsnorm_residual(load_at(x, [k]), load_at(res, [k]))
+      let y = rmsnorm_apply(dt, h, rms, load_at(gamma, [z, k]))
+      store_sub(out, [0, j], y.to(out_dt))
+    }
+  }
+}
+
+pub fn rmsnorm_record[D: RmsNormElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: RmsNormShape,
+  plan: Option[RmsNormPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> rms_plan(dt, arch, shape.dim) }
+  rmsnorm_domain(arch, selected, shape, at)
+  let block = selected.block
+  let out_tile = rmsnorm_out_tile(shape.dim, block)
+  let (p, _e) = trace4(name,
+    In(dt, rmsnorm_in_cells(shape.rows, shape.dim, block)),
+    In(F32, rmsnorm_gamma_cells(shape.dim, block)),
+    Scalar(F32),
+    Out(out, rmsnorm_out_cells(shape.rows, shape.dim, out_tile)),
+    (x, gamma, eps, o) => rmsnorm_body(dt, out, shape, block, out_tile, x, gamma, eps, o),
+    hints = selected.hints)
+  p
+}
+
+pub fn fused_rmsnorm_record[D: RmsNormElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: RmsNormShape,
+  plan: Option[RmsNormPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> rms_plan(dt, arch, shape.dim) }
+  rmsnorm_domain(arch, selected, shape, at)
+  let block = selected.block
+  let out_tile = rmsnorm_out_tile(shape.dim, block)
+  let (p, _e) = trace5(name,
+    In(dt, rmsnorm_in_cells(shape.rows, shape.dim, block)),
+    In(dt, rmsnorm_in_cells(shape.rows, shape.dim, block)),
+    In(F32, rmsnorm_gamma_cells(shape.dim, block)),
+    Scalar(F32),
+    Out(out, rmsnorm_out_cells(shape.rows, shape.dim, out_tile)),
+    (x, res, gamma, eps, o) => fused_rmsnorm_body(dt, out, shape, block, out_tile, x, res, gamma, eps, o),
+    hints = selected.hints)
+  p
+}
+
+pub fn rmsnorm_shapes() -> List[RmsNormShape] = [
+  RmsNormShape { rows = 1, dim = 1 },
+  RmsNormShape { rows = 3, dim = 255 },
+  RmsNormShape { rows = 65, dim = 256 },
+  RmsNormShape { rows = 17, dim = 257 },
+  RmsNormShape { rows = 8, dim = 3072 },
+  RmsNormShape { rows = 4, dim = 4096 },
+  RmsNormShape { rows = 4, dim = 5120 },
+  RmsNormShape { rows = 3, dim = 1539 },
+  RmsNormShape { rows = 4, dim = 2 },
+]
+
 # Trace `name` twice and answer the record, or panic if the two runs differ.
 fn trace_twice(name: String) -> TileProg = {
   let first = trace(name)
@@ -8116,9 +8314,89 @@ fn f32gemm_records(arch: Arch, dir: String) -> Unit !io = {
   println("kernels ${count}")
 }
 
+fn rmsnorm_emit[D: RmsNormElem, O](dir: String, name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: RmsNormShape, fused: Bool) -> Unit !io = {
+  let plan = rms_plan(dt, arch, shape.dim)
+  let out_tile = rmsnorm_out_tile(shape.dim, plan.block)
+  let p = if fused {
+    fused_rmsnorm_record(name, dt, out, arch, shape, plan = Some(plan))
+  } else {
+    rmsnorm_record(name, dt, out, arch, shape, plan = Some(plan))
+  }
+  match with_fs_real(() => write_bytes("${dir}/${p.name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(e) -> panic("rmsnorm: cannot write ${p.name}: ${e}")
+  }
+  println("plan ${p.name} ${shape.rows} ${shape.dim} ${plan.block} ${out_tile}")
+}
+
+fn rmsnorm_records(arch: Arch, dir: String) -> Unit !io = {
+  let ss = rmsnorm_shapes()
+  var count = 0
+  for i in [0, 1, 2, 3, 4, 5, 6, 7] {
+    rmsnorm_emit(dir, "rmsnorm_pure_bf16_f32_s${i}", BF16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  rmsnorm_emit(dir, "rmsnorm_pure_f16_f32_s3", F16, F32, arch, ss[3], false)
+  count = count + 1
+  rmsnorm_emit(dir, "rmsnorm_pure_f32_f32_s2", F32, F32, arch, ss[2], false)
+  count = count + 1
+  rmsnorm_emit(dir, "rmsnorm_pure_bf16_bf16_s0", BF16, BF16, arch, ss[0], false)
+  count = count + 1
+  rmsnorm_emit(dir, "rmsnorm_pure_f16_f16_s0", F16, F16, arch, ss[0], false)
+  count = count + 1
+  for i in [1, 2, 3, 4, 8] {
+    rmsnorm_emit(dir, "rmsnorm_fused_bf16_f32_s${i}", BF16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [1, 8] {
+    rmsnorm_emit(dir, "rmsnorm_fused_f16_f32_s${i}", F16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [6, 8] {
+    rmsnorm_emit(dir, "rmsnorm_fused_f32_f32_s${i}", F32, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 3] {
+    rmsnorm_emit(dir, "rmsnorm_fused_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 1] {
+    rmsnorm_emit(dir, "rmsnorm_fused_f16_f16_s${i}", F16, F16, arch, ss[i], true)
+    count = count + 1
+  }
+  println("kernels ${count}")
+}
+
+fn rmsnorm_domain_probe(which: String) -> Unit = match which {
+  "zero_rows" -> { let _p = rmsnorm_record("p", BF16, F32, Generic, RmsNormShape { rows = 0, dim = 64 }) }
+  "zero_dim" -> { let _p = rmsnorm_record("p", BF16, F32, Generic, RmsNormShape { rows = 4, dim = 0 }) }
+  "dim_over_limit" -> { let _p = rmsnorm_record("p", BF16, F32, Generic, RmsNormShape { rows = 4, dim = 16385 }) }
+  "block_non_pow2" -> {
+    let _p = rmsnorm_record("p", BF16, F32, Generic, RmsNormShape { rows = 4, dim = 256 },
+      plan = Some(RmsNormPlan { block = 96, hints = [] }))
+  }
+  "block_too_small" -> {
+    let _p = rmsnorm_record("p", BF16, F32, Generic, RmsNormShape { rows = 4, dim = 256 },
+      plan = Some(RmsNormPlan { block = 32, hints = [] }))
+  }
+  "block_too_large" -> {
+    let _p = rmsnorm_record("p", BF16, F32, Generic, RmsNormShape { rows = 4, dim = 4096 },
+      plan = Some(RmsNormPlan { block = 4096, hints = [] }))
+  }
+  "ok_all" -> {
+    let _a = rmsnorm_record("a", BF16, F32, Generic, RmsNormShape { rows = 4, dim = 256 })
+    let _b = rmsnorm_record("b", F16, F16, Generic, RmsNormShape { rows = 4, dim = 256 })
+    let _c = fused_rmsnorm_record("c", F32, F32, Generic, RmsNormShape { rows = 4, dim = 3072 })
+  }
+  _ -> panic("unknown rmsnorm domain probe: ${which}")
+}
+
 pub fn main() -> Unit !io = match args() {
   ["--f16gemm-record", arch, dir] -> f16gemm_records(arch_from_name(arch), dir)
   ["--f32gemm-record", arch, dir] -> f32gemm_records(arch_from_name(arch), dir)
+  ["--rmsnorm-record", arch, dir] -> rmsnorm_records(arch_from_name(arch), dir)
+  ["--rmsnorm-domain-probe", which] -> rmsnorm_domain_probe(which)
   ["--fatail-record", arch, dir] -> fatail_records(arch_from_name(arch), dir)
   ["--mmtail-record", arch, dir] -> mmtail_records(arch_from_name(arch), dir)
   ["--inbounds-witness", promised, path] -> {
