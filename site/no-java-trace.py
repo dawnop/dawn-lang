@@ -376,6 +376,109 @@ def trace_controls(failures, passed):
         check(not mutant.findings, 'trace nested absolute java: escapes without -f', failures, passed)
 
 
+def run_redeploy_fixture(redeploy_text=None, *, trace='auto', sentinel=True):
+    """Run site/redeploy.sh in an offline throwaway git repo and watch its tree.
+
+    Remote commands (ssh, rsync) and network CDN calls (verify, purge) are
+    stubbed while scripts/site-cdn.py plan runs for real; site/build.sh is a
+    local stub that records DAWN_SEED_CHAIN and emits valid wasm + playground
+    HTML so the full redeploy script executes end-to-end without touching a
+    server or requiring a wasm toolchain.
+    """
+    with tempfile.TemporaryDirectory(prefix='no-java-redeploy-') as temporary:
+        work = Path(temporary)
+        repo = work / 'repo'
+        shims = work / 'shims'
+        home = work / 'home'
+        for sub in ('site', 'scripts', 'selfhost/src'):
+            (repo / sub).mkdir(parents=True)
+        shims.mkdir(parents=True)
+        home.mkdir(parents=True)
+        for name in ('ssh', 'rsync'):
+            shim = shims / name
+            shim.write_text('#!/bin/sh\nexit 0\n')
+            shim.chmod(0o755)
+        shutil.copy2(ROOT / 'scripts/repo.env', repo / 'scripts/repo.env')
+        shutil.copy2(ROOT / 'scripts/deploy-backup.sh', repo / 'scripts/deploy-backup.sh')
+        shutil.copy2(ROOT / 'scripts/site-cdn.py', repo / 'scripts/site-cdn-real.py')
+        (repo / 'scripts/site-cdn.py').write_text(
+            'import os, subprocess, sys\n'
+            'cmd = sys.argv[1] if len(sys.argv) > 1 else ""\n'
+            'if cmd in ("check-cf", "plan"):\n'
+            '    real = os.path.join(os.path.dirname(os.path.abspath(__file__)), "site-cdn-real.py")\n'
+            '    sys.exit(subprocess.call([sys.executable, "-B", real] + sys.argv[1:]))\n'
+        )
+        redeploy_path = repo / 'site/redeploy.sh'
+        if redeploy_text is None:
+            shutil.copy2(ROOT / 'site/redeploy.sh', redeploy_path)
+        else:
+            redeploy_path.write_text(redeploy_text)
+        redeploy_path.chmod(0o755)
+        (repo / 'selfhost/src/version.dawn').write_text('pub const VERSION: String = "9.9.9"\n')
+        build_stub = repo / 'site/build.sh'
+        build_stub.write_text(
+            '#!/bin/sh\n'
+            'set -eu\n'
+            'sleep 0.05\n'
+            'printf \'%s\' "${DAWN_SEED_CHAIN+set:$DAWN_SEED_CHAIN}" >"$REDEPLOY_CHAIN_LOG"\n'
+            'mkdir -p site/build/tea site/dist/assets site/dist/zh\n'
+            'for name in counter todo search; do\n'
+            '  printf \'\\000asm\\001\\000\\000\\000\' >"site/build/tea/$name.wasm"\n'
+            '  printf \'\\000asm\\001\\000\\000\\000\' >"site/dist/assets/tea-$name.wasm"\n'
+            'done\n'
+            'printf \'<div data-endpoint="%s/api/run"></div>\\n\' "$DAWN_SITE_PLAY_ORIGIN" >site/dist/playground.html\n'
+            'printf \'<div data-endpoint="%s/api/run"></div>\\n\' "$DAWN_SITE_PLAY_ORIGIN" >site/dist/zh/playground.html\n'
+        )
+        build_stub.chmod(0o755)
+        git = ['git', '-C', str(repo)]
+        subprocess.run(git + ['init', '-q'], check=True)
+        subprocess.run(git + ['config', 'gc.auto', '0'], check=True)
+        git_cfg = ['-c', 'user.name=t', '-c', 'user.email=t@t',
+                   '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null']
+        subprocess.run(git + git_cfg + ['add', '-A'], check=True)
+        subprocess.run(git + git_cfg + ['commit', '-q', '-m', 'fixture'], check=True)
+        head_sha = subprocess.check_output(git + ['rev-parse', 'HEAD'], text=True).strip()
+        chain_log = work / 'chain.log'
+        path_dirs = [str(shims)]
+        py_dir = str(Path(sys.executable).resolve().parent)
+        if py_dir not in ('/usr/bin', '/bin'):
+            path_dirs.append(py_dir)
+        path_dirs.extend(['/usr/bin', '/bin'])
+        env = {
+            'PATH': os.pathsep.join(path_dirs),
+            'HOME': str(home),
+            'DEPLOY_USER': 'u',
+            'DEPLOY_HOST': 'origin.example.test',
+            'DAWN_DEPLOY_COMMIT': head_sha,
+            'DAWN_SITE_PLAY_ORIGIN': 'https://play.example.test',
+            'DAWN_SITE_CDN': 'none',
+            'REDEPLOY_CHAIN_LOG': str(chain_log),
+        }
+        report = observe(['bash', str(redeploy_path)], cwd=repo, env=env,
+                         trace=trace, sentinel=sentinel)
+        chain_val = chain_log.read_text().strip() if chain_log.exists() else ''
+        return report, chain_val
+
+
+def redeploy_controls(failures, passed, trace):
+    """site/redeploy.sh must stay Java-free and must not export DAWN_SEED_CHAIN=jar."""
+    report, chain_val = run_redeploy_fixture(trace=trace)
+    check(report.returncode == 0 and '=== done ===' in report.output and not report.java and chain_val == '',
+          'redeploy clean: no Java and no DAWN_SEED_CHAIN export', failures, passed)
+    source = (ROOT / 'site/redeploy.sh').read_text()
+    anchor = 'set -euo pipefail'
+    check(source.count(anchor) == 1, 'redeploy mutant anchor present once', failures, passed)
+    if source.count(anchor) == 1:
+        mut_chain = source.replace(anchor, anchor + '\nexport DAWN_SEED_CHAIN=jar', 1)
+        _, mut_chain_val = run_redeploy_fixture(mut_chain, trace='off')
+        check(mut_chain_val == 'set:jar', 'redeploy mutant (export DAWN_SEED_CHAIN=jar): caught',
+              failures, passed)
+        mut_java = source.replace(anchor, anchor + '\njava -version || true', 1)
+        mut_report, _ = run_redeploy_fixture(mut_java, trace=trace)
+        caught = bool(mut_report.sentinel_hits) and (trace != 'require' or bool(mut_report.findings))
+        check(caught, 'redeploy mutant (java exec): caught', failures, passed)
+
+
 def selftest():
     failures, passed = [], []
     recorded_controls(failures, passed)
@@ -383,8 +486,10 @@ def selftest():
     if shutil.which('strace'):
         native_controls(failures, passed, 'require')
         trace_controls(failures, passed)
+        redeploy_controls(failures, passed, 'require')
     else:
         native_controls(failures, passed, 'off')
+        redeploy_controls(failures, passed, 'off')
         print('SKIP: real exec-trace controls (strace is not installed); recorded traces still checked')
     for label in failures:
         print('FAIL: ' + label)
@@ -420,11 +525,29 @@ SCENARIOS = {
     # whole exec set must stay shell tools, python3 and git, never ./bin/dawn
     # (D12-3 K5 retired the source stamp it used to ask the launcher for).
     'cache-keys': (['bash', 'site/cache-keys.sh'], False, 'clean', None),
+    # D12-4a removed the dead DAWN_SEED_CHAIN=jar pin from site/redeploy.sh;
+    # offline fixture verifies zero Java execution and no JAR chain export.
+    'redeploy': (None, False, 'clean', None),
 }
 
 
 def scenario(name, strict, trace):
     argv, with_dawnc, expected, knife = SCENARIOS[name]
+    if name == 'redeploy':
+        report, chain_val = run_redeploy_fixture(trace=trace)
+        outcome = 'java' if (report.java or chain_val == 'set:jar') else 'clean'
+        print(f'scenario {name}: {outcome}; chain={chain_val or "unset"}; ' + report.describe())
+        if report.returncode != 0 and not report.java:
+            print(report.output[-3000:])
+            raise SystemExit(f'scenario {name}: command failed without Java execution')
+        if chain_val != '':
+            raise SystemExit(f'FAIL: scenario {name} exported DAWN_SEED_CHAIN ({chain_val})')
+        if report.java:
+            raise SystemExit(f'FAIL: scenario {name} executed Java')
+        if '=== done ===' not in report.output:
+            raise SystemExit(f'FAIL: scenario {name} did not finish redeploy')
+        print(f'OK: scenario {name} executed no Java and exported no DAWN_SEED_CHAIN')
+        return
     env = dict(os.environ)
     if with_dawnc:
         env['DAWNC_BIN'] = prepared_dawnc()

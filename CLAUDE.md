@@ -192,8 +192,8 @@ P4-0 先通过 `set-chain native --reason p4-default` 生成 seq2 并切默认�
 依次推进 `seed-checksums.txt`、`seed-std-checksums.txt`、`seed-release.txt`，不得手改记录。
 仓库名（`DAWN_GITHUB_REPO`）与站点源（`DAWN_SITE_ORIGIN`）只写在 `scripts/repo.env`：
 脚本 source 它或经 `scripts/repo_env.py` 读，`check-no-server-identity.py` 拦新的硬编码。
-**部署随发版**：advance-seed 之后，在该 tag 的检出上先部署 Playground、再部署站点：
-`DAWN_SEED_CHAIN=jar DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) playground/deploy/redeploy.sh` → `DAWN_SEED_CHAIN=jar DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) DAWN_SITE_PLAY_ORIGIN=https://play.dawnlang.org DAWN_SITE_CDN=cloudflare DAWN_WASM_CC=clang-20 ./site/redeploy.sh`。
+**部署随发版**：advance-seed 之后，在该 tag 的检出上先部署 Playground、再准备并部署站点（站点构建与部署走 native，先跑 `./site/prepare.sh`，不再携带 `DAWN_SEED_CHAIN=jar`）：
+`DAWN_SEED_CHAIN=jar DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) playground/deploy/redeploy.sh` → `./site/prepare.sh && DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) DAWN_SITE_PLAY_ORIGIN=https://play.dawnlang.org DAWN_SITE_CDN=cloudflare DAWN_WASM_CC=clang-20 ./site/redeploy.sh`。
 两条都要环境里的 `DEPLOY_USER` 与 `DEPLOY_HOST`（ssh 目标，无默认，不能是站点主机；双机 Playground 按 `DEPLOY_HOST` 各跑一次）；
 `cloudflare` 还要 `DAWN_CF_ZONE_ID` 与权限 600 的 `DAWN_CF_TOKEN_FILE`，清理或回读失败即非零退出，见 `playground/deploy/DEPLOY.md`。
 部署前可用 `playground/deploy/redeploy.sh --preflight` 离线核当前 JAR、native compiler 与 runner 的完整身份。

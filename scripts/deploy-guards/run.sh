@@ -38,7 +38,16 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/deploy-guards.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 shims="$work/shims"
-mkdir -p "$shims" "$work/home"
+java_sentinels="$work/java-sentinels"
+mkdir -p "$shims" "$java_sentinels/bin" "$work/home"
+for t in java javac javap jar jshell; do
+  cat >"$java_sentinels/bin/$t" <<'SH'
+#!/bin/sh
+printf '%s %s\n' "$0" "$*" >>"$STUB_LOG.java"
+exit 97
+SH
+  chmod +x "$java_sentinels/bin/$t"
+done
 for t in ssh rsync scp curl sudo; do
   cat >"$shims/$t" <<'SH'
 #!/bin/sh
@@ -121,6 +130,7 @@ PY_STUB
 sleep 0.05
 echo build >>"$STUB_LOG"
 echo "$DAWN_WASM_CC" >"$STUB_LOG.cc"
+printf '%s' "${DAWN_SEED_CHAIN+set:$DAWN_SEED_CHAIN}" >"$STUB_LOG.chain"
 mkdir -p site/build/tea site/dist/assets site/dist/zh
 magic() { printf '\000asm\001\000\000\000' >"$1"; }
 for name in counter todo search; do
@@ -153,6 +163,7 @@ echo "<div data-endpoint=\"$o/api/run\"$extra></div>" >site/dist/zh/playground.h
 SH
   chmod +x "$R/bin/dawn" "$R/site/build.sh"
   git -C "$R" init -q
+  git -C "$R" config gc.auto 0
   git -C "$R" -c user.name=t -c user.email=t@t -c commit.gpgsign=false \
     -c core.hooksPath=/dev/null add -A
   git -C "$R" -c user.name=t -c user.email=t@t -c commit.gpgsign=false \
@@ -177,7 +188,7 @@ SH
 OUT="$work/out"; ERR="$work/err"; LOG="$work/log"
 deploy() {
   local kind="$1"; shift
-  : >"$LOG"; rm -f "$LOG.cc"
+  : >"$LOG"; rm -f "$LOG.cc" "$LOG.chain" "$LOG.java"
   local script="$R/site/redeploy.sh"
   [ "$kind" = play ] && script="$R/playground/deploy/redeploy.sh"
   env -i PATH="$shims:/usr/bin:/bin" HOME="$work/home" STUB_LOG="$LOG" \
@@ -241,6 +252,18 @@ c_s_cc_default() {
 c_s_cc_override() {
   mkrepo site; deploy site DAWN_WASM_CC=clang-99; shipped || return 1
   [ "$(cat "$LOG.cc")" = clang-99 ]
+}
+# Site deployment runs on the native site pipeline (D12-3 / D12-4a): it must
+# neither invoke any JDK tool on PATH/JAVA_HOME nor export DAWN_SEED_CHAIN=jar.
+c_s_no_java_chain() {
+  mkrepo site
+  deploy site PATH="$java_sentinels/bin:$shims:/usr/bin:/bin" JAVA_HOME="$java_sentinels"
+  shipped && [ ! -s "$LOG.java" ] && [ -z "$(cat "$LOG.chain")" ]
+}
+c_s_no_java_exec() {
+  mkrepo site
+  deploy site PATH="$java_sentinels/bin:$shims:/usr/bin:/bin" JAVA_HOME="$java_sentinels"
+  shipped && [ ! -s "$LOG.java" ]
 }
 
 # The ssh target is named, never derived, and never the site's own host
@@ -626,6 +649,8 @@ mutant_for() {
     c_s_wasm_stale) echo '[ ! "$f" -nt "$stamp" ]=>false' ;;
     c_s_page_origin) echo 'if ! grep -qF "data-endpoint=\"$play_origin/api/run\"" "$page" 2>/dev/null; then=>if false; then' ;;
     c_s_cc_default) echo '${DAWN_WASM_CC:-clang-20}=>${DAWN_WASM_CC:-clang}' ;;
+    c_s_no_java_chain) echo 'set -euo pipefail=>set -euo pipefail; export DAWN_SEED_CHAIN=jar' ;;
+    c_s_no_java_exec) echo 'set -euo pipefail=>set -euo pipefail; java -version || true' ;;
     c_p_native_missing) echo 'if [ ! -x "$NATIVE_BIN" ]; then=>if false; then' ;;
     c_p_native_version) echo 'NATIVE_BUILD=${NATIVE_VERSION#"dawnc $VERSION (native)"}=>NATIVE_BUILD=' ;;
     c_p_native_tail) echo '[0123456789abcdef]{12}=>.*' ;;
