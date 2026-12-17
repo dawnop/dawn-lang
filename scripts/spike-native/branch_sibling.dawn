@@ -124,6 +124,23 @@ fn t12(flag: Bool, k: Int, x: Float) -> String = {
   "${a}|${b}"
 }
 
+fn t13(k: Int) -> String = {
+  let a = match k {
+    0 -> []
+    _ -> [1, 2]
+  }
+  let b = match k {
+    0 -> [3, 4, 5]
+    _ -> []
+  }
+  let c = match k {
+    0 -> []
+    1 -> [9]
+    _ -> []
+  }
+  "${len(a)}:${to_string(a)}|${len(b)}:${to_string(b)}|${len(c)}:${to_string(c)}"
+}
+
 fn t_cap(flag: Bool) -> String !io = {
   let base = 10
   var count = 1
@@ -151,6 +168,7 @@ pub fn main() -> Unit !io = {
   println("t10: ${t10(true)} / ${t10(false)}")
   println("t11: ${t11(true, "42")} / ${t11(true, "no")} / ${t11(false, "no")}")
   println("t12: ${t12(true, 0, 2.5)} ; ${t12(false, 1, 2.5)}")
+  println("t13: ${t13(0)} ; ${t13(1)} ; ${t13(2)}")
   println("t_cap true: ${t_cap(true)}")
   println("t_cap false: ${t_cap(false)}")
 }
