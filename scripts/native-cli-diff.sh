@@ -81,6 +81,29 @@ if [ "$native_cli_parallel" = 1 ] && { [ "${NATIVE_CLI_ARITY_ONLY:-}" = 1 ] ||
   exit 2
 fi
 
+detect_jobs() {
+  local raw="${DAWN_NATIVE_CLI_DIFF_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_NATIVE_CLI_DIFF_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_NATIVE_CLI_DIFF_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+JOBS="$(detect_jobs)"
+
 OUT=${TMPDIR:-/tmp}/native-cli-diff.$$
 mkdir -p "$OUT"
 if [ "$native_cli_parallel" = 1 ]; then
@@ -95,12 +118,109 @@ fi
 # produces the native one, so build it first and keep rebuild chatter out of
 # the transcripts below
 ./bin/dawn --version > /dev/null
+HEAD_JAVA=$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)
+HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
+
+run_jvm() {
+  "$HEAD_JAVA" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+    -jar "$HEAD_JAR" "$@"
+}
+
+BATCH_SEQ=0
+BATCH_DIR=""
+BATCH_PIDS=()
+BATCH_RUNNING=0
+BATCH_MAX_SLOT=0
+
+batch_init() {
+  BATCH_SEQ=$((BATCH_SEQ + 1))
+  BATCH_DIR="$OUT/batch-$BATCH_SEQ"
+  mkdir -p "$BATCH_DIR"
+  BATCH_PIDS=()
+  BATCH_RUNNING=0
+  BATCH_MAX_SLOT=0
+}
+
+batch_spawn_at() { # slot_idx fn args...
+  local idx=$1
+  shift
+  if [ "$idx" -gt "$BATCH_MAX_SLOT" ]; then
+    BATCH_MAX_SLOT=$idx
+  fi
+  local slot="$BATCH_DIR/s-$idx"
+  mkdir -p "$slot"
+  if [ "$JOBS" -le 1 ]; then
+    (
+      SLOT="$slot"
+      fail=0
+      PAIR_J=0
+      PAIR_N=0
+      rc=0
+      "$@" > "$slot/stdout" 2>&1 || rc=$?
+      if [ "$fail" != 0 ] && [ "$rc" = 0 ]; then rc=1; fi
+      printf '%s\n' "$rc" > "$slot/rc"
+    )
+    return 0
+  fi
+  while [ "$BATCH_RUNNING" -ge "$JOBS" ]; do
+    wait -n || true
+    BATCH_RUNNING=$((BATCH_RUNNING - 1))
+  done
+  (
+    SLOT="$slot"
+    fail=0
+    PAIR_J=0
+    PAIR_N=0
+    rc=0
+    "$@" > "$slot/stdout" 2>&1 || rc=$?
+    if [ "$fail" != 0 ] && [ "$rc" = 0 ]; then rc=1; fi
+    printf '%s\n' "$rc" > "$slot/rc"
+  ) &
+  BATCH_PIDS+=("$!")
+  BATCH_RUNNING=$((BATCH_RUNNING + 1))
+}
+
+batch_emit_at() { # slot_idx text
+  local idx=$1
+  local text=$2
+  if [ "$idx" -gt "$BATCH_MAX_SLOT" ]; then
+    BATCH_MAX_SLOT=$idx
+  fi
+  local slot="$BATCH_DIR/s-$idx"
+  mkdir -p "$slot"
+  printf '%s\n' "$text" > "$slot/stdout"
+  printf '0\n' > "$slot/rc"
+}
+
+batch_wait() {
+  local pid i slot rc
+  for pid in "${BATCH_PIDS[@]+"${BATCH_PIDS[@]}"}"; do
+    wait "$pid" || true
+  done
+  BATCH_PIDS=()
+  BATCH_RUNNING=0
+  for ((i = 1; i <= BATCH_MAX_SLOT; i++)); do
+    slot="$BATCH_DIR/s-$i"
+    if [ -s "$slot/stdout" ]; then
+      cat "$slot/stdout"
+    fi
+    if [ -f "$slot/rc" ]; then
+      rc=$(cat "$slot/rc")
+      if [ "$rc" != 0 ]; then
+        fail=1
+      fi
+    elif [ -d "$slot" ]; then
+      echo "FAIL: batch slot $i exited without recording status"
+      fail=1
+    fi
+  done
+}
 
 DAWNC=${DAWNC_BIN:-}
 if [ -z "$DAWNC" ]; then
   echo "building the native driver from selfhost/src/nmain.dawn..."
   # the units compile in parallel (scripts/cc-units.sh, docs/c-tu-split-design.md)
-  ./bin/dawn __emitc selfhost/src/nmain.dawn --split "$OUT/nmain"
+  run_jvm __emitc selfhost/src/nmain.dawn --split "$OUT/nmain"
   scripts/cc-units.sh -o "$OUT/dawnc" "$OUT/nmain"
   DAWNC="$OUT/dawnc"
 fi
@@ -109,11 +229,22 @@ fi
 case "$DAWNC" in /*) ;; *) DAWNC="$ROOT/$DAWNC" ;; esac
 
 DAWN_VERSION=$(sed -n 's/^pub const VERSION: String = "\(.*\)"$/\1/p' "$ROOT/selfhost/src/version.dawn")
-python3 scripts/native-cli-contract/run.py --dawnc "$DAWNC" --expect "$DAWN_VERSION"
+run_native_cli_contract() {
+  python3 scripts/native-cli-contract/run.py --dawnc "$DAWNC" --expect "$DAWN_VERSION"
+}
 
+run_fp_contract() {
+  DAWNC_BIN="$DAWNC" python3 scripts/fp-contract-contract/run.py
+}
+
+fail=0
+batch_init
+batch_spawn_at 1 run_native_cli_contract
 # Reuse the release binary for the aarch64 Float rounding contract
 # (9.53s locally with an existing driver; no second bootstrap).
-DAWNC_BIN="$DAWNC" python3 scripts/fp-contract-contract/run.py
+batch_spawn_at 2 run_fp_contract
+batch_wait
+[ "$fail" = 0 ] || exit 1
 
 # Both drivers on the same std. Neither reads the working directory's `std`
 # any more (#291): with no `--std` a command takes DAWN_STD, then the copy
@@ -134,12 +265,20 @@ PAIR_N=0
 ## must agree.
 pair() { # label args...
   local label=$1
+  local slot="${SLOT:-$OUT}"
   shift
-  ./bin/dawn "$@" > "$OUT/j.txt" 2>&1 && PAIR_J=0 || PAIR_J=$?
-  "$DAWNC" "$@" > "$OUT/n.txt" 2>&1 && PAIR_N=0 || PAIR_N=$?
-  if [ "$PAIR_J" != "$PAIR_N" ] || ! diff "$OUT/j.txt" "$OUT/n.txt" > "$OUT/d.txt"; then
+  if [ "${PAIR_OVERLAP:-0}" = 1 ] && [ "$JOBS" -ge 2 ]; then
+    run_jvm "$@" > "$slot/j.txt" 2>&1 &
+    local jpid=$!
+    "$DAWNC" "$@" > "$slot/n.txt" 2>&1 && PAIR_N=0 || PAIR_N=$?
+    wait "$jpid" && PAIR_J=0 || PAIR_J=$?
+  else
+    run_jvm "$@" > "$slot/j.txt" 2>&1 && PAIR_J=0 || PAIR_J=$?
+    "$DAWNC" "$@" > "$slot/n.txt" 2>&1 && PAIR_N=0 || PAIR_N=$?
+  fi
+  if [ "$PAIR_J" != "$PAIR_N" ] || ! diff "$slot/j.txt" "$slot/n.txt" > "$slot/d.txt"; then
     echo "FAIL: $label differs between backends (exits jvm=$PAIR_J native=$PAIR_N)"
-    head -20 "$OUT/d.txt"
+    head -20 "$slot/d.txt"
     fail=1
   else
     echo "OK   $label (exit $PAIR_J)"
@@ -163,20 +302,21 @@ pair_expect_exit() { # exit label args...
 pair_expect_error() { # expected label args...
   local expected=$1
   local label=$2
+  local slot="${SLOT:-$OUT}"
   shift 2
-  ./bin/dawn "$@" > "$OUT/j.out" 2> "$OUT/j.err" && PAIR_J=0 || PAIR_J=$?
-  "$DAWNC" "$@" > "$OUT/n.out" 2> "$OUT/n.err" && PAIR_N=0 || PAIR_N=$?
-  printf '%s' "$expected" > "$OUT/expected.txt"
+  run_jvm "$@" > "$slot/j.out" 2> "$slot/j.err" && PAIR_J=0 || PAIR_J=$?
+  "$DAWNC" "$@" > "$slot/n.out" 2> "$slot/n.err" && PAIR_N=0 || PAIR_N=$?
+  printf '%s' "$expected" > "$slot/expected.txt"
   if [ "$PAIR_J" != 2 ] || [ "$PAIR_N" != 2 ] ||
-    [ -s "$OUT/j.out" ] || [ -s "$OUT/n.out" ] ||
-    ! cmp -s "$OUT/j.err" "$OUT/expected.txt" ||
-    ! cmp -s "$OUT/n.err" "$OUT/expected.txt"
+    [ -s "$slot/j.out" ] || [ -s "$slot/n.out" ] ||
+    ! cmp -s "$slot/j.err" "$slot/expected.txt" ||
+    ! cmp -s "$slot/n.err" "$slot/expected.txt"
   then
     echo "FAIL: $label did not match stdout-empty + stderr-bytes + exit-2"
-    [ ! -s "$OUT/j.out" ] || { echo "--- unexpected JVM stdout"; head -20 "$OUT/j.out"; }
-    [ ! -s "$OUT/n.out" ] || { echo "--- unexpected native stdout"; head -20 "$OUT/n.out"; }
-    diff -u "$OUT/expected.txt" "$OUT/j.err" | sed -n '1,20p' || true
-    diff -u "$OUT/expected.txt" "$OUT/n.err" | sed -n '1,20p' || true
+    [ ! -s "$slot/j.out" ] || { echo "--- unexpected JVM stdout"; head -20 "$slot/j.out"; }
+    [ ! -s "$slot/n.out" ] || { echo "--- unexpected native stdout"; head -20 "$slot/n.out"; }
+    diff -u "$slot/expected.txt" "$slot/j.err" | sed -n '1,20p' || true
+    diff -u "$slot/expected.txt" "$slot/n.err" | sed -n '1,20p' || true
     fail=1
   else
     echo "OK   $label (stdout empty, stderr exact, exit 2)"
@@ -188,12 +328,13 @@ pair_expect_error() { # expected label args...
 ## contract despite that dispatch-name difference.
 emitc_pair() { # label args...
   local label=$1
+  local slot="${SLOT:-$OUT}"
   shift
-  ./bin/dawn __emitc "$@" > "$OUT/j.txt" 2>&1 && PAIR_J=0 || PAIR_J=$?
-  "$DAWNC" emitc "$@" > "$OUT/n.txt" 2>&1 && PAIR_N=0 || PAIR_N=$?
-  if [ "$PAIR_J" != "$PAIR_N" ] || ! diff "$OUT/j.txt" "$OUT/n.txt" > "$OUT/d.txt"; then
+  run_jvm __emitc "$@" > "$slot/j.txt" 2>&1 && PAIR_J=0 || PAIR_J=$?
+  "$DAWNC" emitc "$@" > "$slot/n.txt" 2>&1 && PAIR_N=0 || PAIR_N=$?
+  if [ "$PAIR_J" != "$PAIR_N" ] || ! diff "$slot/j.txt" "$slot/n.txt" > "$slot/d.txt"; then
     echo "FAIL: $label differs between backends (exits jvm=$PAIR_J native=$PAIR_N)"
-    head -20 "$OUT/d.txt"
+    head -20 "$slot/d.txt"
     fail=1
   else
     echo "OK   $label (exit $PAIR_J)"
@@ -214,20 +355,21 @@ emitc_expect_exit() { # exit label args...
 emitc_expect_error() { # expected label args...
   local expected=$1
   local label=$2
+  local slot="${SLOT:-$OUT}"
   shift 2
-  ./bin/dawn __emitc "$@" > "$OUT/j.out" 2> "$OUT/j.err" && PAIR_J=0 || PAIR_J=$?
-  "$DAWNC" emitc "$@" > "$OUT/n.out" 2> "$OUT/n.err" && PAIR_N=0 || PAIR_N=$?
-  printf '%s' "$expected" > "$OUT/expected.txt"
+  run_jvm __emitc "$@" > "$slot/j.out" 2> "$slot/j.err" && PAIR_J=0 || PAIR_J=$?
+  "$DAWNC" emitc "$@" > "$slot/n.out" 2> "$slot/n.err" && PAIR_N=0 || PAIR_N=$?
+  printf '%s' "$expected" > "$slot/expected.txt"
   if [ "$PAIR_J" != 2 ] || [ "$PAIR_N" != 2 ] ||
-    [ -s "$OUT/j.out" ] || [ -s "$OUT/n.out" ] ||
-    ! cmp -s "$OUT/j.err" "$OUT/expected.txt" ||
-    ! cmp -s "$OUT/n.err" "$OUT/expected.txt"
+    [ -s "$slot/j.out" ] || [ -s "$slot/n.out" ] ||
+    ! cmp -s "$slot/j.err" "$slot/expected.txt" ||
+    ! cmp -s "$slot/n.err" "$slot/expected.txt"
   then
     echo "FAIL: $label did not match stdout-empty + stderr-bytes + exit-2"
-    [ ! -s "$OUT/j.out" ] || { echo "--- unexpected JVM stdout"; head -20 "$OUT/j.out"; }
-    [ ! -s "$OUT/n.out" ] || { echo "--- unexpected native stdout"; head -20 "$OUT/n.out"; }
-    diff -u "$OUT/expected.txt" "$OUT/j.err" | sed -n '1,20p' || true
-    diff -u "$OUT/expected.txt" "$OUT/n.err" | sed -n '1,20p' || true
+    [ ! -s "$slot/j.out" ] || { echo "--- unexpected JVM stdout"; head -20 "$slot/j.out"; }
+    [ ! -s "$slot/n.out" ] || { echo "--- unexpected native stdout"; head -20 "$slot/n.out"; }
+    diff -u "$slot/expected.txt" "$slot/j.err" | sed -n '1,20p' || true
+    diff -u "$slot/expected.txt" "$slot/n.err" | sed -n '1,20p' || true
     fail=1
   else
     echo "OK   $label (stdout empty, stderr exact, exit 2)"
@@ -241,26 +383,47 @@ run_expect() { # exit stdout stderr label args...
   local expected_out=$2
   local expected_err=$3
   local label=$4
+  local slot="${SLOT:-$OUT}"
   shift 4
-  ./bin/dawn "$@" > "$OUT/j.out" 2> "$OUT/j.err" && PAIR_J=0 || PAIR_J=$?
-  "$DAWNC" "$@" > "$OUT/n.out" 2> "$OUT/n.err" && PAIR_N=0 || PAIR_N=$?
-  printf '%s' "$expected_out" > "$OUT/expected.out"
-  printf '%s' "$expected_err" > "$OUT/expected.err"
+  run_jvm "$@" > "$slot/j.out" 2> "$slot/j.err" && PAIR_J=0 || PAIR_J=$?
+  "$DAWNC" "$@" > "$slot/n.out" 2> "$slot/n.err" && PAIR_N=0 || PAIR_N=$?
+  printf '%s' "$expected_out" > "$slot/expected.out"
+  printf '%s' "$expected_err" > "$slot/expected.err"
   if [ "$PAIR_J" != "$want" ] || [ "$PAIR_N" != "$want" ] ||
-    ! cmp -s "$OUT/j.out" "$OUT/expected.out" ||
-    ! cmp -s "$OUT/n.out" "$OUT/expected.out" ||
-    ! cmp -s "$OUT/j.err" "$OUT/expected.err" ||
-    ! cmp -s "$OUT/n.err" "$OUT/expected.err"
+    ! cmp -s "$slot/j.out" "$slot/expected.out" ||
+    ! cmp -s "$slot/n.out" "$slot/expected.out" ||
+    ! cmp -s "$slot/j.err" "$slot/expected.err" ||
+    ! cmp -s "$slot/n.err" "$slot/expected.err"
   then
     echo "FAIL: $label did not match absolute stdout/stderr/exit $want"
-    echo "--- JVM stdout"; diff -u "$OUT/expected.out" "$OUT/j.out" | sed -n '1,20p' || true
-    echo "--- native stdout"; diff -u "$OUT/expected.out" "$OUT/n.out" | sed -n '1,20p' || true
-    echo "--- JVM stderr"; diff -u "$OUT/expected.err" "$OUT/j.err" | sed -n '1,20p' || true
-    echo "--- native stderr"; diff -u "$OUT/expected.err" "$OUT/n.err" | sed -n '1,20p' || true
+    echo "--- JVM stdout"; diff -u "$slot/expected.out" "$slot/j.out" | sed -n '1,20p' || true
+    echo "--- native stdout"; diff -u "$slot/expected.out" "$slot/n.out" | sed -n '1,20p' || true
+    echo "--- JVM stderr"; diff -u "$slot/expected.err" "$slot/j.err" | sed -n '1,20p' || true
+    echo "--- native stderr"; diff -u "$slot/expected.err" "$slot/n.err" | sed -n '1,20p' || true
     echo "exits: jvm=$PAIR_J native=$PAIR_N want=$want"
     fail=1
   else
     echo "OK   $label (stdout/stderr exact, exit $want)"
+  fi
+}
+
+pair_expect_exit_overlap() {
+  PAIR_OVERLAP=1 pair_expect_exit "$@"
+}
+
+leg0_build_one_target() {
+  local slot="${SLOT:-$OUT}"
+  local jbuild nbuild
+  rm -f "$slot/arity.jar" "$slot/arity-bin"
+  run_jvm build "$ARITY_A" -o "$slot/arity.jar" > "$slot/j.txt" 2>&1 && jbuild=0 || jbuild=$?
+  "$DAWNC" build "$ARITY_A" -o "$slot/arity-bin" > "$slot/n.txt" 2>&1 && nbuild=0 || nbuild=$?
+  if [ "$jbuild" != 0 ] || [ "$nbuild" != 0 ] ||
+    [ ! -s "$slot/arity.jar" ] || [ ! -s "$slot/arity-bin" ]
+  then
+    echo "FAIL: build (one target) must produce both backend-specific artifacts"
+    fail=1
+  else
+    echo "OK   build (one target: JVM jar and native executable both exist)"
   fi
 }
 
@@ -283,9 +446,6 @@ test "second arity fixture" {
 }
 EOF
 
-pair_expect_exit 0 "check (one target)" check "$ARITY_A"
-pair_expect_exit 0 "check (multiple targets)" check "$ARITY_A" "$ARITY_B"
-
 # A std stamped with another release. The two drivers used to word this class
 # of failure differently (`main.dawn` named the directory, `nmain.dawn` said
 # "bundled std is broken"), so it is exactly the kind of sentence that drifts
@@ -300,38 +460,28 @@ SKEW_EXPECT="error: std version mismatch: the std in $SKEW_STD is 0.0.1-native-c
 SKEW_EXPECT="$SKEW_EXPECT this toolchain is $DAWN_VERSION"$'\n'
 SKEW_EXPECT="$SKEW_EXPECT  a toolchain only ever checked the std it was released with."$'\n'
 SKEW_EXPECT="$SKEW_EXPECT  Use the $DAWN_VERSION std, or run the 0.0.1-native-cli-diff toolchain."$'\n'
-pair_expect_error "$SKEW_EXPECT" \
+
+batch_init
+batch_spawn_at 5 pair_expect_exit_overlap 0 "test (--stdlib selector)" test --stdlib
+batch_spawn_at 1 pair_expect_exit 0 "check (one target)" check "$ARITY_A"
+batch_spawn_at 2 pair_expect_exit 0 "check (multiple targets)" check "$ARITY_A" "$ARITY_B"
+batch_spawn_at 3 pair_expect_error "$SKEW_EXPECT" \
   "check (std stamped with another release)" check --std "$SKEW_STD" "$ARITY_A"
-
-pair_expect_exit 0 "test (one target)" test "$ARITY_A"
-pair_expect_exit 0 "test (--stdlib selector)" test --stdlib
-
-pair_expect_exit 0 "doc (one target)" doc "$ARITY_A"
-pair_expect_exit 0 "doc (--stdlib selector)" doc --stdlib
-pair_expect_exit 0 "doc (--builtins selector)" doc --builtins
-
-rm -f "$OUT/arity.jar" "$OUT/arity-bin"
-./bin/dawn build "$ARITY_A" -o "$OUT/arity.jar" > "$OUT/j.txt" 2>&1 && jbuild=0 || jbuild=$?
-"$DAWNC" build "$ARITY_A" -o "$OUT/arity-bin" > "$OUT/n.txt" 2>&1 && nbuild=0 || nbuild=$?
-if [ "$jbuild" != 0 ] || [ "$nbuild" != 0 ] ||
-  [ ! -s "$OUT/arity.jar" ] || [ ! -s "$OUT/arity-bin" ]
-then
-  echo "FAIL: build (one target) must produce both backend-specific artifacts"
-  fail=1
-else
-  echo "OK   build (one target: JVM jar and native executable both exist)"
-fi
-
-emitc_expect_error \
+batch_spawn_at 4 pair_expect_exit 0 "test (one target)" test "$ARITY_A"
+batch_spawn_at 6 pair_expect_exit 0 "doc (one target)" doc "$ARITY_A"
+batch_spawn_at 7 pair_expect_exit 0 "doc (--stdlib selector)" doc --stdlib
+batch_spawn_at 8 pair_expect_exit 0 "doc (--builtins selector)" doc --builtins
+batch_spawn_at 9 leg0_build_one_target
+batch_spawn_at 10 emitc_expect_error \
   $'error: usage: dawn emitc [--std <dir>] <file.dawn | project-dir> [-o out]\n' \
   "emitc (zero targets)"
-emitc_expect_exit 0 "emitc (one target)" "$ARITY_A"
-emitc_expect_error \
+batch_spawn_at 11 emitc_expect_exit 0 "emitc (one target)" "$ARITY_A"
+batch_spawn_at 12 emitc_expect_error \
   "error: dawn emitc takes one target, got \`$ARITY_A\` and \`$ARITY_B\`; a bare word after the target is not a flag this subcommand knows"$'\n' \
   "emitc (multiple targets)" "$ARITY_A" "$ARITY_B"
-
-pair_expect_exit 0 "fmt (one target)" fmt --check "$ARITY_A"
-pair_expect_exit 0 "fmt (multiple targets)" fmt --check "$ARITY_A" "$ARITY_B"
+batch_spawn_at 13 pair_expect_exit 0 "fmt (one target)" fmt --check "$ARITY_A"
+batch_spawn_at 14 pair_expect_exit 0 "fmt (multiple targets)" fmt --check "$ARITY_A" "$ARITY_B"
+batch_wait
 
 if [ "${NATIVE_CLI_ARITY_ONLY:-}" = 1 ]; then
   [ "$fail" = 0 ] || { echo "FAIL: command arity contract"; exit 1; }
@@ -356,12 +506,14 @@ EOF
 RUN_EMPTY=$'argc=0\n'
 RUN_OPTION_LIKE=$'argc=9\n0|0|\n1|2|--\n2|9|--closure\n3|2|-o\n4|6|--help\n5|4|--cp\n6|8|--native\n7|11|with spaces\n8|17|--java-signatures\n'
 
-run_expect 0 "$RUN_EMPTY" "" "run (empty argv, omitted separator)" run "$RUN_ARGV"
-run_expect 0 "$RUN_EMPTY" "" "run (empty argv, explicit separator)" run "$RUN_ARGV" --
-run_expect 0 "$RUN_OPTION_LIKE" "" "run (opaque option-like and empty argv)" \
+batch_init
+batch_spawn_at 1 run_expect 0 "$RUN_EMPTY" "" "run (empty argv, omitted separator)" run "$RUN_ARGV"
+batch_spawn_at 2 run_expect 0 "$RUN_EMPTY" "" "run (empty argv, explicit separator)" run "$RUN_ARGV" --
+batch_spawn_at 3 run_expect 0 "$RUN_OPTION_LIKE" "" "run (opaque option-like and empty argv)" \
   run "$RUN_ARGV" -- "" -- --closure -o --help --cp --native "with spaces" --java-signatures
-run_expect 0 "$RUN_EMPTY" "" "run (compiler option before target)" \
+batch_spawn_at 4 run_expect 0 "$RUN_EMPTY" "" "run (compiler option before target)" \
   run --std "$ROOT/std" "$RUN_ARGV"
+batch_wait
 
 if [ "${NATIVE_CLI_RUN_ONLY:-}" = 1 ]; then
   [ "$fail" = 0 ] || { echo "FAIL: run argv boundary contract"; exit 1; }
@@ -401,7 +553,6 @@ use std/str
 
 pub fn main() -> Unit !io = println(str.to_upper("Hello"))
 EOF
-STDRES_JAVA=$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)
 
 ## Run one argv from directory `dir`, through the jar and through dawnc, each
 ## with the environment given; both must print exactly `want`.
@@ -409,26 +560,28 @@ std_expect() { # want label dir env-args -- dawn-args...
   local want=$1
   local label=$2
   local dir=$3
+  local slot="${SLOT:-$OUT}"
   shift 3
   local envs=()
   while [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
-  (cd "$dir" && env "${envs[@]}" "$STDRES_JAVA" -XX:-UsePerfData -Xss512m -Xmx2g \
-    -jar "$ROOT/build/dawn-selfhost.jar" "$@") > "$OUT/j.out" 2> "$OUT/j.err" \
+  (cd "$dir" && env "${envs[@]}" "$HEAD_JAVA" -XX:-UsePerfData -Xss512m -Xmx2g \
+    -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+    -jar "$HEAD_JAR" "$@") > "$slot/j.out" 2> "$slot/j.err" \
     && PAIR_J=0 || PAIR_J=$?
-  (cd "$dir" && env "${envs[@]}" "$DAWNC" "$@") > "$OUT/n.out" 2> "$OUT/n.err" \
+  (cd "$dir" && env "${envs[@]}" "$DAWNC" "$@") > "$slot/n.out" 2> "$slot/n.err" \
     && PAIR_N=0 || PAIR_N=$?
-  printf '%s\n' "$want" > "$OUT/expected.out"
+  printf '%s\n' "$want" > "$slot/expected.out"
   if [ "$PAIR_J" != 0 ] || [ "$PAIR_N" != 0 ] ||
-    ! cmp -s "$OUT/j.out" "$OUT/expected.out" ||
-    ! cmp -s "$OUT/n.out" "$OUT/expected.out" ||
-    [ -s "$OUT/j.err" ] || [ -s "$OUT/n.err" ]
+    ! cmp -s "$slot/j.out" "$slot/expected.out" ||
+    ! cmp -s "$slot/n.out" "$slot/expected.out" ||
+    [ -s "$slot/j.err" ] || [ -s "$slot/n.err" ]
   then
     echo "FAIL: $label did not print $want on both backends (exits jvm=$PAIR_J native=$PAIR_N)"
-    echo "--- JVM stdout"; diff -u "$OUT/expected.out" "$OUT/j.out" | sed -n '1,10p' || true
-    echo "--- native stdout"; diff -u "$OUT/expected.out" "$OUT/n.out" | sed -n '1,10p' || true
-    echo "--- JVM stderr"; head -10 "$OUT/j.err"
-    echo "--- native stderr"; head -10 "$OUT/n.err"
+    echo "--- JVM stdout"; diff -u "$slot/expected.out" "$slot/j.out" | sed -n '1,10p' || true
+    echo "--- native stdout"; diff -u "$slot/expected.out" "$slot/n.out" | sed -n '1,10p' || true
+    echo "--- JVM stderr"; head -10 "$slot/j.err"
+    echo "--- native stderr"; head -10 "$slot/n.err"
     fail=1
   else
     echo "OK   $label ($want on both, stderr empty, exit 0)"
@@ -436,21 +589,23 @@ std_expect() { # want label dir env-args -- dawn-args...
 }
 
 UP="$STDRES/cwd/up.dawn"
+batch_init
 # the #291 acceptance: a complete std under the working directory changes nothing
-std_expect HELLO "std (neither: the embedded copy, not ./std)" "$STDRES/cwd" \
+batch_spawn_at 1 std_expect HELLO "std (neither: the embedded copy, not ./std)" "$STDRES/cwd" \
   -u DAWN_STD -- run "$UP"
 # an empty DAWN_STD names no directory
-std_expect HELLO "std (empty DAWN_STD: the embedded copy)" "$STDRES/cwd" \
+batch_spawn_at 2 std_expect HELLO "std (empty DAWN_STD: the embedded copy)" "$STDRES/cwd" \
   DAWN_STD= -- run "$UP"
 # DAWN_STD selects that directory, from a cwd with no std/ of its own, so the
 # answer can only have come from the variable
-std_expect hello "std (DAWN_STD selects its directory)" "$STDRES/elsewhere" \
+batch_spawn_at 3 std_expect hello "std (DAWN_STD selects its directory)" "$STDRES/elsewhere" \
   DAWN_STD="$LOWERING_STD" -- run "$UP"
 # and --std overrides it, in both directions
-std_expect HELLO "std (--std overrides DAWN_STD)" "$STDRES/elsewhere" \
+batch_spawn_at 4 std_expect HELLO "std (--std overrides DAWN_STD)" "$STDRES/elsewhere" \
   DAWN_STD="$LOWERING_STD" -- run --std "$ROOT/std" "$UP"
-std_expect hello "std (--std overrides DAWN_STD, the other way)" "$STDRES/elsewhere" \
+batch_spawn_at 5 std_expect hello "std (--std overrides DAWN_STD, the other way)" "$STDRES/elsewhere" \
   DAWN_STD="$ROOT/std" -- run --std "$LOWERING_STD" "$UP"
+batch_wait
 
 if [ "${NATIVE_CLI_STD_ONLY:-}" = 1 ]; then
   [ "$fail" = 0 ] || { echo "FAIL: std resolution contract"; exit 1; }
@@ -490,16 +645,6 @@ while IFS= read -r -d '' f; do
   esac
   sed -e 's/^[[:space:]]*//' -e 's/   */ /g' "$f" > "$d/$i.dawn"
 done < <(git ls-files -z 'selfhost/src/*.dawn')
-pair "fmt --check (walk order)" fmt --check "$CHK"
-pair "fmt --check (a clean file)" fmt --check "$ROOT/selfhost/src/version.dawn"
-
-# ---- leg 2: doc, against HEAD's JVM driver ----
-echo "== doc, JVM vs native =="
-pair "doc --builtins" doc --builtins
-pair "doc --stdlib" doc --stdlib
-pair "doc (traits example)" doc examples/traits/traits.dawn
-pair "doc (multi-module project)" doc packages/json
-pair "doc (single-module package)" doc packages/sha2
 
 # a pub effect and its operations reach the JSON; a private one does not (#115)
 cat > "$OUT/effects_doc.dawn" <<'EOF'
@@ -516,7 +661,6 @@ effect Hidden {
 
 pub fn main() -> Unit !io = println("ok")
 EOF
-pair "doc (pub effect)" doc "$OUT/effects_doc.dawn"
 
 # error paths: compile errors (no count line) and a manifest the loader
 # rejects. The usage and missing-target refusals of these two subcommands are
@@ -534,8 +678,6 @@ BADMF="$OUT/badmf"
 mkdir -p "$BADMF/src"
 printf 'name = "x"\nschema = 1\nweird = true\n\n[stuff]\na = 1.5\n' > "$BADMF/dawn.toml"
 printf 'pub fn main() -> Unit !io = println("hi")\n' > "$BADMF/src/main.dawn"
-pair "doc (compile errors)" doc "$OUT/broken.dawn"
-pair "doc (manifest diagnostics)" doc "$BADMF"
 
 # parse, against HEAD's JVM driver. `dawnc parse` is what site/gpu-map/record.py
 # reads, so the dump has to match `dawn parse` over every file the repository
@@ -546,25 +688,48 @@ PARSE_FILES="$OUT/parse_files.txt"
 git ls-files -z '*.dawn' | tr '\0' '\n' > "$PARSE_FILES"
 PARSE_N=$(wc -l < "$PARSE_FILES")
 mapfile -t PARSE_ARGV < "$PARSE_FILES"
-pair "parse (every tracked .dawn file, $PARSE_N files)" parse "${PARSE_ARGV[@]}"
-if [ "$PARSE_N" -lt 500 ] ||
-  ! "$DAWNC" parse "${PARSE_ARGV[@]}" 2> /dev/null | grep -q -P '^!\t'
-then
-  echo "FAIL: the parse corpus is empty or holds no failing parse ($PARSE_N files)"
-  fail=1
-fi
-pair "parse (no argument)" parse
-# An unreadable file panics on both; the panic's text names its own source
-# position and the runtime's own io message, so only stdout and the exit code
-# are held equal here.
-./bin/dawn parse "$OUT/no_such_file.dawn" > "$OUT/j.out" 2> /dev/null && PAIR_J=0 || PAIR_J=$?
-"$DAWNC" parse "$OUT/no_such_file.dawn" > "$OUT/n.out" 2> /dev/null && PAIR_N=0 || PAIR_N=$?
-if [ "$PAIR_J" != 1 ] || [ "$PAIR_N" != 1 ] || ! cmp -s "$OUT/j.out" "$OUT/n.out"; then
-  echo "FAIL: parse (a file that is not there) exits jvm=$PAIR_J native=$PAIR_N, want 1 and equal stdout"
-  fail=1
-else
-  echo "OK   parse (a file that is not there) (exit 1)"
-fi
+
+leg2_parse_all() {
+  local slot="${SLOT:-$OUT}"
+  if [ "$JOBS" -ge 2 ]; then
+    run_jvm parse "${PARSE_ARGV[@]}" > "$slot/j.out" 2> "$slot/j.err" &
+    local jpid=$!
+    "$DAWNC" parse "${PARSE_ARGV[@]}" > "$slot/n.out" 2> "$slot/n.err" && PAIR_N=0 || PAIR_N=$?
+    wait "$jpid" && PAIR_J=0 || PAIR_J=$?
+  else
+    run_jvm parse "${PARSE_ARGV[@]}" > "$slot/j.out" 2> "$slot/j.err" && PAIR_J=0 || PAIR_J=$?
+    "$DAWNC" parse "${PARSE_ARGV[@]}" > "$slot/n.out" 2> "$slot/n.err" && PAIR_N=0 || PAIR_N=$?
+  fi
+  if [ "$PAIR_J" != "$PAIR_N" ] || ! diff "$slot/j.out" "$slot/n.out" > "$slot/d.txt" ||
+    ! diff "$slot/j.err" "$slot/n.err" > "$slot/de.txt"
+  then
+    echo "FAIL: parse (every tracked .dawn file, $PARSE_N files) differs between backends (exits jvm=$PAIR_J native=$PAIR_N)"
+    head -20 "$slot/d.txt"
+    head -20 "$slot/de.txt"
+    fail=1
+  else
+    echo "OK   parse (every tracked .dawn file, $PARSE_N files) (exit $PAIR_J)"
+  fi
+  if [ "$PARSE_N" -lt 500 ] || ! grep -q -P '^!\t' "$slot/n.out"; then
+    echo "FAIL: the parse corpus is empty or holds no failing parse ($PARSE_N files)"
+    fail=1
+  fi
+}
+
+leg2_parse_missing() {
+  local slot="${SLOT:-$OUT}"
+  # An unreadable file panics on both; the panic's text names its own source
+  # position and the runtime's own io message, so only stdout and the exit code
+  # are held equal here.
+  run_jvm parse "$OUT/no_such_file.dawn" > "$slot/j.out" 2> /dev/null && PAIR_J=0 || PAIR_J=$?
+  "$DAWNC" parse "$OUT/no_such_file.dawn" > "$slot/n.out" 2> /dev/null && PAIR_N=0 || PAIR_N=$?
+  if [ "$PAIR_J" != 1 ] || [ "$PAIR_N" != 1 ] || ! cmp -s "$slot/j.out" "$slot/n.out"; then
+    echo "FAIL: parse (a file that is not there) exits jvm=$PAIR_J native=$PAIR_N, want 1 and equal stdout"
+    fail=1
+  else
+    echo "OK   parse (a file that is not there) (exit 1)"
+  fi
+}
 
 # fmt's two refusals (#189). Both are in-place-write guards, so the pairing is
 # not only "same message" but "same file afterwards": the check below re-reads
@@ -573,41 +738,28 @@ printf 'hello\n' > "$OUT/plain.txt"
 printf 'fn main() -> Unit !io = {\n  let x = 1 \\ 2\n  let a = 1; let b = 2\n}\n' > "$OUT/nolex.dawn"
 cp "$OUT/plain.txt" "$OUT/plain.orig"
 cp "$OUT/nolex.dawn" "$OUT/nolex.orig"
-pair "fmt (a named file that is not .dawn)" fmt "$OUT/plain.txt"
-pair "fmt (a file that does not lex)" fmt "$OUT/nolex.dawn"
-pair "fmt --check (a file that does not lex)" fmt --check "$OUT/nolex.dawn"
-if ! cmp -s "$OUT/plain.txt" "$OUT/plain.orig" || ! cmp -s "$OUT/nolex.dawn" "$OUT/nolex.orig"; then
-  echo "FAIL: fmt rewrote a file it refused (this is the bug the refusals exist to stop)"
-  fail=1
-else
-  echo "OK   fmt left both refused files byte-identical"
-fi
 
-# check, whose exit status is its answer since #189. The JVM driver hands the
-# checker the reflecting `use java` hook and the native one refuses it, so this
-# pairing holds only for a target free of `use java` -- which packages/sha2 and
-# the broken fixture both are.
-pair "check (a clean target)" check packages/sha2
-pair "check (diagnostics)" check "$OUT/broken.dawn"
+leg2_fmt_refusals() {
+  pair "fmt (a named file that is not .dawn)" fmt "$OUT/plain.txt"
+  pair "fmt (a file that does not lex)" fmt "$OUT/nolex.dawn"
+  pair "fmt --check (a file that does not lex)" fmt --check "$OUT/nolex.dawn"
+  if ! cmp -s "$OUT/plain.txt" "$OUT/plain.orig" || ! cmp -s "$OUT/nolex.dawn" "$OUT/nolex.orig"; then
+    echo "FAIL: fmt rewrote a file it refused (this is the bug the refusals exist to stop)"
+    fail=1
+  else
+    echo "OK   fmt left both refused files byte-identical"
+  fi
+}
 
-# version -m: one Planner and one listing format (docs/build-info-design.md
-# §八). The binary under test is listed from outside by both drivers, so the
-# JVM's reading of its manifest section and the native one are compared too
-# (or both refusals, when the binary was linked without the manifest unit).
-pair "version -m (a project)" version -m packages/sha2
-pair "version -m (the binary under test)" version -m "$DAWNC"
-
-# ---- leg 3: add, against HEAD's JVM driver ----
+# ---- leg 3 fixtures: add, against HEAD's JVM driver ----
 # Both sides edit a fresh copy of the same project, so the summary line and
 # the rewritten dawn.toml must both come out identical.
-echo "== add, JVM vs native =="
 PKG="$OUT/greeter-src"
 mkdir -p "$PKG/src"
 printf 'schema = 1\nname = "greeter"\nversion = "1.0.0"\n' > "$PKG/dawn.toml"
 cat > "$PKG/src/hello.dawn" <<'EOF'
 pub fn greet(who: String) -> String = "hello, " ++ who
 EOF
-HASH=$(./bin/dawn __pkghash "$PKG")
 python3 - "$PKG" "$OUT/greeter.zip" <<'EOF'
 import os, sys, zipfile
 src, dst = sys.argv[1], sys.argv[2]
@@ -622,41 +774,82 @@ ADDT="$OUT/add-template"
 mkdir -p "$ADDT/src"
 printf '# my app\nschema = 1\nname = "app"   # keep\n' > "$ADDT/dawn.toml"
 printf 'pub fn main() -> Unit !io = println("x")\n' > "$ADDT/src/main.dawn"
-PROJ="$OUT/addproj"
 
-add_pair() { # label spec...
-  label=$1; shift
-  rm -rf "$PROJ"; cp -r "$ADDT" "$PROJ"
-  DAWN_PKG_CACHE="$OUT/pkgcache-j" ./bin/dawn add "$@" --dir "$PROJ" > "$OUT/j.txt" 2>&1 && j=0 || j=$?
-  cp "$PROJ/dawn.toml" "$OUT/j.toml"
-  rm -rf "$PROJ"; cp -r "$ADDT" "$PROJ"
-  DAWN_PKG_CACHE="$OUT/pkgcache-n" "$DAWNC" add "$@" --dir "$PROJ" > "$OUT/n.txt" 2>&1 && n=0 || n=$?
-  if ! diff "$OUT/j.toml" "$PROJ/dawn.toml" > "$OUT/t.txt"; then
+add_pair_with_cache() { # cache_j cache_n label spec...
+  local cache_j=$1
+  local cache_n=$2
+  local label=$3
+  local slot="${SLOT:-$OUT}"
+  local proj="$slot/addproj"
+  local j n
+  shift 3
+  rm -rf "$proj"; cp -r "$ADDT" "$proj"
+  DAWN_PKG_CACHE="$cache_j" run_jvm add "$@" --dir "$proj" > "$slot/j.txt" 2>&1 && j=0 || j=$?
+  cp "$proj/dawn.toml" "$slot/j.toml"
+  rm -rf "$proj"; cp -r "$ADDT" "$proj"
+  DAWN_PKG_CACHE="$cache_n" "$DAWNC" add "$@" --dir "$proj" > "$slot/n.txt" 2>&1 && n=0 || n=$?
+  if ! diff "$slot/j.toml" "$proj/dawn.toml" > "$slot/t.txt"; then
     echo "FAIL: $label rewrote dawn.toml differently"
-    head -20 "$OUT/t.txt"
+    head -20 "$slot/t.txt"
     fail=1
   fi
-  if [ "$j" != "$n" ] || ! diff "$OUT/j.txt" "$OUT/n.txt" > "$OUT/d.txt"; then
+  if [ "$j" != "$n" ] || ! diff "$slot/j.txt" "$slot/n.txt" > "$slot/d.txt"; then
     echo "FAIL: $label differs between backends (exits jvm=$j native=$n)"
-    head -20 "$OUT/d.txt"
+    head -20 "$slot/d.txt"
     fail=1
   else
     echo "OK   $label (exit $j)"
   fi
 }
 
-add_pair "add (local path dep)" "$PKG"
-add_pair "add (maven coordinate)" "org.ow2.asm:asm:9.7.1"
-# the url dep exercises curl, the zip reader and the d1 hash on both backends
-add_pair "add (url dep, aliased)" "file://$OUT/greeter.zip" --as g
-add_pair "add (bad coordinate)" "a::c"
-add_pair "add (usage)" --as g
+add_pair() { # label spec...
+  local slot="${SLOT:-$OUT}"
+  add_pair_with_cache "$slot/pkgcache-j" "$slot/pkgcache-n" "$@"
+}
 
 BADTOML="$OUT/badtoml"
 mkdir -p "$BADTOML/src"
 printf 'schema = 1\nname = "x\nver = 1.5.2\n' > "$BADTOML/dawn.toml"
 printf 'pub fn main() -> Unit !io = println("hi")\n' > "$BADTOML/src/main.dawn"
-pair "add (invalid manifest)" add ../nowhere --dir "$BADTOML"
+
+batch_init
+batch_spawn_at 12 leg2_parse_all
+batch_spawn_at 1 pair "fmt --check (walk order)" fmt --check "$CHK"
+batch_spawn_at 2 pair "fmt --check (a clean file)" fmt --check "$ROOT/selfhost/src/version.dawn"
+batch_emit_at 3 "== doc, JVM vs native =="
+batch_spawn_at 4 pair "doc --builtins" doc --builtins
+batch_spawn_at 5 pair "doc --stdlib" doc --stdlib
+batch_spawn_at 6 pair "doc (traits example)" doc examples/traits/traits.dawn
+batch_spawn_at 7 pair "doc (multi-module project)" doc packages/json
+batch_spawn_at 8 pair "doc (single-module package)" doc packages/sha2
+batch_spawn_at 9 pair "doc (pub effect)" doc "$OUT/effects_doc.dawn"
+batch_spawn_at 10 pair "doc (compile errors)" doc "$OUT/broken.dawn"
+batch_spawn_at 11 pair "doc (manifest diagnostics)" doc "$BADMF"
+batch_spawn_at 13 pair "parse (no argument)" parse
+batch_spawn_at 14 leg2_parse_missing
+batch_spawn_at 15 leg2_fmt_refusals
+# check, whose exit status is its answer since #189. The JVM driver hands the
+# checker the reflecting `use java` hook and the native one refuses it, so this
+# pairing holds only for a target free of `use java` -- which packages/sha2 and
+# the broken fixture both are.
+batch_spawn_at 16 pair "check (a clean target)" check packages/sha2
+batch_spawn_at 17 pair "check (diagnostics)" check "$OUT/broken.dawn"
+# version -m: one Planner and one listing format (docs/build-info-design.md
+# §八). The binary under test is listed from outside by both drivers, so the
+# JVM's reading of its manifest section and the native one are compared too
+# (or both refusals, when the binary was linked without the manifest unit).
+batch_spawn_at 18 pair "version -m (a project)" version -m packages/sha2
+batch_spawn_at 19 pair "version -m (the binary under test)" version -m "$DAWNC"
+batch_emit_at 20 "== add, JVM vs native =="
+batch_spawn_at 21 add_pair "add (local path dep)" "$PKG"
+batch_spawn_at 22 add_pair "add (maven coordinate)" "org.ow2.asm:asm:9.7.1"
+# the url dep exercises curl, the zip reader and the d1 hash on both backends
+batch_spawn_at 23 add_pair_with_cache "$OUT/pkgcache-j" "$OUT/pkgcache-n" \
+  "add (url dep, aliased)" "file://$OUT/greeter.zip" --as g
+batch_spawn_at 24 add_pair "add (bad coordinate)" "a::c"
+batch_spawn_at 25 add_pair "add (usage)" --as g
+batch_spawn_at 26 pair "add (invalid manifest)" add ../nowhere --dir "$BADTOML"
+batch_wait
 
 # ---- leg 4: lsp, against the previous release ----
 # Same shape as leg 1: the whole scripted session, the N-1 oracle, the subject
@@ -686,19 +879,21 @@ fi
 # was first wired: stdout is block-buffered there and nothing flushed, so the
 # initialize response sat in a 64 KiB buffer forever. The runtime now copies
 # System.out's autoflush rule; this is the check that says so.
-echo "== lsp responds before end of input, both backends =="
-if python3 - "$DAWNC" <<'PYEOF'
+leg5_lsp_mid_session() {
+  if python3 - "$DAWNC" "$HEAD_JAVA" "$HEAD_JAR" <<'PYEOF'
 import json, os, select, signal, subprocess, sys, time
 body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                    "params": {"processId": None, "rootUri": None, "capabilities": {}}}).encode()
 
-
+dawnc, head_java, head_jar = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, "scripts/native-cli-contract")
 from signals import terminate
 
+jvm_cmd = [head_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+           "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", head_jar, "lsp"]
 
 bad = 0
-for label, cmd in [("jvm", ["./bin/dawn", "lsp"]), ("native", [sys.argv[1], "lsp"])]:
+for label, cmd in [("jvm", jvm_cmd), ("native", [dawnc, "lsp"])]:
     # own session for termination and descendant cleanup
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, start_new_session=True)
@@ -715,7 +910,8 @@ for label, cmd in [("jvm", ["./bin/dawn", "lsp"]), ("native", [sys.argv[1], "lsp
         bad = 1
 sys.exit(bad)
 PYEOF
-then :; else fail=1; fi
+  then :; else fail=1; fi
+}
 
 # ---- leg 6: test, against HEAD's JVM driver ----
 # Unlike doc/add, the thing under comparison here is *not* shared code. A test
@@ -744,7 +940,6 @@ then :; else fail=1; fi
 # (assertions are evaluated)` puts the side effects outside the report
 # entirely; and the flush check says the report exists before the process
 # does.
-echo "== test, JVM vs native =="
 
 ## `pair`, and then: each backend's report has to account for itself.
 ##
@@ -758,10 +953,12 @@ echo "== test, JVM vs native =="
 ## This runs on both transcripts separately, not on the diff: two runners that
 ## both print a summary and no report lines agree with each other perfectly.
 pair_report() { # label args...
+  local slot="${SLOT:-$OUT}"
+  local label=$1
+  local side
   pair "$@"
-  label=$1
   for side in j n; do
-    if python3 - "$OUT/$side.txt" "$label" "$side" <<'PYEOF'
+    if python3 - "$slot/$side.txt" "$label" "$side" <<'PYEOF'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
 label, side = sys.argv[2], sys.argv[3]
@@ -796,36 +993,23 @@ PYEOF
   done
 }
 
-# a multi-module suite (labels get the `mod :: name` prefix) and a single one
-pair_report "test (multi-module package)" test packages/json
-pair_report "test (single-module package)" test packages/sha2
-# sqlite deliberately has native capabilities and JVM unsupported fallbacks.
-# Its target-specific contract tests both arms; it is not a bytewise report pair.
-# Keep the previous-release corpus unchanged until that release supports extern.
-# tea-core's tests hoist a derived Int equality wrapper after the production
-# functions. Its dictionary parameter is the exact boundary that used to share
-# a symbol with rc_module's first emitted local, so compiling this suite on the
-# native side is the regression oracle as well as another report comparison.
-pair_report "test (test-hoisted dictionary symbols)" test packages/tea-core
-# the bundled std's own suite. This is the only place the native backend runs
-# it: gates.yml calls `./bin/dawn test --stdlib`, which is the JVM and only
-# the JVM, and std is where "both backends answer the same" is least optional
-# -- the case tables, the cursor walk and the surrogate-pair arithmetic are
-# each written once per backend.
-pair_report "test (the bundled std)" test --stdlib
-# JVM classpath success remains its own contract. The native absolute probe
-# above refuses both spellings even for an existing path, before reading it.
-for cp in --cp "--cp=$ROOT/runtime/c"; do
-  cp_args=("$cp")
+pair_report_overlap() {
+  PAIR_OVERLAP=1 pair_report "$@"
+}
+
+leg6_jvm_cp() {
+  local cp=$1
+  local slot="${SLOT:-$OUT}"
+  local cp_args=("$cp")
   if [ "$cp" = --cp ]; then cp_args+=("$ROOT/runtime/c"); fi
-  if ./bin/dawn test "${cp_args[@]}" packages/sha2 > "$OUT/j-cp.txt" 2>&1; then
+  if run_jvm test "${cp_args[@]}" packages/sha2 > "$slot/j-cp.txt" 2>&1; then
     echo "OK   JVM test ($cp, entry exists)"
   else
     echo "FAIL: JVM test ($cp, entry exists)"
-    cat "$OUT/j-cp.txt"
+    cat "$slot/j-cp.txt"
     fail=1
   fi
-done
+}
 
 # the failing path: report shape, six-space message indentation, the count
 # line and exit 1. `selfhost-run-diff.sh` has the same fixture against N-1.
@@ -840,7 +1024,6 @@ test "a deliberate failure" {
   assert double(3) == 7
 }
 EOF
-pair_report "test (a failing fixture)" test "$OUT/failing.dawn"
 
 # a panic message with newlines and a quote in it: the JVM splits on "\n" and
 # indents each line, and the C runner walks the bytes to the same effect. The
@@ -878,14 +1061,12 @@ test "a message past 512 bytes arrives whole" {
   assert long() == 1
 }
 EOF
-pair_report "test (failure message shapes)" test "$OUT/messages.dawn"
 
 # the one error path of this subcommand that needs a real compile to reach:
 # the target names a file that is Dawn, is readable, and has nothing to run.
 # The usage, missing-target and wrong-suffix refusals are inline tests now
 # (see this file's header).
 printf 'fn g() -> Int = 2\n' > "$OUT/notest.dawn"
-pair "test (no test blocks)" test "$OUT/notest.dawn"
 
 # ---- leg 7: the assertions are evaluated, not just reported on ----
 # Every check above reads the runner's own report, and a report is what a
@@ -899,7 +1080,6 @@ pair "test (no test blocks)" test "$OUT/notest.dawn"
 # an all-green fixture cannot: the first assertion of a failing test still
 # runs, and a failure does not stop the suite (`d` is dropped by the test
 # after it).
-echo "== test, the assertions really run =="
 cat > "$OUT/sidefx.dawn" <<'EOF'
 use std/io
 use std/io.{Fs}
@@ -929,29 +1109,34 @@ test "a third test runs even though the second one failed" {
   })
 }
 EOF
-# --std is absolute because each side runs from its own directory; the argv
-# stays identical across the two, which is what makes this a differential
-rm -rf "$OUT/sfx-j" "$OUT/sfx-n"
-mkdir -p "$OUT/sfx-j" "$OUT/sfx-n"
-(cd "$OUT/sfx-j" && "$ROOT/bin/dawn" test --std "$ROOT/std" "$OUT/sidefx.dawn") \
-  > "$OUT/j.txt" 2>&1 && jx=0 || jx=$?
-(cd "$OUT/sfx-n" && "$DAWNC" test --std "$ROOT/std" "$OUT/sidefx.dawn") \
-  > "$OUT/n.txt" 2>&1 && nx=0 || nx=$?
-jm=$(cd "$OUT/sfx-j" && ls | tr '\n' ' ')
-nm=$(cd "$OUT/sfx-n" && ls | tr '\n' ' ')
-if [ "$jx" != 1 ] || [ "$nx" != 1 ]; then
-  echo "FAIL: the side-effect fixture must exit 1 on both (jvm=$jx native=$nx)"
-  fail=1
-elif [ "$jm" != "MARK-a MARK-b MARK-c MARK-d " ] || [ "$nm" != "$jm" ]; then
-  echo "FAIL: assertions were skipped (jvm left [$jm], native left [$nm])"
-  fail=1
-elif ! diff "$OUT/j.txt" "$OUT/n.txt" > "$OUT/d.txt"; then
-  echo "FAIL: test (assertions are evaluated) differs between backends"
-  head -20 "$OUT/d.txt"
-  fail=1
-else
-  echo "OK   test (assertions are evaluated: both left $jm, exit 1)"
-fi
+
+leg7_sidefx() {
+  local slot="${SLOT:-$OUT}"
+  local jx nx jm nm
+  # --std is absolute because each side runs from its own directory; the argv
+  # stays identical across the two, which is what makes this a differential
+  rm -rf "$slot/sfx-j" "$slot/sfx-n"
+  mkdir -p "$slot/sfx-j" "$slot/sfx-n"
+  (cd "$slot/sfx-j" && run_jvm test --std "$ROOT/std" "$OUT/sidefx.dawn") \
+    > "$slot/j.txt" 2>&1 && jx=0 || jx=$?
+  (cd "$slot/sfx-n" && "$DAWNC" test --std "$ROOT/std" "$OUT/sidefx.dawn") \
+    > "$slot/n.txt" 2>&1 && nx=0 || nx=$?
+  jm=$(cd "$slot/sfx-j" && ls | tr '\n' ' ')
+  nm=$(cd "$slot/sfx-n" && ls | tr '\n' ' ')
+  if [ "$jx" != 1 ] || [ "$nx" != 1 ]; then
+    echo "FAIL: the side-effect fixture must exit 1 on both (jvm=$jx native=$nx)"
+    fail=1
+  elif [ "$jm" != "MARK-a MARK-b MARK-c MARK-d " ] || [ "$nm" != "$jm" ]; then
+    echo "FAIL: assertions were skipped (jvm left [$jm], native left [$nm])"
+    fail=1
+  elif ! diff "$slot/j.txt" "$slot/n.txt" > "$slot/d.txt"; then
+    echo "FAIL: test (assertions are evaluated) differs between backends"
+    head -20 "$slot/d.txt"
+    fail=1
+  else
+    echo "OK   test (assertions are evaluated: both left $jm, exit 1)"
+  fi
+}
 
 # ---- leg 8: the report reaches stdout before the process ends ----
 # The same hazard leg 5 caught in `lsp`, in the form it takes here. The C
@@ -973,7 +1158,6 @@ fi
 # CI compiler) keeps running it. That is a legal optimization of a finite
 # loop, not a termination assumption, so the fixture has to be one that
 # cannot be refuted without running it.
-echo "== test, the report is flushed as it goes =="
 cat > "$OUT/hang.dawn" <<'EOF'
 fn spin(n: Int) -> Int = {
   var i = 0
@@ -997,21 +1181,25 @@ test "three never finishes" {
   assert spin(1000000000000000) == 12345
 }
 EOF
-# Read the pipe while the runner is still alive rather than after a fixed
-# timeout: the native side compiles the program before it runs it, and a
-# budget large enough for that build would be a budget the check could pass by
-# waiting rather than by flushing. The window starts when the first byte
-# arrives.
-if python3 - "$DAWNC" "$ROOT" "$OUT/hang.dawn" <<'PYEOF'
+
+leg8_hang() {
+  # Read the pipe while the runner is still alive rather than after a fixed
+  # timeout: the native side compiles the program before it runs it, and a
+  # budget large enough for that build would be a budget the check could pass by
+  # waiting rather than by flushing. The window starts when the first byte
+  # arrives.
+  if python3 - "$DAWNC" "$ROOT" "$OUT/hang.dawn" "$HEAD_JAVA" "$HEAD_JAR" <<'PYEOF'
 import os, select, signal, subprocess, sys, time
-dawnc, root, fixture = sys.argv[1], sys.argv[2], sys.argv[3]
+dawnc, root, fixture, head_java, head_jar = sys.argv[1:6]
 sys.path.insert(0, os.path.join(root, "scripts/native-cli-contract"))
 from signals import terminate
 
+jvm_cmd = [head_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+           "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", head_jar]
 
 bad = 0
 got = {}
-for label, cmd in [("jvm", [root + "/bin/dawn"]), ("native", [dawnc])]:
+for label, cmd in [("jvm", jvm_cmd), ("native", [dawnc])]:
     # own session for termination and descendant cleanup
     p = subprocess.Popen(cmd + ["test", "--std", root + "/std", fixture],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1051,7 +1239,8 @@ if got["jvm"] != got["native"]:
     bad = 1
 sys.exit(bad)
 PYEOF
-then :; else fail=1; fi
+  then :; else fail=1; fi
+}
 
 # ---- leg 9: cache verify and __pkghash, against absolute contracts ----
 # Both drivers call the same pkg/cachecmd functions with the raw argv tail
@@ -1060,38 +1249,42 @@ then :; else fail=1; fi
 # can carry an oracle of their own do; the d1 hash is recomputed here in
 # Python from its definition (pkgfetch.tree_hash), so a bug both backends
 # share in the hash cannot pass as agreement.
-echo "== cache verify and __pkghash, JVM and native =="
 CACHE_USAGE=$'error: usage: dawn cache verify\n'
-pair_expect_error "$CACHE_USAGE" "cache (no argument)" cache
-pair_expect_error "$CACHE_USAGE" "cache (wrong argument)" cache check
-
 CACHE_NONE="$OUT/pkgcache-none"
 CACHE_EMPTY="$OUT/pkgcache-empty"
 mkdir -p "$CACHE_EMPTY"
-DAWN_PKG_CACHE="$CACHE_NONE" run_expect 0 "cache is empty ($CACHE_NONE)"$'\n' "" \
-  "cache verify (no cache directory)" cache verify
-DAWN_PKG_CACHE="$CACHE_EMPTY" run_expect 0 $'0 entries checked, 0 bad\n' "" \
-  "cache verify (empty cache directory)" cache verify
 
 # The cache leg 3's url dep filled, copied so that neither add_pair cache is
 # touched, plus a copy of its entry filed under a name it does not hash to.
 CACHE_FULL="$OUT/pkgcache-verify"
 cp -r "$OUT/pkgcache-j" "$CACHE_FULL"
 GOOD_ENTRY=$(cd "$CACHE_FULL" && ls -d d1-* 2>/dev/null | sed -n 1p)
-if [ -z "$GOOD_ENTRY" ]; then
-  echo "FAIL: leg 3 left no d1 entry in $OUT/pkgcache-j to verify"
-  fail=1
-else
-  BAD_ENTRY=d1-0000000000000000000000000000000000000000000000000000000000000000
+BAD_ENTRY=d1-0000000000000000000000000000000000000000000000000000000000000000
+if [ -n "$GOOD_ENTRY" ]; then
   cp -r "$CACHE_FULL/$GOOD_ENTRY" "$CACHE_FULL/$BAD_ENTRY"
-  DAWN_PKG_CACHE="$CACHE_FULL" pair_expect_exit 1 "cache verify (populated, one entry bad)" cache verify
-  if ! grep -qx "ok   $GOOD_ENTRY" "$OUT/j.txt" || ! grep -qx "BAD  $BAD_ENTRY" "$OUT/j.txt" ||
-    ! grep -qx "2 entries checked, 1 bad" "$OUT/j.txt"; then
-    echo "FAIL: cache verify (populated) did not report one ok, one BAD, two checked"
-    head -20 "$OUT/j.txt"
-    fail=1
-  fi
 fi
+
+leg9_run_with_cache() { # cache_dir fn args...
+  local cache_dir=$1
+  shift
+  DAWN_PKG_CACHE="$cache_dir" "$@"
+}
+
+leg9_cache_populated() {
+  local slot="${SLOT:-$OUT}"
+  if [ -z "$GOOD_ENTRY" ]; then
+    echo "FAIL: leg 3 left no d1 entry in $OUT/pkgcache-j to verify"
+    fail=1
+  else
+    DAWN_PKG_CACHE="$CACHE_FULL" pair_expect_exit 1 "cache verify (populated, one entry bad)" cache verify
+    if ! grep -qx "ok   $GOOD_ENTRY" "$slot/j.txt" || ! grep -qx "BAD  $BAD_ENTRY" "$slot/j.txt" ||
+      ! grep -qx "2 entries checked, 1 bad" "$slot/j.txt"; then
+      echo "FAIL: cache verify (populated) did not report one ok, one BAD, two checked"
+      head -20 "$slot/j.txt"
+      fail=1
+    fi
+  fi
+}
 
 D1_ORACLE=$(python3 - "$PKG" <<'PYEOF'
 import hashlib, os, sys
@@ -1107,11 +1300,7 @@ for rel in sorted(files):
 print("d1:" + h.hexdigest())
 PYEOF
 )
-run_expect 0 "$D1_ORACLE"$'\n' "" "__pkghash (fixture directory)" __pkghash "$PKG"
-
 PKGHASH_MISSING="$OUT/no-such-package"
-pair_expect_error "error: not a directory: $PKGHASH_MISSING"$'\n' \
-  "__pkghash (missing path)" __pkghash "$PKGHASH_MISSING"
 
 # ---- leg 10: comptime recursion stops at one depth limit on both ----
 #
@@ -1132,7 +1321,6 @@ pair_expect_error "error: not a directory: $PKGHASH_MISSING"$'\n' \
 # fattening the interpreter's frames can put the native stack back in front
 # of the counter without this going red. At the limit, the same shape is
 # refused by both, so the limit both report is the one both enforce.
-echo "== comptime depth limit, JVM and native =="
 DEPTH_DEEP="$OUT/depth_deep.dawn"
 cat > "$DEPTH_DEEP" <<'EOF'
 fn down(n: Int) -> Int = if n == 0 { 0 } else { 1 + down(n - 1) }
@@ -1141,18 +1329,22 @@ const D: Int = down(20000)
 
 pub fn main() -> Unit !io = println("${D}")
 EOF
-pair_expect_exit 1 "comptime depth (past the limit)" check "$DEPTH_DEEP"
-DEPTH_LIMIT=$(sed -n 's/^error: comptime: call depth limit (\([0-9]*\)) exceeded$/\1/p' "$OUT/n.txt" | sed -n 1p)
-if [ -z "$DEPTH_LIMIT" ]; then
-  echo "FAIL: comptime depth (past the limit): no depth diagnostic"
-  head -5 "$OUT/n.txt"
-  fail=1
-else
-  # a block, a `let` and a `match` per level: the heaviest of the shapes
-  # measured for MAX_CALL_DEPTH
-  depth_heavy() { # n -> path of a program folding rec(n)
-    local f="$OUT/depth_heavy_$1.dawn"
-    cat > "$f" <<EOF
+
+leg10_comptime_depth() {
+  local slot="${SLOT:-$OUT}"
+  local depth_limit
+  pair_expect_exit 1 "comptime depth (past the limit)" check "$DEPTH_DEEP"
+  depth_limit=$(sed -n 's/^error: comptime: call depth limit (\([0-9]*\)) exceeded$/\1/p' "$slot/n.txt" | sed -n 1p)
+  if [ -z "$depth_limit" ]; then
+    echo "FAIL: comptime depth (past the limit): no depth diagnostic"
+    head -5 "$slot/n.txt"
+    fail=1
+  else
+    # a block, a `let` and a `match` per level: the heaviest of the shapes
+    # measured for MAX_CALL_DEPTH
+    depth_heavy() { # n -> path of a program folding rec(n)
+      local f="$slot/depth_heavy_$1.dawn"
+      cat > "$f" <<EOF
 fn rec(n: Int) -> Int = {
   if n == 0 { return 0 }
   let a = n * 2
@@ -1173,13 +1365,14 @@ const D: Int = rec($1)
 
 pub fn main() -> Unit !io = println("\${D}")
 EOF
-    echo "$f"
-  }
-  pair_expect_exit 0 "comptime depth (heaviest shape, ten under the limit of $DEPTH_LIMIT)" \
-    check "$(depth_heavy $((DEPTH_LIMIT - 10)))"
-  pair_expect_exit 1 "comptime depth (heaviest shape, at the limit of $DEPTH_LIMIT)" \
-    check "$(depth_heavy "$DEPTH_LIMIT")"
-fi
+      echo "$f"
+    }
+    pair_expect_exit 0 "comptime depth (heaviest shape, ten under the limit of $depth_limit)" \
+      check "$(depth_heavy $((depth_limit - 10)))"
+    pair_expect_exit 1 "comptime depth (heaviest shape, at the limit of $depth_limit)" \
+      check "$(depth_heavy "$depth_limit")"
+  fi
+}
 
 # ---- leg 11: deep source nesting fits the compiler's stack ----
 #
@@ -1194,7 +1387,6 @@ fi
 # about 10,000 levels on a 64 MiB carrier, so shrinking the carrier back turns
 # this red. This shape and not nested parentheses: those cost the same stack
 # per level but 20 to 30 s at the depth that crashed.
-echo "== deep source nesting, JVM and native =="
 DEEP_NEST="$OUT/deep_nest.dawn"
 python3 - "$DEEP_NEST" <<'PYEOF'
 import sys
@@ -1204,7 +1396,6 @@ with open(sys.argv[1], "w") as f:
     f.write("fn f() -> Int = " + "g(" * n + "1" + ")" * n + "\n")
     f.write('pub fn main() -> Unit !io = println("${f()}")\n')
 PYEOF
-pair_expect_exit 0 "check (15,000 nested calls)" check "$DEEP_NEST"
 
 # ---- leg 12: hover folds an expression to the same value on both servers ----
 #
@@ -1221,7 +1412,6 @@ pair_expect_exit 0 "check (15,000 nested calls)" check "$DEEP_NEST"
 # both, a value must actually be shown (so two servers that folded nothing
 # cannot agree vacuously), and the call just past the editor's depth must
 # show none on either.
-echo "== hover folds, JVM vs native =="
 cat > "$OUT/evals.dawn" <<'EOF'
 const LIMIT: Int = 10
 
@@ -1251,13 +1441,15 @@ pub fn probe(k: Int) -> Int = {
   a + j + e + h + i + len(c)
 }
 EOF
-if python3 - "$DAWNC" "$OUT/evals.dawn" <<'PYEOF'
+
+leg12_hover_folds() {
+  if python3 - "$DAWNC" "$OUT/evals.dawn" "$HEAD_JAVA" "$HEAD_JAR" <<'PYEOF'
 import json, subprocess, sys
 
 sys.path.insert(0, "scripts")
 from lsp_hover import hover_code
 
-dawnc, path = sys.argv[1:]
+dawnc, path, head_java, head_jar = sys.argv[1:5]
 text = open(path).read()
 uri = "file://" + path
 points = [
@@ -1303,7 +1495,9 @@ def hovers(cmd):
             got[f["id"]] = hover_code(f.get("result"))
     return [got.get(k + 1) for k in range(len(points))]
 
-jvm = hovers(["./bin/dawn", "lsp"])
+jvm_cmd = [head_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+           "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", head_jar, "lsp"]
+jvm = hovers(jvm_cmd)
 native = hovers([dawnc, "lsp"])
 bad = 0
 for (needle, _), j, n in zip(points, jvm, native):
@@ -1321,7 +1515,8 @@ if not bad:
     print("OK   hover folds agree at %d points: %s" % (len(points), "; ".join(map(str, jvm))))
 sys.exit(bad)
 PYEOF
-then :; else fail=1; fi
+  then :; else fail=1; fi
+}
 
 # ---- leg 13: left-out default arguments fold to the same values on both servers ----
 #
@@ -1331,7 +1526,6 @@ then :; else fail=1; fi
 # must give the same labels, some label must carry a value (`gap: 4`, not the
 # text `gap: GAP`), and the default just past the editor's depth must stay
 # its text on both.
-echo "== default argument values, JVM vs native =="
 cat > "$OUT/dvalues.dawn" <<'EOF'
 const GAP: Int = 4
 
@@ -1353,10 +1547,12 @@ pub fn probe(s: String) -> Int = {
   len([a]) + b + c + d
 }
 EOF
-if python3 - "$DAWNC" "$OUT/dvalues.dawn" <<'PYEOF'
+
+leg13_default_args() {
+  if python3 - "$DAWNC" "$OUT/dvalues.dawn" "$HEAD_JAVA" "$HEAD_JAR" <<'PYEOF'
 import json, subprocess, sys
 
-dawnc, path = sys.argv[1:]
+dawnc, path, head_java, head_jar = sys.argv[1:5]
 text = open(path).read()
 uri = "file://" + path
 msgs = [{"jsonrpc": "2.0", "id": 0, "method": "initialize",
@@ -1387,7 +1583,9 @@ def labels(cmd):
         if f.get("id") == 1 and isinstance(f.get("result"), list):
             return [h.get("label") for h in f["result"] if h.get("kind") == 2]
 
-jvm = labels(["./bin/dawn", "lsp"])
+jvm_cmd = [head_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+           "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", head_jar, "lsp"]
+jvm = labels(jvm_cmd)
 native = labels([dawnc, "lsp"])
 bad = 0
 if jvm != native:
@@ -1401,7 +1599,49 @@ if not bad:
     print("OK   default argument values agree: %s" % "; ".join(jvm))
 sys.exit(bad)
 PYEOF
-then :; else fail=1; fi
+  then :; else fail=1; fi
+}
+
+batch_init
+# Launch the heaviest cases first while replaying all legs in original order.
+batch_spawn_at 7 pair_report_overlap "test (the bundled std)" test --stdlib
+batch_spawn_at 6 pair_report "test (test-hoisted dictionary symbols)" test packages/tea-core
+batch_spawn_at 4 pair_report "test (multi-module package)" test packages/json
+batch_spawn_at 5 pair_report "test (single-module package)" test packages/sha2
+batch_spawn_at 26 leg10_comptime_depth
+batch_emit_at 1 "== lsp responds before end of input, both backends =="
+batch_spawn_at 2 leg5_lsp_mid_session
+batch_emit_at 3 "== test, JVM vs native =="
+batch_spawn_at 8 leg6_jvm_cp --cp
+batch_spawn_at 9 leg6_jvm_cp "--cp=$ROOT/runtime/c"
+batch_spawn_at 10 pair_report "test (a failing fixture)" test "$OUT/failing.dawn"
+batch_spawn_at 11 pair_report "test (failure message shapes)" test "$OUT/messages.dawn"
+batch_spawn_at 12 pair "test (no test blocks)" test "$OUT/notest.dawn"
+batch_emit_at 13 "== test, the assertions really run =="
+batch_spawn_at 14 leg7_sidefx
+batch_emit_at 15 "== test, the report is flushed as it goes =="
+batch_spawn_at 16 leg8_hang
+batch_emit_at 17 "== cache verify and __pkghash, JVM and native =="
+batch_spawn_at 18 pair_expect_error "$CACHE_USAGE" "cache (no argument)" cache
+batch_spawn_at 19 pair_expect_error "$CACHE_USAGE" "cache (wrong argument)" cache check
+batch_spawn_at 20 leg9_run_with_cache "$CACHE_NONE" \
+  run_expect 0 "cache is empty ($CACHE_NONE)"$'\n' "" \
+  "cache verify (no cache directory)" cache verify
+batch_spawn_at 21 leg9_run_with_cache "$CACHE_EMPTY" \
+  run_expect 0 $'0 entries checked, 0 bad\n' "" \
+  "cache verify (empty cache directory)" cache verify
+batch_spawn_at 22 leg9_cache_populated
+batch_spawn_at 23 run_expect 0 "$D1_ORACLE"$'\n' "" "__pkghash (fixture directory)" __pkghash "$PKG"
+batch_spawn_at 24 pair_expect_error "error: not a directory: $PKGHASH_MISSING"$'\n' \
+  "__pkghash (missing path)" __pkghash "$PKGHASH_MISSING"
+batch_emit_at 25 "== comptime depth limit, JVM and native =="
+batch_emit_at 27 "== deep source nesting, JVM and native =="
+batch_spawn_at 28 pair_expect_exit 0 "check (15,000 nested calls)" check "$DEEP_NEST"
+batch_emit_at 29 "== hover folds, JVM vs native =="
+batch_spawn_at 30 leg12_hover_folds
+batch_emit_at 31 "== default argument values, JVM vs native =="
+batch_spawn_at 32 leg13_default_args
+batch_wait
 
 # Framing remains part of the verdict after every original main-thread case.
 if [ "$native_cli_parallel" = 1 ]; then

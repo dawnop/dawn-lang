@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Absolute native CLI assertions using the binary supplied to the differential."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,21 @@ HERE = Path(__file__).resolve().parent
 
 COMMANDS = ("check", "build", "emitc", "run", "test", "fmt", "doc", "add",
             "cache", "lsp", "parse", "version")
+
+
+def detect_jobs():
+    raw = os.environ.get("DAWN_NATIVE_CLI_DIFF_JOBS", "")
+    if raw:
+        if not raw.isdigit() or int(raw) < 1:
+            print(f"error: DAWN_NATIVE_CLI_DIFF_JOBS must be a positive integer: {raw}",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        return int(raw)
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+    return max(1, min(cpus, 4))
 
 
 def command_help(help_text, command):
@@ -47,11 +63,11 @@ def run(binary, argv, cwd, env, timeout=3):
         return code, out.read(), err.read()
 
 
-def check(binary, version):
+def check(binary, version, jobs=1):
     expected = (HERE / "help.txt").read_text().replace(
         "@VERSION@", version)
     failures = []
-    count = 0
+    specs = []
     with tempfile.TemporaryDirectory(prefix="native-cli-contract-") as work:
         root = Path(work)
         std = root / "blocked std"
@@ -73,15 +89,7 @@ def check(binary, version):
         log.unlink()
 
         def expect(argv, code, out=b"", err=b""):
-            nonlocal count
-            count += 1
-            try:
-                got = run(binary, argv, root, env)
-                assert got == (code, out, err), repr(got)
-                assert not log.exists(), "help or refusal started a tool"
-            except (AssertionError, subprocess.TimeoutExpired) as error:
-                failures.append(f"{argv!r}: {error}")
-                print("FAIL native CLI:", failures[-1], flush=True)
+            specs.append((argv, code, out, err))
 
         # Prove the FIFO would stop real std loading, rather than using an
         # invalid directory that silently selects the embedded library.
@@ -153,11 +161,42 @@ def check(binary, version):
         expect(["lsp", "--std"], 2, err=b"error: --std needs a directory\n")
         for alias in ("--help", "-h", "help", "--version", "-V"):
             expect([alias, "stray"], 2, err=f"error: usage: dawn {alias}\n".encode())
-        versions = [run(binary, argv, root, env) for argv in (["--version"], ["-V"], ["version"])]
+
+        def run_spec(item):
+            idx, (argv, code, out, err) = item
+            case_log = root / f"tool-calls-{idx}"
+            case_env = {**env, "TOOL_LOG": str(case_log)}
+            try:
+                got = run(binary, argv, root, case_env)
+                assert got == (code, out, err), repr(got)
+                assert not case_log.exists(), "help or refusal started a tool"
+                return None
+            except (AssertionError, subprocess.TimeoutExpired) as error:
+                return f"{argv!r}: {error}"
+
+        def run_version(item):
+            idx, argv = item
+            case_log = root / f"tool-calls-ver-{idx}"
+            case_env = {**env, "TOOL_LOG": str(case_log)}
+            got = run(binary, argv, root, case_env)
+            assert not case_log.exists(), "version started a tool"
+            return got
+
+        version_argvs = (["--version"], ["-V"], ["version"])
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            spec_futures = [pool.submit(run_spec, item) for item in enumerate(specs)]
+            ver_futures = [pool.submit(run_version, item) for item in enumerate(version_argvs)]
+            for fut in spec_futures:
+                err_msg = fut.result()
+                if err_msg is not None:
+                    failures.append(err_msg)
+                    print("FAIL native CLI:", err_msg, flush=True)
+            versions = [fut.result() for fut in ver_futures]
         assert versions[0] == versions[1] == versions[2], versions
         assert versions[0][0] == 0 and versions[0][2] == b"", versions
         assert re.fullmatch(rb"dawnc " + re.escape(version.encode()) +
                             rb" \(native\)( b1:[0-9a-f]{12})?\n", versions[0][1]), versions
+    count = len(specs)
     assert not failures, f"{len(failures)} of {count} native CLI assertions failed"
     print(f"OK native CLI: {count} absolute assertions; help avoids std and tools")
 
@@ -167,10 +206,11 @@ if __name__ == "__main__":
     parser.add_argument("--dawnc", type=Path, required=True)
     parser.add_argument("--expect", required=True)
     args = parser.parse_args()
+    jobs = detect_jobs()
     subprocess.run([sys.executable, "scripts/native-source-tree.py", "--selftest"],
                    cwd=HERE.parents[1], check=True)
-    check(args.dawnc.resolve(), args.expect)
+    check(args.dawnc.resolve(), args.expect, jobs=jobs)
     import semantic
-    semantic.check(args.dawnc.resolve())
+    semantic.check(args.dawnc.resolve(), jobs=jobs)
     import signals
     signals.check(args.dawnc.resolve())

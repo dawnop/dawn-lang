@@ -1,4 +1,5 @@
 """Exercise native semantic boundaries with the differential's existing binary."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,7 @@ import tempfile
 import time
 
 
-def check(binary):
-    count = 0
+def check(binary, jobs=1):
     with tempfile.TemporaryDirectory(prefix="native-semantics-") as scratch:
         root = Path(scratch)
         tools = root / "tools"
@@ -20,9 +20,9 @@ def check(binary):
             tool = tools / name
             tool.write_text('#!/bin/sh\nprintf "%s\\n" "$0" >> "$TOOL_LOG"\nexit 97\n')
             tool.chmod(0o755)
-        env = {"HOME": scratch, "PATH": str(tools), "LANG": "C.UTF-8",
-               "TOOL_LOG": str(log), "COURSIER_CACHE": str(root / "maven")}
-        control = subprocess.run([str(tools / "java")], env=env, check=False)
+        base_env = {"HOME": scratch, "PATH": str(tools), "LANG": "C.UTF-8",
+                    "TOOL_LOG": str(log), "COURSIER_CACHE": str(root / "maven")}
+        control = subprocess.run([str(tools / "java")], env=base_env, check=False)
         assert control.returncode == 97 and log.exists()
         log.unlink()
 
@@ -30,80 +30,143 @@ def check(binary):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
 
-        def run(argv, code, fragment=None):
-            nonlocal count
-            result = subprocess.run([str(binary), *map(str, argv)], cwd=root, env=env,
+        tasks = []
+
+        def enqueue(fn):
+            idx = len(tasks)
+            tasks.append((idx, fn))
+
+        def run_one(idx, argv, code, fragment=None, extra_check=None):
+            case_log = root / f"calls-{idx}"
+            case_maven = root / f"maven-{idx}"
+            case_env = {**base_env, "TOOL_LOG": str(case_log),
+                        "COURSIER_CACHE": str(case_maven)}
+            result = subprocess.run([str(binary), *map(str, argv)], cwd=root, env=case_env,
                                     capture_output=True, timeout=20)
             assert result.returncode == code, (argv, result)
             if fragment:
                 assert not result.stdout and fragment.encode() in result.stderr, (argv, result)
-            assert not log.exists() and not (root / "maven").exists(), argv
-            count += 1
-            return result
+            if extra_check is not None:
+                extra_check(result)
+            assert not case_log.exists() and not case_maven.exists(), argv
 
         header = 'schema = 1\nname = "app"\n'
         java = '[java-deps]\napi = "fixture:api:1"\n'
         source = 'pub fn main() -> Unit !io = ()\n'
-        app = root / "app"
-        dep = root / "dep"
-        write(app / "src/main.dawn", source)
-        write(dep / "src/api.dawn", 'pub fn value() -> Int = 1\n')
-        for transitive in (False, True):
+
+        for t_idx, transitive in enumerate((False, True)):
+            base = root / f"java-cap-{t_idx}"
+            app = base / "app"
+            dep = base / "dep"
+            write(app / "src/main.dawn", source)
+            write(dep / "src/api.dawn", 'pub fn value() -> Int = 1\n')
             write(app / "dawn.toml", header + ('[deps]\ndep = "../dep"\n' if transitive else java))
             write(dep / "dawn.toml", 'schema = 1\nname = "dep"\n' + java)
             origin = dep / "dawn.toml" if transitive else app / "dawn.toml"
+
+            def check_java_cap(result, expected_origin=origin):
+                assert str(expected_origin).encode() in result.stderr, result
+                assert b"native compiler" in result.stderr, result
+                assert b"java -jar /path/to/dawn-selfhost.jar" in result.stderr, result
+
             for target in (app, app / "src/main.dawn"):
                 for command in ("check", "doc", "emitc", "build", "run", "test"):
-                    result = run([command, target], 2, "fixture:api:1")
-                    assert str(origin).encode() in result.stderr, result
-                    assert b"native compiler" in result.stderr, result
-                    assert b"java -jar /path/to/dawn-selfhost.jar" in result.stderr, result
+                    enqueue(lambda idx, c=command, t=target, chk=check_java_cap:
+                            run_one(idx, [c, t], 2, "fixture:api:1", chk))
             # Metadata and syntax operations remain available with Java coordinates.
-            run(["fmt", "--check", app / "src/main.dawn"], 0)
-            run(["parse", app / "src/main.dawn"], 0)
-            run(["version", "-m", app], 0)
-            run(["add", "fixture:extra:1", "--dir", app], 0)
-            # Restore the fixture after the metadata edit.
-            write(app / "dawn.toml", header + ('[deps]\ndep = "../dep"\n' if transitive else java))
-            lsp(binary, app / "src/main.dawn", origin, env, root)
-            count += 1
+            enqueue(lambda idx, a=app: run_one(idx, ["fmt", "--check", a / "src/main.dawn"], 0))
+            enqueue(lambda idx, a=app: run_one(idx, ["parse", a / "src/main.dawn"], 0))
+            enqueue(lambda idx, a=app: run_one(idx, ["version", "-m", a], 0))
+            # Give `add` its own copy so its manifest write never races read-only checks.
+            add_base = root / f"java-cap-add-{t_idx}"
+            add_app = add_base / "app"
+            add_dep = add_base / "dep"
+            write(add_app / "src/main.dawn", source)
+            write(add_dep / "src/api.dawn", 'pub fn value() -> Int = 1\n')
+            write(add_app / "dawn.toml",
+                  header + ('[deps]\ndep = "../dep"\n' if transitive else java))
+            write(add_dep / "dawn.toml", 'schema = 1\nname = "dep"\n' + java)
+            enqueue(lambda idx, a=add_app: run_one(idx, ["add", "fixture:extra:1", "--dir", a], 0))
 
-        for manifest in (header, 'schema = 1\nname = "Bad-Name"\n' + java,
-                         header + '[java-deps]\napi = "bad"\n', header + '[deps\n'):
+            def run_lsp_case(idx, entry=app / "src/main.dawn", expected_origin=origin):
+                case_log = root / f"calls-{idx}"
+                case_maven = root / f"maven-{idx}"
+                case_env = {**base_env, "TOOL_LOG": str(case_log),
+                            "COURSIER_CACHE": str(case_maven)}
+                lsp(binary, entry, expected_origin, case_env, root)
+                assert not case_log.exists() and not case_maven.exists()
+
+            enqueue(run_lsp_case)
+
+        for m_idx, manifest in enumerate((header, 'schema = 1\nname = "Bad-Name"\n' + java,
+                                          header + '[java-deps]\napi = "bad"\n', header + '[deps\n')):
+            app = root / f"manifest-{m_idx}" / "app"
+            write(app / "src/main.dawn", source)
             write(app / "dawn.toml", manifest)
+            code = 0 if manifest == header else 1
             for target in (app, app / "src/main.dawn"):
-                result = run(["check", target], 0 if manifest == header else 1)
-                assert b"not supported by the native compiler" not in result.stderr, result
-        write(app / "dawn.toml", header + java + '[deps]\ndep = "../dep"\n')
-        write(dep / "dawn.toml", 'schema = 1\nname = "Bad-Name"\n' + java)
-        for target in (app, app / "src/main.dawn"):
-            result = run(["check", target], 1, 'invalid package name `Bad-Name`')
-            assert b"not supported by the native compiler" not in result.stderr, result
-        write(app / "dawn.toml", header)
-        write(app / "src/main.dawn", 'use java "java.lang.String"\npub fn main() -> Unit !io = ()\n')
-        run(["check", app], 1, '`use java` is not available in this compiler')
-        write(app / "src/main.dawn", 'use dep/api\npub fn main() -> Unit !io = ()\n')
-        write(app / "dawn.toml", header + '[deps]\ndep = "../dep"\n')
-        write(dep / "dawn.toml", 'schema = 1\nname = "dep"\n')
-        write(dep / "src/api.dawn", 'use java "java.lang.String"\npub fn value() -> Int = 1\n')
-        run(["check", app], 1, '`use java` is not available in this compiler')
+                enqueue(lambda idx, t=target, c=code: run_one(
+                    idx, ["check", t], c,
+                    extra_check=lambda r: _assert_no_native_cap(r)))
+
+        bad_dep_base = root / "bad-dep"
+        bad_dep_app = bad_dep_base / "app"
+        bad_dep_dep = bad_dep_base / "dep"
+        write(bad_dep_app / "src/main.dawn", source)
+        write(bad_dep_dep / "src/api.dawn", 'pub fn value() -> Int = 1\n')
+        write(bad_dep_app / "dawn.toml", header + java + '[deps]\ndep = "../dep"\n')
+        write(bad_dep_dep / "dawn.toml", 'schema = 1\nname = "Bad-Name"\n' + java)
+        for target in (bad_dep_app, bad_dep_app / "src/main.dawn"):
+            enqueue(lambda idx, t=target: run_one(
+                idx, ["check", t], 1, 'invalid package name `Bad-Name`',
+                extra_check=lambda r: _assert_no_native_cap(r)))
+
+        use_java_app = root / "use-java" / "app"
+        write(use_java_app / "dawn.toml", header)
+        write(use_java_app / "src/main.dawn",
+              'use java "java.lang.String"\npub fn main() -> Unit !io = ()\n')
+        enqueue(lambda idx, a=use_java_app: run_one(
+            idx, ["check", a], 1, '`use java` is not available in this compiler'))
+
+        dep_java_base = root / "dep-use-java"
+        dep_java_app = dep_java_base / "app"
+        dep_java_dep = dep_java_base / "dep"
+        write(dep_java_app / "src/main.dawn", 'use dep/api\npub fn main() -> Unit !io = ()\n')
+        write(dep_java_app / "dawn.toml", header + '[deps]\ndep = "../dep"\n')
+        write(dep_java_dep / "dawn.toml", 'schema = 1\nname = "dep"\n')
+        write(dep_java_dep / "src/api.dawn",
+              'use java "java.lang.String"\npub fn value() -> Int = 1\n')
+        enqueue(lambda idx, a=dep_java_app: run_one(
+            idx, ["check", a], 1, '`use java` is not available in this compiler'))
+
         write(root / "no_src/dawn.toml", header + java)
-        run(["check", root / "no_src"], 1, 'project directory has no `src/` folder')
+        enqueue(lambda idx: run_one(
+            idx, ["check", root / "no_src"], 1, 'project directory has no `src/` folder'))
+
         # The chosen std's directory keeps its provenance diagnostic, even if
         # a Java manifest beside it could otherwise make it look like a project.
         std = Path(__file__).resolve().parents[2] / "std"
-        run(["check", "--std", std, std], 1, "is the bundled standard library")
-        run(["check", "--std", std, std / "list.dawn"], 0)
+        enqueue(lambda idx: run_one(idx, ["check", "--std", std, std], 1, "is the bundled standard library"))
+        enqueue(lambda idx: run_one(idx, ["check", "--std", std, std / "list.dawn"], 0))
         java_std = root / "standard"
         shutil.copytree(std, java_std)
         write(java_std / "dawn.toml", header + java)
-        run(["check", "--std", java_std, java_std], 1, "is the bundled standard library")
-        run(["check", "--std", java_std, java_std / "list.dawn"], 2, "fixture:api:1")
-        run(["doc", "--std", java_std, "--stdlib"], 0)
+        enqueue(lambda idx: run_one(idx, ["check", "--std", java_std, java_std], 1, "is the bundled standard library"))
+        enqueue(lambda idx: run_one(idx, ["check", "--std", java_std, java_std / "list.dawn"], 2, "fixture:api:1"))
+        enqueue(lambda idx: run_one(idx, ["doc", "--std", java_std, "--stdlib"], 0))
         # The JVM compiler project itself receives no capability exception.
-        run(["check", std.parent / "selfhost/src/nmain.dawn"], 2, "org.ow2.asm:asm:9.7.1")
+        enqueue(lambda idx: run_one(idx, ["check", std.parent / "selfhost/src/nmain.dawn"], 2, "org.ow2.asm:asm:9.7.1"))
+
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(fn, idx) for idx, fn in tasks]
+            for fut in futures:
+                fut.result()
         assert not log.exists() and not (root / "maven").exists()
-    print(f"OK native semantic boundary: {count} assertions; no external tool calls")
+    print(f"OK native semantic boundary: {len(tasks)} assertions; no external tool calls")
+
+
+def _assert_no_native_cap(result):
+    assert b"not supported by the native compiler" not in result.stderr, result
 
 
 def lsp(binary, entry, origin, env, cwd):
