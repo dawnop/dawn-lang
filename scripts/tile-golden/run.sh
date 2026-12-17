@@ -569,6 +569,7 @@ kernels=(
   rmsnorm_bf16 rmsnorm_bf16_tail rmsnorm_f16_tail rmsnorm_f32_large fused_rmsnorm_bf16_tail fused_rmsnorm_bf16_large fused_rmsnorm_f16_tail fused_rmsnorm_f32_large
   softmax_bf16 softmax_bf16_tail softmax_f16_tail softmax_f32_large causal_softmax_bf16_tail causal_softmax_bf16_large causal_softmax_f16_tail causal_softmax_f32_large
   rope_half_bf16 rope_half_bf16_narrow rope_half_f16_wide rope_half_f32_long rope_interleaved_bf16 rope_interleaved_bf16_narrow rope_interleaved_f16_wide rope_interleaved_f32_tail
+  swiglu_bf16 swiglu_bf16_tail swiglu_f16_tail swiglu_f32_large swiglu_packed_bf16_odd swiglu_packed_bf16_tail swiglu_packed_f16_large swiglu_packed_f32_large
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -744,6 +745,7 @@ mutants=(
   rmsnorm-type-rejections rmsnorm-div-padded-d rmsnorm-drop-eps rmsnorm-eps-outside-sqrt rmsnorm-narrow-acc rmsnorm-drop-gamma rmsnorm-early-narrow rmsnorm-drop-residual rmsnorm-out-roundup rmsnorm-pad-posinf rmsnorm-no-pad rmsnorm-use-rsqrt
   softmax-type-rejections softmax-no-max-subtract softmax-pad-zero softmax-pad-posinf softmax-no-pad softmax-online-drop-alpha softmax-online-zero-alpha softmax-causal-drop-mask softmax-causal-strict-lt softmax-causal-drop-offset softmax-narrow-acc softmax-out-roundup
   rope-type-rejections rope-sign-flip-y0 rope-sign-flip-y1 rope-swap-cos-sin rope-drop-pos-offset rope-offset-as-tile rope-half-as-interleaved rope-interleaved-as-half rope-narrow-rotate rope-out-roundup rope-trig-narrow-bf16 rope-drop-y1-store
+  swiglu-type-rejections swiglu-drop-silu swiglu-swap-gate-up swiglu-exp-pos-sign swiglu-drop-one swiglu-drop-up swiglu-packed-pad-offset swiglu-packed-wrong-stride swiglu-narrow-silu swiglu-early-narrow-mul swiglu-narrow-trunc swiglu-out-roundup
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -3823,6 +3825,67 @@ if run_item rope-trig-narrow-bf16; then
 fi
 if run_item rope-drop-y1-store; then
   gemm_mutant rope-drop-y1-store rope_half_bf16
+fi
+
+if run_item swiglu-type-rejections; then
+  # SwiGLU refuses unsupported integer inputs at check time and invalid
+  # shape or tile parameters at recording time.
+  project "$work/swiglu-rejected" "$root/packages/tileir"
+  mv "$work/swiglu-rejected/src/main.dawn" "$work/swiglu-rejected/src/kernels.dawn"
+  cp "$here/swiglu-rejected.dawn" "$work/swiglu-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/swiglu-rejected" > "$work/swiglu-rejected.out" 2>&1; then
+    fail "swiglu-type-rejections: invalid SwiGLU input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/swiglu-rejected.out" > "$work/swiglu-rejected.errors"
+  cmp -s "$here/swiglu-rejected.expected" "$work/swiglu-rejected.errors" || {
+    diff -u "$here/swiglu-rejected.expected" "$work/swiglu-rejected.errors" >&2 || true
+    fail "swiglu-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/swiglu-domain" "$root/packages/tileir"
+  for probe in zero_rows zero_dim bm_non_pow2 bd_non_pow2 bd_too_small tile_too_large; do
+    if "$root/bin/dawn" run "$work/swiglu-domain" -- --swiglu-domain-probe "$probe" > "$work/swiglu-domain.$probe.out" 2>&1; then
+      fail "swiglu-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/swiglu-domain" -- --swiglu-domain-probe ok_all > "$work/swiglu-domain.ok.out" 2>&1 || {
+    cat "$work/swiglu-domain.ok.out" >&2
+    fail "swiglu-type-rejections: legal BF16/F16/F32 positive controls failed"
+  }
+  echo "PASS  swiglu factory: I32 input and invalid shape/tile domains refused; legal BF16/F16/F32 accepted"
+fi
+
+if run_item swiglu-drop-silu; then
+  gemm_mutant swiglu-drop-silu swiglu_packed_bf16_odd
+fi
+if run_item swiglu-swap-gate-up; then
+  gemm_mutant swiglu-swap-gate-up swiglu_packed_bf16_odd
+fi
+if run_item swiglu-exp-pos-sign; then
+  gemm_mutant swiglu-exp-pos-sign swiglu_packed_bf16_odd
+fi
+if run_item swiglu-drop-one; then
+  gemm_mutant swiglu-drop-one swiglu_packed_bf16_odd
+fi
+if run_item swiglu-drop-up; then
+  gemm_mutant swiglu-drop-up swiglu_packed_bf16_odd
+fi
+if run_item swiglu-packed-pad-offset; then
+  gemm_mutant swiglu-packed-pad-offset swiglu_packed_bf16_odd
+fi
+if run_item swiglu-packed-wrong-stride; then
+  gemm_mutant swiglu-packed-wrong-stride swiglu_packed_bf16_odd
+fi
+if run_item swiglu-narrow-silu; then
+  gemm_mutant swiglu-narrow-silu swiglu_packed_bf16_odd
+fi
+if run_item swiglu-early-narrow-mul; then
+  gemm_mutant swiglu-early-narrow-mul swiglu_packed_bf16_odd
+fi
+if run_item swiglu-narrow-trunc; then
+  gemm_mutant swiglu-narrow-trunc swiglu_packed_bf16_odd
+fi
+if run_item swiglu-out-roundup; then
+  gemm_mutant swiglu-out-roundup swiglu_packed_bf16_odd
 fi
 
 if run_item gemm-bias-after-convert; then

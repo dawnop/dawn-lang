@@ -5832,6 +5832,14 @@ fn trace(name: String) -> TileProg = match name {
   "rope_interleaved_bf16_narrow" -> rope_interleaved_record("rope_interleaved_bf16_narrow", BF16, BF16, Generic, rope_shapes()[0])
   "rope_interleaved_f16_wide" -> rope_interleaved_record("rope_interleaved_f16_wide", F16, F16, Generic, rope_shapes()[4])
   "rope_interleaved_f32_tail" -> rope_interleaved_record("rope_interleaved_f32_tail", F32, F32, Generic, rope_shapes()[3])
+  "swiglu_bf16" -> swiglu_record("swiglu_bf16", BF16, F32, Generic, swiglu_shapes()[2])
+  "swiglu_bf16_tail" -> swiglu_record("swiglu_bf16_tail", BF16, BF16, Generic, swiglu_shapes()[3])
+  "swiglu_f16_tail" -> swiglu_record("swiglu_f16_tail", F16, F16, Generic, swiglu_shapes()[1])
+  "swiglu_f32_large" -> swiglu_record("swiglu_f32_large", F32, F32, Generic, swiglu_shapes()[6])
+  "swiglu_packed_bf16_odd" -> swiglu_packed_record("swiglu_packed_bf16_odd", BF16, BF16, Generic, swiglu_shapes()[1])
+  "swiglu_packed_bf16_tail" -> swiglu_packed_record("swiglu_packed_bf16_tail", BF16, F32, Generic, swiglu_shapes()[3])
+  "swiglu_packed_f16_large" -> swiglu_packed_record("swiglu_packed_f16_large", F16, F16, Generic, swiglu_shapes()[4])
+  "swiglu_packed_f32_large" -> swiglu_packed_record("swiglu_packed_f32_large", F32, F32, Generic, swiglu_shapes()[5])
   "vadd" -> {
     let (p, _e) = trace3("vadd", In(F64, run_of(128)), In(F64, run_of(128)), Out(F64, run_of(128)), vadd)
     p
@@ -7756,6 +7764,155 @@ pub fn rope_shapes() -> List[RoPEShape] = [
   RoPEShape { bh = 1, seq = 3, head_dim = 64, max_seq = 3 },
 ]
 
+# ---- mixed-precision SwiGLU split and packed [M, 2*D] (GPU P0 N6) ----
+#
+# Full F32 gated activation y = (g / (1.0 + exp(-g))) * u for BF16, F16 and F32
+# inputs with F32, BF16 or F16 outputs, leaving the earlier F64 silu, swiglu_act
+# and swiglu_half goldens byte-identical. The packed entry uses two offset
+# tensor_views ([0, dim) and [dim, 2*dim) with stride 2*dim) so odd non-pow2
+# dimensions like 255 and 257 never bleed across the gate/up boundary.
+pub type SwiGLUShape = { rows: Int, dim: Int }
+pub type SwiGLUPlan = { bm: Int, bd: Int, hints: ByArch[EntryHints] }
+
+fn swiglu_is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn swiglu_ceil_pow2(n: Int) -> Int = {
+  var p = 1
+  while p < n { p = p * 2 }
+  p
+}
+
+fn swiglu_default_plan(shape: SwiGLUShape) -> SwiGLUPlan = {
+  let rm = swiglu_ceil_pow2(shape.rows)
+  let bm = if rm < 1 { 1 } else if rm > 32 { 32 } else { rm }
+  let rd = swiglu_ceil_pow2(shape.dim)
+  let bd = if rd < 32 { 32 } else if rd > 128 { 128 } else { rd }
+  SwiGLUPlan { bm = bm, bd = bd, hints = [] }
+}
+
+pub trait SwiGLUElem[D] {
+  fn swiglu_dtype() -> Dtype[D]
+  fn swiglu_plan(dt: Dtype[D], arch: Arch, shape: SwiGLUShape) -> SwiGLUPlan
+}
+
+impl SwiGLUElem[BF16] {
+  fn swiglu_dtype() -> Dtype[BF16] = BF16
+  fn swiglu_plan(_dt: Dtype[BF16], _arch: Arch, shape: SwiGLUShape) -> SwiGLUPlan = swiglu_default_plan(shape)
+}
+
+impl SwiGLUElem[F16] {
+  fn swiglu_dtype() -> Dtype[F16] = F16
+  fn swiglu_plan(_dt: Dtype[F16], _arch: Arch, shape: SwiGLUShape) -> SwiGLUPlan = swiglu_default_plan(shape)
+}
+
+impl SwiGLUElem[F32] {
+  fn swiglu_dtype() -> Dtype[F32] = F32
+  fn swiglu_plan(_dt: Dtype[F32], _arch: Arch, shape: SwiGLUShape) -> SwiGLUPlan = swiglu_default_plan(shape)
+}
+
+fn swiglu_domain(arch: Arch, selected: SwiGLUPlan, shape: SwiGLUShape, packed: Bool, at: Loc) -> Unit = {
+  recording_policy(arch, selected.bm, selected.hints, at = at)
+  if shape.rows <= 0 || shape.dim <= 0 {
+    panic("swiglu: rows and dim must be positive", at = at)
+  } else { () }
+  if packed && shape.dim > 1073741823 {
+    panic("swiglu: 2 * dim exceeds i32 stride range", at = at)
+  } else { () }
+  if not swiglu_is_pow2(selected.bm) || selected.bm < 1 || selected.bm > 128 {
+    panic("swiglu: bm must be a power of two in [1, 128]", at = at)
+  } else { () }
+  if not swiglu_is_pow2(selected.bd) || selected.bd < 16 || selected.bd > 1024 {
+    panic("swiglu: bd must be a power of two in [16, 1024]", at = at)
+  } else { () }
+  if selected.bm * selected.bd > 4096 {
+    panic("swiglu: bm * bd exceeds 4096 tile budget", at = at)
+  } else { () }
+}
+
+# Each arithmetic, rounding, offset, stride and output extent decision lives in
+# one helper so scripts/tile-golden/mutate.py targets a single anchor shared by
+# both split and packed entries.
+fn swiglu_out_cells(rows: Int, dim: Int, bm: Int, bd: Int) -> Cells =
+  cells([rows, dim], [bm, bd])
+
+fn swiglu_in_cells(rows: Int, dim: Int, bm: Int, bd: Int) -> Cells =
+  cells([rows, dim], [bm, bd], pad = PadZero)
+
+fn swiglu_packed_stride(dim: Int) -> Int =
+  2 * dim
+
+fn swiglu_packed_up_offset(dim: Int) -> Int =
+  dim
+
+fn swiglu_exp_arg(gf: Tile[F32]) -> Tile[F32] !Dev =
+  -gf
+
+fn swiglu_denom(gf: Tile[F32]) -> Tile[F32] !Dev =
+  f_const(F32, f32(1.0)) + exp(swiglu_exp_arg(gf))
+
+fn swiglu_silu[D](_dt: Dtype[D], gf: Tile[F32]) -> Tile[F32] !Dev =
+  gf / swiglu_denom(gf)
+
+fn swiglu_mul[D](_dt: Dtype[D], s: Tile[F32], uf: Tile[F32]) -> Tile[F32] !Dev =
+  s * uf
+
+fn swiglu_cast_out[O](y: Tile[F32], out_dt: Dtype[O]) -> Tile[O] !Dev =
+  y.to(out_dt)
+
+fn swiglu_math[D, O](dt: Dtype[D], g: Tile[D], u: Tile[D], out_dt: Dtype[O]) -> Tile[O] !Dev = {
+  let gf = g.to(F32)
+  let uf = u.to(F32)
+  swiglu_cast_out(swiglu_mul(dt, swiglu_silu(dt, gf), uf), out_dt)
+}
+
+pub fn swiglu_record[D: SwiGLUElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: SwiGLUShape,
+  plan: Option[SwiGLUPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> swiglu_plan(dt, arch, shape) }
+  swiglu_domain(arch, selected, shape, false, at)
+  let bm = selected.bm
+  let bd = selected.bd
+  let (p, _e) = trace3(name,
+    In(dt, swiglu_in_cells(shape.rows, shape.dim, bm, bd)),
+    In(dt, swiglu_in_cells(shape.rows, shape.dim, bm, bd)),
+    Out(out, swiglu_out_cells(shape.rows, shape.dim, bm, bd)),
+    (g, u, o) => store_cell(o, swiglu_math(dt, load_cell(g), load_cell(u), out)),
+    hints = selected.hints)
+  p
+}
+
+pub fn swiglu_packed_record[D: SwiGLUElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch, shape: SwiGLUShape,
+  plan: Option[SwiGLUPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> swiglu_plan(dt, arch, shape) }
+  swiglu_domain(arch, selected, shape, true, at)
+  let bm = selected.bm
+  let bd = selected.bd
+  let stride = swiglu_packed_stride(shape.dim)
+  let up_off = swiglu_packed_up_offset(shape.dim)
+  let (p, _e) = trace2(name,
+    In(dt, Whole),
+    Out(out, swiglu_out_cells(shape.rows, shape.dim, bm, bd)),
+    (gu, o) => {
+      let pv_g = partition_view(tensor_view(gu, idx_const(0), [shape.rows, shape.dim], [stride, 1]), [bm, bd], [0, 1], PadZero)
+      let pv_u = partition_view(tensor_view(gu, idx_const(up_off), [shape.rows, shape.dim], [stride, 1]), [bm, bd], [0, 1], PadZero)
+      let ix = [block_id(0), block_id(1)]
+      store_cell(o, swiglu_math(dt, load_view(pv_g, ix), load_view(pv_u, ix), out))
+    },
+    hints = selected.hints)
+  p
+}
+
+pub fn swiglu_shapes() -> List[SwiGLUShape] = [
+  SwiGLUShape { rows = 1, dim = 1 },
+  SwiGLUShape { rows = 3, dim = 255 },
+  SwiGLUShape { rows = 65, dim = 256 },
+  SwiGLUShape { rows = 17, dim = 257 },
+  SwiGLUShape { rows = 8, dim = 3072 },
+  SwiGLUShape { rows = 4, dim = 5120 },
+  SwiGLUShape { rows = 4, dim = 11008 },
+]
+
 # Trace `name` twice and answer the record, or panic if the two runs differ.
 fn trace_twice(name: String) -> TileProg = {
   let first = trace(name)
@@ -8931,6 +9088,95 @@ fn rope_domain_probe(which: String) -> Unit = match which {
   _ -> panic("unknown rope domain probe: ${which}")
 }
 
+fn swiglu_emit[D: SwiGLUElem, O](dir: String, name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: SwiGLUShape, packed: Bool) -> Unit !io = {
+  let plan = swiglu_plan(dt, arch, shape)
+  let p = if packed {
+    swiglu_packed_record(name, dt, out, arch, shape, plan = Some(plan))
+  } else {
+    swiglu_record(name, dt, out, arch, shape, plan = Some(plan))
+  }
+  match with_fs_real(() => write_bytes("${dir}/${p.name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(e) -> panic("swiglu: cannot write ${p.name}: ${e}")
+  }
+  let mode = if packed { "packed" } else { "split" }
+  println("plan ${p.name} ${mode} ${shape.rows} ${shape.dim} ${plan.bm} ${plan.bd}")
+}
+
+fn swiglu_records(arch: Arch, dir: String) -> Unit !io = {
+  let ss = swiglu_shapes()
+  var count = 0
+  for i in [0, 1, 2, 3, 4, 5, 6] {
+    swiglu_emit(dir, "swiglu_split_bf16_f32_s${i}", BF16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [1, 3] {
+    swiglu_emit(dir, "swiglu_split_f16_f32_s${i}", F16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [2, 6] {
+    swiglu_emit(dir, "swiglu_split_f32_f32_s${i}", F32, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1] {
+    swiglu_emit(dir, "swiglu_split_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1] {
+    swiglu_emit(dir, "swiglu_split_f16_f16_s${i}", F16, F16, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [0, 1, 2, 3, 4, 5, 6] {
+    swiglu_emit(dir, "swiglu_packed_bf16_f32_s${i}", BF16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [1, 3] {
+    swiglu_emit(dir, "swiglu_packed_f16_f32_s${i}", F16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [2, 5] {
+    swiglu_emit(dir, "swiglu_packed_f32_f32_s${i}", F32, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 1] {
+    swiglu_emit(dir, "swiglu_packed_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [0, 4] {
+    swiglu_emit(dir, "swiglu_packed_f16_f16_s${i}", F16, F16, arch, ss[i], true)
+    count = count + 1
+  }
+  println("kernels ${count}")
+}
+
+fn swiglu_domain_probe(which: String) -> Unit = match which {
+  "zero_rows" -> { let _p = swiglu_record("p", BF16, F32, Generic, SwiGLUShape { rows = 0, dim = 64 }) }
+  "zero_dim" -> { let _p = swiglu_record("p", BF16, F32, Generic, SwiGLUShape { rows = 4, dim = 0 }) }
+  "bm_non_pow2" -> {
+    let _p = swiglu_record("p", BF16, F32, Generic, SwiGLUShape { rows = 4, dim = 64 },
+      plan = Some(SwiGLUPlan { bm = 6, bd = 64, hints = [] }))
+  }
+  "bd_non_pow2" -> {
+    let _p = swiglu_record("p", BF16, F32, Generic, SwiGLUShape { rows = 4, dim = 64 },
+      plan = Some(SwiGLUPlan { bm = 4, bd = 48, hints = [] }))
+  }
+  "bd_too_small" -> {
+    let _p = swiglu_record("p", BF16, F32, Generic, SwiGLUShape { rows = 4, dim = 64 },
+      plan = Some(SwiGLUPlan { bm = 4, bd = 8, hints = [] }))
+  }
+  "tile_too_large" -> {
+    let _p = swiglu_record("p", BF16, F32, Generic, SwiGLUShape { rows = 64, dim = 128 },
+      plan = Some(SwiGLUPlan { bm = 64, bd = 128, hints = [] }))
+  }
+  "ok_all" -> {
+    let _a = swiglu_record("a", BF16, F32, Generic, SwiGLUShape { rows = 4, dim = 255 })
+    let _b = swiglu_record("b", F16, F16, Generic, SwiGLUShape { rows = 4, dim = 256 })
+    let _c = swiglu_packed_record("c", F32, F32, Generic, SwiGLUShape { rows = 4, dim = 257 })
+  }
+  _ -> panic("unknown swiglu domain probe: ${which}")
+}
+
 pub fn main() -> Unit !io = match args() {
   ["--f16gemm-record", arch, dir] -> f16gemm_records(arch_from_name(arch), dir)
   ["--f32gemm-record", arch, dir] -> f32gemm_records(arch_from_name(arch), dir)
@@ -8940,6 +9186,8 @@ pub fn main() -> Unit !io = match args() {
   ["--softmax-domain-probe", which] -> softmax_domain_probe(which)
   ["--rope-record", arch, dir] -> rope_records(arch_from_name(arch), dir)
   ["--rope-domain-probe", which] -> rope_domain_probe(which)
+  ["--swiglu-record", arch, dir] -> swiglu_records(arch_from_name(arch), dir)
+  ["--swiglu-domain-probe", which] -> swiglu_domain_probe(which)
   ["--fatail-record", arch, dir] -> fatail_records(arch_from_name(arch), dir)
   ["--mmtail-record", arch, dir] -> mmtail_records(arch_from_name(arch), dir)
   ["--inbounds-witness", promised, path] -> {

@@ -1,0 +1,13 @@
+# SwiGLU factories only offer BF16, F16 and F32 input impls. Integer inputs
+# must fail in the type checker before any recording or assembly runs.
+use std/int/i32.{I32}
+use std/narrow.{F32}
+use kernels.{Generic, SwiGLUShape, swiglu_record, swiglu_packed_record}
+
+pub fn no_i32_swiglu() -> Unit = {
+  let _p = swiglu_record("s", I32, F32, Generic, SwiGLUShape { rows = 4, dim = 64 })
+}
+
+pub fn no_i32_swiglu_packed() -> Unit = {
+  let _p = swiglu_packed_record("s", I32, F32, Generic, SwiGLUShape { rows = 4, dim = 64 })
+}
