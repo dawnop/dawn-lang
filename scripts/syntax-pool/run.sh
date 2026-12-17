@@ -30,19 +30,82 @@ trap 'syntax_pool_signal 129' HUP
 trap 'syntax_pool_signal 130' INT
 trap 'syntax_pool_signal 143' TERM
 syntax_pool_prepare "$work" "${shard_rest[1]}"
+
+# Warm the host launcher once and share the resolved JDK + verified embedded
+# std state across all child harnesses (skipped in plan_test.py's mock tree,
+# which intentionally omits bin/dawn).
+if [ -z "${DAWN_BIN:-}" ] && [ -x "$root/bin/dawn" ]; then
+  DAWN_SEED_CHAIN=jar "$root/bin/dawn" --version > /dev/null
+  DAWN_SYNTAX_POOL_JAVA="$(DAWN_SEED_CHAIN=jar DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+  export DAWN_SYNTAX_POOL_JAVA
+  if python3 -B - "$root" <<'PY'
+import importlib.util
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+std_dir = root / "std"
+embed_path = root / "selfhost" / "src" / "embed" / "stdsrc.dawn"
+gen_path = root / "scripts" / "gen-stdsrc.py"
+if not (std_dir / "modules.txt").is_file() or not embed_path.is_file() or not gen_path.is_file():
+    sys.exit(1)
+spec = importlib.util.spec_from_file_location("_syntax_pool_gen_stdsrc", gen_path)
+gen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gen)
+gen.STD = std_dir
+idx_text = (std_dir / "modules.txt").read_text(encoding="utf-8")
+names = gen.index_names(idx_text)
+files = ["modules.txt"] + [n + ".dawn" for n in names]
+embed_text = embed_path.read_text(encoding="utf-8")
+for fname in files:
+    fpath = std_dir / fname
+    if not fpath.is_file():
+        sys.exit(1)
+    snippet = f'name == "{fname}" {{\n    Some("{gen.esc(fpath.read_text(encoding="utf-8"))}")'
+    if len(embed_text.split(snippet, 1)) != 2:
+        sys.exit(1)
+if len(embed_text.split(f'"{gen.esc(gen.moved_rows(names))}"', 1)) != 2:
+    sys.exit(1)
+PY
+  then
+    export DAWN_SYNTAX_POOL_STD_EMBEDDED=1
+  else
+    export DAWN_SYNTAX_POOL_STD_EMBEDDED=0
+  fi
+fi
+
 if [ "$shard_index" -le 3 ]; then
-printf 'BEGIN syntax public syntax-small-contract\n'
-"$root/scripts/syntax-small-contract/run.sh" --fixtures-only
-printf '%s\n' syntax-small-contract >> "$syntax_pool_dir/public"
-printf 'END syntax public syntax-small-contract\n'
-printf 'BEGIN syntax public pattern-or-contract\n'
-"$root/scripts/pattern-or-contract/run.sh" --fixtures-only
-printf '%s\n' pattern-or-contract >> "$syntax_pool_dir/public"
-printf 'END syntax public pattern-or-contract\n'
-printf 'BEGIN syntax public for-pattern-contract\n'
-"$root/scripts/for-pattern-contract/run.sh" --fixtures-only
-printf '%s\n' for-pattern-contract >> "$syntax_pool_dir/public"
-printf 'END syntax public for-pattern-contract\n'
+  # Run the three independent public fixture suites concurrently, then replay
+  # outputs and enforce exact failing exit codes in declaration order before
+  # any private worker lane starts.
+  pub_harnesses=(syntax-small-contract pattern-or-contract for-pattern-contract)
+  pub_pids=()
+  for h in "${pub_harnesses[@]}"; do
+    (
+      set +e
+      case "$h" in
+        syntax-small-contract) "$root/scripts/syntax-small-contract/run.sh" --fixtures-only ;;
+        pattern-or-contract) "$root/scripts/pattern-or-contract/run.sh" --fixtures-only ;;
+        for-pattern-contract) "$root/scripts/for-pattern-contract/run.sh" --fixtures-only ;;
+      esac > "$work/pub-$h.out" 2> "$work/pub-$h.err"
+      printf '%s\n' "$?" > "$work/pub-$h.rc"
+    ) &
+    pub_pids+=("$!")
+  done
+  for pid in "${pub_pids[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  for h in "${pub_harnesses[@]}"; do
+    printf 'BEGIN syntax public %s\n' "$h"
+    if [ -s "$work/pub-$h.out" ]; then cat "$work/pub-$h.out"; fi
+    if [ -s "$work/pub-$h.err" ]; then cat "$work/pub-$h.err" >&2; fi
+    pub_rc="$(cat "$work/pub-$h.rc" 2>/dev/null || echo 1)"
+    if [ "$pub_rc" -ne 0 ]; then
+      exit "$pub_rc"
+    fi
+    printf '%s\n' "$h" >> "$syntax_pool_dir/public"
+    printf 'END syntax public %s\n' "$h"
+  done
 fi
 syntax_pool_case() {
   case "$1" in
