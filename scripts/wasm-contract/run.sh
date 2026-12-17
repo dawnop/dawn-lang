@@ -40,10 +40,31 @@
 # buildable from one script.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
+DAWNC="${DAWNC_BIN:-}"
+skip_math_jvm_diff=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] || { echo "error: --dawnc requires a path" >&2; exit 2; }
+      DAWNC="$2"; shift 2 ;;
+    --dawnc=*)
+      DAWNC="${1#--dawnc=}"; shift ;;
+    --skip-math-jvm-diff)
+      skip_math_jvm_diff=1; shift ;;
+    *)
+      echo "usage: $(basename "$0") [--dawnc <path>] [--skip-math-jvm-diff]" >&2
+      exit 2 ;;
+  esac
+done
+
+# JVM C emitter fallback when no native driver is supplied.
+if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "$root/scripts/native_driver_contract.sh"
+if [ -n "$DAWNC" ]; then
+  DAWNC="$(dawn_resolve_native_driver "$root" "$DAWNC")"
+fi
 here="$root/scripts/wasm-contract"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -78,16 +99,14 @@ if ! command -v node >/dev/null; then
 fi
 
 # ---- the driver under test ------------------------------------------------
-"$root/bin/dawn" --version >/dev/null
-DAWNC="${DAWNC_BIN:-}"
 if [ -z "$DAWNC" ]; then
+  "$root/bin/dawn" --version >/dev/null
   echo "building the native driver from selfhost/src/nmain.dawn..."
   # the units compile in parallel (scripts/cc-units.sh, docs/c-tu-split-design.md)
   "$root/bin/dawn" __emitc "$root/selfhost/src/nmain.dawn" --split "$work/nmain"
   "$root/scripts/cc-units.sh" -o "$work/dawnc" "$work/nmain"
-  DAWNC="$work/dawnc"
+  DAWNC="$(dawn_resolve_native_driver "$root" "$work/dawnc")"
 fi
-case "$DAWNC" in /*) ;; *) DAWNC="$root/$DAWNC" ;; esac
 
 # The manual builds below (negative controls) must be the same compile
 # `dawnc build --target wasm` runs, or they would test a pipeline nobody
@@ -177,7 +196,7 @@ fi
 # link must go red (every emitted frame with owned locals calls it) --
 # otherwise this script would also pass over a runtime whose wasi block
 # quietly stopped being compiled at all.
-"$root/bin/dawn" __emitc "$here/failure.dawn" -o "$work/failure.c"
+"$DAWNC" emitc "$here/failure.dawn" -o "$work/failure.c"
 wasm_shim_build "$root/runtime/c/dawn_rt_wasi_eh.cc" "$work/eh.o"
 wasm_tag_build "$root/runtime/c/dawn_rt_wasi_tag.c" "$work/tag.o"
 sed '/^void dawn_wasi_own_push(void \*frame) {$/,/^}$/d' \
@@ -261,7 +280,7 @@ fi
 # drop of one that dies in it drives the balance negative. imm.dawn holds Ints
 # and Bools in every erased position (31-bit immediates on wasm32), so
 # rc-balance is the check that must catch it; failure.dawn drops none.
-"$root/bin/dawn" __emitc "$root/scripts/imm-contract/imm.dawn" -o "$work/imm.c"
+"$DAWNC" emitc "$root/scripts/imm-contract/imm.dawn" -o "$work/imm.c"
 cp "$root/scripts/imm-contract/imm.expect" "$work/imm.native.out"
 sed 's/  if (dawn_rc_leak | (p == NULL) | dawn_is_imm(p)) {/  if (dawn_is_imm(p)) { DAWN_LEDGER_DEATH(); }\n  if (dawn_rc_leak | (p == NULL) | dawn_is_imm(p)) {/' \
   "$root/runtime/c/dawn_rt.c" >"$work/dawn_rt_immledger.c"
@@ -277,4 +296,6 @@ echo "wasm contract ok (hello, stress, failure, imm, std_math, failure_uncaught,
 
 # K4 uses this gate's existing native driver and pinned SDK for both real
 # compiler constant artifacts, including linked software fma on wasm.
-python3 "$root/scripts/math-contract/run.py" --wasm --driver "$DAWNC"
+if [ "$skip_math_jvm_diff" -eq 0 ]; then
+  python3 "$root/scripts/math-contract/run.py" --wasm --driver "$DAWNC"
+fi

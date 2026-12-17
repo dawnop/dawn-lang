@@ -30,10 +30,28 @@
 # that must be red (`red`). A mutant with no red row is a mutant nobody ran.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
+DAWNC="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] || { echo "error: --dawnc requires a path" >&2; exit 2; }
+      DAWNC="$2"; shift 2 ;;
+    --dawnc=*)
+      DAWNC="${1#--dawnc=}"; shift ;;
+    *)
+      echo "usage: $(basename "$0") [--dawnc <path>]" >&2
+      exit 2 ;;
+  esac
+done
+
+# JVM C emitter fallback when no native driver is supplied.
+if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "$root/scripts/native_driver_contract.sh"
+if [ -n "$DAWNC" ]; then
+  DAWNC="$(dawn_resolve_native_driver "$root" "$DAWNC")"
+fi
 here="$root/scripts/imm-contract"
 cc_bin="${CC:-cc}"
 work="$(mktemp -d)"
@@ -136,7 +154,7 @@ done <<< "$mutants"
 # is the same edit one step later: `dawn_peek_int(x)` back to a direct read of
 # the box, and a rebuilt compiler is not needed to see it fall over.
 echo "== emitted C =="
-"$root/bin/dawn" __emitc "$here/imm.dawn" -o "$work/imm.c"
+dawn_emitc "$root" "$DAWNC" "$here/imm.dawn" -o "$work/imm.c"
 grep -q 'dawn_peek_int(' "$work/imm.c" || fail "imm.dawn's C has no dawn_peek_int: the emitter stopped asking"
 cat > "$work/direct.h" <<'DIRECT'
 #define dawn_direct_int(x) (((dawn_box *)(x))->val.i)

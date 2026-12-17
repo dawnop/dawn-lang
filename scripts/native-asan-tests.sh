@@ -35,10 +35,37 @@
 #   ./scripts/native-asan-tests.sh packages/json std    # only these units
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
-cd "$(dirname "$0")/.."
-ROOT=$(pwd)
+DAWNC="${DAWNC_BIN:-}"
+unit_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] || { echo "error: --dawnc requires a path" >&2; exit 2; }
+      DAWNC="$2"; shift 2 ;;
+    --dawnc=*)
+      DAWNC="${1#--dawnc=}"; shift ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        unit_args+=("$1"); shift
+      done ;;
+    -*)
+      echo "usage: $(basename "$0") [--dawnc <path>] [unit...]" >&2
+      exit 2 ;;
+    *)
+      unit_args+=("$1"); shift ;;
+  esac
+done
+
+# JVM C emitter fallback when no native driver is supplied.
+if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$ROOT/scripts/native_driver_contract.sh"
+if [ -n "$DAWNC" ]; then
+  DAWNC="$(dawn_resolve_native_driver "$ROOT" "$DAWNC")"
+fi
+cd "$ROOT"
 
 # Packages the native backend cannot build, with the reason. Each reason is
 # rechecked below: an entry whose package no longer has a `use java` is stale
@@ -68,7 +95,6 @@ if ! "$CC_REAL" -fsanitize=address,undefined -o "$OUT/probe" "$OUT/probe.c" \
   exit 1
 fi
 
-DAWNC=${DAWNC_BIN:-}
 if [ -z "$DAWNC" ]; then
   # keep the toolchain's rebuild chatter out of the build below
   ./bin/dawn --version > /dev/null
@@ -78,9 +104,8 @@ if [ -z "$DAWNC" ]; then
   "$CC_REAL" -std=c11 -Wno-parentheses-equality -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -I "$ROOT/runtime/c" \
     -o "$OUT/dawnc" "$OUT/nmain.c" "$ROOT/runtime/c/dawn_rt.c" -lm
-  DAWNC="$OUT/dawnc"
+  DAWNC="$(dawn_resolve_native_driver "$ROOT" "$OUT/dawnc")"
 fi
-case "$DAWNC" in /*) ;; *) DAWNC="$ROOT/$DAWNC" ;; esac
 
 # -g and frame pointers so a report names the Dawn function; the driver's own
 # -O2 stays in front. -fno-sanitize-recover makes undefined behaviour exit
@@ -95,8 +120,8 @@ chmod +x "$OUT/sancc"
 : > "$OUT/cc.log"
 
 units=()
-if [ "$#" -gt 0 ]; then
-  units=("$@")
+if [ "${#unit_args[@]}" -gt 0 ]; then
+  units=("${unit_args[@]}")
 else
   units+=(std)
   for m in packages/*/dawn.toml; do

@@ -58,10 +58,28 @@
 # would be green forever -- the exact disease this directory treats.
 set -euo pipefail
 
-# JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
-export DAWN_SEED_CHAIN=jar
+DAWNC="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] || { echo "error: --dawnc requires a path" >&2; exit 2; }
+      DAWNC="$2"; shift 2 ;;
+    --dawnc=*)
+      DAWNC="${1#--dawnc=}"; shift ;;
+    *)
+      echo "usage: $(basename "$0") [--dawnc <path>]" >&2
+      exit 2 ;;
+  esac
+done
+
+# JVM C emitter fallback when no native driver is supplied.
+if [ -z "$DAWNC" ]; then export DAWN_SEED_CHAIN=jar; fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "$root/scripts/native_driver_contract.sh"
+if [ -n "$DAWNC" ]; then
+  DAWNC="$(dawn_resolve_native_driver "$root" "$DAWNC")"
+fi
 here="$root/scripts/rc-mode-contract"
 cc_bin="${CC:-cc}"
 known="$here/known-red.txt"
@@ -119,10 +137,12 @@ emit() {
   local out="$1" spec="${2:-}"
   local rc=0
   if [ -n "$spec" ]; then
-    DAWN_RC_MODE_FLIPS="$spec" "$root/bin/dawn" __emitc "$3" -o "$out" \
-      >"$out.err" 2>&1 || rc=$?
+    (
+      export DAWN_RC_MODE_FLIPS="$spec"
+      dawn_emitc "$root" "$DAWNC" "$3" -o "$out"
+    ) >"$out.err" 2>&1 || rc=$?
   else
-    "$root/bin/dawn" __emitc "$3" -o "$out" >"$out.err" 2>&1 || rc=$?
+    dawn_emitc "$root" "$DAWNC" "$3" -o "$out" >"$out.err" 2>&1 || rc=$?
   fi
   return "$rc"
 }

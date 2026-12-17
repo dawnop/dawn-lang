@@ -1104,6 +1104,7 @@ JAR 侧最终执行当前 `build/dawn-selfhost.jar`，JAR generation/stamp 由�
 | `editors/vscode` 与 `editors/` JVM LSP 配置 | Java 类型解析 | 已有显式 `java -jar <versioned JAR>`；源码 launcher 用户在编辑器启动环境设 `DAWN_SEED_CHAIN=jar`，不按 import 猜链 |
 | `scripts/native-install-contract.py`、`scripts/install-native.py` | 原生发行 B 安装与无 Java smoke | installer 明确安装 ELF；日常启动没有 selector、Python 或 JVM |
 | `scripts/method-size-gate.py` | 读指定产物/记录或接受明确 compiler 参数 | 不隐式启动默认 launcher；调用方已经选择独立 JAR/ELF |
+| `scripts/wasm-contract/run.sh`、`scripts/frame-contract/run.sh`、`scripts/ctl-live-contract/run.sh`、`scripts/dict-owner-contract/run.sh`、`scripts/imm-contract/run.sh`、`scripts/rc-mode-contract/run.sh`、`scripts/native-asan-tests.sh`、`scripts/scalar-bench/run.sh`、`scripts/slab-bench/run.py` | D12-5b-1 统一支持 `--dawnc <path>` / `DAWNC_BIN` 走 `dawnc emitc`（经 `scripts/native_driver_contract.py` 校验 ELF 魔数与 `dawnc <VER> (native)` banner，拒绝 shell 冒充且不导出 `DAWN_SEED_CHAIN=jar`） | 显式原生驱动优先，未传时保留既有 `jar` 回退以兼容混合 CI；`scripts/mem-contract/run.sh` 属 A2 双端对拍（直接调 `java -jar` 与 `__lower`），保持 `jar` 不迁 |
 
 无源码 shell 保持 JVM-only，缺失/空/未知/native 选择和 seed 覆盖在 Python/Java 前拒绝。
 `playground/deploy/redeploy.sh --preflight` 在任何远端连接前比较当前 JAR 与项目清单、
