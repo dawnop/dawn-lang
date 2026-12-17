@@ -5840,6 +5840,15 @@ fn trace(name: String) -> TileProg = match name {
   "swiglu_packed_bf16_tail" -> swiglu_packed_record("swiglu_packed_bf16_tail", BF16, F32, Generic, swiglu_shapes()[3])
   "swiglu_packed_f16_large" -> swiglu_packed_record("swiglu_packed_f16_large", F16, F16, Generic, swiglu_shapes()[4])
   "swiglu_packed_f32_large" -> swiglu_packed_record("swiglu_packed_f32_large", F32, F32, Generic, swiglu_shapes()[5])
+  "gqa_fa_bf16_g4" -> gqa_flash_attn_record("gqa_fa_bf16_g4", BF16, F32, Generic, gqa_fa_shapes()[0])
+  "gqa_fa_bf16_g3_tail" -> gqa_flash_attn_record("gqa_fa_bf16_g3_tail", BF16, BF16, Generic, gqa_fa_shapes()[1])
+  "gqa_fa_f16_mqa" -> gqa_flash_attn_record("gqa_fa_f16_mqa", F16, F16, Generic, gqa_fa_shapes()[2])
+  "gqa_fa_bf16_decode" -> gqa_flash_attn_record("gqa_fa_bf16_decode", BF16, F32, Generic, gqa_fa_shapes()[3])
+  "causal_gqa_fa_bf16_g4" -> causal_gqa_flash_attn_record("causal_gqa_fa_bf16_g4", BF16, F32, Generic, gqa_fa_shapes()[4])
+  "causal_gqa_fa_bf16_prefill" -> causal_gqa_flash_attn_record("causal_gqa_fa_bf16_prefill", BF16, BF16, Generic, gqa_fa_shapes()[1])
+  "causal_gqa_fa_f16_d128" -> causal_gqa_flash_attn_record("causal_gqa_fa_f16_d128", F16, F16, Generic, gqa_fa_shapes()[5])
+  "causal_gqa_fa_bf16_mqa_dec" -> causal_gqa_flash_attn_record("causal_gqa_fa_bf16_mqa_dec", BF16, BF16, Generic,
+    GqaFaShape { batch = 2, hq = 4, hkv = 1, seq_q = 1, cap_kv = 193, d = 128 })
   "vadd" -> {
     let (p, _e) = trace3("vadd", In(F64, run_of(128)), In(F64, run_of(128)), Out(F64, run_of(128)), vadd)
     p
@@ -7913,6 +7922,200 @@ pub fn swiglu_shapes() -> List[SwiGLUShape] = [
   SwiGLUShape { rows = 4, dim = 11008 },
 ]
 
+# ---- Production GQA / MQA FlashAttention factory (GPU P0 N7) ----
+#
+# Zero-copy multi-batch GQA/MQA via Grouped(2, hq / hkv) on the 6-argument
+# trace6 ABI (q, k, v, o, scale, kv_len), supporting BF16 and F16 inputs with
+# F32, BF16 or F16 outputs, dynamic kv_len prefixes, tail queries and keys,
+# bottom-right-aligned causal offset (kv_len - seq_q), and causal block-sparse
+# loop bounds without modifying packages/tileir or existing fa_record goldens.
+
+pub type GqaFaShape = { batch: Int, hq: Int, hkv: Int, seq_q: Int, cap_kv: Int, d: Int }
+pub type GqaFaPlan = { bq: Int, bk: Int, hints: ByArch[EntryHints] }
+
+pub trait GqaFaElem[D] {
+  fn gqa_fa_dtype() -> Dtype[D]
+  fn gqa_fa_plan(dt: Dtype[D], arch: Arch, d: Int) -> GqaFaPlan
+}
+
+fn gqa_fa_is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn gqa_fa_ceil_mult(n: Int, step: Int) -> Int = ((n + step - 1) / step) * step
+
+fn gqa_fa_default_plan(arch: Arch, d: Int) -> GqaFaPlan = match (arch, d) {
+  (Sm90, 64) -> GqaFaPlan { bq = 64, bk = 128, hints = [for_arch(arch_name(arch), entry_hints(occupancy = Some(2)))] }
+  (Sm90, 128) -> GqaFaPlan { bq = 64, bk = 64, hints = [for_arch(arch_name(arch), entry_hints(occupancy = Some(2)))] }
+  (Sm100, 64) -> GqaFaPlan { bq = 256, bk = 64, hints = [for_arch(arch_name(arch), entry_hints(occupancy = Some(2), num_cta_in_cga = Some(2)))] }
+  (Sm100, 128) -> GqaFaPlan { bq = 256, bk = 128, hints = [for_arch(arch_name(arch), entry_hints(num_cta_in_cga = Some(2)))] }
+  _ -> GqaFaPlan { bq = 64, bk = 64, hints = [] }
+}
+
+impl GqaFaElem[BF16] {
+  fn gqa_fa_dtype() -> Dtype[BF16] = BF16
+  fn gqa_fa_plan(_dt: Dtype[BF16], arch: Arch, d: Int) -> GqaFaPlan = gqa_fa_default_plan(arch, d)
+}
+
+impl GqaFaElem[F16] {
+  fn gqa_fa_dtype() -> Dtype[F16] = F16
+  fn gqa_fa_plan(_dt: Dtype[F16], arch: Arch, d: Int) -> GqaFaPlan = gqa_fa_default_plan(arch, d)
+}
+
+fn gqa_fa_domain(arch: Arch, selected: GqaFaPlan, s: GqaFaShape, at: Loc) -> Unit = {
+  recording_policy(arch, selected.bq, selected.hints, at = at)
+  if s.batch <= 0 || s.hq <= 0 || s.hkv <= 0 || s.seq_q <= 0 || s.cap_kv <= 0 {
+    panic("gqa_fa: shape dimensions must be positive", at = at)
+  } else { () }
+  if s.hq % s.hkv != 0 {
+    panic("gqa_fa: hq must be a multiple of hkv", at = at)
+  } else { () }
+  if s.d != 64 && s.d != 128 {
+    panic("gqa_fa: head dimension d must be 64 or 128", at = at)
+  } else { () }
+  if not gqa_fa_is_pow2(selected.bq) || selected.bq < 16 || selected.bq > 256
+    || not gqa_fa_is_pow2(selected.bk) || selected.bk < 16 || selected.bk > 256 {
+    panic("gqa_fa: bq and bk must be powers of two in [16, 256]", at = at)
+  } else { () }
+  let limit = 2147483647
+  let bhq = if s.batch > limit / s.hq { panic("gqa_fa: batch * hq overflows I32", at = at) } else { s.batch * s.hq }
+  let bhkv = s.batch * s.hkv
+  if s.seq_q > limit / s.d || bhq > limit / (s.seq_q * s.d)
+    || s.cap_kv > limit / s.d || bhkv > limit / (s.cap_kv * s.d)
+    || selected.bq > limit / s.d || selected.bk > limit / s.d || selected.bq > limit / selected.bk {
+    panic("gqa_fa: buffer or tile offset product exceeds I32", at = at)
+  } else { () }
+}
+
+# Single-anchor helpers targeted by scripts/tile-golden/mutate.py so every
+# numerical, causal, prefix, early-stop and output-extent invariant has a
+# dedicated legal-cubin negative control.
+fn gqa_fa_q_cells(bhq: Int, seq_q: Int, d: Int, bq: Int) -> Cells =
+  cells([bhq, seq_q, d], [1, bq, d], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])
+
+fn gqa_fa_out_cells(bhq: Int, seq_q: Int, d: Int, bq: Int) -> Cells =
+  cells([bhq, seq_q, d], [1, bq, d], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])
+
+fn gqa_fa_kv_cells(bhkv: Int, cap_kv: Int, d: Int, bk: Int, group: Int) -> Cells =
+  cells([bhkv, cap_kv, d], [1, bk, d], along = [Grouped(2, group), Free, Axis(1)], squeeze = [0])
+
+fn gqa_fa_effective_len(kv_len: Param[I32], cap_kv: Int) -> Tile[I32] !Dev =
+  scalar(kv_len)
+
+fn gqa_fa_log2_scale(scale: Param[F32]) -> Tile[F32] !Dev =
+  scalar(scale) * f_const(F32, f32(1.4426950408889634))
+
+fn gqa_fa_score_scale(raw: Tile[F32], log2_scale: Tile[F32]) -> Tile[F32] !Dev =
+  raw * log2_scale
+
+fn gqa_fa_causal_offset(eff_kv: Tile[I32], seq_q: Int) -> Tile[I32] !Dev =
+  sub_i(eff_kv, i_const(seq_q))
+
+fn gqa_fa_causal_blocks(total_blocks: Idx, bq: Int, bk: Int, seq_q: Int, eff_kv: Tile[I32]) -> Idx !Dev = {
+  let q_end = mul_i(add_i(idx_as_tile(block_id(0)), i_const(1)), i_const(bq))
+  let causal_keys = add_i(q_end, gqa_fa_causal_offset(eff_kv, seq_q))
+  let c_blocks = div_i(add_i(causal_keys, i_const(bk - 1)), i_const(bk))
+  idx_of(min_i(idx_as_tile(total_blocks), c_blocks))
+}
+
+fn gqa_fa_prefix_mask(scores: Tile[F32], k_col: Tile[I32], limit: Tile[I32]) -> Tile[F32] !Dev =
+  select(le_i(k_col, limit), scores, full(tile_shape(scores), f32(-INFINITY)))
+
+fn gqa_fa_causal_pred(k_col: Tile[I32], limit: Tile[I32]) -> Tile[Bool] !Dev =
+  le_i(k_col, limit)
+
+fn gqa_fa_causal_apply(scores: Tile[F32], k_col: Tile[I32], limit: Tile[I32], eff_kv: Tile[I32]) -> Tile[F32] !Dev =
+  select(gqa_fa_causal_pred(k_col, limit), scores, full(tile_shape(scores), f32(-INFINITY)))
+
+fn gqa_fa_online_l(l: Tile[F32], alpha: Tile[F32], sum_p: Tile[F32]) -> Tile[F32] !Dev =
+  l * alpha + sum_p
+
+fn gqa_fa_online_acc[D: FloatDtype](p: Tile[F32], dt: Dtype[D], v_tile: Tile[D], acc: Tile[F32], alpha: Tile[F32]) -> Tile[F32] !Dev =
+  mma(p.to(dt), v_tile, acc * alpha)
+
+fn gqa_fa_body[D: FloatDtype, O](dt: Dtype[D], out_dt: Dtype[O], s: GqaFaShape, bq: Int, bk: Int, causal: Bool,
+  q: Param[D], k: Param[D], v: Param[D], o: Param[O], scale: Param[F32], kv_len: Param[I32]) -> Unit !Dev = {
+  let tq = load_cell(q)
+  let log2_scale = gqa_fa_log2_scale(scale)
+  let eff_kv = gqa_fa_effective_len(kv_len, s.cap_kv)
+  let keys = read_prefix(k, 1, idx_of(eff_kv))
+  let values = read_prefix(v, 1, idx_of(eff_kv))
+  let total_blocks = read_blocks(keys, 1)
+  let loop_blocks = if causal { gqa_fa_causal_blocks(total_blocks, bq, bk, s.seq_q, eff_kv) } else { total_blocks }
+  let max_valid_k = sub_i(eff_kv, i_const(1))
+  let eff_limit = if causal {
+    let q_row = coord(block_id(0) * idx_const(bq), [bq, 1], 0, 1)
+    min_i(add_i(q_row, gqa_fa_causal_offset(eff_kv, s.seq_q)), max_valid_k)
+  } else { max_valid_k }
+  var m: Tile[F32] = full([bq, 1], f32(-INFINITY))
+  var l: Tile[F32] = full([bq, 1], f32(0.0))
+  var acc: Tile[F32] = full([bq, s.d], f32(0.0))
+  for j in d_range(idx_const(0), loop_blocks) {
+    let key = read_at(keys, [j])
+    let raw: Tile[F32] = mma(tq, key.transpose(), 0.0)
+    let scores = gqa_fa_score_scale(raw, log2_scale)
+    let k_col = coord(j * idx_const(bk), [bq, bk], 1, 1)
+    let masked = if causal {
+      gqa_fa_causal_apply(scores, k_col, eff_limit, eff_kv)
+    } else {
+      gqa_fa_prefix_mask(scores, k_col, eff_limit)
+    }
+    let m_new = max(m, reduce_max(masked, keepdims = true))
+    let p = exp2(masked - m_new, ftz = true)
+    let alpha = exp2(m - m_new, ftz = true)
+    l = gqa_fa_online_l(l, alpha, reduce_sum(p, keepdims = true))
+    acc = gqa_fa_online_acc(p, dt, read_at(values, [j]), acc, alpha)
+    m = m_new
+  }
+  store_cell(o, div(acc, l, approx = true, ftz = true).to(out_dt))
+}
+
+pub fn gqa_flash_attn_record[D: GqaFaElem + FloatDtype, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: GqaFaShape, plan: Option[GqaFaPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> gqa_fa_plan(dt, arch, shape.d) }
+  gqa_fa_domain(arch, selected, shape, at)
+  let bhq = shape.batch * shape.hq
+  let bhkv = shape.batch * shape.hkv
+  let group = shape.hq / shape.hkv
+  let (p, _e) = trace6(name,
+    In(dt, gqa_fa_q_cells(bhq, shape.seq_q, shape.d, selected.bq)),
+    In(dt, gqa_fa_kv_cells(bhkv, shape.cap_kv, shape.d, selected.bk, group)),
+    In(dt, gqa_fa_kv_cells(bhkv, shape.cap_kv, shape.d, selected.bk, group)),
+    Out(out, gqa_fa_out_cells(bhq, shape.seq_q, shape.d, selected.bq)),
+    Scalar(F32), Scalar(I32),
+    (q, k, v, o, scale, kv_len) => gqa_fa_body(dt, out, shape, selected.bq, selected.bk, false, q, k, v, o, scale, kv_len),
+    hints = selected.hints)
+  p
+}
+
+pub fn causal_gqa_flash_attn_record[D: GqaFaElem + FloatDtype, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: GqaFaShape, plan: Option[GqaFaPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> gqa_fa_plan(dt, arch, shape.d) }
+  gqa_fa_domain(arch, selected, shape, at)
+  let bhq = shape.batch * shape.hq
+  let bhkv = shape.batch * shape.hkv
+  let group = shape.hq / shape.hkv
+  let (p, _e) = trace6(name,
+    In(dt, gqa_fa_q_cells(bhq, shape.seq_q, shape.d, selected.bq)),
+    In(dt, gqa_fa_kv_cells(bhkv, shape.cap_kv, shape.d, selected.bk, group)),
+    In(dt, gqa_fa_kv_cells(bhkv, shape.cap_kv, shape.d, selected.bk, group)),
+    Out(out, gqa_fa_out_cells(bhq, shape.seq_q, shape.d, selected.bq)),
+    Scalar(F32), Scalar(I32),
+    (q, k, v, o, scale, kv_len) => gqa_fa_body(dt, out, shape, selected.bq, selected.bk, true, q, k, v, o, scale, kv_len),
+    hints = selected.hints)
+  p
+}
+
+pub fn gqa_fa_shapes() -> List[GqaFaShape] = [
+  GqaFaShape { batch = 2, hq = 8, hkv = 2, seq_q = 128, cap_kv = 128, d = 64 },
+  GqaFaShape { batch = 2, hq = 6, hkv = 2, seq_q = 65, cap_kv = 193, d = 64 },
+  GqaFaShape { batch = 2, hq = 8, hkv = 1, seq_q = 64, cap_kv = 131, d = 128 },
+  GqaFaShape { batch = 2, hq = 8, hkv = 2, seq_q = 1, cap_kv = 257, d = 128 },
+  GqaFaShape { batch = 2, hq = 8, hkv = 2, seq_q = 256, cap_kv = 256, d = 64 },
+  GqaFaShape { batch = 1, hq = 8, hkv = 2, seq_q = 131, cap_kv = 257, d = 128 },
+  GqaFaShape { batch = 1, hq = 2, hkv = 2, seq_q = 64, cap_kv = 64, d = 64 },
+]
+
 # Trace `name` twice and answer the record, or panic if the two runs differ.
 fn trace_twice(name: String) -> TileProg = {
   let first = trace(name)
@@ -9177,6 +9380,76 @@ fn swiglu_domain_probe(which: String) -> Unit = match which {
   _ -> panic("unknown swiglu domain probe: ${which}")
 }
 
+fn gqa_fa_emit[D: GqaFaElem + FloatDtype, O](dir: String, name: String, dt: Dtype[D], out: Dtype[O],
+  arch: Arch, s: GqaFaShape, causal: Bool) -> Unit !io = {
+  let selected = gqa_fa_plan(dt, arch, s.d)
+  let p = if causal {
+    causal_gqa_flash_attn_record(name, dt, out, arch, s)
+  } else {
+    gqa_flash_attn_record(name, dt, out, arch, s)
+  }
+  match with_fs_real(() => write_bytes("${dir}/${name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(_e) -> panic("tile-golden: cannot write `${dir}/${name}.tilebc`")
+  }
+  let cflag = if causal { "1" } else { "0" }
+  println("plan ${name} ${s.batch} ${s.hq} ${s.hkv} ${s.seq_q} ${s.cap_kv} ${s.d} ${selected.bq} ${selected.bk} ${cflag} ${dtype_name(dt)} ${dtype_name(out)}")
+}
+
+fn gqa_fa_records(arch: Arch, dir: String) -> Unit !io = {
+  let ss = gqa_fa_shapes()
+  var count = 0
+  for i in [0, 1, 2, 3, 4, 6] {
+    gqa_fa_emit(dir, "gqafa_pure_bf16_f32_s${i}", BF16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [1, 2] {
+    gqa_fa_emit(dir, "gqafa_pure_f16_f32_s${i}", F16, F32, arch, ss[i], false)
+    count = count + 1
+  }
+  for i in [1, 5] {
+    gqa_fa_emit(dir, "gqafa_pure_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], false)
+    count = count + 1
+  }
+  gqa_fa_emit(dir, "gqafa_pure_f16_f16_s2", F16, F16, arch, ss[2], false)
+  count = count + 1
+  for i in [0, 1, 3, 4, 6] {
+    gqa_fa_emit(dir, "gqafa_causal_bf16_f32_s${i}", BF16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [1, 5] {
+    gqa_fa_emit(dir, "gqafa_causal_f16_f32_s${i}", F16, F32, arch, ss[i], true)
+    count = count + 1
+  }
+  for i in [1, 3] {
+    gqa_fa_emit(dir, "gqafa_causal_bf16_bf16_s${i}", BF16, BF16, arch, ss[i], true)
+    count = count + 1
+  }
+  gqa_fa_emit(dir, "gqafa_causal_f16_f16_s5", F16, F16, arch, ss[5], true)
+  count = count + 1
+  println("kernels ${count}")
+}
+
+fn gqa_fa_domain_probe(which: String) -> Unit = match which {
+  "zero_batch" -> { let _p = gqa_flash_attn_record("p", BF16, F32, Generic, GqaFaShape { batch = 0, hq = 4, hkv = 2, seq_q = 64, cap_kv = 64, d = 64 }) }
+  "zero_seq" -> { let _p = gqa_flash_attn_record("p", BF16, F32, Generic, GqaFaShape { batch = 1, hq = 4, hkv = 2, seq_q = 0, cap_kv = 64, d = 64 }) }
+  "bad_group" -> { let _p = gqa_flash_attn_record("p", BF16, F32, Generic, GqaFaShape { batch = 1, hq = 5, hkv = 2, seq_q = 64, cap_kv = 64, d = 64 }) }
+  "bad_d" -> { let _p = gqa_flash_attn_record("p", BF16, F32, Generic, GqaFaShape { batch = 1, hq = 4, hkv = 2, seq_q = 64, cap_kv = 64, d = 96 }) }
+  "bq_non_pow2" -> {
+    let _p = gqa_flash_attn_record("p", BF16, F32, Generic, GqaFaShape { batch = 1, hq = 4, hkv = 2, seq_q = 64, cap_kv = 64, d = 64 },
+      plan = Some(GqaFaPlan { bq = 48, bk = 64, hints = [] }))
+  }
+  "bk_too_small" -> {
+    let _p = causal_gqa_flash_attn_record("p", F16, F32, Generic, GqaFaShape { batch = 1, hq = 4, hkv = 2, seq_q = 64, cap_kv = 64, d = 64 },
+      plan = Some(GqaFaPlan { bq = 64, bk = 8, hints = [] }))
+  }
+  "ok_all" -> {
+    let _a = gqa_flash_attn_record("a", BF16, F32, Generic, gqa_fa_shapes()[1])
+    let _b = causal_gqa_flash_attn_record("b", F16, F16, Generic, gqa_fa_shapes()[5])
+  }
+  _ -> panic("unknown gqa_fa domain probe: ${which}")
+}
+
 pub fn main() -> Unit !io = match args() {
   ["--f16gemm-record", arch, dir] -> f16gemm_records(arch_from_name(arch), dir)
   ["--f32gemm-record", arch, dir] -> f32gemm_records(arch_from_name(arch), dir)
@@ -9188,6 +9461,8 @@ pub fn main() -> Unit !io = match args() {
   ["--rope-domain-probe", which] -> rope_domain_probe(which)
   ["--swiglu-record", arch, dir] -> swiglu_records(arch_from_name(arch), dir)
   ["--swiglu-domain-probe", which] -> swiglu_domain_probe(which)
+  ["--gqa-fa-record", arch, dir] -> gqa_fa_records(arch_from_name(arch), dir)
+  ["--gqa-fa-domain-probe", which] -> gqa_fa_domain_probe(which)
   ["--fatail-record", arch, dir] -> fatail_records(arch_from_name(arch), dir)
   ["--mmtail-record", arch, dir] -> mmtail_records(arch_from_name(arch), dir)
   ["--inbounds-witness", promised, path] -> {

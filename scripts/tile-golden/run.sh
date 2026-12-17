@@ -570,6 +570,7 @@ kernels=(
   softmax_bf16 softmax_bf16_tail softmax_f16_tail softmax_f32_large causal_softmax_bf16_tail causal_softmax_bf16_large causal_softmax_f16_tail causal_softmax_f32_large
   rope_half_bf16 rope_half_bf16_narrow rope_half_f16_wide rope_half_f32_long rope_interleaved_bf16 rope_interleaved_bf16_narrow rope_interleaved_f16_wide rope_interleaved_f32_tail
   swiglu_bf16 swiglu_bf16_tail swiglu_f16_tail swiglu_f32_large swiglu_packed_bf16_odd swiglu_packed_bf16_tail swiglu_packed_f16_large swiglu_packed_f32_large
+  gqa_fa_bf16_g4 gqa_fa_bf16_g3_tail gqa_fa_f16_mqa gqa_fa_bf16_decode causal_gqa_fa_bf16_g4 causal_gqa_fa_bf16_prefill causal_gqa_fa_f16_d128 causal_gqa_fa_bf16_mqa_dec
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -746,6 +747,7 @@ mutants=(
   softmax-type-rejections softmax-no-max-subtract softmax-pad-zero softmax-pad-posinf softmax-no-pad softmax-online-drop-alpha softmax-online-zero-alpha softmax-causal-drop-mask softmax-causal-strict-lt softmax-causal-drop-offset softmax-narrow-acc softmax-out-roundup
   rope-type-rejections rope-sign-flip-y0 rope-sign-flip-y1 rope-swap-cos-sin rope-drop-pos-offset rope-offset-as-tile rope-half-as-interleaved rope-interleaved-as-half rope-narrow-rotate rope-out-roundup rope-trig-narrow-bf16 rope-drop-y1-store
   swiglu-type-rejections swiglu-drop-silu swiglu-swap-gate-up swiglu-exp-pos-sign swiglu-drop-one swiglu-drop-up swiglu-packed-pad-offset swiglu-packed-wrong-stride swiglu-narrow-silu swiglu-early-narrow-mul swiglu-narrow-trunc swiglu-out-roundup
+  gqa-fa-type-rejections gqa-fa-drop-scale gqa-fa-drop-log2e gqa-fa-drop-prefix-mask gqa-fa-drop-causal-mask gqa-fa-causal-strict-lt gqa-fa-causal-drop-offset gqa-fa-causal-early-stop-short gqa-fa-drop-online-alpha gqa-fa-drop-v-rescale gqa-fa-ignore-kv-len gqa-fa-out-roundup
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -3886,6 +3888,67 @@ if run_item swiglu-narrow-trunc; then
 fi
 if run_item swiglu-out-roundup; then
   gemm_mutant swiglu-out-roundup swiglu_packed_bf16_odd
+fi
+
+if run_item gqa-fa-type-rejections; then
+  # GQA/MQA FlashAttention refuses unsupported F32/I32 inputs at check time and
+  # invalid shape, grouping or tile parameters at recording time.
+  project "$work/gqa-fa-rejected" "$root/packages/tileir"
+  mv "$work/gqa-fa-rejected/src/main.dawn" "$work/gqa-fa-rejected/src/kernels.dawn"
+  cp "$here/gqa-fa-rejected.dawn" "$work/gqa-fa-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/gqa-fa-rejected" > "$work/gqa-fa-rejected.out" 2>&1; then
+    fail "gqa-fa-type-rejections: invalid GQA FA input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/gqa-fa-rejected.out" > "$work/gqa-fa-rejected.errors"
+  cmp -s "$here/gqa-fa-rejected.expected" "$work/gqa-fa-rejected.errors" || {
+    diff -u "$here/gqa-fa-rejected.expected" "$work/gqa-fa-rejected.errors" >&2 || true
+    fail "gqa-fa-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/gqa-fa-domain" "$root/packages/tileir"
+  for probe in zero_batch zero_seq bad_group bad_d bq_non_pow2 bk_too_small; do
+    if "$root/bin/dawn" run "$work/gqa-fa-domain" -- --gqa-fa-domain-probe "$probe" > "$work/gqa-fa-domain.$probe.out" 2>&1; then
+      fail "gqa-fa-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/gqa-fa-domain" -- --gqa-fa-domain-probe ok_all > "$work/gqa-fa-domain.ok.out" 2>&1 || {
+    cat "$work/gqa-fa-domain.ok.out" >&2
+    fail "gqa-fa-type-rejections: legal BF16/F16 GQA FA positive controls failed"
+  }
+  echo "PASS  gqa-fa factory: F32/I32 inputs and invalid shape/group/tile domains refused; legal BF16/F16 accepted"
+fi
+
+if run_item gqa-fa-drop-scale; then
+  gemm_mutant gqa-fa-drop-scale causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-drop-log2e; then
+  gemm_mutant gqa-fa-drop-log2e causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-drop-prefix-mask; then
+  gemm_mutant gqa-fa-drop-prefix-mask gqa_fa_bf16_g3_tail
+fi
+if run_item gqa-fa-drop-causal-mask; then
+  gemm_mutant gqa-fa-drop-causal-mask causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-causal-strict-lt; then
+  gemm_mutant gqa-fa-causal-strict-lt causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-causal-drop-offset; then
+  gemm_mutant gqa-fa-causal-drop-offset causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-causal-early-stop-short; then
+  gemm_mutant gqa-fa-causal-early-stop-short causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-drop-online-alpha; then
+  gemm_mutant gqa-fa-drop-online-alpha causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-drop-v-rescale; then
+  gemm_mutant gqa-fa-drop-v-rescale causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-ignore-kv-len; then
+  gemm_mutant gqa-fa-ignore-kv-len causal_gqa_fa_bf16_prefill
+fi
+if run_item gqa-fa-out-roundup; then
+  gemm_mutant gqa-fa-out-roundup causal_gqa_fa_bf16_prefill
 fi
 
 if run_item gemm-bias-after-convert; then
