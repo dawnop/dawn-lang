@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 
@@ -216,13 +217,92 @@ def kill_process_group(group_id: int) -> str | None:
     return None
 
 
-def run_case(target: str, case: dict[str, Any]) -> list[str]:
-    command = [str(ROOT / "bin" / "dawn"), "run", target]
+def detect_jobs(n_items: int) -> int:
+    raw = os.environ.get("DAWN_EXAMPLE_MAIN_JOBS", "").strip()
+    if raw:
+        try:
+            jobs = int(raw)
+        except ValueError as error:
+            raise ContractError(
+                f"DAWN_EXAMPLE_MAIN_JOBS must be a positive integer: {raw}"
+            ) from error
+        if jobs < 1:
+            raise ContractError(f"DAWN_EXAMPLE_MAIN_JOBS must be >= 1: {raw}")
+    else:
+        try:
+            cpus = len(os.sched_getaffinity(0))
+        except AttributeError:
+            cpus = os.cpu_count() or 1
+        jobs = min(cpus, 4)
+    return max(1, min(jobs, max(1, n_items)))
+
+
+def resolve_dawn_runner() -> tuple[list[str] | None, dict[str, str] | None]:
+    launcher = ROOT / "bin" / "dawn"
+    jar = ROOT / "build" / "dawn-selfhost.jar"
+    if not jar.is_file() or not launcher.is_file():
+        return None, None
+    env = os.environ.copy()
+    env["DAWN_SEED_CHAIN"] = "jar"
+    if (ROOT / "selfhost").is_dir():
+        warm = subprocess.run(
+            [str(launcher), "--version"],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=300,
+        )
+        if warm.returncode != 0:
+            return None, None
+    probe_env = env.copy()
+    probe_env["DAWN_LAUNCHER_PRINT_JAVA"] = "1"
+    probe = subprocess.run(
+        [str(launcher)],
+        cwd=ROOT,
+        env=probe_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+    )
+    if probe.returncode != 0 or not probe.stdout.strip():
+        return None, None
+    head_java = probe.stdout.strip().splitlines()[-1].strip()
+    if not head_java or not Path(head_java).is_file():
+        return None, None
+    run_env = env.copy()
+    if not run_env.get("DAWN_STD") and (ROOT / "std").is_dir():
+        run_env["DAWN_STD"] = str(ROOT / "std")
+    return [
+        head_java,
+        "-XX:-UsePerfData",
+        "-XX:TieredStopAtLevel=1",
+        "-Xss512m",
+        "-Xmx2g",
+        "-XX:+UseSerialGC",
+        "-jar",
+        str(jar),
+    ], run_env
+
+
+def run_case(
+    target: str,
+    case: dict[str, Any],
+    cmd_prefix: list[str] | None = None,
+    run_env: dict[str, str] | None = None,
+) -> list[str]:
+    if cmd_prefix:
+        command = [*cmd_prefix, "run", target]
+    else:
+        command = [str(ROOT / "bin" / "dawn"), "run", target]
     if case["argv"]:
         command.extend(["--", *case["argv"]])
     process = subprocess.Popen(
         command,
         cwd=ROOT,
+        env=run_env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -295,25 +375,40 @@ def main() -> int:
                 "its scripts/example-main-contract/registry.json entry updated "
                 "in the same batch"
             )
+        all_items = [
+            (target, case)
+            for target, target_cases in registered.items()
+            for case in target_cases
+        ]
+        jobs = detect_jobs(len(all_items))
     except ContractError as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
 
+    cmd_prefix, run_env = resolve_dawn_runner()
+
+    def execute(item: tuple[str, dict[str, Any]]) -> list[str]:
+        target, case = item
+        try:
+            return run_case(target, case, cmd_prefix=cmd_prefix, run_env=run_env)
+        except OSError as error:
+            return [f"could not start dawn: {error}"]
+
+    if jobs <= 1 or len(all_items) <= 1:
+        results = [execute(item) for item in all_items]
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            results = list(pool.map(execute, all_items))
+
     failures = 0
-    cases = 0
-    for target, target_cases in registered.items():
-        for case in target_cases:
-            cases += 1
-            label = f"{target} :: {case['name']}"
-            print(f"== {label}")
-            try:
-                problems = run_case(target, case)
-            except OSError as error:
-                problems = [f"could not start dawn: {error}"]
-            if problems:
-                failures += 1
-                for problem in problems:
-                    print(f"FAIL: {label}: {problem}", file=sys.stderr)
+    cases = len(all_items)
+    for (target, case), problems in zip(all_items, results):
+        label = f"{target} :: {case['name']}"
+        print(f"== {label}")
+        if problems:
+            failures += 1
+            for problem in problems:
+                print(f"FAIL: {label}: {problem}", file=sys.stderr)
 
     if failures:
         print(f"FAIL: {failures}/{cases} example main contract(s) failed", file=sys.stderr)
