@@ -90,31 +90,36 @@ cmp -s "$work/matrix.executable" "$work/matrix.recorded" || {
   fail "matrix.txt and the runner's executable mutant list disagree"
 }
 
-new_mutant() {
-  mutant="$work/$1"
+new_mutant() { # name
+  local mutant="$work/$1"
   mkdir -p "$mutant"
   cp -R "$root/selfhost" "$mutant/selfhost"
   cp -R "$root/compiler-plan" "$mutant/compiler-plan"
   ln -s "$root/packages" "$mutant/packages"
 }
 
-build_mutant() {
-  if ! "$dawn" build "$mutant/selfhost" -o "$mutant/compiler.jar" \
+build_mutant() { # name
+  local name="$1"
+  local mutant="$work/$name"
+  if ! "$BUILD_DAWN" build "$mutant/selfhost" -o "$mutant/compiler.jar" \
       > "$mutant/build.out" 2>&1; then
     cat "$mutant/build.out" >&2
-    fail "$1 mutant did not compile"
+    fail "$name mutant did not compile"
   fi
-  if ! java -XX:-UsePerfData -jar "$mutant/compiler.jar" --version \
-      > "$mutant/version.out" 2>&1; then
+  if ! "$RUN_JAVA" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC \
+      -jar "$mutant/compiler.jar" --version > "$mutant/version.out" 2>&1; then
     cat "$mutant/version.out" >&2
-    fail "$1 mutant jar did not answer --version"
+    fail "$name mutant jar did not answer --version"
   fi
 }
 
-expect_marker() {
-  local name=$1
-  local marker=$2
-  if python3 "$probe" "$mutant/compiler.jar" > "$mutant/probe.out" 2>&1; then
+expect_marker() { # name marker probe_jobs
+  local name="$1"
+  local marker="$2"
+  local probe_jobs="$3"
+  local mutant="$work/$name"
+  if DAWN_JAVA="$RUN_JAVA" DAWN_PROBE_JOBS="$probe_jobs" \
+      python3 "$probe" "$mutant/compiler.jar" > "$mutant/probe.out" 2>&1; then
     fail "$name mutant stayed green"
   fi
   grep '^ASSERT: ' "$mutant/probe.out" > "$mutant/assertions.out" || true
@@ -162,52 +167,145 @@ marker_of() {
   esac
 }
 
-run_builtin_mutant() {
+detect_jobs() {
+  local raw="${DAWN_BUILTIN_TYPE_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_BUILTIN_TYPE_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_BUILTIN_TYPE_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+run_builtin_mutant() { # name probe_jobs
+  local name="$1"
+  local probe_jobs="$2"
+  local mutant="$work/$name"
   local marker
-  marker=$(marker_of "$1") || fail "no assertion for mutant $1"
-  new_mutant "$1"
-  python3 "$root/scripts/builtin-type-contract/mutate.py" "$1" "$mutant"
-  build_mutant "$1"
-  expect_marker "$1" "$marker"
+  marker=$(marker_of "$name") || fail "no assertion for mutant $name"
+  new_mutant "$name"
+  python3 "$root/scripts/builtin-type-contract/mutate.py" "$name" "$mutant"
+  build_mutant "$name"
+  expect_marker "$name" "$marker" "$probe_jobs"
+  rm -rf "$mutant/selfhost" "$mutant/compiler-plan" "$mutant/compiler.jar"
 }
 
 # Per-mutant wall clock, when ITEM_TIMES names a file. The round-robin deal in
 # matrix.txt is only as good as the costs it was computed from, and a mutant
 # here is one whole compiler build plus a probe, so the costs are neither equal
 # nor guessable by eye. Off by default and free when off.
-timed_mutant() { # name
+timed_mutant() { # name probe_jobs
+  local name="$1"
+  local probe_jobs="$2"
   if [ -z "${ITEM_TIMES:-}" ]; then
-    run_builtin_mutant "$1"
+    run_builtin_mutant "$name" "$probe_jobs"
     return
   fi
   local start end
   start=${EPOCHREALTIME/,/.}
-  run_builtin_mutant "$1"
+  run_builtin_mutant "$name" "$probe_jobs"
   end=${EPOCHREALTIME/,/.}
-  awk -v n="$1" -v a="$start" -v b="$end" 'BEGIN{printf "%s %.2f\n", n, b-a}' >> "$ITEM_TIMES"
+  awk -v n="$name" -v a="$start" -v b="$end" 'BEGIN{printf "%s %.2f\n", n, b-a}' >> "$ITEM_TIMES"
 }
 
+run_mutant_worker() { # name probe_jobs
+  local name="$1"
+  local probe_jobs="$2"
+  local mutant="$work/$name"
+  local start end rc=0
+  mkdir -p "$mutant"
+  start=${EPOCHREALTIME/,/.}
+  if ( run_builtin_mutant "$name" "$probe_jobs" ) > "$mutant/worker.out" 2>"$mutant/worker.err"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  end=${EPOCHREALTIME/,/.}
+  printf '%s\n' "$rc" > "$mutant/worker.status"
+  awk -v a="$start" -v b="$end" 'BEGIN{printf "%.2f\n", b-a}' > "$mutant/worker.secs"
+}
+
+JOBS="$(detect_jobs)"
+
 "$dawn" --version > /dev/null
-python3 "$probe" "$root/build/dawn-selfhost.jar"
+BUILD_DAWN="$dawn"
+RUN_JAVA="${DAWN_JAVA:-java}"
+if [ -z "${DAWN_BIN:-}" ]; then
+  HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+  HEAD_JAR="$root/build/dawn-selfhost.jar"
+  printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+    "$root/std" "$HEAD_JAVA" "$HEAD_JAR" > "$work/head-cli"
+  chmod +x "$work/head-cli"
+  BUILD_DAWN="$work/head-cli"
+  RUN_JAVA="$HEAD_JAVA"
+fi
+
+DAWN_JAVA="$RUN_JAVA" DAWN_PROBE_JOBS="$JOBS" python3 "$probe" "$root/build/dawn-selfhost.jar"
 
 if [ -n "$only" ]; then
   found=0
   for name in "${mutants[@]}"; do
     if [ "$name" = "$only" ]; then
-      timed_mutant "$name"
+      timed_mutant "$name" "$JOBS"
       found=1
     fi
   done
   [ "$found" -eq 1 ] || fail "no mutant named $only"
 else
   shard_begin builtin-type-contract
+  selected=()
   position=0
   for name in "${mutants[@]}"; do
     if ! shard_skips "$position"; then
-      shard_record "$name"
-      timed_mutant "$name"
+      selected+=("$name")
     fi
     position=$((position + 1))
   done
+
+  if [ "$JOBS" -le 1 ] || [ "${#selected[@]}" -le 1 ]; then
+    for name in "${selected[@]}"; do
+      shard_record "$name"
+      timed_mutant "$name" "$JOBS"
+    done
+  else
+    pool_pids=()
+    pool_running=0
+    for name in "${selected[@]}"; do
+      while [ "$pool_running" -ge "$JOBS" ]; do
+        wait -n || true
+        pool_running=$((pool_running - 1))
+      done
+      run_mutant_worker "$name" 1 &
+      pool_pids+=("$!")
+      pool_running=$((pool_running + 1))
+    done
+    for pid in "${pool_pids[@]}"; do
+      wait "$pid" || true
+    done
+    for name in "${selected[@]}"; do
+      mutant="$work/$name"
+      if [ ! -f "$mutant/worker.status" ] || [ "$(cat "$mutant/worker.status")" != 0 ]; then
+        [ -f "$mutant/worker.out" ] && cat "$mutant/worker.out"
+        [ -f "$mutant/worker.err" ] && cat "$mutant/worker.err" >&2
+        exit 1
+      fi
+      shard_record "$name"
+      cat "$mutant/worker.out"
+      if [ -n "${ITEM_TIMES:-}" ] && [ -f "$mutant/worker.secs" ]; then
+        printf '%s %s\n' "$name" "$(cat "$mutant/worker.secs")" >> "$ITEM_TIMES"
+      fi
+    done
+  fi
   shard_report "${#mutants[@]}"
 fi
