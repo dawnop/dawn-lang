@@ -76,10 +76,46 @@ cmp -s "$work/matrix.executable" "$work/matrix.recorded" || {
   fail "matrix.txt and the runner's executable mutant list disagree"
 }
 
+java_bin="${DAWN_SYNTAX_POOL_JAVA:-java}"
+compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
+use_direct_jar=0
+if [ -z "${DAWN_BIN:-}" ]; then
+  if [ -z "${DAWN_SYNTAX_POOL_JAVA:-}" ]; then
+    "$dawn" --version > /dev/null
+    java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")"
+  fi
+  if [ -f "$root/build/dawn-selfhost.jar" ]; then
+    use_direct_jar=1
+  fi
+fi
+
+run_dawn() {
+  if [ "$use_direct_jar" = 1 ]; then
+    if [ "${DAWN_SYNTAX_POOL_STD_EMBEDDED:-0}" = 1 ]; then
+      (
+        unset DAWN_STD
+        "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+      )
+    else
+      DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+    fi
+  else
+    "$dawn" "$@"
+  fi
+}
+
+run_dawn_with_std() {
+  if [ "$use_direct_jar" = 1 ]; then
+    DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+  else
+    "$dawn" "$@"
+  fi
+}
+
 capture_checker_cli() {
   local fixture_path=$1
   local output_path=$2
-  "$dawn" __check "$fixture_path" | grep '^D' |
+  run_dawn __check "$fixture_path" | grep '^D' |
     sed 's|\t[^\t]*/\([^\t/]*\)\t|\t\1\t|' > "$output_path"
 }
 
@@ -87,7 +123,7 @@ capture_checker_jar() {
   local jar_path=$1
   local fixture_path=$2
   local output_path=$3
-  java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar_path" __check "$fixture_path" | grep '^D' |
+  "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar_path" __check "$fixture_path" | grep '^D' |
     sed 's|\t[^\t]*/\([^\t/]*\)\t|\t\1\t|' > "$output_path"
 }
 
@@ -118,8 +154,10 @@ assertion_failed_exactly() {
 }
 
 if [ "$syntax_phase" != case ]; then
-"$dawn" --version > /dev/null
-"$dawn" __parse "$fixture" > "$work/fixture.out"
+if [ "$use_direct_jar" = 0 ]; then
+  "$dawn" --version > /dev/null
+fi
+run_dawn __parse "$fixture" > "$work/fixture.out"
 diagnostic_count=$(grep -c '^!' "$work/fixture.out" || true)
 if [ "$diagnostic_count" -ne 1 ]; then
   cat "$work/fixture.out" >&2
@@ -139,7 +177,7 @@ grep -Fq 'Type UserId tparams=_ record=false alias=true opaque=true' "$work/fixt
 }
 echo "PASS  contextual opaque recovery retains one diagnostic and one declaration"
 
-"$dawn" __parse "$return_fixture" > "$work/return-fixture.out"
+run_dawn __parse "$return_fixture" > "$work/return-fixture.out"
 if grep -q '^!' "$work/return-fixture.out"; then
   cat "$work/return-fixture.out" >&2
   fail "bare return delimiter fixture did not parse"
@@ -151,7 +189,7 @@ if [ "$return_count" -ne 5 ]; then
 fi
 
 printf '%s\n' 'fn wrong() -> Int = [return]' > "$work/return_type.dawn"
-if "$dawn" check "$work/return_type.dawn" > "$work/return-type.out" 2>&1; then
+if run_dawn check "$work/return_type.dawn" > "$work/return-type.out" 2>&1; then
   fail "bare return escaped the function return-type check"
 fi
 grep -Fq '`return` type mismatch: this function returns Int, got Unit' \
@@ -161,7 +199,7 @@ grep -Fq '`return` type mismatch: this function returns Int, got Unit' \
   }
 echo "PASS  bare return delimiters parse and remain checker-constrained"
 
-"$dawn" __parse "$builtin_hint_fixture" > "$work/builtin-parser.out"
+run_dawn __parse "$builtin_hint_fixture" > "$work/builtin-parser.out"
 assert_parser_neutral "$work/builtin-parser.out" || {
   cat "$work/builtin-parser.out" >&2
   fail "builtin alias fixture escaped parser ownership"
@@ -192,7 +230,7 @@ new_syntax_mutant() {
 }
 
 build_syntax_mutant() {
-  if ! "$dawn" build "$mdir/selfhost" -o "$mdir/compiler.jar" \
+  if ! run_dawn_with_std build "$mdir/selfhost" -o "$mdir/compiler.jar" \
       > "$mdir/build.out" 2>&1; then
     cat "$mdir/build.out" >&2
     fail "$1 mutant did not compile"
@@ -201,7 +239,7 @@ build_syntax_mutant() {
 
 expect_owning_test_red() {
   local name=$1 owning_test=$2
-  if "$dawn" test "$mdir/selfhost" > "$mdir/test.out" 2>&1; then
+  if run_dawn_with_std test "$mdir/selfhost" > "$mdir/test.out" 2>&1; then
     fail "$name mutant stayed green"
   fi
   if ! grep -Fxq "$owning_test" "$mdir/test.out"; then
@@ -233,7 +271,7 @@ run_syntax_mutant() {
 
     restore-parser-builtin-branch)
       build_syntax_mutant "$1"
-      java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$mdir/compiler.jar" __parse "$builtin_hint_fixture" \
+      "$java_bin" "${compiler_jvm_opts[@]}" -jar "$mdir/compiler.jar" __parse "$builtin_hint_fixture" \
         > "$mdir/parser.out"
       if assert_parser_neutral "$mdir/parser.out" \
           > "$mdir/assert.out" 2>&1; then

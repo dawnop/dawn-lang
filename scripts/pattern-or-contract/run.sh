@@ -198,20 +198,40 @@ expect_invalid_matrix "a missing registered owner" "$registry" "$matrix" "$work/
 
 fi
 
+java_bin="${DAWN_SYNTAX_POOL_JAVA:-java}"
+compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
+use_direct_jar=0
+if [ -z "${DAWN_BIN:-}" ]; then
+  if [ -z "${DAWN_SYNTAX_POOL_JAVA:-}" ]; then
+    "$dawn" --version > /dev/null
+    java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")"
+  fi
+  if [ -f "$root/build/dawn-selfhost.jar" ]; then
+    use_direct_jar=1
+  fi
+fi
+
 build_compiler() {
   local source=$1 output=$2 label=$3
-  if ! "$dawn" build "$source" -o "$output" > "$work/$label-build.out" 2>&1; then
+  if [ "$use_direct_jar" = 1 ]; then
+    if ! DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" \
+        -jar "$root/build/dawn-selfhost.jar" build "$source" -o "$output" \
+        > "$work/$label-build.out" 2>&1; then
+      cat "$work/$label-build.out" >&2
+      fail "$label compiler did not compile"
+    fi
+  elif ! "$dawn" build "$source" -o "$output" > "$work/$label-build.out" 2>&1; then
     cat "$work/$label-build.out" >&2
     fail "$label compiler did not compile"
   fi
-  java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$output" --version > /dev/null ||
+  "$java_bin" "${compiler_jvm_opts[@]}" -jar "$output" --version > /dev/null ||
     fail "$label compiler did not initialize"
 }
 
 capture_diagnostics() {
   local jar=$1 source=$2 output=$3
   local status=0
-  timeout --kill-after=5s 20s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" __check "$source" \
+  timeout --kill-after=5s 20s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" __check "$source" \
     > "$output.raw" 2>&1 || status=$?
   grep '^D' "$output.raw" > "$output" || true
   return "$status"
@@ -220,7 +240,7 @@ capture_diagnostics() {
 capture_parse_diagnostics() {
   local jar=$1 source=$2 output=$3
   local status=0
-  timeout --kill-after=5s 20s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" __parse "$source" \
+  timeout --kill-after=5s 20s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" __parse "$source" \
     > "$output.raw" 2>&1 || status=$?
   grep '^!' "$output.raw" > "$output" || true
   return "$status"
@@ -296,7 +316,7 @@ leading_pipe_assertions() {
 
 capture_runtime() {
   local jar=$1 output=$2
-  (cd "$root" && java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" run "$runtime_fixture") > "$output" 2>&1
+  (cd "$root" && "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" run "$runtime_fixture") > "$output" 2>&1
 }
 
 runtime_assertions() {
@@ -371,7 +391,7 @@ probe_compiler() {
   fi
 
   local lsp_status=0
-  python3 "$here/lsp.py" java "$jar" "$root" \
+  python3 "$here/lsp.py" "$java_bin" "$jar" "$root" \
     > "$output_dir/lsp.out" 2> "$output_dir/lsp.err" || lsp_status=$?
   grep '^ASSERT: ' "$output_dir/lsp.out" >> "$output_dir/assertions.out" || true
   if [ "$lsp_status" -ne 0 ] && ! grep -q '^ASSERT: ' "$output_dir/lsp.out"; then

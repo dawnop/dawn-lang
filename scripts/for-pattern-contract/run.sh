@@ -194,13 +194,33 @@ python3 "$here/core_check.py" --self-test
 
 fi
 
+java_bin="${DAWN_SYNTAX_POOL_JAVA:-java}"
+compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
+use_direct_jar=0
+if [ -z "${DAWN_BIN:-}" ]; then
+  if [ -z "${DAWN_SYNTAX_POOL_JAVA:-}" ]; then
+    "$dawn" --version > /dev/null
+    java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")"
+  fi
+  if [ -f "$root/build/dawn-selfhost.jar" ]; then
+    use_direct_jar=1
+  fi
+fi
+
 build_compiler() {
   local source=$1 output=$2 label=$3
-  if ! "$dawn" build "$source" -o "$output" > "$work/$label-build.out" 2>&1; then
+  if [ "$use_direct_jar" = 1 ]; then
+    if ! DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" \
+        -jar "$root/build/dawn-selfhost.jar" build "$source" -o "$output" \
+        > "$work/$label-build.out" 2>&1; then
+      cat "$work/$label-build.out" >&2
+      fail "$label compiler did not compile"
+    fi
+  elif ! "$dawn" build "$source" -o "$output" > "$work/$label-build.out" 2>&1; then
     cat "$work/$label-build.out" >&2
     fail "$label compiler did not compile"
   fi
-  java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$output" --version > /dev/null ||
+  "$java_bin" "${compiler_jvm_opts[@]}" -jar "$output" --version > /dev/null ||
     fail "$label compiler did not initialize"
 }
 
@@ -214,15 +234,29 @@ record_status() {
 
 capture_parse() {
   local jar=$1 source=$2 output=$3
-  record_status "$output" timeout --kill-after=5s 30s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" __parse "$source" \
+  record_status "$output" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" __parse "$source" \
     > "$output" 2>&1
 }
 
 capture_diagnostics() {
   local jar=$1 source=$2 output=$3
-  record_status "$output" timeout --kill-after=5s 30s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" __check "$source" \
+  record_status "$output" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" __check "$source" \
     > "$output.raw" 2>&1
   grep '^D' "$output.raw" > "$output" || true
+}
+
+run_lower_dump() {
+  local jar=$1 dump_dir=$2 source=$3
+  if [ "${DAWN_SYNTAX_POOL_STD_EMBEDDED:-0}" = 1 ]; then
+    (
+      unset DAWN_STD
+      exec timeout --kill-after=5s 45s "$java_bin" "${compiler_jvm_opts[@]}" \
+        -jar "$jar" __lower --dump "$dump_dir" "$source"
+    )
+  else
+    timeout --kill-after=5s 45s "$java_bin" "${compiler_jvm_opts[@]}" \
+      -jar "$jar" __lower --std "$root/std" --dump "$dump_dir" "$source"
+  fi
 }
 
 diagnostic_count() {
@@ -247,7 +281,7 @@ syntax_ok() {
   [ "$(grep -Fc 'PQual q.Only ' "$output/parse.out")" -eq 1 ] || return 1
   [ "$(grep -Fc 'POr nalts=2' "$output/parse.out")" -eq 1 ] || return 1
   cp "$syntax" "$output/syntax_fmt.dawn"
-  record_status "$output/fmt.out" timeout --kill-after=5s 30s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" \
+  record_status "$output/fmt.out" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" \
     fmt "$output/syntax_fmt.dawn" --check > "$output/fmt.out" 2>&1 || return 1
   cat > "$output/legacy.dawn" <<'EOF'
 fn legacy(xs: List[Int]) -> Unit = { for value in xs { let _ = value } }
@@ -295,8 +329,7 @@ probe_compiler() {
   capture_diagnostics "$jar" "$bottom" "$output/bottom-check.out" || true
   mkdir -p "$output/bottom-dump"
   local bottom_lower=0
-  record_status "$output/bottom-lower" timeout --kill-after=5s 45s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" __lower \
-    --std "$root/std" --dump "$output/bottom-dump" "$bottom" \
+  record_status "$output/bottom-lower" run_lower_dump "$jar" "$output/bottom-dump" "$bottom" \
     > "$output/bottom-lower.out" 2> "$output/bottom-lower.err" || bottom_lower=$?
   if [ -s "$output/bottom-check.out" ] ||
       [ "$bottom_lower" -ne 0 ] ||
@@ -305,7 +338,7 @@ probe_compiler() {
     printf 'ASSERT: %s\n' "$ASSERT_BOTTOM" >> "$output/assertions.raw"
   fi
 
-  if ! record_status "$output/runtime" timeout --kill-after=5s 45s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" run "$runtime" \
+  if ! record_status "$output/runtime" timeout --kill-after=5s 45s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" run "$runtime" \
       > "$output/runtime.out" 2> "$output/runtime.err" ||
       ! cmp -s "$runtime_expected" "$output/runtime.out" ||
       [ -s "$output/runtime.err" ]; then
@@ -314,11 +347,9 @@ probe_compiler() {
 
   mkdir -p "$output/iter-dump" "$output/range-dump"
   local iter_lower=0 range_lower=0
-  record_status "$output/iter-lower" timeout --kill-after=5s 45s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" __lower \
-    --std "$root/std" --dump "$output/iter-dump" "$iter_core" \
+  record_status "$output/iter-lower" run_lower_dump "$jar" "$output/iter-dump" "$iter_core" \
     > "$output/iter-lower.out" 2> "$output/iter-lower.err" || iter_lower=$?
-  record_status "$output/range-lower" timeout --kill-after=5s 45s java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar" __lower \
-    --std "$root/std" --dump "$output/range-dump" "$range_core" \
+  record_status "$output/range-lower" run_lower_dump "$jar" "$output/range-dump" "$range_core" \
     > "$output/range-lower.out" 2> "$output/range-lower.err" || range_lower=$?
   if [ "$iter_lower" -ne 0 ] ||
       ! python3 "$here/core_check.py" source "$output/iter-dump/iter_core.core" \
@@ -357,7 +388,7 @@ probe_compiler() {
   fi
 
   local lsp_status=0
-  python3 "$here/lsp.py" java "$jar" "$root" \
+  python3 "$here/lsp.py" "$java_bin" "$jar" "$root" \
     > "$output/lsp.out" 2> "$output/lsp.err" || lsp_status=$?
   printf '%s\n' "$lsp_status" > "$output/lsp.rc"
   grep '^ASSERT: ' "$output/lsp.out" >> "$output/assertions.raw" || true
