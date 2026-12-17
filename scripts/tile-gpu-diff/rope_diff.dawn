@@ -1,0 +1,738 @@
+# Independent mixed-precision RoPE (Half-Split and Interleaved) host oracle (GPU P0 N5).
+#
+# Reads kernel geometry (layout, bh, seq, head_dim, max_seq, block_s) strictly
+# from the recorder's receipt; never copies plan constants and never calls
+# tileref or factory code. Decodes uploaded quantized bit patterns on the host
+# and checks:
+#   - E1..E6 closed-form 0-ULP exact witnesses (identity, 90-deg, 180-deg,
+#     dyadic Half-Split vs Interleaved separation, unaligned pos_offset + head
+#     sharing, F32 precision + trig BF16 check + narrow midpoint rounding)
+#   - Fixed-seed general corpus with real RoPE frequencies and preregistered
+#     FMA/non-FMA envelope E = 8 * u * S + u64 * S (F32 output) and monotone
+#     [lo_d, hi_d] intervals (BF16/F16 narrow output)
+#   - +Inf tail poison on x, cos and sin buffers, >= 64 sentinel rows of -13.0
+#     on every output buffer, and read-only input invariance.
+use std/io
+use std/gpu
+use std/gpu.{Axis, Free, Gpu, DeviceBuffer, Entry5}
+use std/int/i32
+use std/int/i32.{I32}
+use std/narrow
+use std/narrow.{BF16, F16, F32}
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+
+const SENT_ROWS: Int = 64
+const POISON_FLOOR: Int = 65536
+const OUT_SENTINEL: Float = -13.0
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("rope corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn imax(a: Int, b: Int) -> Int = if a > b { a } else { b }
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+fn pow2_at_least(n: Int) -> Int = list.fold(range(0, 40), 1, (v, _i) => if v >= n { v } else { v * 2 })
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != 0.0 - INFINITY
+
+fn sent_rows_for(bh: Int, seq: Int, block_s: Int) -> Int = {
+  let padded = ceil_div(seq, block_s) * block_s
+  imax(SENT_ROWS, bh * (padded - seq) + SENT_ROWS)
+}
+
+fn rn_bf16_bits_from_f32_bits(bits: Int) -> Int = {
+  let hi = (bits >>> 16) & 0xFFFF
+  let rem = bits & 0xFFFF
+  let inc = if rem > 0x8000 || (rem == 0x8000 && (hi & 1) == 1) { 1 } else { 0 }
+  (hi + inc) & 0xFFFF
+}
+
+fn rn_f16_bits_from_f32_bits(bits: Int) -> Int = {
+  let sign = (bits >>> 31) & 1
+  let exp32 = (bits >>> 23) & 0xFF
+  require(exp32 >= 113 && exp32 <= 142, "E6 F16 integer rounder expects normal range")
+  let exp16 = exp32 - 112
+  let mant = bits & 0x7FFFFF
+  let hi = mant >>> 13
+  let rem = mant & 0x1FFF
+  let inc = if rem > 0x1000 || (rem == 0x1000 && (hi & 1) == 1) { 1 } else { 0 }
+  (sign << 15) | ((exp16 << 10) + hi + inc)
+}
+
+fn upload_bf16(xs: List[Float], poison: Int) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[BF16] = gpu.alloc(BF16, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.bf16(x)))?
+  Ok(b)
+}
+
+fn upload_f16(xs: List[Float], poison: Int) -> Result[DeviceBuffer[F16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F16] = gpu.alloc(F16, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.f16(x)))?
+  Ok(b)
+}
+
+fn upload_f32(xs: List[Float], poison: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, len(xs) + poison)?
+  gpu.copy_from_host(b, list.map(xs ++ fill(poison, INFINITY), x => narrow.f32(x)))?
+  Ok(b)
+}
+
+fn out_f32(live_rows: Int, sent_rows: Int, d: Int) -> Result[DeviceBuffer[F32], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F32] = gpu.alloc(F32, (live_rows + sent_rows) * d)?
+  gpu.copy_from_host(b, list.map(fill((live_rows + sent_rows) * d, OUT_SENTINEL), x => narrow.f32(x)))?
+  Ok(b)
+}
+
+fn out_bf16(live_rows: Int, sent_rows: Int, d: Int) -> Result[DeviceBuffer[BF16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[BF16] = gpu.alloc(BF16, (live_rows + sent_rows) * d)?
+  gpu.copy_from_host(b, list.map(fill((live_rows + sent_rows) * d, OUT_SENTINEL), x => narrow.bf16(x)))?
+  Ok(b)
+}
+
+fn out_f16(live_rows: Int, sent_rows: Int, d: Int) -> Result[DeviceBuffer[F16], ForeignError] !Gpu = {
+  let b: DeviceBuffer[F16] = gpu.alloc(F16, (live_rows + sent_rows) * d)?
+  gpu.copy_from_host(b, list.map(fill((live_rows + sent_rows) * d, OUT_SENTINEL), x => narrow.f16(x)))?
+  Ok(b)
+}
+
+fn dl_f32(b: DeviceBuffer[F32]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+fn dl_bf16(b: DeviceBuffer[BF16]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+fn dl_f16(b: DeviceBuffer[F16]) -> Result[List[Float], ForeignError] !Gpu =
+  Ok(list.map(gpu.copy_to_host(b)?, x => narrow.to_f64(x)))
+
+fn check_readonly(name: String, got: List[Float], orig: List[Float], q: fn(Float) -> Float) -> Unit = {
+  require(len(got) >= len(orig), "${name} readonly length")
+  for i in range(0, len(orig)) {
+    require(got[i] == q(orig[i]), "${name} input mutated at live lane ${i}")
+  }
+  for i in range(len(orig), len(got)) {
+    require(got[i] == INFINITY, "${name} input poison mutated at ${i}")
+  }
+}
+
+# ---- judging helpers and independent F64 reference ----
+
+fn judge_exact(name: String, bh: Int, seq: Int, d: Int, sent_rows: Int, got: List[Float], want_c: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(want_c, w => w != OUT_SENTINEL), "${name} valid answer equals sentinel")
+  let live = bh * seq * d
+  let want = want_c ++ fill(sent_rows * d, OUT_SENTINEL)
+  require(len(got) == len(want) && len(want_c) == live, "${name} readback length")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  for i in range(0, len(want)) {
+    let f = is_finite(got[i])
+    let ok = if i >= live { f && got[i] == OUT_SENTINEL } else { f && got[i] == want[i] }
+    if not ok {
+      bad = bad + 1
+      if i >= live { over = over + 1 }
+      if i < live && i % d == d - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < live { worst = math.max(worst, math.abs(got[i] - want[i])) }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=0.0 max-ratio=0.0", true)
+}
+
+fn judge_env(name: String, bh: Int, seq: Int, d: Int, sent_rows: Int, got: List[Float], want_c: List[Float], env: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(want_c, w => w != OUT_SENTINEL), "${name} valid answer equals sentinel")
+  let live = bh * seq * d
+  let want = want_c ++ fill(sent_rows * d, OUT_SENTINEL)
+  require(len(got) == len(want) && len(want_c) == live && len(env) == live, "${name} lengths")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  var shown = 0.0
+  var ratio = 0.0
+  for i in range(0, len(want)) {
+    let f = is_finite(got[i])
+    let bound = if i >= live { 0.0 } else { env[i] }
+    let err = if f { math.abs(got[i] - want[i]) } else { 0.0 }
+    if not f || err > bound {
+      bad = bad + 1
+      if i >= live { over = over + 1 }
+      if i < live && i % d == d - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < live {
+      worst = math.max(worst, err)
+      shown = math.max(shown, bound)
+      if bound > 0.0 { ratio = math.max(ratio, err / bound) }
+    }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=${shown} max-ratio=${ratio}", false)
+}
+
+fn judge_interval(name: String, bh: Int, seq: Int, d: Int, sent_rows: Int, got: List[Float], ref_c: List[Float], lo_d: List[Float], hi_d: List[Float]) -> (Bool, String, Bool) = {
+  require(list.all(lo_d, w => w != OUT_SENTINEL) && list.all(hi_d, w => w != OUT_SENTINEL), "${name} interval overlaps sentinel")
+  let live = bh * seq * d
+  require(len(got) == (bh * seq + sent_rows) * d && len(lo_d) == live && len(hi_d) == live, "${name} lengths")
+  var bad = 0
+  var over = 0
+  var last = 0
+  var nonfinite = 0
+  var worst = 0.0
+  var shown = 0.0
+  var ratio = 0.0
+  for i in range(0, len(got)) {
+    let f = is_finite(got[i])
+    let ok = if i >= live { f && got[i] == OUT_SENTINEL } else { f && got[i] >= lo_d[i] && got[i] <= hi_d[i] }
+    if not ok {
+      bad = bad + 1
+      if i >= live { over = over + 1 }
+      if i < live && i % d == d - 1 { last = last + 1 }
+    }
+    if not f { nonfinite = nonfinite + 1 }
+    if f && i < live {
+      let err = math.abs(got[i] - ref_c[i])
+      let half = math.max(math.abs(hi_d[i] - ref_c[i]), math.abs(ref_c[i] - lo_d[i]))
+      worst = math.max(worst, err)
+      shown = math.max(shown, half)
+      if half > 0.0 { ratio = math.max(ratio, err / half) }
+    }
+  }
+  (bad == 0, "${name} different=${bad} sentinel=${over} last-column=${last} nonfinite=${nonfinite} max-error=${worst} tolerance=${shown} max-ratio=${ratio}", false)
+}
+
+fn ref_rope(bh: Int, seq: Int, d: Int, max_seq: Int, interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int) -> (List[Float], List[Float]) = {
+  require(offset >= 0 && offset + seq <= max_seq, "pos_offset out of range")
+  let half_d = d / 2
+  let u = math.ldexp(1.0, -24)
+  let u64 = math.ldexp(1.0, -53)
+  var want: List[Float] = []
+  var env: List[Float] = []
+  for h in range(0, bh) {
+    for r in range(0, seq) {
+      let row_base = (h * seq + r) * d
+      let trig_base = (offset + r) * half_d
+      if interleaved {
+        for k in range(0, half_d) {
+          let x0 = x[row_base + 2 * k]
+          let x1 = x[row_base + 2 * k + 1]
+          let c = cs[trig_base + k]
+          let s = sn[trig_base + k]
+          let y0 = x0 * c - x1 * s
+          let y1 = x0 * s + x1 * c
+          let s0 = math.abs(x0 * c) + math.abs(x1 * s)
+          let s1 = math.abs(x0 * s) + math.abs(x1 * c)
+          want = want ++ [y0, y1]
+          env = env ++ [8.0 * u * s0 + u64 * s0, 8.0 * u * s1 + u64 * s1]
+        }
+      } else {
+        var hi_w: List[Float] = []
+        var hi_e: List[Float] = []
+        for k in range(0, half_d) {
+          let x0 = x[row_base + k]
+          let x1 = x[row_base + half_d + k]
+          let c = cs[trig_base + k]
+          let s = sn[trig_base + k]
+          let y0 = x0 * c - x1 * s
+          let y1 = x0 * s + x1 * c
+          let s0 = math.abs(x0 * c) + math.abs(x1 * s)
+          let s1 = math.abs(x0 * s) + math.abs(x1 * c)
+          want = want ++ [y0]
+          env = env ++ [8.0 * u * s0 + u64 * s0]
+          hi_w = hi_w ++ [y1]
+          hi_e = hi_e ++ [8.0 * u * s1 + u64 * s1]
+        }
+        want = want ++ hi_w
+        env = env ++ hi_e
+      }
+    }
+  }
+  (want, env)
+}
+
+fn narrow_bounds(want: List[Float], env: List[Float], q_out: fn(Float) -> Float) -> (List[Float], List[Float]) = {
+  var lo_d: List[Float] = []
+  var hi_d: List[Float] = []
+  for i in range(0, len(want)) {
+    lo_d = lo_d ++ [q_out(want[i] - env[i])]
+    hi_d = hi_d ++ [q_out(want[i] + env[i])]
+  }
+  (lo_d, hi_d)
+}
+
+# ---- exact and general corpora ----
+
+fn signum(pos: Bool) -> Float = if pos { 1.0 } else { -1.0 }
+
+fn mk_x_nonuniform(bh: Int, seq: Int, d: Int, q: fn(Float) -> Float) -> List[Float] = {
+  var xs: List[Float] = []
+  for h in range(0, bh) {
+    for r in range(0, seq) {
+      for c in range(0, d) {
+        let s = signum((h + r + c) % 2 == 0)
+        let mag = 0.25 + to_float((h * 7 + r * 5 + c * 3 + 1) % 29) * 0.125
+        xs = xs ++ [q(s * mag)]
+      }
+    }
+  }
+  xs
+}
+
+fn mk_const_trig(max_seq: Int, half_d: Int, cv: Float, sv: Float) -> (List[Float], List[Float]) =
+  (fill(max_seq * half_d, cv), fill(max_seq * half_d, sv))
+
+fn mk_e4_x(bh: Int, seq: Int, d: Int) -> List[Float] = {
+  let half_d = d / 2
+  var xs: List[Float] = []
+  for h in range(0, bh) {
+    for r in range(0, seq) {
+      for c in range(0, d) {
+        let v = if c < half_d {
+          0.25 * to_float(1 + ((h + r + c) % 11))
+        } else {
+          4.0 + 0.25 * to_float((h + r + c) % 11)
+        }
+        xs = xs ++ [v]
+      }
+    }
+  }
+  xs
+}
+
+fn mk_e5_trig(max_seq: Int, half_d: Int) -> (List[Float], List[Float]) = {
+  var cs: List[Float] = []
+  var sn: List[Float] = []
+  for p in range(0, max_seq) {
+    let q = p % 4
+    let cv = if q == 0 { 1.0 } else if q == 2 { -1.0 } else { 0.0 }
+    let sv = if q == 1 { 1.0 } else if q == 3 { -1.0 } else { 0.0 }
+    for _k in range(0, half_d) {
+      cs = cs ++ [cv]
+      sn = sn ++ [sv]
+    }
+  }
+  (cs, sn)
+}
+
+fn mk_e6_prec(bh: Int, seq: Int, d: Int, max_seq: Int, mode: String) -> (List[Float], List[Float], List[Float]) = {
+  let half_d = d / 2
+  let sv = if mode == "bf16->f32" { math.ldexp(1.0, -8) }
+  else if mode == "f16->f32" { math.ldexp(1.0, -11) }
+  else { math.ldexp(1.0, -12) }
+  (fill(bh * seq * d, 1.0), fill(max_seq * half_d, 1.0), fill(max_seq * half_d, sv))
+}
+
+fn mk_e6_trig(bh: Int, seq: Int, d: Int, max_seq: Int, interleaved: Bool) -> (List[Float], List[Float], List[Float]) = {
+  let half_d = d / 2
+  var xs: List[Float] = []
+  for _h in range(0, bh) {
+    for _r in range(0, seq) {
+      for c in range(0, d) {
+        let is_x0 = if interleaved { c % 2 == 0 } else { c < half_d }
+        xs = xs ++ [if is_x0 { 1.0 } else { 0.0 }]
+      }
+    }
+  }
+  let cv = 1.0 - math.ldexp(1.0, -9)
+  let sv = 0.5 + math.ldexp(1.0, -9)
+  (xs, fill(max_seq * half_d, cv), fill(max_seq * half_d, sv))
+}
+
+fn mk_e6_midpoint(bh: Int, seq: Int, d: Int, max_seq: Int, is_bf16: Bool, interleaved: Bool) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let half_d = d / 2
+  let p = if is_bf16 { 7 } else { 10 }
+  let ulp = math.ldexp(1.0, 0 - p)
+  let half = math.ldexp(1.0, -1 - p)
+  let eps = math.ldexp(1.0, -12)
+  var xs: List[Float] = []
+  for _h in range(0, bh) {
+    for _r in range(0, seq) {
+      if interleaved {
+        for k in range(0, half_d) {
+          let x0 = if k % 2 == 0 { 1.0 } else { 1.0 + ulp }
+          xs = xs ++ [x0, half]
+        }
+      } else {
+        for k in range(0, half_d) {
+          xs = xs ++ [if k % 2 == 0 { 1.0 } else { 1.0 + ulp }]
+        }
+        for _k in range(0, half_d) { xs = xs ++ [half] }
+      }
+    }
+  }
+  var cs: List[Float] = []
+  var sn: List[Float] = []
+  for r in range(0, max_seq) {
+    for k in range(0, half_d) {
+      let s = if k % 3 == 0 { 1.0 } else if k % 3 == 1 { 1.0 + eps } else { 1.0 - eps }
+      cs = cs ++ [1.0]
+      sn = sn ++ [if r % 2 == 0 { s } else { 0.0 - s }]
+    }
+  }
+  let (ref_f32, _e) = ref_rope(bh, seq, d, max_seq, interleaved, xs, cs, sn, 0)
+  let want = list.map(ref_f32, v => {
+    let b32 = narrow.f32_bits(narrow.round_f32(v))
+    if is_bf16 { narrow.bf16_of_bits(rn_bf16_bits_from_f32_bits(b32)) }
+    else { narrow.f16_of_bits(rn_f16_bits_from_f32_bits(b32)) }
+  })
+  (xs, cs, sn, want)
+}
+
+fn mk_general_x(bh: Int, seq: Int, d: Int, q: fn(Float) -> Float) -> List[Float] = {
+  var xs: List[Float] = []
+  for h in range(0, bh) {
+    for r in range(0, seq) {
+      for c in range(0, d) {
+        let s = signum((h * 3 + r + c) % 2 == 0)
+        let v = 0.25 + 1.75 * math.abs(math.sin(to_float(h * 29 + r * 17 + c * 11 + 3)))
+        xs = xs ++ [q(s * v)]
+      }
+    }
+  }
+  xs
+}
+
+fn mk_general_trig(max_seq: Int, d: Int) -> (List[Float], List[Float]) = {
+  let half_d = d / 2
+  let log_base = math.log(10000.0)
+  var inv_freq: List[Float] = []
+  for k in range(0, half_d) {
+    inv_freq = inv_freq ++ [math.exp((0.0 - 2.0 * to_float(k) / to_float(d)) * log_base)]
+  }
+  var cs: List[Float] = []
+  var sn: List[Float] = []
+  for p in range(0, max_seq) {
+    let pf = to_float(p)
+    for k in range(0, half_d) {
+      let th = pf * inv_freq[k]
+      cs = cs ++ [narrow.round_f32(math.cos(th))]
+      sn = sn ++ [narrow.round_f32(math.sin(th))]
+    }
+  }
+  (cs, sn)
+}
+
+# ---- typed device launch helpers ----
+
+fn rope_xi(bh: Int, seq: Int, d: Int, block_s: Int, interleaved: Bool) -> gpu.EntryArg =
+  if interleaved {
+    gpu.arg_in([bh, seq, d], [1, block_s, d], [Axis(0), Axis(1), Axis(2)])
+  } else {
+    gpu.arg_in([bh, seq, d], [1, block_s, d / 2], [Axis(0), Axis(1), Free])
+  }
+
+fn run_bf16_f32(kname: String, bh: Int, seq: Int, d: Int, block_s: Int, sent_rows: Int, poison: Int,
+  interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry5[BF16, F32, F32, I32, F32] = gpu.entry5(kname, rope_xi(bh, seq, d, block_s, interleaved),
+    gpu.arg_in_whole(), gpu.arg_in_whole(), gpu.arg_scalar(), gpu.arg_out([bh, seq, d], [1, block_s, d]), [])
+  let dx = upload_bf16(x, poison)?
+  let dc = upload_f32(cs, poison)?
+  let ds = upload_f32(sn, poison)?
+  let o = out_f32(bh * seq, sent_rows, d)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dc), gpu.buffer_arg(ds), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro {
+    check_readonly(kname, dl_bf16(dx)?, x, narrow.round_bf16)
+    check_readonly(kname, dl_f32(dc)?, cs, v => narrow.round_f32(v))
+    check_readonly(kname, dl_f32(ds)?, sn, v => narrow.round_f32(v))
+  }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dc)?
+  gpu.free(ds)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_f16_f32(kname: String, bh: Int, seq: Int, d: Int, block_s: Int, sent_rows: Int, poison: Int,
+  interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry5[F16, F32, F32, I32, F32] = gpu.entry5(kname, rope_xi(bh, seq, d, block_s, interleaved),
+    gpu.arg_in_whole(), gpu.arg_in_whole(), gpu.arg_scalar(), gpu.arg_out([bh, seq, d], [1, block_s, d]), [])
+  let dx = upload_f16(x, poison)?
+  let dc = upload_f32(cs, poison)?
+  let ds = upload_f32(sn, poison)?
+  let o = out_f32(bh * seq, sent_rows, d)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dc), gpu.buffer_arg(ds), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro {
+    check_readonly(kname, dl_f16(dx)?, x, narrow.round_f16)
+    check_readonly(kname, dl_f32(dc)?, cs, v => narrow.round_f32(v))
+    check_readonly(kname, dl_f32(ds)?, sn, v => narrow.round_f32(v))
+  }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dc)?
+  gpu.free(ds)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_f32_f32(kname: String, bh: Int, seq: Int, d: Int, block_s: Int, sent_rows: Int, poison: Int,
+  interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry5[F32, F32, F32, I32, F32] = gpu.entry5(kname, rope_xi(bh, seq, d, block_s, interleaved),
+    gpu.arg_in_whole(), gpu.arg_in_whole(), gpu.arg_scalar(), gpu.arg_out([bh, seq, d], [1, block_s, d]), [])
+  let dx = upload_f32(x, poison)?
+  let dc = upload_f32(cs, poison)?
+  let ds = upload_f32(sn, poison)?
+  let o = out_f32(bh * seq, sent_rows, d)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dc), gpu.buffer_arg(ds), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro {
+    check_readonly(kname, dl_f32(dx)?, x, v => narrow.round_f32(v))
+    check_readonly(kname, dl_f32(dc)?, cs, v => narrow.round_f32(v))
+    check_readonly(kname, dl_f32(ds)?, sn, v => narrow.round_f32(v))
+  }
+  let got = dl_f32(o)?
+  gpu.free(dx)?
+  gpu.free(dc)?
+  gpu.free(ds)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_bf16_bf16(kname: String, bh: Int, seq: Int, d: Int, block_s: Int, sent_rows: Int, poison: Int,
+  interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry5[BF16, F32, F32, I32, BF16] = gpu.entry5(kname, rope_xi(bh, seq, d, block_s, interleaved),
+    gpu.arg_in_whole(), gpu.arg_in_whole(), gpu.arg_scalar(), gpu.arg_out([bh, seq, d], [1, block_s, d]), [])
+  let dx = upload_bf16(x, poison)?
+  let dc = upload_f32(cs, poison)?
+  let ds = upload_f32(sn, poison)?
+  let o = out_bf16(bh * seq, sent_rows, d)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dc), gpu.buffer_arg(ds), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro {
+    check_readonly(kname, dl_bf16(dx)?, x, narrow.round_bf16)
+    check_readonly(kname, dl_f32(dc)?, cs, v => narrow.round_f32(v))
+    check_readonly(kname, dl_f32(ds)?, sn, v => narrow.round_f32(v))
+  }
+  let got = dl_bf16(o)?
+  gpu.free(dx)?
+  gpu.free(dc)?
+  gpu.free(ds)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+fn run_f16_f16(kname: String, bh: Int, seq: Int, d: Int, block_s: Int, sent_rows: Int, poison: Int,
+  interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu = {
+  let e: Entry5[F16, F32, F32, I32, F16] = gpu.entry5(kname, rope_xi(bh, seq, d, block_s, interleaved),
+    gpu.arg_in_whole(), gpu.arg_in_whole(), gpu.arg_scalar(), gpu.arg_out([bh, seq, d], [1, block_s, d]), [])
+  let dx = upload_f16(x, poison)?
+  let dc = upload_f32(cs, poison)?
+  let ds = upload_f32(sn, poison)?
+  let o = out_f16(bh * seq, sent_rows, d)?
+  gpu.launch_entry5(e, gpu.buffer_arg(dx), gpu.buffer_arg(dc), gpu.buffer_arg(ds), gpu.scalar_arg(i32.wrap(offset)), gpu.buffer_arg(o))?
+  gpu.sync()?
+  if check_ro {
+    check_readonly(kname, dl_f16(dx)?, x, narrow.round_f16)
+    check_readonly(kname, dl_f32(dc)?, cs, v => narrow.round_f32(v))
+    check_readonly(kname, dl_f32(ds)?, sn, v => narrow.round_f32(v))
+  }
+  let got = dl_f16(o)?
+  gpu.free(dx)?
+  gpu.free(dc)?
+  gpu.free(ds)?
+  gpu.free(o)?
+  Ok(got)
+}
+
+# ---- suite runner ----
+
+fn launch_one(mode: String, kname: String, bh: Int, seq: Int, d: Int, block_s: Int, sent_rows: Int, poison: Int,
+  interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int, check_ro: Bool) -> Result[List[Float], ForeignError] !Gpu =
+  match mode {
+    "bf16->f32" -> run_bf16_f32(kname, bh, seq, d, block_s, sent_rows, poison, interleaved, x, cs, sn, offset, check_ro)
+    "f16->f32" -> run_f16_f32(kname, bh, seq, d, block_s, sent_rows, poison, interleaved, x, cs, sn, offset, check_ro)
+    "f32->f32" -> run_f32_f32(kname, bh, seq, d, block_s, sent_rows, poison, interleaved, x, cs, sn, offset, check_ro)
+    "bf16->bf16" -> run_bf16_bf16(kname, bh, seq, d, block_s, sent_rows, poison, interleaved, x, cs, sn, offset, check_ro)
+    "f16->f16" -> run_f16_f16(kname, bh, seq, d, block_s, sent_rows, poison, interleaved, x, cs, sn, offset, check_ro)
+    _ -> panic("unknown rope mode ${mode}")
+  }
+
+fn q_in_fn(mode: String) -> fn(Float) -> Float = match mode {
+  "bf16->f32" -> narrow.round_bf16
+  "bf16->bf16" -> narrow.round_bf16
+  "f16->f32" -> narrow.round_f16
+  "f16->f16" -> narrow.round_f16
+  _ -> v => narrow.round_f32(v)
+}
+
+fn is_narrow_out(mode: String) -> Bool = mode == "bf16->bf16" || mode == "f16->f16"
+
+fn q_out_fn(mode: String) -> fn(Float) -> Float = match mode {
+  "bf16->bf16" -> narrow.round_bf16
+  "f16->f16" -> narrow.round_f16
+  _ -> v => narrow.round_f32(v)
+}
+
+fn offsets_for(sidx: Int) -> List[Int] = match sidx {
+  0 -> [0, 13, 127]
+  1 -> [0, 37]
+  2 -> [0, 257]
+  3 -> [0, 19]
+  4 -> [0, 192]
+  _ -> [0]
+}
+
+fn run_exact_ref(kname: String, mode: String, tag: String, bh: Int, seq: Int, d: Int, max_seq: Int, block_s: Int,
+  sent_rows: Int, poison: Int, interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int,
+  check_ro: Bool) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let (want, _e) = ref_rope(bh, seq, d, max_seq, interleaved, x, cs, sn, offset)
+  let got = launch_one(mode, kname, bh, seq, d, block_s, sent_rows, poison, interleaved, x, cs, sn, offset, check_ro)?
+  Ok(judge_exact(tag, bh, seq, d, sent_rows, got, want))
+}
+
+fn run_tol_ref(kname: String, mode: String, tag: String, bh: Int, seq: Int, d: Int, max_seq: Int, block_s: Int,
+  sent_rows: Int, poison: Int, interleaved: Bool, x: List[Float], cs: List[Float], sn: List[Float], offset: Int,
+  check_ro: Bool) -> Result[(Bool, String, Bool), ForeignError] !Gpu = {
+  let (want, env) = ref_rope(bh, seq, d, max_seq, interleaved, x, cs, sn, offset)
+  let got = launch_one(mode, kname, bh, seq, d, block_s, sent_rows, poison, interleaved, x, cs, sn, offset, check_ro)?
+  if is_narrow_out(mode) {
+    let (lo_d, hi_d) = narrow_bounds(want, env, q_out_fn(mode))
+    Ok(judge_interval(tag, bh, seq, d, sent_rows, got, want, lo_d, hi_d))
+  } else {
+    Ok(judge_env(tag, bh, seq, d, sent_rows, got, want, env))
+  }
+}
+
+fn check_e4_separation(bh: Int, seq: Int, d: Int, max_seq: Int, x: List[Float], cs: List[Float], sn: List[Float]) -> Unit = {
+  let (wh, _eh) = ref_rope(bh, seq, d, max_seq, false, x, cs, sn, 0)
+  let (wi, _ei) = ref_rope(bh, seq, d, max_seq, true, x, cs, sn, 0)
+  for i in range(0, len(wh)) {
+    require(wh[i] != wi[i], "E4 Half-Split and Interleaved collided at lane ${i}")
+  }
+}
+
+fn run_kernel_cases(kname: String, layout: String, mode: String, sidx: Int, bh: Int, seq: Int, d: Int, max_seq: Int,
+  block_s: Int, interleaved: Bool) -> Result[List[(Bool, String, Bool)], ForeignError] !Gpu = {
+  let half_d = d / 2
+  let sent_rows = sent_rows_for(bh, seq, block_s)
+  let poison = imax(POISON_FLOOR, pow2_at_least(imax(bh * seq * d, max_seq * half_d)))
+  let base = "rope ${layout} ${mode} shape=${sidx} ${bh}x${seq}x${d}"
+  let q_in = q_in_fn(mode)
+  let x_nu = mk_x_nonuniform(bh, seq, d, q_in)
+  var out: List[(Bool, String, Bool)] = []
+  let (c1, s1) = mk_const_trig(max_seq, half_d, 1.0, 0.0)
+  out = out ++ [run_exact_ref(kname, mode, "${base} e1", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, x_nu, c1, s1, 0, true)?]
+  if sidx == 0 || sidx == 1 || sidx == 4 || sidx == 6 {
+    let (c2, s2) = mk_const_trig(max_seq, half_d, 0.0, 1.0)
+    out = out ++ [run_exact_ref(kname, mode, "${base} e2", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, x_nu, c2, s2, 0, false)?]
+  }
+  if sidx == 0 || sidx == 1 {
+    let (c3, s3) = mk_const_trig(max_seq, half_d, -1.0, 0.0)
+    out = out ++ [run_exact_ref(kname, mode, "${base} e3", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, x_nu, c3, s3, 0, false)?]
+    let x4 = mk_e4_x(bh, seq, d)
+    let (c4, s4) = mk_const_trig(max_seq, half_d, 0.75, 0.5)
+    if sidx == 0 { check_e4_separation(bh, seq, d, max_seq, x4, c4, s4) }
+    out = out ++ [run_exact_ref(kname, mode, "${base} e4", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, x4, c4, s4, 0, false)?]
+  }
+  let (c5, s5) = mk_e5_trig(max_seq, half_d)
+  for off in offsets_for(sidx) {
+    out = out ++ [run_exact_ref(kname, mode, "${base} e5-off${off}", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, x_nu, c5, s5, off, false)?]
+  }
+  if not is_narrow_out(mode) && (sidx == 0 || sidx == 1) {
+    let (x6, c6, s6) = mk_e6_prec(bh, seq, d, max_seq, mode)
+    out = out ++ [run_exact_ref(kname, mode, "${base} e6-prec", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, x6, c6, s6, 0, false)?]
+    let (xt, ct, st) = mk_e6_trig(bh, seq, d, max_seq, interleaved)
+    out = out ++ [run_exact_ref(kname, mode, "${base} e6-trig", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, xt, ct, st, 0, false)?]
+  }
+  if is_narrow_out(mode) && sidx == 0 {
+    let (xm, cm, sm, wm) = mk_e6_midpoint(bh, seq, d, max_seq, mode == "bf16->bf16", interleaved)
+    let got_m = launch_one(mode, kname, bh, seq, d, block_s, sent_rows, poison, interleaved, xm, cm, sm, 0, false)?
+    out = out ++ [judge_exact("${base} e6-midpoint", bh, seq, d, sent_rows, got_m, wm)]
+  }
+  let xg = mk_general_x(bh, seq, d, q_in)
+  let (cg, sg) = mk_general_trig(max_seq, d)
+  out = out ++ [run_tol_ref(kname, mode, "${base} general-off0", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, xg, cg, sg, 0, true)?]
+  let offs = offsets_for(sidx)
+  let last_off = offs[len(offs) - 1]
+  if last_off > 0 && (sidx == 0 || sidx == 1 || sidx == 2 || sidx == 4) {
+    out = out ++ [run_tol_ref(kname, mode, "${base} general-off${last_off}", bh, seq, d, max_seq, block_s, sent_rows, poison, interleaved, xg, cg, sg, last_off, false)?]
+  }
+  Ok(out)
+}
+
+# ---- CLI entry and cubin manifest ----
+
+type KSpec = { name: String, layout: String, mode: String, sidx: Int }
+type KRec = { spec: KSpec, bh: Int, seq: Int, d: Int, max_seq: Int, block_s: Int, interleaved: Bool }
+
+fn read_cubin(path: String) -> Bytes !io =
+  match io.with_fs_real(() => io.read_bytes(path)) {
+    Ok(b) -> b
+    Err(e) -> panic("rope_diff: cannot read ${path}: ${e.message}")
+  }
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("rope_diff: not a number: ${s}")
+}
+
+fn spec_of(layout: String, mode: String, tag: String, sidx: Int) -> KSpec =
+  KSpec { name = "rope_${layout}_${tag}_s${sidx}", layout = layout, mode = mode, sidx = sidx }
+
+fn expected_specs() -> List[KSpec] = {
+  var ss: List[KSpec] = []
+  for layout in ["half", "interleaved"] {
+    for i in [0, 1, 2, 3, 4, 5, 6] { ss = ss ++ [spec_of(layout, "bf16->f32", "bf16_f32", i)] }
+    for i in [0, 1, 4] { ss = ss ++ [spec_of(layout, "f16->f32", "f16_f32", i)] }
+    for i in [1, 3, 5] { ss = ss ++ [spec_of(layout, "f32->f32", "f32_f32", i)] }
+    for i in [0, 1, 6] { ss = ss ++ [spec_of(layout, "bf16->bf16", "bf16_bf16", i)] }
+    for i in [0, 4] { ss = ss ++ [spec_of(layout, "f16->f16", "f16_f16", i)] }
+  }
+  ss
+}
+
+fn run_all_recs(recs: List[KRec]) -> Result[List[(Bool, String, Bool)], ForeignError] !Gpu = {
+  var lines: List[(Bool, String, Bool)] = []
+  for rec in recs {
+    let part = run_kernel_cases(rec.spec.name, rec.spec.layout, rec.spec.mode, rec.spec.sidx,
+      rec.bh, rec.seq, rec.d, rec.max_seq, rec.block_s, rec.interleaved)?
+    lines = lines ++ part
+  }
+  Ok(lines)
+}
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  let specs = expected_specs()
+  if len(ps) != 1 + len(specs) * 7 {
+    io.eprintln("usage: rope_diff <arch> then, per kernel, <cubin> <layout> <bh> <seq> <head_dim> <max_seq> <block_s>")
+    io.exit(2)
+  }
+  var kernels: Map[String, Bytes] = map.empty()
+  var recs: List[KRec] = []
+  for i in range(0, len(specs)) {
+    let base = 1 + i * 7
+    let layout = ps[base + 1]
+    let bh = int_arg(ps[base + 2])
+    let seq = int_arg(ps[base + 3])
+    let d = int_arg(ps[base + 4])
+    let max_seq = int_arg(ps[base + 5])
+    let block_s = int_arg(ps[base + 6])
+    require(layout == specs[i].layout, "layout receipt mismatch for ${specs[i].name}")
+    kernels = map.insert(kernels, specs[i].name, read_cubin(ps[base]))
+    recs = recs ++ [KRec { spec = specs[i], bh = bh, seq = seq, d = d, max_seq = max_seq, block_s = block_s,
+      interleaved = layout == "interleaved" }]
+  }
+  let rlist = recs
+  let result: Result[List[(Bool, String, Bool)], ForeignError] = gpu.with_gpu_real(kernels, () => run_all_recs(rlist))
+  let lines = match result {
+    Ok(v) -> v
+    Err(e) -> panic("rope device refused: ${e}")
+  }
+  println("  arch ${ps[0]} sentinel-rows>=${SENT_ROWS}")
+  var failures = 0
+  var exact = 0
+  var tolerance = 0
+  for (ok, line, is_exact) in lines {
+    println("${if ok { "PASS" } else { "FAIL" }} ${line}")
+    if not ok { failures = failures + 1 }
+    if is_exact { exact = exact + 1 } else { tolerance = tolerance + 1 }
+  }
+  println("tiers exact=${exact} tolerance=${tolerance}")
+  println("tile-gpu-diff: ${if failures == 0 { "pass" } else { "fail" }}")
+  if failures != 0 { io.exit(1) }
+})
