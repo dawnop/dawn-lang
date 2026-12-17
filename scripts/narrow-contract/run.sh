@@ -85,7 +85,36 @@ python3 "$here/gen.py" --check || fail "the corpus is not what gen.py generates"
 
 # ---------------------------------------------------------------- toolchain
 
+detect_jobs() {
+  local raw="${DAWN_NARROW_JOBS:-${NARROW_JOBS:-}}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_NARROW_JOBS/NARROW_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_NARROW_JOBS/NARROW_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+jobs_max="$(detect_jobs)"
+
 "$root/bin/dawn" --version > /dev/null
+head_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+head_jar="$root/build/dawn-selfhost.jar"
+head_cli="$work/head-cli"
+printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+  "$head_java" "$head_jar" > "$head_cli"
+chmod +x "$head_cli"
 
 # The runtime is compiled once; every native build below links this object.
 rt_obj="$work/dawn_rt.o"
@@ -100,31 +129,21 @@ fork_std() { # dst
 }
 
 run_jvm() { # stddir, out
-  "$root/bin/dawn" run --std "$1" "$program" > "$2" 2> "$2.err"
+  "$head_cli" run --std "$1" "$program" > "$2" 2> "$2.err"
 }
 
 run_native() { # stddir, out
   local stddir="$1" out="$2"
-  "$root/bin/dawn" __emitc --std "$stddir" "$program" -o "$out.c" > "$out.emit" 2>&1 ||
+  "$head_cli" __emitc --std "$stddir" "$program" -o "$out.c" > "$out.emit" 2>&1 ||
     { cat "$out.emit" >&2; fail "native emit failed"; }
   "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -I "$root/runtime/c" -o "$out.bin" "$out.c" "$rt_obj" -lm > "$out.cc" 2>&1 ||
     { cat "$out.cc" >&2; fail "native compile failed"; }
   "$out.bin" > "$out" 2> "$out.err"
+  rm -f "$out.bin"
 }
 
-# ---------------------------------------------------------------- contract
-
-fork_std "$work/std-clean"
-run_jvm "$work/std-clean" "$work/clean.jvm" || { cat "$work/clean.jvm.err" >&2; fail "the corpus does not run on the JVM"; }
-cmp -s "$expect" "$work/clean.jvm" || { diff "$expect" "$work/clean.jvm" >&2 || true; fail "JVM output differs from narrow_round.expect"; }
-echo "PASS  contract: jvm matches the oracle ($(grep -c ' cases, ' "$work/clean.jvm") sections)"
-
-run_native "$work/std-clean" "$work/clean.native" || { cat "$work/clean.native.err" >&2; fail "the corpus does not run natively"; }
-cmp -s "$expect" "$work/clean.native" || { diff "$expect" "$work/clean.native" >&2 || true; fail "native output differs from narrow_round.expect"; }
-echo "PASS  contract: native matches the oracle"
-
-# ---------------------------------------------------------------- mutants
+# ---------------------------------------------------------------- contract + mutants
 
 # The owning section's summary line must report a non-zero count on both
 # backends. The program must have run to completion on both (the `total:`
@@ -146,7 +165,15 @@ expect_red() { # name, owner, jvm-out, native-out
   echo "PASS  mutant: $name ('$owner' turned red on both backends; $moved section(s) moved)"
 }
 
-mutant() { # name, owner
+fork_std "$work/std-clean"
+
+# Prepare each mutant's forked std up front, then schedule clean + the 14
+# independent (mutant, jvm) and (mutant, native) legs in one bounded worker pool
+# so all 4 cores stay full from start to finish. Clean contract verdicts are
+# checked first, followed by mutants in exact declaration order.
+mutant_names=()
+mutant_owners=()
+prepare_mutant() { # name, owner
   local name="$1" owner="$2"
   local stddir="$work/$name/std"
   mkdir -p "$work/$name"
@@ -156,68 +183,123 @@ mutant() { # name, owner
   # Rewrite the registered anchor in the forked std, or fail.
   python3 "$here/mutate.py" "$name" "$work/$name"
   after=$(digest "$stddir/narrow.dawn")
-  echo "      $name: std/narrow.dawn md5 $before -> $after"
-  run_jvm "$stddir" "$work/$name.jvm" || { cat "$work/$name.jvm.err" >&2; fail "$name mutant did not compile and run on the JVM"; }
-  run_native "$stddir" "$work/$name.native" || { cat "$work/$name.native.err" >&2; fail "$name mutant did not compile and run natively"; }
-  expect_red "$name" "$owner" "$work/$name.jvm" "$work/$name.native"
-}
-
-# The mutants are independent (each has its own std copy and output files),
-# and each costs a JVM run and a native build of the whole corpus, the C
-# compile of which is one single-threaded cc over ~100k lines. So they run
-# side by side, at most NARROW_JOBS at a time (default 3), each into a log of
-# its own; the logs are printed and judged in the order the mutants are
-# listed, so the output reads the same as a sequential run.
-jobs_max="${NARROW_JOBS:-3}"
-queue=()
-pids=()
-
-reap_oldest() {
-  local name="${queue[0]}" pid="${pids[0]}"
-  queue=("${queue[@]:1}")
-  pids=("${pids[@]:1}")
-  local rc=0
-  wait "$pid" || rc=$?
-  cat "$work/$name.log"
-  [ "$rc" -eq 0 ] || fail "$name mutant: see above"
-}
-
-spawn() { # name, owner
-  while [ "${#pids[@]}" -ge "$jobs_max" ]; do reap_oldest; done
-  ( mutant "$1" "$2" ) > "$work/$1.log" 2>&1 &
-  queue+=("$1")
-  pids+=("$!")
+  printf '      %s: std/narrow.dawn md5 %s -> %s\n' "$name" "$before" "$after" > "$work/$name.md5"
+  mutant_names+=("$name")
+  mutant_owners+=("$owner")
 }
 
 # 1. Ties away from zero instead of to even. A midpoint with an even
 #    significand below it now goes up.
-spawn ties-away "bf16 round ties"
+prepare_mutant ties-away "bf16 round ties"
 
 # 2. No subnormal clamp: below emin the quantum keeps shrinking with the
 #    exponent, so a tiny value keeps all p bits instead of landing on the
 #    grid.
-spawn no-subnormal-clamp "bf16 round subnormal"
+prepare_mutant no-subnormal-clamp "bf16 round subnormal"
 
 # 3. The overflow threshold one binade too high: a value that should round
 #    to infinity rounds to 2^128 instead.
-spawn emax-off-by-one "bf16 round overflow"
+prepare_mutant emax-off-by-one "bf16 round overflow"
 
 # 4. NearestAway takes the smaller magnitude on a tie: the tie cells of the
 #    mode section, and nothing else, disagree.
-spawn away-ties-down "bf16 mode NearestAway"
+prepare_mutant away-ties-down "bf16 mode NearestAway"
 
 # 5. Down and Up swapped, both the step and the overflow saturation (#378).
 #    Every inexact cell of either sign moves, and so do the overflow cells.
-spawn directed-swap "bf16 mode Down"
+prepare_mutant directed-swap "bf16 mode Down"
 
 # 6. Up steps a positive value that is already on the grid: the on-grid
 #    cells of the mode section, through round_f32's `mode` argument.
-spawn up-extra-ulp "f32 mode Up"
+prepare_mutant up-extra-ulp "f32 mode Up"
 
 # 7. Down ignores the sign and rounds a positive inexact value away from
 #    zero, the way it must round a negative one.
-spawn down-ignores-sign "f32 mode Down"
+prepare_mutant down-ignores-sign "f32 mode Down"
 
-while [ "${#pids[@]}" -gt 0 ]; do reap_oldest; done
+pids=()
+pool_running=0
+pool_launch() {
+  if [ "$jobs_max" -le 1 ]; then
+    "$@" || true
+    return
+  fi
+  while [ "$pool_running" -ge "$jobs_max" ]; do
+    wait -n || true
+    pool_running=$((pool_running - 1))
+  done
+  "$@" &
+  pids+=("$!")
+  pool_running=$((pool_running + 1))
+}
+
+run_clean_jvm_leg() {
+  local rc=0
+  run_jvm "$work/std-clean" "$work/clean.jvm" || rc=$?
+  printf '%s\n' "$rc" > "$work/clean.jvm.rc"
+}
+
+run_clean_native_leg() {
+  local rc=0
+  run_native "$work/std-clean" "$work/clean.native" > "$work/clean.native.log" 2>&1 || rc=$?
+  printf '%s\n' "$rc" > "$work/clean.native.rc"
+}
+
+run_mutant_jvm_leg() { # name
+  local name="$1" rc=0
+  run_jvm "$work/$name/std" "$work/$name.jvm" || rc=$?
+  printf '%s\n' "$rc" > "$work/$name.jvm.rc"
+}
+
+run_mutant_native_leg() { # name
+  local name="$1" rc=0
+  run_native "$work/$name/std" "$work/$name.native" > "$work/$name.native.log" 2>&1 || rc=$?
+  printf '%s\n' "$rc" > "$work/$name.native.rc"
+}
+
+# Schedule clean + heavier native legs first (LPT), then JVM legs.
+pool_launch run_clean_native_leg
+for name in "${mutant_names[@]}"; do
+  pool_launch run_mutant_native_leg "$name"
+done
+pool_launch run_clean_jvm_leg
+for name in "${mutant_names[@]}"; do
+  pool_launch run_mutant_jvm_leg "$name"
+done
+for pid in "${pids[@]}"; do
+  wait "$pid" || true
+done
+pids=()
+
+if [ ! -f "$work/clean.jvm.rc" ] || [ "$(cat "$work/clean.jvm.rc")" != 0 ]; then
+  [ -f "$work/clean.jvm.err" ] && cat "$work/clean.jvm.err" >&2
+  fail "the corpus does not run on the JVM"
+fi
+cmp -s "$expect" "$work/clean.jvm" || { diff "$expect" "$work/clean.jvm" >&2 || true; fail "JVM output differs from narrow_round.expect"; }
+echo "PASS  contract: jvm matches the oracle ($(grep -c ' cases, ' "$work/clean.jvm") sections)"
+
+if [ ! -f "$work/clean.native.rc" ] || [ "$(cat "$work/clean.native.rc")" != 0 ]; then
+  [ -f "$work/clean.native.log" ] && cat "$work/clean.native.log" >&2
+  [ -f "$work/clean.native.err" ] && cat "$work/clean.native.err" >&2
+  fail "the corpus does not run natively"
+fi
+cmp -s "$expect" "$work/clean.native" || { diff "$expect" "$work/clean.native" >&2 || true; fail "native output differs from narrow_round.expect"; }
+echo "PASS  contract: native matches the oracle"
+
+for idx in "${!mutant_names[@]}"; do
+  name="${mutant_names[$idx]}"
+  owner="${mutant_owners[$idx]}"
+  cat "$work/$name.md5"
+  if [ ! -f "$work/$name.jvm.rc" ] || [ "$(cat "$work/$name.jvm.rc")" != 0 ]; then
+    [ -f "$work/$name.jvm.err" ] && cat "$work/$name.jvm.err" >&2
+    fail "$name mutant did not compile and run on the JVM"
+  fi
+  if [ ! -f "$work/$name.native.rc" ] || [ "$(cat "$work/$name.native.rc")" != 0 ]; then
+    [ -f "$work/$name.native.log" ] && cat "$work/$name.native.log" >&2
+    [ -f "$work/$name.native.err" ] && cat "$work/$name.native.err" >&2
+    fail "$name mutant did not compile and run natively"
+  fi
+  expect_red "$name" "$owner" "$work/$name.jvm" "$work/$name.native"
+done
 
 echo "narrow contract ok"

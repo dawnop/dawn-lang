@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+
+_LOG = threading.local()
+
+
+def emit_line(line: str) -> None:
+    buf = getattr(_LOG, "lines", None)
+    if buf is None:
+        print(line)
+    else:
+        buf.append(line)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -84,7 +96,7 @@ def require_green(name: str, result: subprocess.CompletedProcess[str]) -> None:
         raise AssertionError(
             f"{name} should pass; stdout={result.stdout!r}; stderr={result.stderr!r}"
         )
-    print(f"PASS  {name}")
+    emit_line(f"PASS  {name}")
 
 
 def require_red(
@@ -96,7 +108,7 @@ def require_red(
             f"{name} should fail with {fragment!r}; exit={result.returncode}; "
             f"output={output!r}"
         )
-    print(f"PASS  {name} turns the contract red")
+    emit_line(f"PASS  {name} turns the contract red")
 
 
 def compiler_controls() -> None:
@@ -189,13 +201,36 @@ def background_cleanup_control() -> None:
             time.sleep(0.01)
         if process_alive(process_id):
             raise AssertionError(f"background descendant {process_id} survived cleanup")
-        print("PASS  normal-return cleanup leaves no background descendant")
+        emit_line("PASS  normal-return cleanup leaves no background descendant")
+
+
+def _run_group(fn) -> list[str]:
+    buf: list[str] = []
+    _LOG.lines = buf
+    try:
+        fn()
+    finally:
+        _LOG.lines = None
+    return buf
 
 
 def main() -> int:
-    compiler_controls()
-    targeted_mode_controls()
-    background_cleanup_control()
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus = os.cpu_count() or 1
+    workers = max(1, min(cpus, 3))
+    groups = [compiler_controls, targeted_mode_controls, background_cleanup_control]
+    if workers <= 1:
+        for fn in groups:
+            fn()
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_run_group, fn) for fn in groups]
+            outputs = [future.result() for future in futures]
+        for lines in outputs:
+            for line in lines:
+                print(line)
     print("OK: example main contract self-test")
     return 0
 
