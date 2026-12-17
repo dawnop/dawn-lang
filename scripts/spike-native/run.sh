@@ -251,7 +251,7 @@ run_corpus() {
   # worth agreeing on. An entry with a <name>.stdin reads that file instead
   # (see feed).
   feed "$name" "$work/$name.jvm" "$work/$name.jvm.err" \
-    "$root/bin/dawn" run --std "$stdcopy" "$prog" "${jvm_tail[@]}" || jvm_rc=$?
+    "$dawn_cmd" run --std "$stdcopy" "$prog" "${jvm_tail[@]}" || jvm_rc=$?
   if [ "$jvm_rc" -ne 0 ] && [ "$fatal_ok" -eq 0 ]; then
     verdict "$name:jvm-run" bad "$(cat "$work/$name.jvm.err")"
     jvm_ran=0
@@ -280,7 +280,7 @@ run_corpus() {
   # compile silences six real checks, and this is what stops that from being
   # green -- the emitter has to actually say no.
   if [ -f "$here/$name.jvm-only" ]; then
-    if "$root/bin/dawn" __emitc --std "$stdcopy" "$prog" -o "$work/$name.c" \
+    if "$dawn_cmd" __emitc --std "$stdcopy" "$prog" -o "$work/$name.c" \
       >"$work/$name.emitc" 2>&1; then
       verdict "$name:jvm-only" bad \
         "$name.jvm-only says the native backend refuses this program, and it did not"
@@ -289,7 +289,7 @@ run_corpus() {
     return 0
   fi
 
-  if "$root/bin/dawn" __emitc --std "$stdcopy" "$prog" -o "$work/$name.c" \
+  if "$dawn_cmd" __emitc --std "$stdcopy" "$prog" -o "$work/$name.c" \
     >"$work/$name.emitc" 2>&1; then
     verdict "$name:emitc" ok
   else
@@ -315,7 +315,7 @@ run_corpus() {
     -Wno-unused-variable -Wno-unused-but-set-variable \
     -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
     -I "$root/runtime/c" \
-    -o "$work/$name.bin" "$work/$name.c" "$root/runtime/c/dawn_rt.c" -lm \
+    -o "$work/$name.bin" "$work/$name.c" "$rt_obj" -lm \
     >"$work/$name.cc" 2>&1; then
     verdict "$name:cc" ok
   else
@@ -327,6 +327,7 @@ run_corpus() {
   nat_rc=0
   feed "$name" "$work/$name.native" "$work/$name.native.err" \
     "$work/$name.bin" "${prog_args[@]}" || nat_rc=$?
+  rm -f "$work/$name.bin"
 
   # -O0 so the report names the Dawn function rather than whatever it was
   # inlined into; the answer is not being checked here, only the memory.
@@ -334,11 +335,12 @@ run_corpus() {
     if "$cc_bin" -std=c11 -g -O0 -fno-omit-frame-pointer -fwrapv -fexceptions \
       -fno-strict-aliasing -ffp-contract=off -fsanitize=address -pthread \
       -I "$root/runtime/c" \
-      -o "$work/$name.asan" "$work/$name.c" "$root/runtime/c/dawn_rt.c" -lm \
+      -o "$work/$name.asan" "$work/$name.c" "$rt_asan_obj" -lm \
       >"$work/$name.asan.cc" 2>&1; then
       asan_rc=0
       ASAN_OPTIONS=detect_leaks=1 feed "$name" /dev/null "$work/$name.asan.err" \
         "$work/$name.asan" "${prog_args[@]}" || asan_rc=$?
+      rm -f "$work/$name.asan"
       # LeakSanitizer prints its own banner, and a program that already
       # exits 1 (the panic corpus) would hide a leak behind a matching code
       if [ "$asan_rc" -eq "$nat_rc" ] &&
@@ -417,6 +419,9 @@ if [ "${SPIKE_WORKER:-}" = 1 ]; then
   work="$SPIKE_WORK"
   stdcopy="$work/std"
   asan_ok="$SPIKE_ASAN"
+  dawn_cmd="$SPIKE_DAWN"
+  rt_obj="$SPIKE_RT_O"
+  rt_asan_obj="$SPIKE_RT_ASAN_O"
   wname="$(basename "$1" .dawn)"
   exec >"$work/logs/$wname.log" 2>&1
   run_corpus "$1"
@@ -525,7 +530,44 @@ fi
 # rebuild on stderr, and stderr is compared now. It is also what keeps the
 # pool below from racing: `bin/dawn` rebuilds when the source stamp moved, and
 # N workers starting on a cold build/ would all rebuild into the same jar.
+# Once warmed, invoke the built JAR directly on bin/dawn's JDK with C1-only
+# JIT (-XX:TieredStopAtLevel=1) to skip repeating the launcher's SHA-256 stamp
+# and avoid C2 compiler-thread contention across 4 parallel workers; user
+# programs spawned by `dawn run` still keep child_java_cmd()'s exact flags.
 "$root/bin/dawn" --version > /dev/null
+head_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+head_jar="$root/build/dawn-selfhost.jar"
+dawn_cmd="$work/head-cli"
+printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+  "$head_java" "$head_jar" > "$dawn_cmd"
+chmod +x "$dawn_cmd"
+
+# Precompile the shared C runtime once per flag set (O2 and ASan) in $work/rt
+# rather than recompiling the 6,200-line runtime/c/dawn_rt.c ~400 times.
+# Flags match the per-entry link invocations verbatim, including -Werror.
+mkdir -p "$work/rt"
+rt_obj="$work/rt/dawn_rt.o"
+rt_asan_obj="$work/rt/dawn_rt.asan.o"
+if ! "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  -Wall -Wextra -Werror \
+  -Wno-unused-variable -Wno-unused-but-set-variable \
+  -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
+  -I "$root/runtime/c" -c "$root/runtime/c/dawn_rt.c" -o "$rt_obj" \
+  >"$work/rt/dawn_rt.cc" 2>&1; then
+  cat "$work/rt/dawn_rt.cc" >&2
+  echo "FAIL  runtime/c/dawn_rt.c did not compile under -O2 -Werror" >&2
+  exit 1
+fi
+if [ "$asan_ok" -eq 1 ]; then
+  if ! "$cc_bin" -std=c11 -g -O0 -fno-omit-frame-pointer -fwrapv -fexceptions \
+    -fno-strict-aliasing -ffp-contract=off -fsanitize=address -pthread \
+    -I "$root/runtime/c" -c "$root/runtime/c/dawn_rt.c" -o "$rt_asan_obj" \
+    >"$work/rt/dawn_rt.asan.cc" 2>&1; then
+    cat "$work/rt/dawn_rt.asan.cc" >&2
+    echo "FAIL  runtime/c/dawn_rt.c did not compile under -fsanitize=address" >&2
+    exit 1
+  fi
+fi
 
 # std, plus stdext/raw.dawn -- the backend primitives std wraps, under names a
 # corpus program may write. `io_*`, `bytes_at` and the decoders are std-only
@@ -547,15 +589,28 @@ echo raw >> "$stdcopy/modules.txt"
 # heap ceiling, and peak RSS tracks that ceiling rather than the workload (see
 # bin/dawn's note), so the memory bill is jobs x ~1.2 GiB and nothing else
 # caps it. Four is the public runner's width and about 5 GiB here; a 16-core
-# laptop asking for 16 would be asking for ~19 GiB. SPIKE_JOBS overrides, and
-# SPIKE_JOBS=1 is the serial harness this used to be -- useful when a failure
-# has to be read without other workers' output around it.
-jobs="${SPIKE_JOBS:-}"
-if [ -z "$jobs" ]; then
-  jobs="$( (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1) )"
+# laptop asking for 16 would be asking for ~19 GiB. DAWN_SPIKE_NATIVE_JOBS or
+# SPIKE_JOBS overrides, and SPIKE_JOBS=1 is the serial harness this used to be
+# -- useful when a failure has to be read without other workers' output around it.
+jobs="${DAWN_SPIKE_NATIVE_JOBS:-${SPIKE_JOBS:-}}"
+if [ -n "$jobs" ]; then
+  case "$jobs" in
+    ''|*[!0-9]*) echo "error: DAWN_SPIKE_NATIVE_JOBS/SPIKE_JOBS must be a positive integer: $jobs" >&2; exit 2 ;;
+  esac
+  if [ "$jobs" -lt 1 ]; then
+    echo "error: DAWN_SPIKE_NATIVE_JOBS/SPIKE_JOBS must be >= 1: $jobs" >&2
+    exit 2
+  fi
+else
+  if command -v python3 >/dev/null 2>&1; then
+    jobs="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 1)"
+  else
+    jobs="$( (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1) )"
+  fi
   # an `if`, not `[ ... ] && jobs=4`: as the last command of this block a
   # false test would be the block's status, and `set -e` would take the script
   if [ "$jobs" -gt 4 ]; then jobs=4; fi
+  if [ "$jobs" -lt 1 ]; then jobs=1; fi
 fi
 if [ "$shard_total" -gt 1 ]; then
   echo "corpus: ${#progs[@]} entries, $jobs at a time (shard $shard_index/$shard_total of ${#corpus[@]})"
@@ -563,16 +618,43 @@ else
   echo "corpus: ${#progs[@]} entries, $jobs at a time"
 fi
 
+# Schedule largest corpus entries (project directories and large .dawn files
+# like narrow_round) first (LPT) so tail stragglers do not idle workers.
+# Transcript replay below still iterates "${progs[@]}" in exact matrix order.
+dispatch_progs=()
+if [ "$jobs" -gt 1 ] && [ "${#progs[@]}" -gt 1 ] && command -v python3 >/dev/null 2>&1; then
+  while IFS= read -r -d '' p; do
+    dispatch_progs+=("$p")
+  done < <(python3 -c '
+import os, pathlib, sys
+def weight(arg):
+    p = pathlib.Path(arg)
+    if p.is_dir():
+        return (1, sum(f.stat().st_size for f in p.rglob("*.dawn") if f.is_file()))
+    try:
+        return (0, p.stat().st_size)
+    except OSError:
+        return (0, 0)
+items = sorted(sys.argv[1:], key=weight, reverse=True)
+out = sys.stdout.buffer
+for item in items:
+    out.write(item.encode("utf-8") + b"\0")
+' "${progs[@]}")
+else
+  dispatch_progs=("${progs[@]}")
+fi
+
 # Order is restored below, so this only has to finish; it does not have to
 # finish in sequence. xargs' own status is a second net under the per-entry
 # .rc files -- 123 when a worker exited 1-125, 125 when one was killed by a
 # signal -- and neither replaces the other: xargs cannot say *which* entry,
 # and the .rc scan cannot see a worker that never started.
-export SPIKE_WORKER=1 SPIKE_WORK="$work" SPIKE_ASAN="$asan_ok"
+export SPIKE_WORKER=1 SPIKE_WORK="$work" SPIKE_ASAN="$asan_ok" \
+  SPIKE_DAWN="$dawn_cmd" SPIKE_RT_O="$rt_obj" SPIKE_RT_ASAN_O="$rt_asan_obj"
 xargs_rc=0
-printf '%s\0' "${progs[@]}" |
+printf '%s\0' "${dispatch_progs[@]}" |
   xargs -0 -n1 -P "$jobs" "$self" || xargs_rc=$?
-unset SPIKE_WORKER SPIKE_WORK SPIKE_ASAN
+unset SPIKE_WORKER SPIKE_WORK SPIKE_ASAN SPIKE_DAWN SPIKE_RT_O SPIKE_RT_ASAN_O
 
 # Replay in corpus order: the transcript a reader compares against the last one
 # must not depend on which worker finished first.
