@@ -172,6 +172,33 @@ fn want(p: P, st: St, k: TokKind, what: String) -> PR[Token] =
     Err((st, perr_bar(p, st, "expected " ++ what ++ ", found " ++ found_tok(cur(p, st)))))
   }
 
+## True when `t` is one of the lexer's hard reserved keywords (single source of
+## truth in `token.keyword`). Comparing `k == t.kind` guarantees a string or
+## other non-keyword token whose text matches a keyword is never misclassified.
+fn is_keyword_tok(t: Token) -> Bool =
+  match keyword(t.text) {
+    Some(k) -> k == t.kind
+    None -> false
+  }
+
+fn reserved_word_err(p: P, st: St, role: String) -> Diag = {
+  let t = cur(p, st)
+  pd_h("`" ++ t.text ++ "` is a reserved word and cannot be used as " ++ role,
+    t.lo, t.hi,
+    "rename it to a non-keyword, such as `" ++ t.text ++ "_val`")
+}
+
+## Expect an `IDENT` in a binding position, naming reserved words explicitly
+## instead of reporting a generic "expected ..." message (#1077).
+fn want_binding(p: P, st: St, what: String, role: String) -> PR[Token] =
+  if at_kind(p, st, IDENT) {
+    Ok(adv(p, st))
+  } else if is_keyword_tok(cur(p, st)) {
+    Err((st, reserved_word_err(p, st, role)))
+  } else {
+    Err((st, perr_bar(p, st, "expected " ++ what ++ ", found " ++ found_tok(cur(p, st)))))
+  }
+
 ## `perr`, plus the one hint a line-leading `|` needs wherever it stops the
 ## parse. Such a bar is a pattern alternative and never continues a bitwise or
 ## (see `bor_expr`), so the likeliest author of this error wrapped a bitwise or
@@ -1714,7 +1741,7 @@ fn typed_params(p: P, st: St, what: String) -> PR[List[Param]] = {
   var params: List[Param] = []
   var st1 = skip_nl(p, st)
   while not at_kind(p, st1, RPAREN) {
-    let (st2, n) = want(p, st1, IDENT, "a parameter name")?
+    let (st2, n) = want_binding(p, st1, "a parameter name", "a parameter name")?
     let (st3, _) = want(p, st2, COLON, "`:` (" ++ what ++ " parameters must be typed)")?
     let (st4a, t) = type_ref(p, st3)?
     var st4 = st4a
@@ -2621,7 +2648,7 @@ fn local_fn_stmt(p: P, st: St) -> PR[Stmt] = {
   var st4 = skip_nl(p, st3)
   var params: List[LambdaParam] = []
   while not at_kind(p, st4, RPAREN) {
-    let (st5, n) = want(p, st4, IDENT, "a parameter name")?
+    let (st5, n) = want_binding(p, st4, "a parameter name", "a parameter name")?
     let (st6, _) = want(p, st5, COLON, "`:` (local function parameters must be typed)")?
     let (st7, t) = type_ref(p, st6)?
     # a local function is a function value to its callers (no Sig to carry a
@@ -2680,6 +2707,8 @@ fn let_stmt(p: P, st: St, mutable: Bool) -> PR[Stmt] = {
     let (st7, n) = adv(p, st6)
     name = n.text
     st6 = st7
+  } else if is_keyword_tok(cur(p, st6)) {
+    return Err((st6, reserved_word_err(p, st6, "a variable name")))
   } else {
     return Err((st6, perr(p, st6, "expected a variable name")))
   }
@@ -2768,7 +2797,8 @@ fn starts_expr(k: TokKind) -> Bool =
 fn starts_with_stmt(p: P, st: St) -> Bool = {
   let k1 = kind_ahead(p, st, 1)
   is_word(p, st, 0, "with") &&
-    (k1 == IDENT || k1 == UNDERSCORE || k1 == TYPEIDENT || k1 == LARROW)
+    (k1 == IDENT || k1 == UNDERSCORE || k1 == TYPEIDENT || k1 == LARROW ||
+        (is_keyword_tok(tok_at(p, st.pos, 1)) && kind_ahead(p, st, 2) == LARROW))
 }
 
 fn expr_stmt(p: P, st: St) -> PR[Stmt] = {
@@ -3043,7 +3073,7 @@ fn mul_expr(p: P, st: St, nb: Bool) -> PR[Expr] = {
 
 fn unary_expr(p: P, st: St, nb: Bool) -> PR[Expr] = {
   let k = kind_of(p, st)
-  if k == NOT {
+  if k == NOT && kind_ahead(p, st, 1) != FATARROW {
     let (st1, t) = adv(p, st)
     let (st2, operand) = unary_expr(p, st1, nb)?
     Ok((st2, EUnary(OpNot, operand, t.lo, e_hi(operand))))
@@ -3254,6 +3284,9 @@ fn is_bare_return_boundary(k: TokKind) -> Bool =
 fn primary_expr(p: P, st: St, nb: Bool) -> PR[Expr] = {
   let t = cur(p, st)
   let k = t.kind
+  if is_keyword_tok(t) && kind_ahead(p, st, 1) == FATARROW {
+    return Err((st, reserved_word_err(p, st, "a parameter name")))
+  }
   if k == INT {
     if t.is_min_magnitude {
       return Err((st, pd_h("integer literal out of 64-bit range: ${t.text}", t.lo, t.hi,
@@ -3579,6 +3612,9 @@ fn lambda_params(p: P, st: St, bare: Bool) -> Result[(St, List[LambdaParam]), (S
   var params: List[LambdaParam] = []
   while not at_kind(p, st2, RPAREN) {
     if not at_kind(p, st2, IDENT) {
+      if is_keyword_tok(cur(p, st2)) {
+        return Err((st2, reserved_word_err(p, st2, "a parameter name")))
+      }
       return Err((st2, param_err(p, st2, bare, "a parameter name")))
     }
     let (st3, name) = adv(p, st2)
@@ -3664,6 +3700,8 @@ fn tail_block_lambda(p: P, st: St) -> PR[Expr] = {
     let (st3, name) = adv(p, st1)
     st2 = adv1(p, st3)
     params = [LambdaParam { name = name.text, ann = None, lo = name.lo, hi = name.hi }]
+  } else if is_keyword_tok(cur(p, st1)) && kind_ahead(p, st1, 1) == FATARROW {
+    return Err((st1, reserved_word_err(p, st1, "a parameter name")))
   } else if at_kind(p, st1, LPAREN) && paren_is_lambda(p, st1) {
     # `{ (a, b) => ... }` / `{ (x: Int) => ... }` / `{ () => ... }`
     let (st3, ps) = lambda_params(p, st1, true)?
@@ -3941,7 +3979,7 @@ fn with_stmt(p: P, st: St) -> PR[Expr] = {
   # a plain name, like a lambda parameter -- which is what it becomes. `_` is
   # not accepted for the same reason `(_) => ...` is not: there is one
   # spelling for a binding here, and it is a name.
-  let (st2, name) = want(p, st1, IDENT, "a name to bind (`with x <- f(...)`)")?
+  let (st2, name) = want_binding(p, st1, "a name to bind (`with x <- f(...)`)", "a variable name")?
   let (st3, _) = want(p, st2, LARROW, "`<-`")?
   let st4 = skip_nl(p, st3)
   # the callee parses with `nb` set: `with` is about to attach the rest of the
@@ -4069,7 +4107,7 @@ fn handler_cell(p: P, st: St, after_arm: Bool) -> PR[HandlerCell] = {
   if at_kind(p, st1, UNDERSCORE) {
     return Err((st1, perr(p, st1, "`var _` is meaningless")))
   }
-  let (st2, name) = want(p, st1, IDENT, "a name for the state cell (`var acc: T = e`)")?
+  let (st2, name) = want_binding(p, st1, "a name for the state cell (`var acc: T = e`)", "a variable name")?
   if not at_kind(p, st2, COLON) {
     return Err((st2, perr_h(p, st2, "a handler's state cell must declare its type",
       "nothing inside a handler's braces supplies an expected type: `var acc: List[Int] = []`")))
@@ -4109,8 +4147,8 @@ fn handler_arm(p: P, st: St) -> PR[HandlerArm] = {
   var bhi = name.hi
   if is_word(p, st3, 0, "resume") {
     let kw = cur(p, st3)
-    let (next, binding) = want(p, adv1(p, st3), IDENT,
-      "a name for the continuation (`op(a) resume k => ...`)")?
+    let (next, binding) = want_binding(p, adv1(p, st3),
+      "a name for the continuation (`op(a) resume k => ...`)", "a variable name")?
     binder = Some(binding.text)
     blo = kw.lo
     bhi = binding.hi
@@ -4432,6 +4470,8 @@ fn pattern_atom(p: P, st: St) -> PR[Pattern] = {
     tuple_pat(p, st)
   } else if k == LBRACKET {
     list_pat(p, st)
+  } else if is_keyword_tok(t) {
+    Err((st, reserved_word_err(p, st, "a variable name")))
   } else {
     Err((st, perr(p, st, "expected a pattern")))
   }
@@ -4472,6 +4512,8 @@ fn list_pat(p: P, st: St) -> PR[Pattern] = {
         rest_name = Some(n.text)
         rest_span = Some((d.lo, n.hi))
         st2 = st4
+      } else if is_keyword_tok(cur(p, st3)) {
+        return Err((st3, reserved_word_err(p, st3, "a variable name")))
       } else {
         rest_span = Some((d.lo, d.hi))
         st2 = st3
