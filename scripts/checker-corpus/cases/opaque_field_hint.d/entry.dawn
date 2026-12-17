@@ -1,0 +1,22 @@
+# checker.dawn: `.` field access on an opaque type hints at exported accessors (#1076)
+use lib.{Response, Box, text, mk_box}
+use mid.{make_indirect}
+
+pub fn matching_accessor() -> Int = {
+  let r: Response = text(200, "ok")
+  r.status
+}
+
+pub fn fallback_no_match() -> Int = {
+  let r: Response = text(200, "ok")
+  r.unknown_field
+}
+
+pub fn generic_accessor() -> Int = {
+  let b: Box[Int] = mk_box(1)
+  b.value
+}
+
+pub fn indirect_opaque() -> Int = make_indirect().status
+
+pub fn non_opaque_sum(x: Option[Int]) -> Int = x.status

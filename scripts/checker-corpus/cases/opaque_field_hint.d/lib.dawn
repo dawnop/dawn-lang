@@ -1,0 +1,26 @@
+# helper module for opaque_field_hint: defines opaque types and accessors
+type ResponseRep = { status: Int, body: String }
+
+pub opaque type Response = ResponseRep
+
+type BoxRep[T] = { value: T }
+
+pub opaque type Box[T] = BoxRep[T]
+
+pub fn text(s: Int, b: String) -> Response = ResponseRep { status = s, body = b }
+
+pub fn response_status(r: Response) -> Int = {
+  let rep: ResponseRep = r
+  rep.status
+}
+
+fn private_status(r: Response) -> Int = response_status(r)
+
+pub fn parse_status(s: String) -> Int = 200
+
+pub fn mk_box[T](v: T) -> Box[T] = BoxRep { value = v }
+
+pub fn box_value[T](b: Box[T]) -> T = {
+  let rep: BoxRep[T] = b
+  rep.value
+}
