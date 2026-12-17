@@ -1017,7 +1017,7 @@ JAR 侧最终执行当前 `build/dawn-selfhost.jar`，JAR generation/stamp 由�
 | `site/dawnc.sh:44` | 54, 70 | JVM `__emitc` 引导与独立 native 对拍 | `jar` |
 | `playground/test/c-only-contract.py:12` | 114 | JVM CLI oracle | `jar` |
 | `playground/test/c-only-matrix.py:18` | 110, 148, 151 | JVM `__emitc` 引导与独立 native 对拍 | `jar` |
-| `playground/test/lsp_tileir_contract.py:24` | 59 | JVM LSP 回归与 Java 类型解析 oracle | `jar` |
+| `playground/test/lsp_tileir_contract.py` | 59 | 已于 D12-5a 迁至真实 native `dawnc lsp`（复现生产 `run-lsp-sandboxed.sh`，无 Java 执行） | 无（native） |
 | `playground/test/serve-compare.py:29` | 23, 107, 155 | JVM CLI oracle | `jar` |
 | `playground/test/tile-probe-contract.py:13` | 74 | JVM CLI oracle | `jar` |
 | `scripts/api-snapshot.py:67` | 455, 456 | JVM CLI oracle | `jar` |

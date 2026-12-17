@@ -37,12 +37,9 @@ completed() { printf '%s\n' "$1" >>"$PLAY_CONTRACT_GROUP_LOG"; }
 cd "$(dirname "$0")/.."
 ROOT=$(cd .. && pwd)
 
-# The WebSocket/LSP bridge has an independent stdlib-only fake child, so its
-# framing, lifecycle and admission contract does not depend on a Dawn build.
-if selected lsp-session; then
-  ./test/lsp-contract.sh
-  completed lsp-session
-fi
+# The WebSocket/LSP bridge is run after DAWNC_REAL is built below so
+# lsp_tileir_contract.py drives the current tree's native `dawnc lsp` without
+# building a second compiler.
 
 # The run wrapper's argument contract, which is all of it that runs without
 # sudo and systemd: an action, a 32-hex unit id, and for `run` a work dir and
@@ -173,6 +170,14 @@ trap 'kill -TERM "-$SRV" 2>/dev/null || true; { [ -z "$DAWNC_DIR" ] || rm -rf "$
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+# The WebSocket/LSP bridge drives the current tree's real native `dawnc lsp`
+# (matching production playground/sandbox/run-lsp-sandboxed.sh), reusing
+# DAWNC_REAL built above with zero extra compiler build time.
+if selected lsp-session; then
+  PLAY_TEST_DAWNC="$DAWNC_REAL" ./test/lsp-contract.sh
+  completed lsp-session
+fi
 
 if [ -n "${PLAY_TEST_NATIVE_BIN:-}" ]; then
   NATIVE_BIN=$PLAY_TEST_NATIVE_BIN
