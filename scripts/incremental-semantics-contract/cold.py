@@ -14,18 +14,126 @@ import os
 
 # JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import queue
 import re
 import runpy
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 DAWN = os.environ.get("DAWN_BIN", str(ROOT / "bin/dawn"))
 OWNER = "cold transition agrees with the frozen loop on full semantic products"
+
+_WARM_LOCK = threading.Lock()
+_WARM_STATE = None
+
+
+def detect_jobs(n_items=None):
+    raw = os.environ.get("DAWN_INCR_MEMO_JOBS", "").strip()
+    if raw:
+        try:
+            jobs = int(raw)
+        except ValueError:
+            raise RuntimeError(f"DAWN_INCR_MEMO_JOBS must be a positive integer: {raw}")
+        if jobs < 1:
+            raise RuntimeError(f"DAWN_INCR_MEMO_JOBS must be >= 1: {raw}")
+    else:
+        try:
+            cpus = len(os.sched_getaffinity(0))
+        except AttributeError:
+            cpus = os.cpu_count() or 1
+        jobs = min(cpus, 4)
+    jobs = max(1, jobs)
+    if n_items is not None:
+        jobs = max(1, min(jobs, n_items))
+    return jobs
+
+
+def _ensure_warm():
+    global _WARM_STATE
+    if _WARM_STATE is not None:
+        return _WARM_STATE
+    with _WARM_LOCK:
+        if _WARM_STATE is not None:
+            return _WARM_STATE
+        env = os.environ.copy()
+        env["DAWN_SEED_CHAIN"] = "jar"
+        if "DAWN_BIN" in os.environ:
+            _WARM_STATE = ([DAWN], env, os.environ.get("DAWN_JAVA") or "java")
+            return _WARM_STATE
+        ver = subprocess.run([DAWN, "--version"], cwd=ROOT, env=env, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        if ver.returncode != 0:
+            raise RuntimeError(f"{DAWN} --version failed\n{ver.stdout}")
+        probe_env = env.copy()
+        probe_env["DAWN_LAUNCHER_PRINT_JAVA"] = "1"
+        java_proc = subprocess.run([DAWN], cwd=ROOT, env=probe_env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        if java_proc.returncode != 0 or not java_proc.stdout.strip():
+            raise RuntimeError(f"could not resolve launcher java\n{java_proc.stdout}")
+        head_java = java_proc.stdout.strip().splitlines()[-1].strip()
+        head_jar = ROOT / "build/dawn-selfhost.jar"
+        run_env = env.copy()
+        if not run_env.get("DAWN_STD") and (ROOT / "std").is_dir():
+            run_env["DAWN_STD"] = str(ROOT / "std")
+        # Short-lived compiler, re-exec, and test-runner child JVMs default to
+        # multi-threaded C2 JIT (~2.3 cores per JVM), saturating 4-vCPU runners
+        # when 4 workers run in parallel. C1-only cuts total CPU by ~45-55% on
+        # compiler/test harnesses without changing checked semantics; callers
+        # can still override via JDK_JAVA_OPTIONS.
+        if "JDK_JAVA_OPTIONS" not in run_env:
+            run_env["JDK_JAVA_OPTIONS"] = "-XX:TieredStopAtLevel=1"
+        cmd_prefix = [
+            head_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+            "-XX:+UseSerialGC", "-jar", str(head_jar),
+        ]
+        _WARM_STATE = (cmd_prefix, run_env, head_java)
+        return _WARM_STATE
+
+
+def java_bin():
+    return _ensure_warm()[2]
+
+
+def make_slot_tree(slot_root):
+    slot_root.mkdir(parents=True, exist_ok=True)
+    for directory in ("selfhost", "compiler-plan"):
+        shutil.copytree(ROOT / directory, slot_root / directory,
+                        ignore=shutil.ignore_patterns("build", ".dawn"))
+    (slot_root / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
+    return slot_root
+
+
+def run_in_slots(base_dir, items, worker_fn, slot_init=None, jobs=None):
+    if not items:
+        return []
+    workers = detect_jobs(len(items)) if jobs is None else max(1, min(jobs, len(items)))
+    _ensure_warm()
+    slots = queue.Queue()
+    for idx in range(workers):
+        slot_root = Path(base_dir) / f"slot-{idx}"
+        make_slot_tree(slot_root)
+        ctx = slot_init(slot_root) if slot_init is not None else slot_root
+        slots.put(ctx)
+
+    def run_one(item):
+        ctx = slots.get()
+        try:
+            return worker_fn(ctx, item)
+        finally:
+            slots.put(ctx)
+
+    if workers == 1:
+        return [run_one(item) for item in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_one, item) for item in items]
+        return [future.result() for future in futures]
 
 
 # A probe reads checker state, and checker state is `pub(pkg)` to the compiler
@@ -53,7 +161,8 @@ def install_probe(root, modules, entry="reference", fixture=None):
 
 
 def run(*args):
-    result = subprocess.run([DAWN, *map(str, args)], cwd=ROOT, text=True,
+    cmd_prefix, env, _ = _ensure_warm()
+    result = subprocess.run([*cmd_prefix, *map(str, args)], cwd=ROOT, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
     return result.returncode, result.stdout
 
@@ -88,6 +197,7 @@ def main():
     started = time.monotonic()
     original = (ROOT / "selfhost/src/driver/analyze.dawn").read_text()
     reference = (HERE / "reference-loop.dawn.txt").read_text()
+    probe_source = (HERE / "reference-tests.dawn.txt").read_text()
     variants = owned(runpy.run_path(str(HERE / "mutate.py"))["MUTATIONS"], "cold")
     subjects = [("positive", original)]
     for name, edits in variants.items():
@@ -98,34 +208,49 @@ def main():
             source = edit(source, old, new)
         subjects.append((name, source))
     with tempfile.TemporaryDirectory(prefix="dawn-cold-reference-") as temp:
-        root = Path(temp)
-        classes = root / "classes"
+        base = Path(temp)
+        classes = base / "classes"
         classes.mkdir()
         subprocess.run(["javac", "--release", "21", "-d", str(classes),
                         str(HERE / "SemanticSnapshot.java")], check=True)
-        oracle = root / "snapshot.jar"
+        oracle = base / "snapshot.jar"
         subprocess.run(["jar", "cf", str(oracle), "-C", str(classes), "."], check=True)
-        for directory in ("selfhost", "compiler-plan"):
-            shutil.copytree(ROOT / directory, root / directory, ignore=shutil.ignore_patterns("build", ".dawn"))
-        (root / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
-        fixture = install_probe(root, {"reference": (HERE / "reference-tests.dawn.txt").read_text()})
-        driver = root / "selfhost/src/driver/analyze.dawn"
-        for name, source in subjects:
-            driver.write_text(source + "\n" + reference)
-            status, output = run("build", "--cp", oracle, fixture, "-o", root / "subject.jar")
-            if status:
-                raise RuntimeError(f"{name} did not compile\n{output}")
-            result = subprocess.run(["java", "-XX:-UsePerfData", "-Xss64m", "-Xmx2g", "-cp",
-                                     str(oracle) + os.pathsep + str(root / "subject.jar"),
-                                     "contract.SemanticSnapshot"], cwd=ROOT, text=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-            status, output = result.returncode, result.stdout
-            if name == "positive":
-                if status or not re.search(r"^PASS\s+.*" + re.escape(OWNER), output, re.M):
-                    raise RuntimeError(f"frozen-loop positive failed\n{output}")
-            elif not status or not re.search(r"^FAIL\s+.*" + re.escape(OWNER), output, re.M):
-                raise RuntimeError(f"{name} missed the frozen-loop assertion\n{output}")
-            print(f"OK: frozen-loop {name}", flush=True)
+
+        def init_slot(slot_root):
+            fixture = install_probe(slot_root, {"reference": probe_source})
+            return slot_root, fixture
+
+        def run_subject(ctx, item):
+            slot_root, fixture = ctx
+            name, source = item
+            driver = slot_root / "selfhost/src/driver/analyze.dawn"
+            jar_path = slot_root / "subject.jar"
+            try:
+                driver.write_text(source + "\n" + reference)
+                status, output = run("build", "--cp", oracle, fixture, "-o", jar_path)
+                if status:
+                    raise RuntimeError(f"{name} did not compile\n{output}")
+                result = subprocess.run(
+                    [java_bin(), "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1",
+                     "-Xss64m", "-Xmx2g", "-XX:+UseSerialGC",
+                     "-cp", str(oracle) + os.pathsep + str(jar_path),
+                     "contract.SemanticSnapshot"],
+                    cwd=ROOT, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+                status, output = result.returncode, result.stdout
+                if name == "positive":
+                    if status or not re.search(r"^PASS\s+.*" + re.escape(OWNER), output, re.M):
+                        raise RuntimeError(f"frozen-loop positive failed\n{output}")
+                elif not status or not re.search(r"^FAIL\s+.*" + re.escape(OWNER), output, re.M):
+                    raise RuntimeError(f"{name} missed the frozen-loop assertion\n{output}")
+                return f"OK: frozen-loop {name}"
+            finally:
+                driver.write_text(original)
+                if jar_path.exists():
+                    jar_path.unlink()
+
+        for line in run_in_slots(base, subjects, run_subject, slot_init=init_slot):
+            print(line, flush=True)
     print(f"OK: full-product cold reference, {len(variants)} compiling mutants; elapsed={time.monotonic()-started:.2f}s")
 
 

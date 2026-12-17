@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 
-from cold import ROOT, HERE, OWNER, apply, edit, install_probe, owned, run
+from cold import ROOT, HERE, OWNER, apply, edit, install_probe, java_bin, owned, run, run_in_slots
 
 
 def owning_assertion(output):
@@ -149,45 +149,75 @@ def main():
     # argument is the same with six: shard 0 is two subjects longer than
     # the others, and repeating the positive in each would add five.
     subjects = ([("positive", engine, originals[engine])] if args.shard == 0 else []) + selected
+    ref_loop = (HERE / "reference-loop.dawn.txt").read_text()
     with tempfile.TemporaryDirectory(prefix="dawn-module-memo-reference-") as temp:
-        root = Path(temp)
-        classes = root / "classes"
+        base = Path(temp)
+        classes = base / "classes"
         classes.mkdir()
         subprocess.run(["javac", "--release", "21", "-d", str(classes),
                         str(HERE / "SemanticSnapshot.java")], check=True)
-        oracle = root / "snapshot.jar"
+        oracle = base / "snapshot.jar"
         subprocess.run(["jar", "cf", str(oracle), "-C", str(classes), "."], check=True)
-        for directory in ("selfhost", "compiler-plan"):
-            shutil.copytree(ROOT / directory, root / directory, ignore=shutil.ignore_patterns("build", ".dawn"))
-        (root / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
-        fixture = install_probe(root, {"reference": reference})
-        counts = root / "selfhost/src/contract/module_memo.dawn"
-        driver = root / "selfhost/src/driver/analyze.dawn"
-        driver.write_text(driver.read_text() + "\n" + (HERE / "reference-loop.dawn.txt").read_text())
-        for name, path, source in subjects:
-            subject_started = time.monotonic()
-            for original_path, text in originals.items():
-                (root / original_path).write_text(text)
-            (root / path).write_text(source)
-            status, output = run("build", fixture, "-o", root / "subject.jar")
-            if status:
-                raise RuntimeError(f"{name} did not compile\n{output}")
-            result = subprocess.run(["java", "-XX:-UsePerfData", "-Xss64m", "-Xmx2g", "-cp",
-                                     str(oracle) + os.pathsep + str(root / "subject.jar"),
-                                     "contract.SemanticSnapshot"], cwd=ROOT, text=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-            semantic_failure = result.returncode and re.search(
-                r"^FAIL\s+reference :: " + re.escape(OWNER), result.stdout, re.M)
-            if result.returncode and not semantic_failure:
-                raise RuntimeError(f"{name} oracle execution failed\n{result.stdout}")
-            status, output = run("test", counts)
-            count_failure = status and owning_assertion(output)
+
+        def init_slot(slot_root):
+            fixture = install_probe(slot_root, {"reference": reference})
+            driver = slot_root / "selfhost/src/driver/analyze.dawn"
+            driver.write_text(driver.read_text() + "\n" + ref_loop)
+            return slot_root, fixture
+
+        leg_tasks = []
+        for idx, (name, path, source) in enumerate(subjects):
+            leg_tasks.append(("semantic", idx, name, path, source))
+            leg_tasks.append(("counts", idx, name, path, source))
+
+        def run_leg(ctx, item):
+            slot_root, fixture = ctx
+            kind, idx, name, path, source = item
+            leg_started = time.monotonic()
+            jar_path = slot_root / "subject.jar"
+            try:
+                (slot_root / path).write_text(source)
+                if kind == "semantic":
+                    status, output = run("build", fixture, "-o", jar_path)
+                    if status:
+                        return kind, idx, "build_failed", status, output, time.monotonic() - leg_started
+                    result = subprocess.run(
+                        [java_bin(), "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1",
+                         "-Xss64m", "-Xmx2g", "-XX:+UseSerialGC",
+                         "-cp", str(oracle) + os.pathsep + str(jar_path),
+                         "contract.SemanticSnapshot"],
+                        cwd=ROOT, text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+                    return kind, idx, "ok", result.returncode, result.stdout, time.monotonic() - leg_started
+                counts = slot_root / "selfhost/src/contract/module_memo.dawn"
+                status, output = run("test", counts)
+                return kind, idx, "ok", status, output, time.monotonic() - leg_started
+            finally:
+                (slot_root / path).write_text(originals[path])
+                if jar_path.exists():
+                    jar_path.unlink()
+
+        leg_results = run_in_slots(base, leg_tasks, run_leg, slot_init=init_slot)
+        by_idx = {}
+        for kind, idx, phase, rc, out, dt in leg_results:
+            by_idx.setdefault(idx, {})[kind] = (phase, rc, out, dt)
+
+        for idx, (name, _path, _source) in enumerate(subjects):
+            sem_phase, sem_rc, sem_out, sem_dt = by_idx[idx]["semantic"]
+            _cnt_phase, cnt_rc, cnt_out, cnt_dt = by_idx[idx]["counts"]
+            if sem_phase == "build_failed":
+                raise RuntimeError(f"{name} did not compile\n{sem_out}")
+            semantic_failure = sem_rc and re.search(
+                r"^FAIL\s+reference :: " + re.escape(OWNER), sem_out, re.M)
+            if sem_rc and not semantic_failure:
+                raise RuntimeError(f"{name} oracle execution failed\n{sem_out}")
+            count_failure = cnt_rc and owning_assertion(cnt_out)
             if name == "positive":
-                if result.returncode or status:
-                    raise RuntimeError(f"positive failed\n{result.stdout}\n{output}")
+                if sem_rc or cnt_rc:
+                    raise RuntimeError(f"positive failed\n{sem_out}\n{cnt_out}")
             elif not semantic_failure and not count_failure:
-                raise RuntimeError(f"{name} missed both owning assertions\n{result.stdout}\n{output}")
-            print(f"OK: module memo {name} {time.monotonic() - subject_started:.1f}s", flush=True)
+                raise RuntimeError(f"{name} missed both owning assertions\n{sem_out}\n{cnt_out}")
+            print(f"OK: module memo {name} {sem_dt + cnt_dt:.1f}s", flush=True)
     if args.shards == 1:
         print(f"OK: full-product warm/cold reference and {len(variants)} compiling cache mutants")
         return

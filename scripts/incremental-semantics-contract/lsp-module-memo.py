@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 
-from cold import HERE, ROOT, apply, owned, run
+from cold import HERE, ROOT, apply, owned, run, run_in_slots
 from lsp_memo_coverage import PLAN, read_plan, record
 
 CACHE = ("lsp/server", "workspace commits its module memo with its Program and drops it on conflict")
@@ -139,17 +139,32 @@ def main():
     by_name = {subject[0]: subject for subject in subjects}
     subjects = [by_name[name] for name in partitions[args.shard]]
     with tempfile.TemporaryDirectory(prefix="dawn-lsp-module-memo-") as temp:
-        root = Path(temp)
-        for directory in ("selfhost", "compiler-plan"):
-            shutil.copytree(ROOT / directory, root / directory, ignore=shutil.ignore_patterns("build", ".dawn"))
-        (root / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
-        target = root / "selfhost"
-        for name, owner, path, source in subjects:
-            (root / path).write_text(source)
-            status, output = run("check", target)
-            if status:
-                raise RuntimeError(f"{name} did not compile\n{output}")
-            status, output = run("test", target)
+        # Schedule the heavier `test` legs first (LPT) so 3-subject shards
+        # overlap their `check` legs on the 4th core while `test` runs.
+        leg_tasks = [("test", idx, name, path, source) for idx, (name, _owner, path, source) in enumerate(subjects)] + [
+            ("check", idx, name, path, source) for idx, (name, _owner, path, source) in enumerate(subjects)
+        ]
+
+        def run_leg(slot_root, item):
+            kind, idx, _name, path, source = item
+            target = slot_root / "selfhost"
+            try:
+                (slot_root / path).write_text(source)
+                status, output = run(kind, target)
+                return kind, idx, status, output
+            finally:
+                (slot_root / path).write_text(originals[path])
+
+        leg_results = run_in_slots(Path(temp), leg_tasks, run_leg)
+        by_idx = {}
+        for kind, idx, status, output in leg_results:
+            by_idx.setdefault(idx, {})[kind] = (status, output)
+
+        for idx, (name, owner, _path, _source) in enumerate(subjects):
+            check_status, check_out = by_idx[idx]["check"]
+            if check_status:
+                raise RuntimeError(f"{name} did not compile\n{check_out}")
+            status, output = by_idx[idx]["test"]
             if name == "positive":
                 if status or not all(re.search(owner_line("PASS", each), output, re.M)
                                      for each in (CACHE, RESOLVER, PARSES, SOURCE, POSITIONS)):
@@ -157,7 +172,6 @@ def main():
             elif not status or not re.search(
                     owner_line("FAIL", owner) + r"\n\s+assertion failed:", output, re.M):
                 raise RuntimeError(f"{name} missed the owning assertion\n{output}")
-            (root / path).write_text(originals[path])
             print(f"OK: lsp module memo, parses and resolver {name}", flush=True)
     if directory := os.environ.get('LSP_MEMO_COVERAGE_DIR'):
         record(Path(directory), args.shard, args.shards,
