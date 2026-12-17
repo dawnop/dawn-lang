@@ -8,7 +8,7 @@
 # (resolveType / resolveEff / alias expansion / Map-Set key validity).
 
 use check/types.{ty_adt, ty_list, ty_map, ty_array, ty_opaque, ty_tuple, ty_fn, signature_scope_inert, ty_scope_refs, subst_scopes, sig_scope_arity, EvidenceLabel, evidence_labels, evidence_label_role, evidence_label_type, evidence_label_name, scope_key_name, ScopedLabelSlot, Ty, TyInt, TyFloat, TyBool, TyString, TyBytes, TyUnit, TyNever, TyI64Buf, ty_equal, primitive_captures, fn_align, apply_scope_arguments, EScoped,
-  TyError, TyVar, TyAssoc, TyAdt, TyList, TyMap, TySet, TyArray, TyJava, TyTuple, TyFn, TyOpaque,
+  TyError, TyVar, TyAssoc, TyAdt, TyList, TyMap, TySet, TyArray, TyJava, TyTuple, TyFn, TyOpaque, TyCaptured,
   Eff, EPure, EIo, EffVar, EUnion, ELabeled, EffAssoc, eff_union, lub_eff, eff_subsumes, ty_eff_vars,
   eff_suffix, eff_base, eff_labels, eff_vars, eff_with_labels, scoped_eff, eff_scopes, eff_without_scopes, scoped_difference, eff_assocs,
   cont_row,
@@ -3111,6 +3111,97 @@ pub(pkg) fn check_unwrap_typed(cx: Cx, ot: Ty, operand: TExpr, msg: String, lo: 
 ## what they would have accepted.
 fn has_index_impl(cx: Cx, t: Ty) -> Bool = has_impl_at(cx.impl_table, INDEX_ID, t)
 
+## Strip capture-bound wrappers so an opaque parameter or receiver is matched
+## by nominal id even when it carries a capture annotation.
+fn opaque_type_id(t: Ty) -> Option[Int] =
+  match t {
+    TyOpaque(id, _, _, _, _, _, _, _) -> Some(id)
+    TyCaptured(inner, _) -> opaque_type_id(inner)
+    _ -> None
+  }
+
+## Strip the internal package-class prefix (`dawn$pkg$`) when formatting an
+## opaque type's defining module path without an imported `ModExports` entry.
+fn opaque_owner_mod_path(owner: String) -> String =
+  if str.starts_with(owner, "dawn\$pkg\$") {
+    str.drop(owner, 9)
+  } else {
+    owner
+  }
+
+## Locate the imported export surface of an opaque type's defining module when
+## the current module imported it directly (selectively or whole-module).
+fn opaque_owner_exports(cx: Cx, owner: String) -> Option[ModExports] = {
+  for exp in map.values(cx.selective_exports) {
+    if exp.class_name == owner { return Some(exp) }
+  }
+  for exp in map.values(cx.module_exports) {
+    if exp.class_name == owner { return Some(exp) }
+  }
+  None
+}
+
+## Hint for `.` field access on an opaque type outside its defining module:
+## list exported functions in the defining module whose first parameter is that
+## opaque type and whose name contains the requested field name, sorted and
+## deduplicated (capped to keep diagnostics short), falling back to the
+## defining module path.
+fn opaque_field_hint(cx: Cx, oid: Int, oname: String, owner: String, fname: String) -> Option[String] = {
+  if sees_through(cx, owner) { return None }
+  let max_accessors = 5
+  match opaque_owner_exports(cx, owner) {
+    Some(exp) -> {
+      var matches: List[String] = []
+      if len(fname) > 0 {
+        for fn_name in map.keys(exp.fns) {
+          if str.contains(fn_name, fname) {
+            match map.get(exp.fns, fn_name) {
+              Some(sig) ->
+                if sig.trait_id == None && sig.op_of == None && len(sig.param_tys) > 0 {
+                  if opaque_type_id(sig.param_tys[0]) == Some(oid) &&
+                    not list.contains(matches, fn_name) {
+                    matches = matches ++ [fn_name]
+                  }
+                }
+              None -> ()
+            }
+          }
+        }
+      }
+      if len(matches) > 0 {
+        let sorted = list.sort(matches)
+        let shown = map(list.take(sorted, max_accessors), n => "`" ++ n ++ "`")
+        let more = if len(sorted) > max_accessors {
+          " (and " ++ to_string(len(sorted) - max_accessors) ++ " more)"
+        } else {
+          ""
+        }
+        Some("`" ++ oname ++ "` is an opaque type; try " ++ join(shown, ", ") ++ more ++
+            " from module " ++ exp.mod_path)
+      } else {
+        Some("`" ++ oname ++ "` is an opaque type; see the functions exported by module " ++
+            exp.mod_path)
+      }
+    }
+    None -> {
+      let mod_name = opaque_owner_mod_path(owner)
+      if len(mod_name) > 0 {
+        Some("`" ++ oname ++ "` is an opaque type; see the functions exported by module " ++
+            mod_name)
+      } else {
+        Some("`" ++ oname ++ "` is an opaque type")
+      }
+    }
+  }
+}
+
+fn opaque_field_hint_for(cx: Cx, t: Ty, fname: String) -> Option[String] =
+  match t {
+    TyOpaque(oid, oname, owner, _, _, _, _, _) -> opaque_field_hint(cx, oid, oname, owner, fname)
+    TyCaptured(inner, _) -> opaque_field_hint_for(cx, inner, fname)
+    _ -> None
+  }
+
 ## Record field access p.x — resolve against the record's single constructor.
 pub(pkg) fn check_field_access_typed(
   cx: Cx,
@@ -3133,7 +3224,7 @@ pub(pkg) fn check_field_access_typed(
         Some("`" ++ named.name ++ "` is a sum type; destructure it with match")
       }
     }
-    _ -> None
+    _ -> opaque_field_hint_for(cx, tt, fname)
   }
   let is_record = match tt {
     TyAdt(aid, _, _, _) -> {
@@ -3234,6 +3325,110 @@ test "field access follows record shape with substitution" {
   assert cx3.diags[0].hint == "fields: v"
   let (cx4, t3, _) = check_field_access_typed(cx, opt_ty(TyInt), XError(0, 1), "v", 2, 3, 0, 3)
   assert str.contains(cx4.diags[0].hint, "sum type; destructure it with match")
+}
+
+test "opaque type field access hints at exported accessors" {
+  let web_src =
+    "type ResponseRep = { status: Int, body: String }\n" ++
+    "pub opaque type Response = ResponseRep\n" ++
+    "type BoxRep[T] = { value: T }\n" ++
+    "pub opaque type Box[T] = BoxRep[T]\n" ++
+    "pub fn text(s: Int, b: String) -> Response = ResponseRep { status = s, body = b }\n" ++
+    "pub fn status_line(r: Response) -> String = \"ok\"\n" ++
+    "pub fn response_status(r: Response) -> Int = {\n" ++
+    "  let rep: ResponseRep = r\n" ++
+    "  rep.status\n" ++
+    "}\n" ++
+    "fn private_status(r: Response) -> Int = response_status(r)\n" ++
+    "pub fn parse_status(s: String) -> Int = 200\n" ++
+    "pub fn second_param_status(k: Int, r: Response) -> Int = k\n" ++
+    "pub fn z_tag(r: Response) -> Int = 1\n" ++
+    "pub fn a_tag(r: Response) -> Int = 1\n" ++
+    "pub fn d_tag(r: Response) -> Int = 1\n" ++
+    "pub fn b_tag(r: Response) -> Int = 1\n" ++
+    "pub fn e_tag(r: Response) -> Int = 1\n" ++
+    "pub fn c_tag(r: Response) -> Int = 1\n" ++
+    "pub fn mk_box[T](v: T) -> Box[T] = BoxRep { value = v }\n" ++
+    "pub fn box_value[T](b: Box[T]) -> T = {\n" ++
+    "  let rep: BoxRep[T] = b\n" ++
+    "  rep.value\n" ++
+    "}\n"
+  let (web_m, web_pdiags) = parser.parse_module(web_src)
+  assert len(web_pdiags) == 0
+  let empty_env: Map[String, ModExports] = map.empty()
+  let (web_cx, _) = check_module(cx_new(Some("dawn\$pkg\$web/types"), None), web_m, empty_env)
+  assert len(web_cx.diags) == 0
+  let web_exp = exports_of(web_cx, web_m, "web/types", "dawn\$pkg\$web/types")
+  let env1 = map.insert(empty_env, "web/types", web_exp)
+
+  # 1. Selective import: sorted matches, filters private/wrong-first-param, generic, cap, fallback
+  let sel_src =
+    "use web/types.{Response, Box, text, mk_box}\n" ++
+    "pub fn f1() -> Int = text(200, \"ok\").status\n" ++
+    "pub fn f2() -> Int = text(200, \"ok\").nonexistent\n" ++
+    "pub fn f3() -> Int = text(200, \"ok\").tag\n" ++
+    "pub fn f4() -> Int = mk_box(1).value\n" ++
+    "pub fn f5(x: Int) -> Int = x.status\n" ++
+    "pub fn f6(s: String) -> Int = s.status\n"
+  let (sel_m, sel_pd) = parser.parse_module(sel_src)
+  assert len(sel_pd) == 0
+  let (sel_cx, _) = check_module(cx_new(Some("app"), None), sel_m, env1)
+  assert len(sel_cx.diags) == 6
+  assert sel_cx.diags[0].msg == "`.` field access needs a record value, got Response"
+  assert sel_cx.diags[0].hint ==
+    "`Response` is an opaque type; try `response_status`, `status_line` from module web/types"
+  assert sel_cx.diags[1].msg == "`.` field access needs a record value, got Response"
+  assert sel_cx.diags[1].hint ==
+    "`Response` is an opaque type; see the functions exported by module web/types"
+  assert sel_cx.diags[2].hint ==
+    "`Response` is an opaque type; try `a_tag`, `b_tag`, `c_tag`, `d_tag`, `e_tag` (and 1 more) from module web/types"
+  assert sel_cx.diags[3].msg == "`.` field access needs a record value, got Box[Int]"
+  assert sel_cx.diags[3].hint ==
+    "`Box` is an opaque type; try `box_value` from module web/types"
+  # non-opaque, non-record types keep today's exact message and empty hint
+  assert sel_cx.diags[4].msg == "`.` field access needs a record value, got Int"
+  assert sel_cx.diags[4].hint == ""
+  assert sel_cx.diags[5].msg == "`.` field access needs a record value, got String"
+  assert sel_cx.diags[5].hint == ""
+
+  # 2. Whole-module import
+  let whole_src =
+    "use web/types\n" ++
+    "pub fn g() -> Int = types.text(200, \"ok\").status\n"
+  let (whole_m, whole_pd) = parser.parse_module(whole_src)
+  assert len(whole_pd) == 0
+  let (whole_cx, _) = check_module(cx_new(Some("app2"), None), whole_m, env1)
+  assert len(whole_cx.diags) == 1
+  assert whole_cx.diags[0].hint ==
+    "`Response` is an opaque type; try `response_status`, `status_line` from module web/types"
+
+  # 3. Transitive (defining module not directly imported) falls back to stripped module path
+  let mid_src =
+    "use web/types.{Response, text}\n" ++
+    "pub fn make() -> Response = text(200, \"ok\")\n"
+  let (mid_m, mid_pd) = parser.parse_module(mid_src)
+  assert len(mid_pd) == 0
+  let (mid_cx, _) = check_module(cx_new(Some("mid"), None), mid_m, env1)
+  assert len(mid_cx.diags) == 0
+  let env2 = map.insert(env1, "mid", exports_of(mid_cx, mid_m, "mid", "mid"))
+  let far_src =
+    "use mid.{make}\n" ++
+    "pub fn h() -> Int = make().status\n"
+  let (far_m, far_pd) = parser.parse_module(far_src)
+  assert len(far_pd) == 0
+  let (far_cx, _) = check_module(cx_new(Some("far"), None), far_m, env2)
+  assert len(far_cx.diags) == 1
+  assert far_cx.diags[0].hint ==
+    "`Response` is an opaque type; see the functions exported by module web/types"
+
+  # 4. Inside declaring module, direct field access stays un-hinted (sees_through)
+  let same_src = web_src ++ "pub fn bad_local(r: Response) -> Int = r.status\n"
+  let (same_m, same_pd) = parser.parse_module(same_src)
+  assert len(same_pd) == 0
+  let (same_cx, _) = check_module(cx_new(Some("dawn\$pkg\$web/types"), None), same_m, empty_env)
+  assert len(same_cx.diags) == 1
+  assert same_cx.diags[0].msg == "`.` field access needs a record value, got Response"
+  assert same_cx.diags[0].hint == ""
 }
 
 # ---- pattern checking ----
