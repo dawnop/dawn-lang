@@ -172,8 +172,24 @@ if [ -e "$ROOT/scripts/native-seed-lock.json" ] || [ -L "$ROOT/scripts/native-se
     [ -e "$ROOT/scripts/native-seed-history" ] || [ -e "$ROOT/scripts/native-seed-revoked.txt" ]; then
   command -v python3 >/dev/null 2>&1 ||
     dawn_fail "python3 is required to verify the native seed lock under scripts/"
+  # Routing hint only, never trusted for authorization: canonical lock JSON puts
+  # `"chain":"native",` first, so a native-default checkout (when the caller did
+  # not explicitly ask for jar) routes straight to the single `launch` Python
+  # process, which runs full lock/history/revocation verification before
+  # executing B. Any other prefix, symlink, missing lock, or explicit jar
+  # request still verifies through `default` first.
+  CHAIN_DEFAULT=
+  if [ "${DAWN_SEED_CHAIN:-}" != jar ] && [ ! -L "$ROOT/scripts/native-seed-lock.json" ] &&
+      [ -f "$ROOT/scripts/native-seed-lock.json" ] && [ -r "$ROOT/scripts/native-seed-lock.json" ]; then
+    IFS= read -r LOCK_HEAD < "$ROOT/scripts/native-seed-lock.json" || LOCK_HEAD=
+    case $LOCK_HEAD in
+      '{"chain":"native",'*) CHAIN_DEFAULT=native ;;
+    esac
+  fi
+  if [ -z "$CHAIN_DEFAULT" ]; then
   CHAIN_DEFAULT=$(python3 -B "$ROOT/scripts/native-seed-chain.py" default) ||
     dawn_fail "the native seed lock does not verify"
+  fi
   case $CHAIN_DEFAULT in
     jar|native) ;;
     *) dawn_fail "the native seed lock names an unknown chain" ;;

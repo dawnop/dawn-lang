@@ -37,23 +37,22 @@ about the records.
 There is no switch that skips a digest and no fallback to the other chain.
 """
 
-import argparse
 import os
 from pathlib import Path
 import subprocess
 import sys
-import fetch_transport_core as transport
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from native_seed import builder, contract as c, lockchain  # noqa: E402
-import repo_env  # noqa: E402
+from native_seed import contract as c, lockchain  # noqa: E402
 
 CANDIDATE = HERE / 'native-seed-candidate-v0.104.0.json'
 FIXTURE_QUALIFICATION = c.digest(b'contract fixture, not a qualification receipt\n')
 
 
 def fetch(seed):
+    import fetch_transport_core as transport
+    import repo_env
     base = os.environ.get('DAWN_RELEASE_BASE_URL') or \
         'https://github.com/' + repo_env.github_repo() + '/releases/download'
     c.require('\n' not in base, 'seed-fetch', 'release base URL must fit on one line')
@@ -77,10 +76,23 @@ def main():
         from native_seed import launcher
         try:
             c.require(sys.argv[2:3] == ['--'], 'arguments', 'launch requires -- before application arguments')
+            # Verify the lock chain before touching the generation cache so a
+            # tampered, revoked, or history-less lock fails closed with the
+            # same "does not verify" boundary when bin/dawn routes directly on
+            # the canonical {"chain":"native", prefix.
+            if lockchain.present(HERE):
+                try:
+                    loaded = lockchain.load(HERE)
+                except (c.Rejected, OSError, ValueError, KeyError) as exc:
+                    raise c.Rejected(f'{exc}: the native seed lock does not verify') from exc
+                if os.environ.get('DAWN_SEED_CHAIN') != 'native' and loaded.lock['chain'] != 'native':
+                    raise c.Rejected('lock-chain: the native seed lock does not select native')
             return launcher.launch(HERE.parent, sys.argv[3:], fetch)
         except (c.Rejected, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             print(f'error: {exc}; native launch refused, no fallback to jar', file=sys.stderr)
             return 1
+    import argparse
+    from native_seed import builder
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('default', 'check', 'seed', 'describe-seed', 'prepare-pair', 'build', 'contract-fixture'))
     parser.add_argument('directory', nargs='?')
