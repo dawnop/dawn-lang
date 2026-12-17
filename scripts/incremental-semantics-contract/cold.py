@@ -14,12 +14,13 @@ import os
 
 # JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import queue
 import re
 import runpy
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -32,6 +33,15 @@ OWNER = "cold transition agrees with the frozen loop on full semantic products"
 
 _WARM_LOCK = threading.Lock()
 _WARM_STATE = None
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+
+
+def _available_cpus():
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
 
 
 def detect_jobs(n_items=None):
@@ -44,11 +54,29 @@ def detect_jobs(n_items=None):
         if jobs < 1:
             raise RuntimeError(f"DAWN_INCR_MEMO_JOBS must be >= 1: {raw}")
     else:
+        jobs = min(_available_cpus(), 4)
+    jobs = max(1, jobs)
+    if n_items is not None:
+        jobs = max(1, min(jobs, n_items))
+    return jobs
+
+
+def detect_heavy_jobs(n_items=None):
+    """Concurrency cap for multi-JVM subjects (such as `dawn test selfhost`),
+    which spawn both a re-exec compiler JVM and a child test-runner JVM.
+    Capping at cpus // 2 on 4-vCPU runners prevents 8-JVM CPU/RAM contention
+    and keeps each invocation well below the 300s timeout."""
+    raw = os.environ.get("DAWN_INCR_MEMO_TEST_JOBS", "").strip()
+    if raw:
         try:
-            cpus = len(os.sched_getaffinity(0))
-        except AttributeError:
-            cpus = os.cpu_count() or 1
-        jobs = min(cpus, 4)
+            jobs = int(raw)
+        except ValueError:
+            raise RuntimeError(f"DAWN_INCR_MEMO_TEST_JOBS must be a positive integer: {raw}")
+        if jobs < 1:
+            raise RuntimeError(f"DAWN_INCR_MEMO_TEST_JOBS must be >= 1: {raw}")
+        jobs = min(jobs, detect_jobs())
+    else:
+        jobs = min(detect_jobs(), max(1, _available_cpus() // 2))
     jobs = max(1, jobs)
     if n_items is not None:
         jobs = max(1, min(jobs, n_items))
@@ -102,12 +130,32 @@ def java_bin():
 
 
 def make_slot_tree(slot_root):
+    if (slot_root / "selfhost").is_dir():
+        return slot_root
     slot_root.mkdir(parents=True, exist_ok=True)
     for directory in ("selfhost", "compiler-plan"):
         shutil.copytree(ROOT / directory, slot_root / directory,
                         ignore=shutil.ignore_patterns("build", ".dawn"))
     (slot_root / "packages").symlink_to(ROOT / "packages", target_is_directory=True)
     return slot_root
+
+
+def _kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _kill_all_active_procs():
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        _kill_process_group(proc)
 
 
 def run_in_slots(base_dir, items, worker_fn, slot_init=None, jobs=None):
@@ -122,18 +170,35 @@ def run_in_slots(base_dir, items, worker_fn, slot_init=None, jobs=None):
         ctx = slot_init(slot_root) if slot_init is not None else slot_root
         slots.put(ctx)
 
+    stop = threading.Event()
+
     def run_one(item):
+        if stop.is_set():
+            return None
         ctx = slots.get()
         try:
+            if stop.is_set():
+                return None
             return worker_fn(ctx, item)
         finally:
             slots.put(ctx)
 
     if workers == 1:
         return [run_one(item) for item in items]
+    results = [None] * len(items)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(run_one, item) for item in items]
-        return [future.result() for future in futures]
+        future_to_idx = {pool.submit(run_one, item): idx for idx, item in enumerate(items)}
+        try:
+            for future in as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                results[idx] = future.result()
+        except BaseException:
+            stop.set()
+            for future in future_to_idx:
+                future.cancel()
+            _kill_all_active_procs()
+            raise
+    return results
 
 
 # A probe reads checker state, and checker state is `pub(pkg)` to the compiler
@@ -160,11 +225,29 @@ def install_probe(root, modules, entry="reference", fixture=None):
     return fixture
 
 
-def run(*args):
+def run(*args, timeout=300, tiered_c1=True):
     cmd_prefix, env, _ = _ensure_warm()
-    result = subprocess.run([*cmd_prefix, *map(str, args)], cwd=ROOT, env=env, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-    return result.returncode, result.stdout
+    run_env = env
+    if not tiered_c1 and "JDK_JAVA_OPTIONS" not in os.environ:
+        run_env = env.copy()
+        run_env.pop("JDK_JAVA_OPTIONS", None)
+    proc = subprocess.Popen(
+        [*cmd_prefix, *map(str, args)],
+        cwd=ROOT, env=run_env, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+    return proc.returncode, output
 
 
 def edit(text, old, new):
