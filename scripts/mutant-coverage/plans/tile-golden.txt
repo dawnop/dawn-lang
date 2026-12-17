@@ -6,7 +6,7 @@
 # rather than editing by hand; shard.sh refuses a plan that names an item
 # twice or one the matrix does not carry.
 # Costs from: tile-golden.txt
-# Load per shard (seconds, head start included): 597 / 599 / 602 / 602 / 600 / 600 / 602 / 603 / 597 / 598 / 600 / 597 / 601 / 601 / 603 / 598 / 603 / 600 / 600 / 598
+# Load per shard (seconds, head start included): 613 / 614 / 617 / 617 / 615 / 615 / 618 / 618 / 612 / 613 / 615 / 612 / 616 / 616 / 618 / 613 / 618 / 615 / 615 / 613
 harness=tile-golden
 shards=20
 dot_f16 3 14.86
@@ -72,7 +72,7 @@ foldif 16 15.18
 ols_gram 13 14.88
 int_ops 1 15.14
 vadd 20 14.32
-fused_rms_norm 14 14.00
+fused_rms_norm 13 14.00
 kmeans_assign 14 15.39
 ols_beta 8 14.77
 gqa_scores 17 15.08
@@ -90,7 +90,7 @@ rgb_gray 12 14.90
 kmeans_centroid 7 14.49
 group_norm 1 15.20
 gaussian_blur 5 14.73
-transpose_tail 13 14.25
+transpose_tail 14 14.25
 attn_softmax 9 14.77
 conv3d 6 15.69
 depthwise_conv1d 14 14.88
@@ -172,7 +172,7 @@ assume_divby 10 14.35
 assume_same 5 15.01
 assume_bounded 11 15.22
 global_table 14 15.12
-global_ctl 14 14.25
+global_ctl 13 14.25
 global_scratch 15 14.38
 global_flags 8 14.58
 global_syms 8 15.08
@@ -262,23 +262,31 @@ gemm_f32_m_tail 12 15.19
 gemm_f32_n_tail 2 15.19
 gemm_f32_k_tail 1 15.19
 gemm_f32_short_k 6 15.19
+rmsnorm_bf16 5 15.19
+rmsnorm_bf16_tail 13 15.19
+rmsnorm_f16_tail 14 15.19
+rmsnorm_f32_large 4 15.19
+fused_rmsnorm_bf16_tail 3 15.19
+fused_rmsnorm_bf16_large 7 15.19
+fused_rmsnorm_f16_tail 15 15.19
+fused_rmsnorm_f32_large 17 15.19
 gemm_bf16 2 15.00
 gemm_bf16_sm90 1 15.00
 gemm_bf16_sm100 6 15.00
 gemm_scale_bf16 5 15.00
 gemm_bias_relu_bf16 13 15.00
 gemm_bias_relu_bf16_sm100 14 15.00
-matmul_tail 5 15.19
-matmul_f16_tail 13 15.19
-matmul_f16_tail_sm90 14 15.19
-matmul_f16_tail_sm100 4 15.19
-matmul_i8_tail_sm100 3 15.19
-gemm_bf16_tail 7 15.19
-gemm_bf16_tail_sm90 15 15.19
-gemm_bf16_tail_sm100 17 15.19
-gemm_scale_bf16_tail 8 15.19
-gemm_bias_relu_bf16_tail 16 15.19
-gemm_bias_relu_bf16_tail_sm100 9 15.19
+matmul_tail 8 15.19
+matmul_f16_tail 16 15.19
+matmul_f16_tail_sm90 9 15.19
+matmul_f16_tail_sm100 10 15.19
+matmul_i8_tail_sm100 20 15.19
+gemm_bf16_tail 18 15.19
+gemm_bf16_tail_sm90 19 15.19
+gemm_bf16_tail_sm100 11 15.19
+gemm_scale_bf16_tail 12 15.19
+gemm_bias_relu_bf16_tail 2 15.19
+gemm_bias_relu_bf16_tail_sm100 1 15.19
 scalar_scale 13 14.73
 scalar_len 2 15.21
 scalar_loop 5 14.89
@@ -289,7 +297,7 @@ entry6_project3 16 15.53
 read_layout_g3 1 15.41
 read_layout_g1 12 15.15
 read_layout_mqa 8 14.86
-read_repeat 10 15.19
+read_repeat 6 15.19
 read_mask 2 14.66
 dtype_e5m3 20 14.14
 mmaf_scaled_e5m3 17 15.55
@@ -299,7 +307,7 @@ foldif_debug 4 22.63
 bitwise_i8 6 14.65
 bitwise_i16 4 14.63
 bitwise_i32 15 14.79
-bitwise_i64 13 14.01
+bitwise_i64 14 14.01
 bitwise_mask 17 14.79
 shift_i8 7 14.81
 shift_i16 4 13.99
@@ -444,7 +452,7 @@ flash-demo-last-kv 10 38.91
 flash-demo-no-rescale 18 38.89
 f16gemm-type-rejections 10 8.00
 gemm-type-rejections 20 8.00
-f32gemm-type-rejections 20 15.19
+f32gemm-type-rejections 5 15.19
 f16gemm-acc-f16 9 38.90
 f16gemm-k-floor 8 38.90
 f16gemm-bias-after-convert 7 38.90
@@ -453,11 +461,23 @@ f16gemm-scale-dropped 3 38.90
 f16gemm-no-pad 4 38.90
 f16gemm-out-roundup 5 38.90
 f16gemm-bias-short 16 38.90
-f32gemm-narrow-a 18 15.19
-f32gemm-narrow-b 19 15.19
-f32gemm-narrow-both 11 15.19
-f32gemm-carry-narrowed 12 15.19
-f32gemm-carry-zeroed 2 15.19
+f32gemm-narrow-a 13 15.19
+f32gemm-narrow-b 14 15.19
+f32gemm-narrow-both 4 15.19
+f32gemm-carry-narrowed 3 15.19
+f32gemm-carry-zeroed 7 15.19
+rmsnorm-type-rejections 15 15.19
+rmsnorm-div-padded-d 17 15.19
+rmsnorm-drop-eps 8 15.19
+rmsnorm-eps-outside-sqrt 16 15.19
+rmsnorm-narrow-acc 9 15.19
+rmsnorm-drop-gamma 10 15.19
+rmsnorm-early-narrow 20 15.19
+rmsnorm-drop-residual 18 15.19
+rmsnorm-out-roundup 19 15.19
+rmsnorm-pad-posinf 11 15.19
+rmsnorm-no-pad 12 15.19
+rmsnorm-use-rsqrt 2 15.19
 gemm-bias-after-convert 17 38.90
 gemm-relu-before-bias 15 38.90
 gemm-scale-dropped 14 38.90
