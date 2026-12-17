@@ -6,6 +6,7 @@ Cache controls use real static ELF identities and an explicit builder fixture;
 removing an owned guard must make its negative control fail.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import multiprocessing
 import os
@@ -563,6 +564,35 @@ int main(int n, char **v) {
         print('OK final exec retains signal and exit status; opaque argv and cwd match exactly')
 
 
+MUTANTS = (
+    'java', 'double-python', 'dirty', 'fallback', 'marker', 'elf', 'locking',
+    'ctime', 'racy', 'cache-integrity', 'probe-clang', 'probe-gcc',
+    'probe-recipe', 'probe-racy', 'dep-included', 'dep-shadow', 'dep-unused',
+    'index-integrity', 'index-link', 'index-missing',
+)
+# Load-protection deadline per mutant subprocess. Under heavy multi-job host
+# contention, a full mutant pass can briefly exceed 60 s without hanging.
+MUTANT_TIMEOUT = 180
+
+
+def mutant_workers():
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(1, min(cpus, 4))
+
+
+def run_mutant(mutant):
+    with tempfile.TemporaryDirectory(prefix=f'native-launcher-mutant-{mutant}-') as tmp:
+        env = dict(os.environ, TMPDIR=tmp)
+        run = subprocess.run(
+            [sys.executable, '-B', __file__, '--mutant', mutant],
+            capture_output=True, text=True, env=env, timeout=MUTANT_TIMEOUT,
+        )
+    return mutant, run
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='native-launcher-test-') as work:
         work = Path(work)
@@ -579,9 +609,12 @@ def main():
         dependency_controls(work)
         caches(work)
     if '--selftest' in sys.argv:
-        for mutant in ('java', 'double-python', 'dirty', 'fallback', 'marker', 'elf', 'locking', 'ctime', 'racy', 'cache-integrity', 'probe-clang', 'probe-gcc', 'probe-recipe', 'probe-racy', 'dep-included', 'dep-shadow', 'dep-unused', 'index-integrity', 'index-link', 'index-missing'):
-            run = subprocess.run([sys.executable, '-B', __file__, '--mutant', mutant],
-                                 capture_output=True, text=True, timeout=60)
+        # Each mutant executes in an isolated subprocess with its own temporary
+        # directory and TMPDIR; run them with bounded concurrency and report
+        # verdicts in deterministic MUTANTS order.
+        with ThreadPoolExecutor(max_workers=mutant_workers()) as pool:
+            results = list(pool.map(run_mutant, MUTANTS))
+        for mutant, run in results:
             assert run.returncode != 0 and ('AssertionError' in run.stderr), mutant + ' survived\n' + run.stdout + run.stderr
             print('OK RED mutant ' + mutant, flush=True)
         subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/native-launcher-scheduling-test.py')],
