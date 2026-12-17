@@ -10,13 +10,43 @@ export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/lsp-workspace-contract"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
+default_dawn="$root/bin/dawn"
+dawn=${DAWN_BIN:-"$default_dawn"}
 work="$(mktemp -d "${TMPDIR:-/tmp}/lsp-workspace-contract.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+head_java=java
+head_jar=
+jobs=1
+
+cleanup() {
+  local p
+  if [ -d "$work/active-pids" ]; then
+    for p in "$work/active-pids"/*; do
+      [ -f "$p" ] || continue
+      p=$(basename "$p")
+      pkill -KILL -P "$p" 2>/dev/null || true
+      kill -KILL "$p" 2>/dev/null || true
+    done
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 
 fail() {
   echo "lsp-workspace-contract: $*" >&2
   exit 1
+}
+
+detect_jobs() {
+  if [ -n "${DAWN_LSP_CONTRACT_JOBS:-}" ]; then
+    case "$DAWN_LSP_CONTRACT_JOBS" in
+      ''|*[!0-9]*|0) fail "DAWN_LSP_CONTRACT_JOBS must be a positive integer: $DAWN_LSP_CONTRACT_JOBS" ;;
+    esac
+    jobs=$DAWN_LSP_CONTRACT_JOBS
+    return 0
+  fi
+  jobs=$(python3 -c 'import os
+c = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+print(max(1, min(c, 4)))')
 }
 
 for command in java javac jar python3; do
@@ -31,11 +61,20 @@ done
 # private compiler builds begin.
 python3 "$here/roster_check.py" --self-test
 
+detect_jobs
 "$dawn" --version > "$work/version.out" 2> "$work/version.err" || {
   cat "$work/version.out" >&2
   cat "$work/version.err" >&2
   fail "current compiler did not initialize"
 }
+if [ -z "${DAWN_BIN:-}" ]; then
+  head_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn" | tail -n 1)
+  [ -n "$head_java" ] || fail "could not resolve launcher java"
+  head_jar="$root/build/dawn-selfhost.jar"
+  if [ -z "${DAWN_STD:-}" ] && [ -d "$root/std" ]; then
+    export DAWN_STD="$root/std"
+  fi
+fi
 
 repo="$work/maven"
 build_fixture() {
@@ -66,55 +105,86 @@ prepare_subject() {
   SUBJECT_JAR="$SUBJECT/compiler.jar"
   mkdir -p "$SUBJECT"
   cp -R "$root/selfhost" "$SUBJECT/selfhost"
+  rm -rf "$SUBJECT/selfhost/build" "$SUBJECT/selfhost/.dawn"
   cp -R "$root/compiler-plan" "$SUBJECT/compiler-plan"
+  rm -rf "$SUBJECT/compiler-plan/build" "$SUBJECT/compiler-plan/.dawn"
   ln -s "$root/packages" "$SUBJECT/packages"
 }
 
 build_subject() {
   local name=$1
-  if ! DAWN_SELFHOST_CP="" "$dawn" build "$SUBJECT/selfhost" \
-      -o "$SUBJECT_JAR" --std "$root/std" \
-      --vendor org/objectweb/asm --vendor coursierapi \
-      > "$SUBJECT/build.out" 2> "$SUBJECT/build.err"; then
-    cat "$SUBJECT/build.out" >&2
-    cat "$SUBJECT/build.err" >&2
-    fail "$name private selfhost did not compile"
+  # Use warmed JAR + C1-only strictly for the short-lived mutant build step;
+  # the tested LSP server below keeps its unmodified JVM flags.
+  if [ -n "$head_jar" ]; then
+    if ! JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:--XX:TieredStopAtLevel=1}" \
+        DAWN_SELFHOST_CP="" "$head_java" -XX:-UsePerfData -Xss512m -Xmx2g \
+        -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$head_jar" build \
+        "$SUBJECT/selfhost" -o "$SUBJECT_JAR" --std "$root/std" \
+        --vendor org/objectweb/asm --vendor coursierapi \
+        > "$SUBJECT/build.out" 2> "$SUBJECT/build.err"; then
+      cat "$SUBJECT/build.out" >&2
+      cat "$SUBJECT/build.err" >&2
+      fail "$name private selfhost did not compile"
+    fi
+  else
+    if ! DAWN_SELFHOST_CP="" "$dawn" build "$SUBJECT/selfhost" \
+        -o "$SUBJECT_JAR" --std "$root/std" \
+        --vendor org/objectweb/asm --vendor coursierapi \
+        > "$SUBJECT/build.out" 2> "$SUBJECT/build.err"; then
+      cat "$SUBJECT/build.out" >&2
+      cat "$SUBJECT/build.err" >&2
+      fail "$name private selfhost did not compile"
+    fi
   fi
 }
 
 run_contract() {
   local jar_path=$1
-  shift
+  local contract_work=$2
+  shift 2
   python3 "$here/workspace.py" "$@" \
     --repo "$root" \
-    --fixture-root "$work/fixtures" \
+    --fixture-root "$contract_work/fixtures" \
     --maven-repo "$repo" \
-    --cache "$work/cache" \
+    --cache "$contract_work/cache" \
     -- java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$jar_path" lsp
 }
 
 prepare_subject observed
 python3 "$here/mutate.py" observe "$SUBJECT/selfhost"
 build_subject observed
-if ! run_contract "$SUBJECT_JAR" > "$work/positive.out" 2>&1; then
+if ! run_contract "$SUBJECT_JAR" "$work" > "$work/positive.out" 2>&1; then
   cat "$work/positive.out" >&2
   fail "positive workspace contract failed"
 fi
 cat "$work/positive.out"
+rm -rf "$SUBJECT"
 
-expect_mutant_red() {
+q_name=()
+q_case=()
+q_expected=()
+q_merged_cp=()
+
+run_one_mutant() {
   local name=$1
   local case_name=$2
   local expected=$3
+  local merged_cp=$4
   prepare_subject "mutant-$name"
+  if [ -n "$merged_cp" ]; then
+    export DAWN_LSP_MUTANT_MERGED_CP="$merged_cp"
+  else
+    unset DAWN_LSP_MUTANT_MERGED_CP
+  fi
   python3 "$here/mutate.py" "$name" "$SUBJECT/selfhost"
   build_subject "$name mutant"
   echo "PASS  $name mutant compiles"
   set +e
-  run_contract "$SUBJECT_JAR" --case "$case_name" \
+  run_contract "$SUBJECT_JAR" "$SUBJECT" --case "$case_name" \
     > "$SUBJECT/run.out" 2>&1
   local status=$?
   set -e
+  unset DAWN_LSP_MUTANT_MERGED_CP
   if [ "$status" -eq 0 ]; then
     fail "$name mutant stayed green"
   fi
@@ -123,6 +193,84 @@ expect_mutant_red() {
     fail "$name mutant missed its owning assertion"
   fi
   echo "PASS  $name mutant compiles, then turns $case_name red"
+  rm -rf "$SUBJECT"
+}
+
+expect_mutant_red() {
+  q_name+=("$1")
+  q_case+=("$2")
+  q_expected+=("$3")
+  q_merged_cp+=("${DAWN_LSP_MUTANT_MERGED_CP:-}")
+}
+
+run_queued_mutants() {
+  local total=${#q_name[@]}
+  local out_dir="$work/mutant-out"
+  mkdir -p "$out_dir" "$work/active-pids"
+  if [ "$jobs" -le 1 ] || [ "$total" -le 1 ]; then
+    local idx
+    for ((idx = 0; idx < total; idx++)); do
+      run_one_mutant "${q_name[$idx]}" "${q_case[$idx]}" "${q_expected[$idx]}" "${q_merged_cp[$idx]}"
+    done
+    return 0
+  fi
+  local -a pids=()
+  local -a pid_idx=()
+  local next=0 running=0 idx rc done_pid finished_i k p
+  while [ "$next" -lt "$total" ] || [ "$running" -gt 0 ]; do
+    while [ "$running" -lt "$jobs" ] && [ "$next" -lt "$total" ]; do
+      idx=$next
+      next=$((next + 1))
+      (
+        run_one_mutant "${q_name[$idx]}" "${q_case[$idx]}" "${q_expected[$idx]}" "${q_merged_cp[$idx]}"
+      ) >"$out_dir/$idx.out" 2>"$out_dir/$idx.err" &
+      p=$!
+      : > "$work/active-pids/$p"
+      pids+=("$p")
+      pid_idx+=("$idx")
+      running=$((running + 1))
+    done
+    done_pid=""
+    rc=0
+    wait -n -p done_pid "${pids[@]}" || rc=$?
+    rm -f "$work/active-pids/$done_pid"
+    local -a new_pids=() new_idx=()
+    finished_i=-1
+    for ((k = 0; k < ${#pids[@]}; k++)); do
+      if [ "${pids[$k]}" = "$done_pid" ]; then
+        finished_i=${pid_idx[$k]}
+      else
+        new_pids+=("${pids[$k]}")
+        new_idx+=("${pid_idx[$k]}")
+      fi
+    done
+    if [ "${#new_pids[@]}" -gt 0 ]; then
+      pids=("${new_pids[@]}")
+      pid_idx=("${new_idx[@]}")
+    else
+      pids=()
+      pid_idx=()
+    fi
+    running=${#pids[@]}
+    if [ "$rc" -ne 0 ]; then
+      if [ "${#pids[@]}" -gt 0 ]; then
+        for p in "${pids[@]}"; do
+          pkill -KILL -P "$p" 2>/dev/null || true
+          kill -KILL "$p" 2>/dev/null || true
+          rm -f "$work/active-pids/$p"
+        done
+        wait "${pids[@]}" 2>/dev/null || true
+      fi
+      if [ "$finished_i" -ge 0 ]; then
+        if [ -s "$out_dir/$finished_i.out" ]; then cat "$out_dir/$finished_i.out" >&2; fi
+        if [ -s "$out_dir/$finished_i.err" ]; then cat "$out_dir/$finished_i.err" >&2; fi
+      fi
+      exit "$rc"
+    fi
+  done
+  for ((idx = 0; idx < total; idx++)); do
+    if [ -s "$out_dir/$idx.out" ]; then cat "$out_dir/$idx.out"; fi
+  done
 }
 
 expect_mutant_red single-overlay live-overlay SINGLE_OVERLAY_NOT_SHARED
@@ -153,4 +301,5 @@ expect_mutant_red close-uncaught close-failure CLOSE_FAILURE_SKIPPED_REMAINING
 expect_mutant_red external-owner-clears external-diagnostics EXTERNAL_DIAGNOSTIC_AGGREGATION_MISMATCH
 expect_mutant_red standalone-system-loader standalone STANDALONE_SYSTEM_LOADER_LEAK
 
+run_queued_mutants
 echo "lsp-workspace-contract: OK"

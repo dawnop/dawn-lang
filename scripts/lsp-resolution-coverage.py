@@ -27,15 +27,18 @@ Usage:
 A mutant is accepted as red only when its owning assertion is among the
 failures; a build failure is not a negative control and fails the run.
 """
+import concurrent.futures
 import json
 import os
 
 # JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 
 from lsp_hover import hover_code
 
@@ -393,20 +396,101 @@ MUTANTS = [
 ]
 
 
-def build_mutant(dawn, work, name):
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+
+
+def _kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _kill_all_active():
+    with _ACTIVE_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        _kill_process_group(proc)
+
+
+def detect_jobs(n_items):
+    raw = os.environ.get("DAWN_LSP_CONTRACT_JOBS", "").strip()
+    if raw:
+        try:
+            jobs = int(raw)
+        except ValueError:
+            raise RuntimeError("DAWN_LSP_CONTRACT_JOBS must be a positive integer: %s" % raw)
+        if jobs < 1:
+            raise RuntimeError("DAWN_LSP_CONTRACT_JOBS must be >= 1: %s" % raw)
+    else:
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        jobs = min(cpus, 4)
+    return max(1, min(jobs, max(1, n_items)))
+
+
+def warm_builder(dawn):
+    env = dict(os.environ)
+    env["DAWN_SEED_CHAIN"] = "jar"
+    ver = subprocess.run([dawn, "--version"], env=env, capture_output=True, text=True)
+    if ver.returncode != 0:
+        raise RuntimeError("%s --version failed\n%s%s" % (dawn, ver.stdout, ver.stderr))
+    probe_env = dict(env)
+    probe_env["DAWN_LAUNCHER_PRINT_JAVA"] = "1"
+    jp = subprocess.run([dawn], env=probe_env, capture_output=True, text=True)
+    if jp.returncode != 0 or not jp.stdout.strip():
+        raise RuntimeError("could not resolve launcher java\n%s%s" % (jp.stdout, jp.stderr))
+    head_java = jp.stdout.strip().splitlines()[-1].strip()
+    head_jar = os.path.join(ROOT, "build", "dawn-selfhost.jar")
+    build_env = dict(env)
+    build_env.setdefault("DAWN_STD", os.path.join(ROOT, "std"))
+    build_env.setdefault("JDK_JAVA_OPTIONS", "-XX:TieredStopAtLevel=1")
+    cmd_prefix = [
+        head_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g",
+        "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", head_jar,
+    ]
+    return cmd_prefix, build_env
+
+
+def build_mutant(builder, work, name, stop):
+    if stop.is_set():
+        return None, None
+    cmd_prefix, build_env = builder
     d = os.path.join(work, name)
     os.makedirs(d)
-    shutil.copytree(os.path.join(ROOT, "selfhost"), os.path.join(d, "selfhost"))
+    shutil.copytree(os.path.join(ROOT, "selfhost"), os.path.join(d, "selfhost"),
+                    ignore=shutil.ignore_patterns("build", ".dawn"))
     os.symlink(os.path.join(ROOT, "packages"), os.path.join(d, "packages"))
     os.symlink(os.path.join(ROOT, "compiler-plan"), os.path.join(d, "compiler-plan"))
     subprocess.run([sys.executable, MUTATE, name, d], check=True)
+    if stop.is_set():
+        return None, None
     jar = os.path.join(d, "compiler.jar")
-    r = subprocess.run([dawn, "build", os.path.join(d, "selfhost"), "-o", jar],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.stderr.write(r.stdout + r.stderr)
-        raise SystemExit("%s: mutant did not compile" % name)
-    return ["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", jar, "lsp"]
+    proc = subprocess.Popen(
+        [*cmd_prefix, "build", os.path.join(d, "selfhost"), "-o", jar],
+        env=build_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, start_new_session=True,
+    )
+    with _ACTIVE_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    try:
+        out, _ = proc.communicate(timeout=300)
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+    if proc.returncode != 0:
+        if stop.is_set():
+            return None, None
+        sys.stderr.write(out)
+        raise RuntimeError("%s: mutant did not compile" % name)
+    return d, ["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", jar, "lsp"]
 
 
 def main():
@@ -427,19 +511,34 @@ def main():
     print("\nlsp-resolution-coverage: positive OK")
     if not mutants:
         return 0
+    builder = warm_builder(dawn)
+    workers = detect_jobs(len(MUTANTS))
     work = tempfile.mkdtemp(prefix="lsp-resolution-mutants.")
+    stop = threading.Event()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
-        for name, owner in MUTANTS:
-            cmd = build_mutant(dawn, work, name)
+        built = [(name, owner, pool.submit(build_mutant, builder, work, name, stop))
+                 for name, owner in MUTANTS]
+        for name, owner, fut in built:
+            d, cmd = fut.result()
             print("PASS  %s mutant compiles" % name)
             del failures[:]
             contract(cmd, env)
+            shutil.rmtree(d, ignore_errors=True)
             if owner not in failures:
                 print("lsp-resolution-coverage: %s mutant left '%s' green (red: %r)"
                       % (name, owner, failures), file=sys.stderr)
+                stop.set()
+                _kill_all_active()
                 return 1
             print("PASS  %s mutant turns '%s' red" % (name, owner))
+    except BaseException:
+        stop.set()
+        _kill_all_active()
+        raise
     finally:
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(work, ignore_errors=True)
     print("\nlsp-resolution-coverage: OK")
     return 0
