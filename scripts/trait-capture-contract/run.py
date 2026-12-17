@@ -13,6 +13,7 @@ each complete check and run case, and native cases share one compiler build.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import importlib.util
 import json
 import os
 
@@ -198,6 +199,47 @@ for name, owner in {
 LOWER_OWNERS = {"erase-dictionary-argument-support", "erase-scoped-bridge-evidence"}
 
 
+def std_embedded_matches():
+    """Return True iff the embedded stdsrc module matches ROOT/std byte-for-byte.
+
+    When true, compiler invocations that omit --std and unset DAWN_STD load the
+    exact same std bytes through the pruned embedded path, avoiding re-parsing
+    unused std modules on every small capture case.
+    """
+    std_dir = ROOT / "std"
+    embed_path = ROOT / "selfhost" / "src" / "embed" / "stdsrc.dawn"
+    gen_path = ROOT / "scripts" / "gen-stdsrc.py"
+    if not (std_dir / "modules.txt").is_file() or not embed_path.is_file() or not gen_path.is_file():
+        return False
+    spec = importlib.util.spec_from_file_location("_trait_capture_gen_stdsrc", gen_path)
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    gen.STD = std_dir
+    idx_text = (std_dir / "modules.txt").read_text(encoding="utf-8")
+    names = gen.index_names(idx_text)
+    files = ["modules.txt"] + [n + ".dawn" for n in names]
+    embed_text = embed_path.read_text(encoding="utf-8")
+    for fname in files:
+        fpath = std_dir / fname
+        if not fpath.is_file():
+            return False
+        snippet = f'name == "{fname}" {{\n    Some("{gen.esc(fpath.read_text(encoding="utf-8"))}")'
+        if snippet not in embed_text:
+            return False
+    if f'"{gen.esc(gen.moved_rows(names))}"' not in embed_text:
+        return False
+    return True
+
+
+def embedded_env():
+    return {k: v for k, v in os.environ.items() if k != "DAWN_STD"}
+
+
+def compiler_jvm_args(java):
+    return [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC",
+            "-XX:TieredStopAtLevel=1", "-jar"]
+
+
 def run(args, output, expected=0, env=None):
     start = time.monotonic()
     result = subprocess.run(list(map(str, args)), cwd=ROOT, env=env,
@@ -213,7 +255,9 @@ def controls(out, names, jobs):
     run([ROOT / "bin/dawn", "--version"], out / "compiler-version.log")
     env = {**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"}
     java = subprocess.check_output([ROOT / "bin/dawn"], cwd=ROOT, env=env, text=True).strip()
-    jvm = [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-jar"]
+    jvm = compiler_jvm_args(java)
+    host_jar = ROOT / "build/dawn-selfhost.jar"
+    host_std_env = {**os.environ, "DAWN_STD": str(ROOT / "std")}
 
     def control(name):
         started = time.monotonic()
@@ -229,7 +273,8 @@ def controls(out, names, jobs):
         # unrelated modules. A std source fault needs its edited directory.
         embedded = not any(path.startswith("std/") for path, _, _ in MUTATIONS[name])
         jar = work / "compiler.jar"
-        _, build_time = run([ROOT / "bin/dawn", "build", tree / "selfhost", "-o", jar], work / "build.log")
+        _, build_time = run([*jvm, host_jar, "build", tree / "selfhost", "-o", jar],
+                            work / "build.log", env=host_std_env)
         run([*jvm, jar, "--version"], work / "version.log")
         if name == "ignore-subwitness-support":
             # This declaration has no other refusal. Removing the support
@@ -336,6 +381,9 @@ def controls(out, names, jobs):
 def calls(out, backend=None, jobs=1, names=None):
     """Build this tree's native compiler before using its checker and runner."""
     compilers = []
+    use_embedded = std_embedded_matches()
+    case_env = embedded_env() if use_embedded else None
+    prelude_task = None
     if backend != "native":
         baseline_start = time.monotonic()
         for action in ("check", "run"):
@@ -344,25 +392,46 @@ def calls(out, backend=None, jobs=1, names=None):
                 raise RuntimeError("the JVM call fixture did not execute every assertion")
         java = subprocess.check_output([ROOT / "bin/dawn"], cwd=ROOT,
             env={**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"}, text=True).strip()
-        jvm = [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-jar", ROOT / "build/dawn-selfhost.jar"]
+        jvm = [*compiler_jvm_args(java), ROOT / "build/dawn-selfhost.jar"]
         compilers.append(("jvm", jvm))
         print("CAPTURE_BASELINE " + json.dumps(dict(phase="jvm_calls", seconds=time.monotonic() - baseline_start)), flush=True)
     if backend != "jvm":
+        run([ROOT / "bin/dawn", "--version"], out / "native-host-version.log")
+        java = subprocess.check_output([ROOT / "bin/dawn"], cwd=ROOT,
+            env={**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"}, text=True).strip()
+        host_std_env = {**os.environ, "DAWN_STD": str(ROOT / "std")}
         units = out / "native-units"
         native = out / "dawnc"
-        run([ROOT / "bin/dawn", "__emitc", ROOT / "selfhost/src/nmain.dawn", "--split", units], out / "native-emit.log")
+        run([*compiler_jvm_args(java), ROOT / "build/dawn-selfhost.jar",
+             "__emitc", ROOT / "selfhost/src/nmain.dawn", "--split", units],
+            out / "native-emit.log", env=host_std_env)
         run([ROOT / "scripts/cc-units.sh", "-o", native, units], out / "native-build.log")
+        std_args = [] if use_embedded else ["--std", ROOT / "std"]
         for action in ("check", "run"):
-            result, _ = run([native, action, "--std", ROOT / "std", CALLS], out / f"calls-native-{action}.log")
+            cmd = [native, action]
+            if action == "run":
+                cmd.append("-O0")
+            cmd.extend([*std_args, CALLS])
+            result, _ = run(cmd, out / f"calls-native-{action}.log", env=case_env)
             if action == "run" and result.stdout != "trait capture calls\n":
                 raise RuntimeError("the native call fixture did not execute every assertion")
         entry = Path(subprocess.check_output([
             sys.executable, ROOT / "scripts/native-source-tree.py", out / "native-source"
         ], text=True).strip())
         native_test = entry.parent / Path(TEST).relative_to("selfhost/src")
-        run([native, "test", "--std", ROOT / "std", native_test], out / "native-trait-tests.log")
+
+        def run_native_trait_tests():
+            run([native, "test", "-O0", *std_args, native_test],
+                out / "native-trait-tests.log", env=case_env)
+
+        if jobs > 1:
+            prelude_task = run_native_trait_tests
+        else:
+            run_native_trait_tests()
         compilers.append(("native", [native]))
-    rows = matrix(run, compilers, out, jobs=jobs, names=names)
+    rows = matrix(run, compilers, out, jobs=jobs, names=names,
+                  embedded=use_embedded, native_opt="-O0",
+                  run_env=case_env, prelude_task=prelude_task)
     label = "PASS trait Capture calls" + (" selector" if names is not None else "")
     print(label + ": " + " and ".join(name for name, _ in compilers) + " check and run", flush=True)
     return rows

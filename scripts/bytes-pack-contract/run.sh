@@ -36,6 +36,12 @@ rt_dir="${BYTES_PACK_RT_DIR:-$root/runtime/c}"
 # warm the toolchain first: bin/dawn announces a rebuild on stderr
 "$root/bin/dawn" --version > /dev/null
 
+java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
+run_dawn() {
+  "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+}
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -44,25 +50,73 @@ for d in "$root"/std/*/; do if [ -d "$d" ]; then cp -r "$d" "$work/"; fi; done
 cp "$here/bytespack.dawn" "$work/"
 echo bytespack >> "$work/modules.txt"
 
-"$root/bin/dawn" run --std "$work" "$here/probe.dawn" > "$work/jvm.out"
-if ! diff -u "$here/expected.txt" "$work/jvm.out"; then
-  echo "FAIL: the JVM backend disagrees with the written semantics" >&2
-  exit 1
-fi
+# Run the independent JVM leg, native leg, and comptime-bytes contract
+# concurrently, then replay outputs in exact original order (fail-closed).
+(
+  set +e
+  (
+    set -euo pipefail
+    run_dawn run --std "$work" "$here/probe.dawn" > "$work/jvm.out"
+    if ! diff -u "$here/expected.txt" "$work/jvm.out"; then
+      echo "FAIL: the JVM backend disagrees with the written semantics" >&2
+      exit 1
+    fi
+  ) > "$work/jvm.task.out" 2> "$work/jvm.task.err"
+  printf '%s\n' "$?" > "$work/jvm.rc"
+) &
+jvm_pid=$!
 
-"$root/bin/dawn" __emitc --std "$work" "$here/probe.dawn" -o "$work/probe.c"
-"$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-  -Wall -Wextra -Werror \
-  -Wno-unused-variable -Wno-unused-but-set-variable \
-  -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
-  -I "$rt_dir" \
-  -o "$work/probe" "$work/probe.c" "$rt_dir/dawn_rt.c" -lm
-"$work/probe" > "$work/native.out"
-if ! diff -u "$here/expected.txt" "$work/native.out"; then
-  echo "FAIL: the native backend disagrees with the written semantics" >&2
+(
+  set +e
+  (
+    set -euo pipefail
+    run_dawn __emitc --std "$work" "$here/probe.dawn" -o "$work/probe.c"
+    "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+      -Wall -Wextra -Werror \
+      -Wno-unused-variable -Wno-unused-but-set-variable \
+      -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
+      -I "$rt_dir" \
+      -o "$work/probe" "$work/probe.c" "$rt_dir/dawn_rt.c" -lm
+    "$work/probe" > "$work/native.out"
+    if ! diff -u "$here/expected.txt" "$work/native.out"; then
+      echo "FAIL: the native backend disagrees with the written semantics" >&2
+      exit 1
+    fi
+  ) > "$work/native.task.out" 2> "$work/native.task.err"
+  printf '%s\n' "$?" > "$work/native.rc"
+) &
+native_pid=$!
+
+(
+  set +e
+  "$root/scripts/comptime-bytes-contract/run.sh" > "$work/comptime.out" 2> "$work/comptime.err"
+  printf '%s\n' "$?" > "$work/comptime.rc"
+) &
+comptime_pid=$!
+
+wait "$jvm_pid" 2>/dev/null || true
+wait "$native_pid" 2>/dev/null || true
+
+bytes_pack_fail=0
+for leg in jvm native; do
+  if [ -s "$work/$leg.task.out" ]; then cat "$work/$leg.task.out"; fi
+  if [ -s "$work/$leg.task.err" ]; then cat "$work/$leg.task.err" >&2; fi
+  if [ ! -f "$work/$leg.rc" ] || [ "$(cat "$work/$leg.rc")" != 0 ]; then
+    bytes_pack_fail=1
+  fi
+done
+
+if [ "$bytes_pack_fail" != 0 ]; then
+  kill "$comptime_pid" 2>/dev/null || true
+  wait "$comptime_pid" 2>/dev/null || true
   exit 1
 fi
 
 echo "PASS  bytes_pack/unpack int and float: $(wc -l < "$here/expected.txt") lines, JVM and native"
 
-"$root/scripts/comptime-bytes-contract/run.sh"
+wait "$comptime_pid" 2>/dev/null || true
+if [ -s "$work/comptime.out" ]; then cat "$work/comptime.out"; fi
+if [ -s "$work/comptime.err" ]; then cat "$work/comptime.err" >&2; fi
+if [ ! -f "$work/comptime.rc" ] || [ "$(cat "$work/comptime.rc")" != 0 ]; then
+  exit 1
+fi
