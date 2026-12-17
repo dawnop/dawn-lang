@@ -1,9 +1,12 @@
 # checker.dawn: rule R4 (N9). Java may run a callback on any thread at any
-# time, so a function value whose row names `Mem` does not cross, and a buffer
-# is not a Java argument or result.
+# time, so a function value whose row names `Mem`, whose capture bound is
+# non-empty, whose frozen evidence captures a scoped buffer, or that carries a
+# scope quantifier does not cross, and a buffer is not a Java argument or result.
 use java "java.lang.Thread"
 use java "java.util.ArrayList"
 use std/mem
+
+effect Tick { fn tick() -> Int }
 
 pub fn thread_over_buffer() -> Thread !io = mem.with_mem([@s] () => {
   let b = mem.new(4)
@@ -15,3 +18,29 @@ pub fn buffer_as_argument() -> Int !io = mem.with_mem([@s] () => {
   let _ = a.add(mem.new(4))
   a.size()
 })
+
+pub fn thread_pure_len() -> Thread !io = mem.with_mem([@s] () => {
+  let b = mem.new(4)
+  Thread.new(() => { let _ = len(b) })
+})
+
+fn launch[^c, !e](f: fn() -> Unit !e ^{c}) -> Thread !io !e = Thread.new(f)
+
+pub fn thread_poly_capture() -> Thread !io = mem.with_mem([@s] () => {
+  let b = mem.new(4)
+  launch(() => mem.set(b, 0, 1))
+})
+
+pub fn thread_handler_evidence() -> Thread !io = mem.with_mem([@s] () => {
+  let b = mem.from_list([0])
+  with handle Tick {
+    tick() => {
+      let n = mem.at(b, 0)
+      mem.set(b, 0, n + 1)
+      n
+    }
+  }
+  Thread.new(() => { let _ = tick() })
+})
+
+pub fn thread_scope_poly(f: fn[@s]() -> Unit) -> Thread !io = Thread.new(f)

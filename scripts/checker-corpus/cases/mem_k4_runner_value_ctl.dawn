@@ -1,0 +1,8 @@
+# checker.dawn: K4a `!e: fn` is enforced when `with_mem` is used as a function value.
+use std/mem
+use std/mem.{Mem}
+
+ctl effect Ask { fn ask() -> Int }
+
+fn runner_as_value() -> (fn(fn[@s]() -> Int !(Mem[s] | Ask)) -> Int !Ask) =
+  mem.with_mem

@@ -98,7 +98,7 @@ use check/cx.{
   cx_new, test_cx, prelude_tables, with_list_len, check_value_arity,
   cerr, cerr_h, cerr_o, owned_by, unowned, measured_from, owner_off, owner_at, eff_witness_at, fresh,
   enter_decl_owner, leave_decl_owner, mint_cursor, module_pool, alias_shadow, effect_of, resolve_eff_at,
-  resolve_type, resolve_return_type, discharge_capture_obligations,
+  resolve_type, resolve_return_type, discharge_capture_obligations, check_fn_effect_row,
   is_const_serializable,
   const_refusal_hint, no_sig,
   TySpan,
@@ -310,6 +310,17 @@ fn check_type_capture_arguments(cx: Cx, sig: Sig, types: Map[Int, Ty], effects: 
       }
       None -> ()
     }
+  }
+  next
+}
+
+fn check_fn_effect_arguments(cx: Cx, sig: Sig, types: Map[Int, Ty], effects: Map[Int, Eff],
+  lo: Int, hi: Int) -> Cx = {
+  if len(sig.scope_params.fn_effects) == 0 { return cx }
+  var next = cx
+  for eid in sig.scope_params.fn_effects {
+    let actual = reduce_eff(next, map.get(effects, eid).unwrap_or(EPure), types)
+    next = check_fn_effect_row(next, sig.name, actual, lo, hi)
   }
   next
 }
@@ -5149,6 +5160,7 @@ pub(pkg) fn check_fn_value(
   cx = learn_trait_type_bindings(cx, f, m)
   let selected_sig = scope_infer.contract_normalized(f, cx.frame.scope_bindings, cx.frame.capture_bindings)
   cx = check_type_capture_arguments(cx, selected_sig, m, em, lo, hi)
+  cx = check_fn_effect_arguments(cx, selected_sig, m, em, lo, hi)
   let inst = reduce_instantiated(cx, subst(declared, m, em), m)
   if nbounds > 0 || len(original.scope_params.scopes) > 0 {
     return eta_bounded_fn_value(cx, name, selected_sig, fresh_sig, m, em, inst, lo, hi)
@@ -5605,6 +5617,7 @@ pub(pkg) fn check_ctor_value(
   }
   let (finished, instantiated) = finish_scope_signature(next, template, lo, hi)
   next = check_type_capture_arguments(finished, instantiated, m, em, lo, hi)
+  next = check_fn_effect_arguments(next, instantiated, m, em, lo, hi)
   var ips: List[Ty] = []
   for value in instantiated.param_tys { ips = ips ++ [subst(value, m, em)] }
   let t1 = ty_fn(ips, subst(instantiated.ret, m, em), EPure, capture.empty_function())
@@ -8329,7 +8342,7 @@ fn cell_new(cx: Cx, init: TExpr, lo: Int, hi: Int) -> TExpr =
 ## binding holds at run time, what lowering gives the local, and what a capture
 ## entry carries. The value's type rides on `cell_of` and `check_var` reads it
 ## from there.
-fn declare_cells(cx: Cx, cells: List[HandlerCell], hid: Int) -> (Cx, List[TStmt]) !io = {
+fn declare_cells(cx: Cx, cells: List[HandlerCell], hid: Int) -> (Cx, List[TStmt], List[Int]) !io = {
   var cx1 = cx
   var tys: List[Ty] = []
   var inits: List[TExpr] = []
@@ -8351,6 +8364,7 @@ fn declare_cells(cx: Cx, cells: List[HandlerCell], hid: Int) -> (Cx, List[TStmt]
     inits = inits ++ [ix]
   }
   var stmts: List[TStmt] = []
+  var syms: List[Int] = []
   var i = 0
   for c in cells {
     let (cxc, sid) =
@@ -8358,9 +8372,10 @@ fn declare_cells(cx: Cx, cells: List[HandlerCell], hid: Int) -> (Cx, List[TStmt]
     cx1 = value_capture.bind(cxc, sid, inits[i], false)
     cx1 = value_capture.write(cx1, sid, tys[i], c.nlo, c.nhi)
     stmts = stmts ++ [TSLet(Some(sid), c.name, cell_new(cx, inits[i], c.lo, c.hi), owner_off(cx, c.lo), owner_off(cx, c.hi))]
+    syms = syms ++ [sid]
     i = i + 1
   }
-  (cx1, stmts)
+  (cx1, stmts, syms)
 }
 
 ## The remainder of a `with handle` block -- the parameterless sugar lambda the
@@ -8677,7 +8692,7 @@ fn check_handle(
       # code and a cascade of "undefined variable" on every cell read would
       # bury the one diagnostic that matters
       var cxr0 = push_scope(cx1)
-      let (cxc, cstmts) = declare_cells(cxr0, cells, hid)
+      let (cxc, cstmts, _) = declare_cells(cxr0, cells, hid)
       cxr0 = cxc
       let (cxr, rt, rx) = check_rest(cxr0, rest, hid, expected)
       cxr0 = cxr
@@ -8740,7 +8755,7 @@ fn check_handle(
   # The scope opened here is the whole region `handle` claims, and the state
   # cells are the first thing in it.
   cx1 = push_scope(cx1)
-  let (cxcells, cell_stmts) = declare_cells(cx1, cells, hid)
+  let (cxcells, cell_stmts, cell_syms) = declare_cells(cx1, cells, hid)
   cx1 = cxcells
   let ev_ty = ty_adt(eid, [], capture.empty_arguments())
   # spelled from the declaration this block already asked for, rather than
@@ -8782,19 +8797,24 @@ fn check_handle(
   var reff = EPure
   var rx = XError(owner_off(cx, lo), owner_off(cx, hi))
   var revs = XError(owner_off(cx, lo), owner_off(cx, hi))
+  var ev_node = XError(owner_off(cx, lo), owner_off(cx, hi))
   if has_ctl {
     cx1 = push_scope(cx1)
     let (cxe, esym) = declare_evidence(cx1, ev_name, ev_ty, label_key(eid), nlo, nhi)
     cx1 = cxe
     ev_sym = esym
-    let (cxr, rt0, re0, rx0, rv0) = check_handle_remainder(cx1, rest, hid, expected, lo, hi)
+    let (cxr, rt0, re0, rx0, rv0, rcap0) = check_handle_remainder(cx1, rest, hid, expected, lo, hi)
     cx1 = pop_scope(cxr)
     rret = rt0
     reff = re0
     rx = rx0
     revs = rv0
+    let cell_prepared = value_capture.ensure(cx1, cell_syms)
+    let cell_cap = environment.dependencies(cell_prepared.frame.environment, cell_syms).value
+    let ev_cap = value_capture.frozen_evidence(cx1, rv0, Some(eid), Some(ev_sym)).value
+    let k_cap = capture.union(capture.union(rcap0, cell_cap), ev_cap)
     let (cxa, ns, sl, ae, als) =
-      check_handle_arms(cx1, info, rec, chosen, hid, name, Some((rret, reff)), nlo, nhi)
+      check_handle_arms(cx1, info, rec, chosen, hid, name, Some((rret, reff, k_cap)), nlo, nhi)
     cx1 = cxa
     arm_nodes = ns
     slots = sl
@@ -8803,8 +8823,11 @@ fn check_handle(
     let (cxp, env, _) = evidence_pack(cx1, ae, false, lo, hi)
     cx1 = cxp
     arm_env = env
+    ev_node = XCtor(eid, 0, arm_nodes ++ [arm_env], slots ++ [Some(len(slots))],
+      no_expr(), owner_off(cx, lo), owner_off(cx, hi), ev_ty)
+    cx1 = value_capture.bind(cx1, ev_sym, ev_node, true)
   } else {
-    let no_answer: Option[(Ty, Eff)] = None
+    let no_answer: Option[(Ty, Eff, capture.Capture)] = None
     let (cxa, ns, sl, ae, als) =
       check_handle_arms(cx1, info, rec, chosen, hid, name, no_answer, nlo, nhi)
     cx1 = cxa
@@ -8818,16 +8841,19 @@ fn check_handle(
     let (cxe, esym) = declare_evidence(cx1, ev_name, ev_ty, label_key(eid), nlo, nhi)
     cx1 = cxe
     ev_sym = esym
-    let (cxr, rt0, re0, rx0, rv0) = check_handle_remainder(cx1, rest, hid, expected, lo, hi)
+    # Bind `ev_sym`'s frozen capture graph before checking the remainder so
+    # nested `ctl` continuations and Java SAM snapshots inside the remainder
+    # see any scoped buffers captured by this handler's arms.
+    ev_node = XCtor(eid, 0, arm_nodes ++ [arm_env], slots ++ [Some(len(slots))],
+      no_expr(), owner_off(cx, lo), owner_off(cx, hi), ev_ty)
+    cx1 = value_capture.bind(cx1, ev_sym, ev_node, true)
+    let (cxr, rt0, re0, rx0, rv0, _) = check_handle_remainder(cx1, rest, hid, expected, lo, hi)
     cx1 = cxr
     rret = rt0
     reff = re0
     rx = rx0
     revs = rv0
   }
-  let ev_node = XCtor(eid, 0, arm_nodes ++ [arm_env], slots ++ [Some(len(slots))],
-    no_expr(), owner_off(cx, lo), owner_off(cx, hi), ev_ty)
-  cx1 = value_capture.bind(cx1, ev_sym, ev_node, true)
   cx1 = pop_scope(cx1)
   # ... and the block is charged with what the remainder does *minus* E, which
   # this very call just answered
@@ -8902,11 +8928,15 @@ fn check_handle_remainder(
   expected: Option[Ty],
   lo: Int,
   hi: Int
-) -> (Cx, Ty, Eff, TExpr, TExpr) !io = {
+) -> (Cx, Ty, Eff, TExpr, TExpr, capture.Capture) !io = {
   let (cx1, rt, rx) = check_rest(cx, rest, hid, expected)
   let (_, rret, reff) = fn_ty_parts(rt)
+  let rest_cap = match rt {
+    TyFn(_, _, _, contract, _) -> capture.bound(contract)
+    _ -> []
+  }
   let (cx2, revs, _) = evidence_pack(cx1, reff, false, lo, hi)
-  (cx2, rret, reff, rx, revs)
+  (cx2, rret, reff, rx, revs, rest_cap)
 }
 
 ## The arms, each against the operation it answers. Their own effects are
@@ -8942,7 +8972,7 @@ fn check_handle_arms(
   chosen: List[Option[HandlerArm]],
   hid: Int,
   name: String,
-  answer: Option[(Ty, Eff)],
+  answer: Option[(Ty, Eff, capture.Capture)],
   nlo: Int,
   nhi: Int
 ) -> (Cx, List[TExpr], List[Option[Int]], Eff, List[TStmt]) !io = {
@@ -8959,10 +8989,10 @@ fn check_handle_arms(
       None -> XError(owner_off(cx, nlo), owner_off(cx, nhi))
       Some(a) -> {
         if arm_is_control(a) {
-          let (aty, reff) = answer_parts(answer)
+          let (aty, reff, k_cap) = answer_parts(answer)
           let (cxc, wrap, alet, aeff) =
             check_control_arm(cx1, a, k, field.ty, fptys, fret, hid, name, info.ctl,
-              aty, reff)
+              aty, reff, k_cap)
           cx1 = cxc
           arm_lets = arm_lets ++ [alet]
           arms_eff = eff_union([arms_eff, aeff])
@@ -9005,10 +9035,10 @@ fn check_handle_arms(
 ## row otherwise, which cannot be reached from a control arm -- the caller
 ## passes `Some` exactly when one exists -- and is absorbed by `assignable` if
 ## a later change ever makes it reachable.
-fn answer_parts(answer: Option[(Ty, Eff)]) -> (Ty, Eff) =
+fn answer_parts(answer: Option[(Ty, Eff, capture.Capture)]) -> (Ty, Eff, capture.Capture) =
   match answer {
     Some(p) -> p
-    None -> (TyError, EPure)
+    None -> (TyError, EPure, [])
   }
 
 ## One control arm: `op(a, b) resume k => body`.
@@ -9062,7 +9092,8 @@ fn check_control_arm(
   ename: String,
   effect_is_ctl: Bool,
   answer: Ty,
-  reff: Eff
+  reff: Eff,
+  k_cap: capture.Capture
 ) -> (Cx, TExpr, TStmt, Eff) !io = {
   var cx1 = cx
   let kname = match a.binder {
@@ -9082,7 +9113,12 @@ fn check_control_arm(
         to_string(len(fptys)), a.nlo, a.nhi,
       "the binder is the continuation, not a parameter: " ++ text)
   }
-  let k_ty = ty_fn([fret], answer, cont_row(reff), capture.empty_function())
+  let k_contract = if len(k_cap) == 0 {
+    capture.empty_function()
+  } else {
+    CaptureFunction { scopes = [], bound = Some(k_cap) }
+  }
+  let k_ty = ty_fn([fret], answer, cont_row(reff), k_contract)
   let kp = LambdaParam { name = kname, ann = None, lo = a.bhi - len(kname), hi = a.bhi }
   let params = a.params ++ [kp]
   let (cxb, at, ax) = check_lambda(cx1, params, a.body, true, true, true,
@@ -11571,6 +11607,7 @@ fn check_call(
     s = scope_infer.contract_normalized(s, cx1.frame.scope_bindings, cx1.frame.capture_bindings)
   }
   cx1 = check_type_capture_arguments(cx1, s, m, em, clo, chi)
+  cx1 = check_fn_effect_arguments(cx1, s, m, em, clo, chi)
   # trait bounds: each (type parameter, bound) pair needs a dictionary
   var wits: List[WitRef] = []
   var any_constraint = false
@@ -13230,6 +13267,7 @@ fn check_ctor_call(
   }
   let (finished, constructor) = finish_scope_signature(cx1, template, lo, hi)
   cx1 = check_type_capture_arguments(finished, constructor, m, em, lo, hi)
+  cx1 = check_fn_effect_arguments(cx1, constructor, m, em, lo, hi)
   let rt = subst(constructor.ret, m, em)
   (cx1, rt, XCtor(aid, cslot, written, slots, spread_tx, owner_off(cx, lo), owner_off(cx, hi), rt))
 }
@@ -13666,15 +13704,25 @@ fn sam_ret_compatible(js: Jsig, r: Ty, j: String) -> Bool !io =
 ## the frame it died on. That is what keeps
 ## `scripts/spike-native/effect_sam_snapshot.dawn`'s `cross`/`variable`/
 ## `nested`/`cross_assoc`/`projection` cases alive.
-fn sam_snapshot(cx: Cx, i: Int, te: Eff, lo: Int, hi: Int) -> (Cx, (Int, TExpr)) = {
+fn sam_snapshot(cx: Cx, i: Int, te: Eff, contract: capture.Function, lo: Int, hi: Int) -> (Cx, (Int, TExpr)) = {
   let ctl = eff_ctl_labels(cx.effect_infos, te)
+  let mem_row = eff_names_mem(cx.effect_infos, te)
+  let cap_bound = capture.bound(contract)
   var cx0 = cx
   # R4 of docs/mem-buffer-design.md 4.2: Java may run the value on any thread
   # at any time, long after the scope that made its buffer has returned
-  if eff_names_mem(cx.effect_infos, te) {
+  if mem_row {
     cx0 = cerr_h(cx0, "a function value whose row names `Mem` cannot cross to Java", lo, hi,
       "Java can call it from any thread after the `with_mem` scope has returned; " ++
         "do the buffer work in Dawn and pass the result across")
+  } else if len(contract.scopes) > 0 {
+    cx0 = cerr_h(cx0, "a scope-polymorphic function value cannot cross to Java", lo, hi,
+      "Java functional interfaces cannot instantiate a Dawn Scope parameter")
+  } else if len(cap_bound) > 0 {
+    cx0 = cerr_h(cx0, "a function value with capture bound `" ++ capture.show(cap_bound) ++
+        "` cannot cross to Java", lo, hi,
+      "Java can call it from any thread after the `with_mem` scope has returned; " ++
+        "copy the needed data out of the buffer first")
   }
   if len(ctl) > 0 {
     cx0 = cerr_h(cx0, "a function value whose row names the `ctl` effect `" ++ ctl[0] ++
@@ -13687,7 +13735,16 @@ fn sam_snapshot(cx: Cx, i: Int, te: Eff, lo: Int, hi: Int) -> (Cx, (Int, TExpr))
   # rest of this call expects, and a second diagnostic about a missing argument
   # would bury the one that matters
   let (cx1, pack, unanswered) = evidence_pack(cx0, te, true, lo, hi)
-  let cx2 = record_effect(cx1, eff_drop(te, unanswered), lo, hi,
+  var cx_checked = cx1
+  if not mem_row && len(contract.scopes) == 0 && len(cap_bound) == 0 {
+    let frozen = value_capture.frozen_evidence(cx1, pack, None, None)
+    if len(frozen.value) > 0 {
+      cx_checked = cerr_h(cx_checked, "a function value whose frozen evidence retains `" ++
+          capture.show(frozen.value) ++ "` cannot cross to Java", lo, hi,
+        "an installed handler captures a scoped buffer; handle or copy the buffer data before crossing to Java")
+    }
+  }
+  let cx2 = record_effect(cx_checked, eff_drop(te, unanswered), lo, hi,
     "the function value crossing to Java")
   (cx2, (i, pack))
 }
@@ -13951,19 +14008,21 @@ fn finalize_sams(
         # the row of the value that fits, kept out of the match so the snapshot
         # is taken once the shape is settled: a mismatch has nothing to cross
         var row: Eff = EPure
+        var contract = capture.empty_function()
         match t {
-          TyFn(tps, tret, te, _, _) ->
+          TyFn(tps, tret, te, fc, _) ->
             if tps == sps {
               if sam_ret_compatible(cx1.jsig, tret, sm.ret_cls) {
                 fits = true
                 row = te
+                contract = fc
               }
             }
           _ -> ()
         }
         if fits {
           convs = convs ++ [(i, p, sm.name, sm.param_cls, sm.ret_cls)]
-          let (cxs, ev) = sam_snapshot(cx1, i, row, e_lo(a), e_hi(a))
+          let (cxs, ev) = sam_snapshot(cx1, i, row, contract, e_lo(a), e_hi(a))
           cx1 = cxs
           evs = evs ++ [ev]
         }
@@ -13978,11 +14037,11 @@ fn finalize_sams(
       }
       Some(t) ->
         match t {
-          TyFn(_, _, te, _, _) -> {
+          TyFn(_, _, te, fc, _) -> {
             match sam_of_nonprim(cx1.jsig, p) {
               Some(sm2) -> {
                 convs = convs ++ [(i, p, sm2.name, sm2.param_cls, sm2.ret_cls)]
-                let (cxs, ev) = sam_snapshot(cx1, i, te, e_lo(a), e_hi(a))
+                let (cxs, ev) = sam_snapshot(cx1, i, te, fc, e_lo(a), e_hi(a))
                 cx1 = cxs
                 evs = evs ++ [ev]
               }
@@ -18917,6 +18976,33 @@ test "a continuation carries its remainder's io bit and no label" {
       "  tick()\n  ask(1)\n}\n")
   assert len(arm_io.diags) == 1
   assert str.contains(arm_io.diags[0].msg, "is not declared !io but calls `ask` (!io)")
+}
+
+test "K4b skips own handler label when outer handler of same name captures a scope" {
+  # An outer `with handle Ask` captures a scoped buffer, while an inner
+  # `with handle Ask` has a pure remainder that touches neither `b` nor `Mem[s]`.
+  # The inner continuation `k` must NOT inherit the outer `Ask` handler's capture.
+  let src =
+    "type Held = Ready(v: Int) | Waiting(k: fn(Int) -> Held)\n" ++
+    "fn run[@s](b: I64Buf@s) -> Held = {\n" ++
+    "  with handle Ask { ask(n) => { let _ = b\n    n } }\n" ++
+    "  with handle Ask { ask(n) resume k => Waiting(k) }\n" ++
+    "  Ready(ask(1))\n" ++
+    "}\n"
+  let cx1 = ctl_check(src)
+  assert len(cx1.diags) == 0
+
+  # Bounded `!e: fn` wrapper accepts pure/tail-resumptive effects and rejects `ctl`
+  let wrap =
+    "effect Tick { fn tick() -> Int }\n" ++
+    "fn ok_wrap[!e: fn](f: fn() -> Int !e) -> Int !e = f()\n" ++
+    "fn good_pure() -> Int = ok_wrap(() => 1)\n" ++
+    "fn good_tail() -> Int !Tick = ok_wrap(() => tick())\n" ++
+    "fn good_fwd[!e: fn](f: fn() -> Int !e) -> Int !e = ok_wrap(f)\n" ++
+    "fn bad_ctl() -> Int !Ask = ok_wrap(() => ask(1))\n"
+  let cx2 = ctl_check(wrap)
+  assert len(cx2.diags) == 1
+  assert str.contains(cx2.diags[0].msg, "carries the `ctl` effect `Ask`")
 }
 
 test "a binder under a non-`ctl` effect is refused at the clause" {

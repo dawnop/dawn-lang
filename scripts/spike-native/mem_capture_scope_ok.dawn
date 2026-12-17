@@ -70,6 +70,17 @@ fn dropped_inside() -> Int = mem.with_mem([@mem_scope_8] () => {
   mem.at(b, 0)
 })
 
+fn discarded_inside() -> Int = mem.with_mem([@mem_scope_11] () => {
+  with handle Ask { ask() resume k => {
+    discard(k)
+    42
+  } }
+  let b = mem.new(1)
+  let n = ask()
+  mem.set(b, 0, n)
+  mem.at(b, 0)
+})
+
 fn panic_inside() -> Int = mem.with_mem([@mem_scope_9] () => {
   let b = mem.new(1)
   match catch_panic(() => mem.at(b, 2)) {
@@ -92,6 +103,7 @@ pub fn main() -> Unit !io = {
   println(to_string(handler_capture()))
   println(to_string(control_inside()))
   println(to_string(dropped_inside()))
+  println(to_string(discarded_inside()))
   println(to_string(panic_inside()))
   println(to_string(floats()))
 }

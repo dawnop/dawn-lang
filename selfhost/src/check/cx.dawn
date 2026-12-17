@@ -13,7 +13,7 @@ use check/types.{ty_adt, ty_list, ty_opaque, ty_tuple, ty_fn, BtBuffer, with_cap
   Audience, PackageId, PkgRoot, PkgStd, PkgDep, package_display,
   TyInt, TyFloat, TyBool, TyString, TyI64Buf, TyF64Buf, TyUnit, TyError, TyVar, TyAssoc, TyAdt,
   TyList, TyJava, TyTuple, TyFn, TyOpaque,
-  EPure, EIo, EffVar, ELabeled, EffAssoc, eff_union, scoped_eff, ScopedEffect, is_mem_effect,
+  EPure, EIo, EffVar, ELabeled, EffAssoc, eff_union, eff_ctl_labels, eff_vars, eff_assocs, scoped_eff, ScopedEffect, is_mem_effect,
   adt_of, trait_of, subst, subst_scopes, impl_at,
   BuiltinTypeI, builtin_type_map,
   builtin_type_visible, builtin_type_visible_at_return,
@@ -1902,6 +1902,56 @@ pub(pkg) fn discharge_capture_obligations(cx: Cx) -> Cx = {
   next
 }
 
+## Enforce `!e: fn` on one resolved effect row: reject `ctl` labels,
+## unconstrained effect variables, and unreduced associated effects.
+pub(pkg) fn check_fn_effect_row(cx: Cx, decl_name: String, row: Eff, lo: Int, hi: Int) -> Cx = {
+  let ctls = eff_ctl_labels(cx.effect_infos, row)
+  if len(ctls) > 0 {
+    return cerr_h(cx, "effect argument for `" ++ decl_name ++ "` carries the `ctl` effect `" ++
+        ctls[0] ++ "`, which does not satisfy `: fn`", lo, hi,
+      "handle `" ++ ctls[0] ++ "` inside the scoped callback, or remove `ctl` from `" ++
+        ctls[0] ++ "` if it never suspends")
+  }
+  var bad_vars: List[String] = []
+  for v in eff_vars(row) {
+    let (vid, vname) = v
+    if not list.contains(cx.current_capture_params.fn_effects, vid) &&
+      not list.contains(bad_vars, vname) {
+      bad_vars = bad_vars ++ [vname]
+    }
+  }
+  if len(bad_vars) > 0 {
+    let first = list.sort(bad_vars)[0]
+    return cerr_h(cx, "effect argument for `" ++ decl_name ++
+        "` carries unconstrained effect variable `!" ++ first ++
+        "`, which does not satisfy `: fn`", lo, hi,
+      "add `: fn` to the enclosing declaration: `[..., !" ++ first ++ ": fn]`")
+  }
+  var bad_assocs: List[String] = []
+  for a in eff_assocs(row) {
+    let (subj, _, _, member) = a
+    let label = subj ++ "." ++ member
+    if not list.contains(bad_assocs, label) { bad_assocs = bad_assocs ++ [label] }
+  }
+  if len(bad_assocs) > 0 {
+    let first = list.sort(bad_assocs)[0]
+    return cerr_h(cx, "effect argument for `" ++ decl_name ++ "` carries associated effect `!" ++
+        first ++ "`, which cannot prove `: fn`", lo, hi,
+      "only tail-resumptive effects, `io`, and `: fn`-bounded effect variables satisfy `: fn`")
+  }
+  cx
+}
+
+fn check_alias_fn_effects(cx: Cx, al: AliasE, em: Map[Int, Eff], lo: Int, hi: Int) -> Cx = {
+  if len(al.scope_params.fn_effects) == 0 { return cx }
+  var next = cx
+  for eid in al.scope_params.fn_effects {
+    let row = map.get(em, eid).unwrap_or(EPure)
+    next = check_fn_effect_row(next, al.name, row, lo, hi)
+  }
+  next
+}
+
 ## `T.Item` -- the subject must be a type parameter in scope, and exactly one
 ## of its bounds must declare `name` (assoc-types-design.md D2). Zero declarers
 ## and ambiguity are both errors here; nothing is deferred.
@@ -1980,7 +2030,8 @@ fn resolve_qual(
         None -> TyError
       }
       if target == TyError { return (cxe, TyError) }
-      let (cxs, em0) = earg_subst(cxe, al.eparams, eargs)
+      let (cxs0, em0) = earg_subst(cxe, al.eparams, eargs)
+      let cxs = check_alias_fn_effects(cxs0, al, em0, lo, hi)
       if len(al.tparams) == 0 {
         let m0: Map[Int, Ty] = map.empty()
         return (record_span_at(cxs, lo, hi, no_trefs()),
@@ -2259,7 +2310,8 @@ fn resolve_named(
       # `fn() -> Int !io` where `Thunk` is `fn() -> Int !e`. An opaque type
       # never reaches this with arguments -- `check_alias_eargs` refused them
       # -- so the map is empty and `wrap_opaque` sees the target it always saw.
-      let (cxs, em) = earg_subst(cx1, al.eparams, eargs)
+      let (cxs0, em) = earg_subst(cx1, al.eparams, eargs)
+      let cxs = check_alias_fn_effects(cxs0, al, em, lo, hi)
       if len(al.tparams) == 0 {
         let m0: Map[Int, Ty] = map.empty()
         return (record_span_at(cxs, lo, hi, no_trefs()),

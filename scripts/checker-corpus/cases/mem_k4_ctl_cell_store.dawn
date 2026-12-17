@@ -1,0 +1,35 @@
+# checker.dawn: K4b continuation `k` retains its handler's state cells and
+# cannot be stored into an outer handler cell either.
+use std/mem
+
+ctl effect Ask { fn ask() -> Int }
+
+effect Store { fn save(f: fn(Int) -> Int) -> Unit }
+
+type Step = Ready(value: Int) | Waiting(next: fn(Int) -> Step)
+
+fn park_via_cell() -> Step = mem.with_mem([@s] () => {
+  with handle Ask {
+    var held: List[I64Buf@s] = []
+    ask() resume k => Waiting(k)
+  }
+  let n = ask()
+  Ready(n)
+})
+
+fn save_k_outer() -> Int = {
+  with handle Store {
+    var slot: Option[fn(Int) -> Int] = None
+    save(f) => { slot = Some(f) }
+  }
+  mem.with_mem([@s] () => {
+    with handle Ask { ask() resume k => {
+      save(k)
+      0
+    } }
+    let b = mem.new(1)
+    let n = ask()
+    mem.set(b, 0, n)
+    mem.at(b, 0)
+  })
+}

@@ -1,9 +1,10 @@
 # Mem 捕获作用域与按域消解（#847，K1）
 
-> 状态：**proposed**（分刀实现中）。2026-10-23 裁决采 A；K2 已提供类型与语法基础，
-> K3a 已完成运行器身份、分配归域和完整 Mem[s] 契约。K3b-1 接入显式 trait Capture
-> 表面及静态契约检查；普通 T 空默认、实际环境传播、出口和 std 迁移留 K3b-2，
-> 按域消解与控制边界留 K4。§8 的基线是 10 例拒绝、3 例仍接受，不表示 #847 完成。
+> 状态：**current**（K1 至 K4 与 R4 均已闭合落地）。2026-10-23 裁决采 A；K2 提供类型与语法基础，
+> K3a 完成运行器身份、分配归域与完整 Mem[s] 契约，K3b 完成显式 trait Capture 契约、声明摘要、
+> 实际环境传播、默认空捕获与 std 迁移，K4 完成 `!e: fn` 控制分类执行、`ctl` 续延捕获与冻结证据传播、
+> `discard` 捕获多态升级，并同步闭合 Java SAM 边界（R4）的捕获上界与冻结证据检查。
+> §8 的 13 例 `mem_k1_*` 基线已 13/13 全部翻转为拒绝。
 
 ## 1. 问题、依据与边界
 
@@ -581,6 +582,20 @@ K2–K4 还须新增新语法的 alpha 等价、替换防捕获、上界扩大�
 opaque/trait/导出再载入、函数转值与 wrapper 运行器、未知控制行等检查。
 这些在 K1 无法作为“已接受反例”运行，不伪称已测试。规则实现时逐条配负控，
 例如抹掉导出 capture、合并 s/t、内层减掉外域 Mem、清空 k 环境，分别应让专门用例红。
+
+### K4 与 R4 闭合记录（2026-12-17）
+
+13 例 `mem_k1_*.dawn` 全部翻转为拒绝（含最后 2 例 `mem_k1_ctl_cross.dawn` 与 `mem_k1_ctl_store.dawn`），
+新增 6 份 K4 控制边界夹具（`mem_k4_wrapper_fn_bound`、`mem_k4_runner_value_ctl`、`mem_k4_assoc_ctl`、
+`mem_k4_ctl_closure_store`、`mem_k4_ctl_handler_evidence`、`mem_k4_ctl_cell_store`），并在
+`mem_n09_java_boundary.dawn` 补齐 R4 Java SAM 的纯捕获闭包、捕获多态回调、冻结 handler 证据与
+Scope 多态回调检查。`discard` 同步升级为 `fn discard[T: ^{c}, U: ^{c}, ^c, !e](k: fn(T) -> U !e ^{c}) -> Unit !e`。
+
+明确记录的残余跨函数理论边界：若独立顶层函数仅以普通用户效果签名（如 `!Log`，v1 中用户效果标签不带
+捕获轴 `!Log^{c}`）冻结调用方传入的 `!Log`（经 `ctl` 续延或 Java SAM 快照），而调用方恰在 `with_mem`
+域内安装了捕获 `I64Buf@s` 的 `with handle Log` 后再调用该顶层函数，则单凭本地签名 `!Log` 无法在被调方
+察觉调用方 handler 捕获了局部域 `s`。该边角不阻塞 #847 主体与 K4/R4 闭合，留待后续独立裁决是否引入
+效果捕获轴或冻结摘要位。
 
 ## Equivalent computation reuse
 
