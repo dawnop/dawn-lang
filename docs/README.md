@@ -401,3 +401,4 @@ GitHub URL——那套实现不在 main。
 - [GPU N2：GEMM 计划实证对账与 N4 split-K 判据（已测量）](gpu-n2-gemm-plan-design.md)
 - [GPU N3：residual + RMSNorm 数值 oracle 提案（historical）](gpu-residual-rmsnorm-oracle-design.md)
 - [GPU N3：RMSNorm 核与三卡数值及性能契约](gpu-n3-rmsnorm-design.md)
+- [GPU N4：混合精度行 Softmax 与因果掩码 Softmax 核与三卡契约](gpu-n4-softmax-design.md)
