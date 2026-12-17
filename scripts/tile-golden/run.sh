@@ -566,6 +566,7 @@ kernels=(
   matmul_f16_sm90 matmul_f16_sm100 matmul_i8_sm90 matmul_i8_sm100
   gemm_f16 gemm_f16_sm90 gemm_f16_sm100 gemm_scale_f16 gemm_bias_relu_f16 gemm_f16_tail gemm_f16_tail_sm90 gemm_f16_tail_sm100 gemm_scale_f16_tail gemm_bias_relu_f16_tail gemm_f16_m_tail gemm_f16_n_tail gemm_f16_k_tail gemm_f16_short_k
   gemm_f32 gemm_f32_sm90 gemm_f32_sm100 gemm_scale_f32 gemm_bias_relu_f32 gemm_f32_tail gemm_f32_tail_sm90 gemm_f32_tail_sm100 gemm_scale_f32_tail gemm_bias_relu_f32_tail gemm_f32_m_tail gemm_f32_n_tail gemm_f32_k_tail gemm_f32_short_k
+  rmsnorm_bf16 rmsnorm_bf16_tail rmsnorm_f16_tail rmsnorm_f32_large fused_rmsnorm_bf16_tail fused_rmsnorm_bf16_large fused_rmsnorm_f16_tail fused_rmsnorm_f32_large
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -738,6 +739,7 @@ mutants=(
   f16gemm-type-rejections gemm-type-rejections f32gemm-type-rejections
   f16gemm-acc-f16 f16gemm-k-floor f16gemm-bias-after-convert f16gemm-relu-before-bias f16gemm-scale-dropped f16gemm-no-pad f16gemm-out-roundup f16gemm-bias-short
   f32gemm-narrow-a f32gemm-narrow-b f32gemm-narrow-both f32gemm-carry-narrowed f32gemm-carry-zeroed
+  rmsnorm-type-rejections rmsnorm-div-padded-d rmsnorm-drop-eps rmsnorm-eps-outside-sqrt rmsnorm-narrow-acc rmsnorm-drop-gamma rmsnorm-early-narrow rmsnorm-drop-residual rmsnorm-out-roundup rmsnorm-pad-posinf rmsnorm-no-pad rmsnorm-use-rsqrt
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -3634,6 +3636,67 @@ if run_item f32gemm-carry-narrowed; then
 fi
 if run_item f32gemm-carry-zeroed; then
   gemm_mutant f32gemm-carry-zeroed gemm_f32_tail
+fi
+
+if run_item rmsnorm-type-rejections; then
+  # RMSNorm refuses unsupported integer inputs at check time and invalid
+  # shape or block parameters at recording time.
+  project "$work/rmsnorm-rejected" "$root/packages/tileir"
+  mv "$work/rmsnorm-rejected/src/main.dawn" "$work/rmsnorm-rejected/src/kernels.dawn"
+  cp "$here/rmsnorm-rejected.dawn" "$work/rmsnorm-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/rmsnorm-rejected" > "$work/rmsnorm-rejected.out" 2>&1; then
+    fail "rmsnorm-type-rejections: invalid RMSNorm input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/rmsnorm-rejected.out" > "$work/rmsnorm-rejected.errors"
+  cmp -s "$here/rmsnorm-rejected.expected" "$work/rmsnorm-rejected.errors" || {
+    diff -u "$here/rmsnorm-rejected.expected" "$work/rmsnorm-rejected.errors" >&2 || true
+    fail "rmsnorm-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/rmsnorm-domain" "$root/packages/tileir"
+  for probe in zero_rows zero_dim dim_over_limit block_non_pow2 block_too_small block_too_large; do
+    if "$root/bin/dawn" run "$work/rmsnorm-domain" -- --rmsnorm-domain-probe "$probe" > "$work/rmsnorm-domain.$probe.out" 2>&1; then
+      fail "rmsnorm-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/rmsnorm-domain" -- --rmsnorm-domain-probe ok_all > "$work/rmsnorm-domain.ok.out" 2>&1 || {
+    cat "$work/rmsnorm-domain.ok.out" >&2
+    fail "rmsnorm-type-rejections: legal BF16/F16/F32 positive controls failed"
+  }
+  echo "PASS  rmsnorm factory: I32 input and invalid shape/block domains refused; legal BF16/F16/F32 accepted"
+fi
+
+if run_item rmsnorm-div-padded-d; then
+  gemm_mutant rmsnorm-div-padded-d fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-drop-eps; then
+  gemm_mutant rmsnorm-drop-eps fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-eps-outside-sqrt; then
+  gemm_mutant rmsnorm-eps-outside-sqrt fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-narrow-acc; then
+  gemm_mutant rmsnorm-narrow-acc fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-drop-gamma; then
+  gemm_mutant rmsnorm-drop-gamma fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-early-narrow; then
+  gemm_mutant rmsnorm-early-narrow fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-drop-residual; then
+  gemm_mutant rmsnorm-drop-residual fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-out-roundup; then
+  gemm_mutant rmsnorm-out-roundup fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-pad-posinf; then
+  gemm_mutant rmsnorm-pad-posinf fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-no-pad; then
+  gemm_mutant rmsnorm-no-pad fused_rmsnorm_bf16_tail
+fi
+if run_item rmsnorm-use-rsqrt; then
+  gemm_mutant rmsnorm-use-rsqrt fused_rmsnorm_bf16_tail
 fi
 
 if run_item gemm-bias-after-convert; then
