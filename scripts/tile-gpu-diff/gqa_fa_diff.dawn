@@ -1,0 +1,665 @@
+# Independent GQA / MQA FlashAttention host oracle (GPU P0 N7).
+#
+# Reads kernel geometry (batch, hq, hkv, seq_q, cap_kv, d, bq, bk, causal,
+# in_dt, out_dt) strictly from the recorder's receipt; never copies plan
+# constants and never calls tileref or factory code. Decodes uploaded quantized
+# bit patterns on the host and checks:
+#   - E1: multi-batch, distinct-sign KV-head dyadic mean (0-ULP exact)
+#   - E2: dynamic kv_len < cap_kv prefix with +Inf suffix poison (0-ULP exact)
+#   - E3: scale-separated one-hot (0-ULP exact) and two-key scale/log2e witness
+#   - E4: causal future +64/+128 bait across square, rectangular prefill and
+#         decode (0-ULP exact on row 0 and row seq_q-1)
+#   - E5: multi-block rising peak (k=0 score 0.0, k=128 score +4.0) catching
+#         dropped online alpha and dropped V rescaling
+#   - General: fixed-seed full-mantissa random Q/K/V against F64 reference
+#   - +Inf tail poison on Q/K/V, >= 64 sentinel rows of -1280.0 on O, and
+#     read-only input invariance.
+use std/io
+use std/gpu
+use std/gpu.{Gpu, with_gpu_real}
+use std/narrow
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+
+const SENT_ROWS: Int = 64
+const POISON_ELEMS: Int = 4096
+const OUT_SENTINEL: Float = -1280.0
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("gqa_fa corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn imax(a: Int, b: Int) -> Int = if a > b { a } else { b }
+fn imin(a: Int, b: Int) -> Int = if a < b { a } else { b }
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != 0.0 - INFINITY
+fn fabs(x: Float) -> Float = if x < 0.0 { 0.0 - x } else { x }
+
+fn pow2_le(n: Int) -> Int = {
+  var p = 1
+  while p * 2 <= n { p = p * 2 }
+  p
+}
+
+fn sent_rows_for(bhq: Int, seq_q: Int, bq: Int) -> Int = {
+  let padded_seq = ceil_div(seq_q, bq) * bq
+  let extra = bhq * (padded_seq - seq_q)
+  imax(SENT_ROWS, extra + SENT_ROWS)
+}
+
+fn q_in_val(dt: String, x: Float) -> Float =
+  if dt == "bf16" { narrow.round_bf16(x) }
+  else if dt == "f16" { narrow.round_f16(x) }
+  else { narrow.round_f32(x) }
+
+fn ulp_at(dt: String, x: Float) -> Float = {
+  let ax = fabs(x)
+  let mag = if ax < 1.0e-4 { 1.0e-4 } else { ax }
+  if dt == "bf16" { mag / 128.0 }
+  else if dt == "f16" { mag / 1024.0 }
+  else { mag / 8388608.0 }
+}
+
+fn quantize_list(dt: String, xs: List[Float]) -> List[Float] =
+  list.map(xs, x => q_in_val(dt, x))
+
+fn lcg_next(state: Int) -> Int = (state * 1103515245 + 12345) & 0x7FFFFFFF
+
+fn rand_vec(seed: Int, n: Int, amp: Float) -> List[Float] = {
+  var st = seed
+  var out: List[Float] = []
+  for _i in range(0, n) {
+    st = lcg_next(st)
+    let u = to_float(st & 0xFFFF) / 32768.0 - 1.0
+    out = out ++ [u * amp]
+  }
+  out
+}
+
+fn kv_base_val(kvh: Int, col: Int) -> Float = {
+  let sgn = if kvh % 2 == 0 { 1.0 } else { -1.0 }
+  sgn * to_float((col % 4) + 1 + (kvh % 3)) / 16.0
+}
+
+type Plan = {
+  cubin: String,
+  name: String,
+  batch: Int,
+  hq: Int,
+  hkv: Int,
+  seq_q: Int,
+  cap_kv: Int,
+  d: Int,
+  bq: Int,
+  bk: Int,
+  causal: Bool,
+  in_dt: String,
+  out_dt: String,
+}
+
+type Stats = {
+  ok: Bool,
+  exact: Bool,
+  diff: Int,
+  sent_bad: Int,
+  nonfin: Int,
+  max_err: Float,
+  tol: Float,
+  max_ratio: Float,
+  detail: String,
+}
+
+fn run_device(p: Plan, q_in: List[Float], k_in: List[Float], v_in: List[Float],
+  scale: Float, kv_len: Int, sent_rows: Int) -> Result[(List[Float], List[Float], List[Float], List[Float]), ForeignError] !Gpu = {
+  let bhq = p.batch * p.hq
+  let out_elems = bhq * p.seq_q * p.d
+  let sent_elems = sent_rows * p.d
+  let q_full = q_in ++ fill(POISON_ELEMS, INFINITY)
+  let k_full = k_in ++ fill(POISON_ELEMS, INFINITY)
+  let v_full = v_in ++ fill(POISON_ELEMS, INFINITY)
+  let o_init = fill(out_elems + sent_elems, OUT_SENTINEL)
+
+  let qh = gpu.gpu_alloc(p.in_dt, len(q_full))?
+  let kh = gpu.gpu_alloc(p.in_dt, len(k_full))?
+  let vh = gpu.gpu_alloc(p.in_dt, len(v_full))?
+  let oh = gpu.gpu_alloc(p.out_dt, len(o_init))?
+  gpu.gpu_copy_from_host(qh, gpu.encode_floats(p.in_dt, q_full))?
+  gpu.gpu_copy_from_host(kh, gpu.encode_floats(p.in_dt, k_full))?
+  gpu.gpu_copy_from_host(vh, gpu.encode_floats(p.in_dt, v_full))?
+  gpu.gpu_copy_from_host(oh, gpu.encode_floats(p.out_dt, o_init))?
+
+  let gx = ceil_div(p.seq_q, p.bq)
+  let scale_bits = narrow.f32_bits(scale)
+  gpu.gpu_launch(p.name, gx, 1, bhq, [
+    gpu.Buffer(qh), gpu.Buffer(kh), gpu.Buffer(vh), gpu.Buffer(oh),
+    gpu.Word("f32", scale_bits), gpu.Word("i32", kv_len),
+  ])?
+  gpu.gpu_sync()?
+
+  let got = gpu.decode_floats(p.out_dt, gpu.gpu_copy_to_host(oh)?)
+  let q_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(qh)?)
+  let k_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(kh)?)
+  let v_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(vh)?)
+  gpu.gpu_free(qh)?
+  gpu.gpu_free(kh)?
+  gpu.gpu_free(vh)?
+  gpu.gpu_free(oh)?
+  Ok((got, q_after, k_after, v_after))
+}
+
+fn verify_readonly(tag: String, dt: String, orig: List[Float], after: List[Float]) -> Unit = {
+  require(len(after) >= len(orig), "${tag}: short readback")
+  for i in range(0, len(orig)) {
+    let want = orig[i]
+    let got = after[i]
+    if is_finite(want) {
+      if got != q_in_val(dt, want) {
+        panic("gqa_fa readonly violated on ${tag} at ${i}: got=${got} want=${q_in_val(dt, want)}")
+      }
+    } else if got != want {
+      panic("gqa_fa readonly nonfinite violated on ${tag} at ${i}")
+    }
+  }
+}
+
+fn compare_result(p: Plan, got: List[Float], want: List[Float], exact: Bool, tol_f32: Float) -> Stats = {
+  let n = len(want)
+  let total = len(got)
+  var diff = 0
+  var sent_bad = 0
+  var nonfin = 0
+  var max_err = 0.0
+  var max_ratio = 0.0
+  var first = ""
+  let eff_tol = if exact { 0.0 }
+  else if p.out_dt == "bf16" { tol_f32 + 1.5 * ulp_at("bf16", 1.0) }
+  else if p.out_dt == "f16" { tol_f32 + 1.5 * ulp_at("f16", 1.0) }
+  else { tol_f32 }
+
+  for i in range(0, n) {
+    let g = got[i]
+    let w = if exact { q_in_val(p.out_dt, want[i]) } else { want[i] }
+    if not is_finite(g) {
+      nonfin = nonfin + 1
+      diff = diff + 1
+      if first == "" { first = "first=${i} got=${g} want=${w}" }
+    } else {
+      let err = fabs(g - w)
+      if err > max_err { max_err = err }
+      let lane_tol = if exact { 0.0 }
+      else if p.out_dt == "f32" { tol_f32 }
+      else { tol_f32 + 1.5 * ulp_at(p.out_dt, w) }
+      if lane_tol > 0.0 {
+        let r = err / lane_tol
+        if r > max_ratio { max_ratio = r }
+      }
+      if err > lane_tol {
+        diff = diff + 1
+        if first == "" { first = "first=${i} got=${g} want=${w} err=${err} tol=${lane_tol}" }
+      }
+    }
+  }
+  for i in range(n, total) {
+    let g = got[i]
+    if not is_finite(g) || g != OUT_SENTINEL {
+      sent_bad = sent_bad + 1
+      if first == "" { first = "sentinel@${i} got=${g} want=${OUT_SENTINEL}" }
+    }
+  }
+  let ok = diff == 0 && sent_bad == 0 && nonfin == 0
+  Stats {
+    ok = ok,
+    exact = exact,
+    diff = diff,
+    sent_bad = sent_bad,
+    nonfin = nonfin,
+    max_err = max_err,
+    tol = eff_tol,
+    max_ratio = max_ratio,
+    detail = first,
+  }
+}
+
+fn ref_gqa_fa(p: Plan, q_in: List[Float], k_in: List[Float], v_in: List[Float],
+  scale: Float, kv_len: Int) -> List[Float] = {
+  let q = quantize_list(p.in_dt, q_in)
+  let k = quantize_list(p.in_dt, k_in)
+  let v = quantize_list(p.in_dt, v_in)
+  let bhq = p.batch * p.hq
+  let group = p.hq / p.hkv
+  let d = p.d
+  let offset = kv_len - p.seq_q
+  var out: List[Float] = []
+  for h in range(0, bhq) {
+    let kvh = h / group
+    let q_h_off = h * p.seq_q * d
+    let kv_h_off = kvh * p.cap_kv * d
+    for i in range(0, p.seq_q) {
+      let lim = if p.causal { imin(i + offset, kv_len - 1) } else { kv_len - 1 }
+      let q_row_off = q_h_off + i * d
+      var scores: List[Float] = []
+      var mx = 0.0 - INFINITY
+      for j in range(0, lim + 1) {
+        let k_row_off = kv_h_off + j * d
+        var dot = 0.0
+        for t in range(0, d) { dot = dot + q[q_row_off + t] * k[k_row_off + t] }
+        let sc = dot * scale
+        scores = scores ++ [sc]
+        if sc > mx { mx = sc }
+      }
+      var ws: List[Float] = []
+      var l = 0.0
+      for j in range(0, lim + 1) {
+        let w = math.exp(scores[j] - mx)
+        ws = ws ++ [w]
+        l = l + w
+      }
+      for t in range(0, d) {
+        var acc = 0.0
+        for j in range(0, lim + 1) {
+          acc = acc + ws[j] * v[kv_h_off + j * d + t]
+        }
+        out = out ++ [acc / l]
+      }
+    }
+  }
+  out
+}
+
+fn mk_e1_dyadic(p: Plan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let group = p.hq / p.hkv
+  let d = p.d
+  let q = fill(bhq * p.seq_q * d, 0.0)
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let delta = if kv_len >= 2 && j == 0 { -0.125 }
+        else if kv_len >= 2 && j == kv_len - 1 { 0.125 }
+        else { 0.0 }
+        for t in range(0, d) {
+          k = k ++ [0.0]
+          v = v ++ [kv_base_val(kvh, t) + delta]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  var want: List[Float] = []
+  for h in range(0, bhq) {
+    let kvh = h / group
+    for _i in range(0, p.seq_q) {
+      for t in range(0, d) { want = want ++ [kv_base_val(kvh, t)] }
+    }
+  }
+  (q, k, v, want)
+}
+
+fn mk_e3_onehot(p: Plan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let group = p.hq / p.hkv
+  let d = p.d
+  var q: List[Float] = []
+  for _h in range(0, bhq) {
+    for _i in range(0, p.seq_q) {
+      for t in range(0, d) { q = q ++ [if t == 0 { 4.0 } else { 0.0 }] }
+    }
+  }
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let kval = if j == 0 { 4.0 } else { -4.0 }
+        for t in range(0, d) {
+          k = k ++ [if t == 0 { kval } else { 0.0 }]
+          v = v ++ [if j == 0 { kv_base_val(kvh, t) } else { 0.0 - kv_base_val(kvh, t) }]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  var want: List[Float] = []
+  for h in range(0, bhq) {
+    let kvh = h / group
+    for _i in range(0, p.seq_q) {
+      for t in range(0, d) { want = want ++ [kv_base_val(kvh, t)] }
+    }
+  }
+  (q, k, v, want)
+}
+
+fn mk_g_scale(p: Plan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let d = p.d
+  var q: List[Float] = []
+  for _h in range(0, bhq) {
+    for _i in range(0, p.seq_q) {
+      for t in range(0, d) { q = q ++ [if t == 0 { 1.0 } else { 0.0 }] }
+    }
+  }
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let kval = if j == 0 { 0.0 } else if j == 1 { 8.0 } else { -128.0 }
+        let vval = if j == 0 { 1.0 } else if j == 1 { -1.0 } else { 0.0 }
+        for t in range(0, d) {
+          k = k ++ [if t == 0 { kval } else { 0.0 }]
+          v = v ++ [if kvh % 2 == 0 { vval } else { 0.0 - vval }]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  let w0 = math.exp(-2.0)
+  let ans = (w0 - 1.0) / (w0 + 1.0)
+  let group = p.hq / p.hkv
+  var want: List[Float] = []
+  for h in range(0, bhq) {
+    let kvh = h / group
+    let a = if kvh % 2 == 0 { ans } else { 0.0 - ans }
+    for _i in range(0, p.seq_q) {
+      for _t in range(0, d) { want = want ++ [a] }
+    }
+  }
+  (q, k, v, want)
+}
+
+fn mk_e4_causal(p: Plan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let group = p.hq / p.hkv
+  let d = p.d
+  let offset = kv_len - p.seq_q
+  require(offset >= 0 && kv_len <= p.cap_kv, "e4 causal requires seq_q <= kv_len <= cap_kv")
+  var q: List[Float] = []
+  for _h in range(0, bhq) {
+    for _i in range(0, p.seq_q) {
+      for t in range(0, d) { q = q ++ [if t == 0 { 16.0 } else { 0.0 }] }
+    }
+  }
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let is_last = p.seq_q > 1 && j == kv_len - 1
+        let kval = if j < offset { -8.0 }
+        else if j == offset { 0.0 }
+        else if is_last { 16.0 }
+        else { 8.0 }
+        for t in range(0, d) {
+          let bv = kv_base_val(kvh, t)
+          let vv = if j < offset { 0.0 - bv }
+          else if j == offset { bv }
+          else if is_last { 2.0 * bv }
+          else { 0.0 }
+          k = k ++ [if t == 0 { kval } else { 0.0 }]
+          v = v ++ [vv]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  var want: List[Float] = []
+  for h in range(0, bhq) {
+    let kvh = h / group
+    for i in range(0, p.seq_q) {
+      for t in range(0, d) {
+        let bv = kv_base_val(kvh, t)
+        let w = if i == 0 { bv }
+        else if i == p.seq_q - 1 { 2.0 * bv }
+        else { 0.0 }
+        want = want ++ [w]
+      }
+    }
+  }
+  (q, k, v, want)
+}
+
+fn mk_e5_online(p: Plan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let group = p.hq / p.hkv
+  let d = p.d
+  let hi_key = if kv_len > 128 { 128 } else { 1 }
+  var q: List[Float] = []
+  for _h in range(0, bhq) {
+    for _i in range(0, p.seq_q) {
+      for t in range(0, d) { q = q ++ [if t == 0 { 1.0 } else { 0.0 }] }
+    }
+  }
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let kval = if j == 0 { 0.0 } else if j == hi_key { 4.0 } else { -128.0 }
+        let vval = if j == 0 { 1.0 } else if j == hi_key { -1.0 } else { 0.0 }
+        for t in range(0, d) {
+          k = k ++ [if t == 0 { kval } else { 0.0 }]
+          v = v ++ [if kvh % 2 == 0 { vval } else { 0.0 - vval }]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  let alpha = math.exp(-4.0)
+  let ans = (alpha - 1.0) / (alpha + 1.0)
+  var want: List[Float] = []
+  for h in range(0, bhq) {
+    let kvh = h / group
+    let a = if kvh % 2 == 0 { ans } else { 0.0 - ans }
+    for _i in range(0, p.seq_q) {
+      for _t in range(0, d) { want = want ++ [a] }
+    }
+  }
+  (q, k, v, want)
+}
+
+fn mk_general(p: Plan, kv_len: Int, seed: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhq = p.batch * p.hq
+  let bhkv = p.batch * p.hkv
+  let d = p.d
+  let q = rand_vec(seed + 11, bhq * p.seq_q * d, 0.5)
+  let k_raw = rand_vec(seed + 29, bhkv * p.cap_kv * d, 0.5)
+  let v_raw = rand_vec(seed + 53, bhkv * p.cap_kv * d, 0.5)
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      let base = (kvh * p.cap_kv + j) * d
+      if j < kv_len {
+        for t in range(0, d) {
+          k = k ++ [k_raw[base + t]]
+          v = v ++ [v_raw[base + t]]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  let scale = 1.0 / math.sqrt(to_float(d))
+  let want = ref_gqa_fa(p, q, k, v, scale, kv_len)
+  (q, k, v, want)
+}
+
+fn run_case(p: Plan, label: String, kv_len: Int, scale: Float, exact: Bool, tol_f32: Float,
+  q: List[Float], k: List[Float], v: List[Float], want: List[Float]) -> (Bool, Bool) !(Gpu | io) = {
+  let bhq = p.batch * p.hq
+  let srows = sent_rows_for(bhq, p.seq_q, p.bq)
+  let tag = "${p.name} ${label}"
+  match run_device(p, q, k, v, scale, kv_len, srows) {
+    Err(e) -> {
+      println("FAIL gqafa ${tag} blocked=${e.kind}:${e.message}")
+      (false, exact)
+    }
+    Ok((got, qa, ka, va)) -> {
+      verify_readonly("${tag}:q", p.in_dt, q, qa)
+      verify_readonly("${tag}:k", p.in_dt, k, ka)
+      verify_readonly("${tag}:v", p.in_dt, v, va)
+      let st = compare_result(p, got, want, exact, tol_f32)
+      let verb = if st.ok { "PASS" } else { "FAIL" }
+      let mode = if p.causal { "causal" } else { "pure" }
+      let hdr = "gqafa ${mode} ${p.in_dt}->${p.out_dt} ${p.name} ${label}"
+      println("${verb} ${hdr} different=${st.diff} sentinel=${st.sent_bad} nonfinite=${st.nonfin} max-error=${st.max_err} tolerance=${st.tol} max-ratio=${st.max_ratio} ${st.detail}")
+      (st.ok, exact)
+    }
+  }
+}
+
+fn run_plan(p: Plan, idx: Int) -> (Int, Int, Int) !(Gpu | io) = {
+  var exact_cnt = 0
+  var tol_cnt = 0
+  var fails = 0
+  let nat_scale = 1.0 / math.sqrt(to_float(p.d))
+  let gen_tol = if p.in_dt == "bf16" { 0.008 } else { 0.0012 }
+  let two_tol = if p.in_dt == "bf16" { 0.004 } else { 0.001 }
+
+  if not p.causal {
+    # E1: power-of-two kv_len exact multi-batch GQA/MQA dyadic mean
+    let p2 = pow2_le(p.cap_kv)
+    let (q1, k1, v1, w1) = mk_e1_dyadic(p, p2)
+    let (ok1, _e1) = run_case(p, "e1-p2", p2, nat_scale, true, 0.0, q1, k1, v1, w1)
+    exact_cnt = exact_cnt + 1
+    if not ok1 { fails = fails + 1 }
+
+    # E2: dynamic prefix kv_len < cap_kv with +Inf suffix poison
+    if p.cap_kv > 64 {
+      let (q2, k2, v2, w2) = mk_e1_dyadic(p, 64)
+      let (ok2, _e2) = run_case(p, "e2-prefix64", 64, nat_scale, true, 0.0, q2, k2, v2, w2)
+      exact_cnt = exact_cnt + 1
+      if not ok2 { fails = fails + 1 }
+    }
+
+    # E3: scale-separated exact one-hot and two-key scale/log2e witness
+    let (q3, k3, v3, w3) = mk_e3_onehot(p, p.cap_kv)
+    let (ok3, _e3) = run_case(p, "e3-onehot", p.cap_kv, 1.0, true, 0.0, q3, k3, v3, w3)
+    exact_cnt = exact_cnt + 1
+    if not ok3 { fails = fails + 1 }
+
+    let (qs, ks, vs, ws) = mk_g_scale(p, p.cap_kv)
+    let (oks, _es) = run_case(p, "g-scale", p.cap_kv, 0.25, false, two_tol, qs, ks, vs, ws)
+    tol_cnt = tol_cnt + 1
+    if not oks { fails = fails + 1 }
+
+    # E5: multi-block rising peak (or single-block control on cap_kv == 64)
+    if p.cap_kv >= 64 {
+      let (q5, k5, v5, w5) = mk_e5_online(p, p.cap_kv)
+      let (ok5, _e5) = run_case(p, "e5-online", p.cap_kv, 1.0, false, two_tol, q5, k5, v5, w5)
+      tol_cnt = tol_cnt + 1
+      if not ok5 { fails = fails + 1 }
+    }
+  } else {
+    # E4: causal future +128/+256 bait (0-ULP exact across every row)
+    let (q4, k4, v4, w4) = mk_e4_causal(p, p.cap_kv)
+    let (ok4, _e4) = run_case(p, "e4-causal", p.cap_kv, 1.0, true, 0.0, q4, k4, v4, w4)
+    exact_cnt = exact_cnt + 1
+    if not ok4 { fails = fails + 1 }
+
+    # Dynamic prefix causal test when cap_kv > seq_q + 64
+    if p.cap_kv > p.seq_q + 64 {
+      let dyn_kv = p.seq_q + 63
+      let (q4d, k4d, v4d, w4d) = mk_e4_causal(p, dyn_kv)
+      let (ok4d, _e4d) = run_case(p, "e4-causal-dyn", dyn_kv, 1.0, true, 0.0, q4d, k4d, v4d, w4d)
+      exact_cnt = exact_cnt + 1
+      if not ok4d { fails = fails + 1 }
+    }
+  }
+
+  # General: fixed-seed random Q/K/V against independent F64 reference
+  let (qg, kg, vg, wg) = mk_general(p, p.cap_kv, 7001 + idx * 97)
+  let (okg, _eg) = run_case(p, "general", p.cap_kv, nat_scale, false, gen_tol, qg, kg, vg, wg)
+  tol_cnt = tol_cnt + 1
+  if not okg { fails = fails + 1 }
+
+  (exact_cnt, tol_cnt, fails)
+}
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(n) -> n
+  None -> panic("gqa_fa_diff: invalid int ${s}")
+}
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  if len(ps) < 14 || (len(ps) - 1) % 13 != 0 {
+    panic("usage: gqa_fa_diff <arch> (<cubin> <name> <batch> <hq> <hkv> <seq_q> <cap_kv> <d> <bq> <bk> <causal> <in_dt> <out_dt>)...")
+  }
+  let n = (len(ps) - 1) / 13
+  var plans: List[Plan] = []
+  var kernels: Map[String, Bytes] = map.empty()
+  for i in range(0, n) {
+    let base = 1 + i * 13
+    let cubin = ps[base]
+    let name = ps[base + 1]
+    let p = Plan {
+      cubin = cubin,
+      name = name,
+      batch = int_arg(ps[base + 2]),
+      hq = int_arg(ps[base + 3]),
+      hkv = int_arg(ps[base + 4]),
+      seq_q = int_arg(ps[base + 5]),
+      cap_kv = int_arg(ps[base + 6]),
+      d = int_arg(ps[base + 7]),
+      bq = int_arg(ps[base + 8]),
+      bk = int_arg(ps[base + 9]),
+      causal = int_arg(ps[base + 10]) != 0,
+      in_dt = ps[base + 11],
+      out_dt = ps[base + 12],
+    }
+    plans = plans ++ [p]
+    let bytes = io.with_fs_real(() => match io.read_bytes(cubin) {
+      Ok(b) -> b
+      Err(e) -> panic("gqa_fa_diff: cannot read ${cubin}: ${e}")
+    })
+    kernels = map.insert(kernels, name, bytes)
+  }
+  let all_plans = plans
+  let (ex_tot, tol_tot, fail_tot) = with_gpu_real(kernels, () => {
+    var ex = 0
+    var tl = 0
+    var fl = 0
+    for i in range(0, len(all_plans)) {
+      let (e, t, f) = run_plan(all_plans[i], i)
+      ex = ex + e
+      tl = tl + t
+      fl = fl + f
+    }
+    (ex, tl, fl)
+  })
+  println("tiers exact=${ex_tot} tolerance=${tol_tot}")
+  println("tile-gpu-diff: ${if fail_tot == 0 { "pass" } else { "fail" }}")
+  if fail_tot != 0 { io.exit(1) }
+})
