@@ -403,3 +403,4 @@ GitHub URL——那套实现不在 main。
 - [GPU N3：residual + RMSNorm 数值 oracle 提案（historical）](gpu-residual-rmsnorm-oracle-design.md)
 - [GPU N3：RMSNorm 核与三卡数值及性能契约](gpu-n3-rmsnorm-design.md)
 - [GPU N4：混合精度行 Softmax 与因果掩码 Softmax 核与三卡契约](gpu-n4-softmax-design.md)
+- [GPU N5：混合精度 RoPE 旋转位置编码核（Half-Split 与 Interleaved）与三卡契约](gpu-n5-rope-design.md)
