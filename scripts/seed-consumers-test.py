@@ -310,6 +310,14 @@ def native_driver_controls(root):
     print('OK: native driver ELF/banner contract and 9-script --dawnc fail-closed controls')
 
 
+def nightly_native_b_controls(root):
+    """Run nightly-native-b.py self-test in a throwaway subprocess."""
+    helper = root / 'scripts/nightly-native-b.py'
+    res = run([sys.executable, '-B', str(helper), 'selftest'], dict(os.environ), cwd=root)
+    assert res.returncode == 0, (res.returncode, res.stdout, res.stderr)
+    print(res.stdout.strip())
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', type=Path, default=ROOT)
@@ -319,6 +327,7 @@ def main():
         check(args.root.resolve())
         preflight_controls(args.root.resolve())
         native_driver_controls(args.root.resolve())
+        nightly_native_b_controls(args.root.resolve())
     prototype_free(args.root.resolve())
     prototype_control()
 
