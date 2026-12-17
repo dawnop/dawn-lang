@@ -2428,3 +2428,58 @@ test "non-keyword malformed bindings and contextual words keep their behavior" {
   let (_, d_list_rest_bool) = parse_module("fn f(xs: List[Bool]) -> Int = match xs {\n  [.., true] -> 1\n  _ -> 0\n}")
   assert d_list_rest_bool == []
 }
+
+test "a stray if or match in a header that consumes the outer body reports at the keyword (#887)" {
+  let src = "fn normalized(e: Int, m: Int) -> (Int, Int) = {\n  if e == - if 1023 {\n    var x = 1\n    var y = 2\n    x = x + y\n  } else { m }\n  (m, e)\n}\n\nfn next() -> Int = 1\n"
+  let (_, ds) = parse_module(src)
+  assert decl_names(src) == ["normalized", "next"]
+  assert len(ds) == 1
+  assert ds[0].msg == "expected `{` for the enclosing header; this `if` consumed its body"
+  assert Some(ds[0].lo) == str.index_of(src, "if 1023")
+
+  let src_match = "fn f(e: Int) -> Int = {\n  if e == - match 1023 {\n    0 -> 1\n    _ -> 2\n  }\n  e\n}\n\nfn g() -> Int = 2\n"
+  let (_, dsm) = parse_module(src_match)
+  assert decl_names(src_match) == ["f", "g"]
+  assert len(dsm) == 1
+  assert dsm[0].msg == "expected `{` for the enclosing header; this `match` consumed its body"
+  assert Some(dsm[0].lo) == str.index_of(src_match, "match 1023")
+
+  # Valid nested `if`/`match` followed by the enclosing body or in `with` stay accepted.
+  let (_, d_ok1) = parse_module("fn f(c: Bool) -> Int = if if c { true } else { false } { 1 } else { 2 }")
+  assert d_ok1 == []
+  let (_, d_ok2) = parse_module("fn f(c: Bool) -> Int = if (if c { true } else { false }) { 1 } else { 2 }")
+  assert d_ok2 == []
+  let (_, d_ok3) = parse_module("fn f(c: Bool) -> Int = {\n  with x <- if c { g() } else { h() }\n  x\n}")
+  assert d_ok3 == []
+}
+
+test "a unit if without else does not swallow a following call while block and else-if calls remain valid (#887)" {
+  let src = "fn f(x: Option[Int], a: Int) -> Int = match x {\n  Some(n) ->\n    if n == 0 {\n      flag}(a,\n        \"one\",\n        \"two\")\n    } else {\n      a\n    }\n  None -> a\n}\n\nfn g() -> Int = 1\n"
+  let (_, ds) = parse_module(src)
+  assert decl_names(src) == ["f", "g"]
+  assert len(ds) > 0
+  assert Some(ds[0].lo) == str.index_of(src, "(a,")
+
+  let src_chain = "fn f(x: Option[Int], a: Int) -> Int = match x {\n  Some(n) ->\n    if n == 0 { a } else if n == 1 {\n      flag}(a,\n        \"one\")\n    } else {\n      a\n    }\n  None -> a\n}\n"
+  let (_, dsc) = parse_module(src_chain)
+  assert len(dsc) > 0
+  assert Some(dsc[0].lo) == str.index_of(src_chain, "(a,")
+
+  # Positive controls: `{ g }(1)` and value-returning `if ... else ...` calls stay valid.
+  let (m_blk, d_blk) = parse_module("fn f() -> Int = { g }(1)")
+  assert d_blk == []
+  assert len(m_blk.decls) == 1
+  match m_blk.decls[0] {
+    DFn(f) -> match f.body {
+      EApply(_, _, _, _) -> ()
+      _ -> { assert false }
+    }
+    _ -> { assert false }
+  }
+
+  let (_, d_else) = parse_module("fn f(c: Bool) -> Int = if c { g } else { h }(1)")
+  assert d_else == []
+
+  let (_, d_paren) = parse_module("fn f(c: Bool) -> Int = (if c { g } else { h })(1)")
+  assert d_paren == []
+}
