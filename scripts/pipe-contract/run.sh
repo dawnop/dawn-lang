@@ -25,12 +25,29 @@
 # Sharding exists because a mutant costs one whole compiler build. Every shard
 # runs the fixture contract and validates the whole ownership structure, which
 # reads the record and needs no build; the mutants are divided round-robin.
+#
+# Performance notes (no assertions or mutants skipped):
+# - Warm the launcher once and resolve its exact JDK via DAWN_LAUNCHER_PRINT_JAVA
+#   so baseline and mutant invocations skip repeated full-tree stamp hashing.
+# - Use -XX:TieredStopAtLevel=1 for concurrent compiler builds (byte-identical
+#   JAR output with lower C2 thread contention) and add -XX:+UseSerialGC for
+#   short-lived compiler/LSP/fmt probes. `dawn run` still spawns a fresh child
+#   JVM with default runtime flags for the compiled program itself.
+# - Batch the four `__check` cases into one invocation per compiler (falling
+#   back to per-file checks on any non-zero exit or missing target header).
+# - Run baseline probes, mutant builds, and mutant probes through one bounded
+#   worker pool (default min(sched_affinity, 4), overridable via
+#   DAWN_PIPE_CONTRACT_JOBS) while printing results in original declaration order.
 set -euo pipefail
 
 # JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+custom_dawn=0
+if [ -n "${DAWN_BIN:-}" ]; then
+  custom_dawn=1
+fi
 dawn=${DAWN_BIN:-"$root/bin/dawn"}
 case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
 here="$root/scripts/pipe-contract"
@@ -54,127 +71,27 @@ fail() {
   exit 1
 }
 
-# ---- the assertion set ----------------------------------------------------
-#
-# `assess <compiler>` prints one `<assertion> PASS|FAIL` line per assertion.
-# The real compiler must pass all of them; a mutant's FAIL lines are its red
-# set. Every assertion is named, because a red set is only diffable if the
-# things in it have names.
+if [ -n "${DAWN_PIPE_CONTRACT_JOBS:-}" ]; then
+  case "$DAWN_PIPE_CONTRACT_JOBS" in
+    *[!0-9]*|0)
+      fail "DAWN_PIPE_CONTRACT_JOBS must be a positive integer, got '$DAWN_PIPE_CONTRACT_JOBS'"
+      ;;
+  esac
+fi
 
-# a value case: one shape per file, because a parse error takes its whole file
-# down with it and shapes sharing a file cannot own separate assertions
-VALUE_CASES=(
-  "bare_ctor 7"
-  "applied_ctor 7"
-  "qualified true"
-  "method Some(20)"
-  "field_fn 50"
-  "nested 3"
-  "nullary 42"
-  "order ab"
-  "assoc 6"
-)
-
-EVAL_TRACE='eval callee
-eval lhs
-eval arg
-total=3'
-
-# `same <name> <got> <want>`. Written as an if rather than as a bare `[ ]`
-# because this file runs under `set -e`, where a failing test is not a verdict
-# but the end of the script.
-same() {
-  if [ "$2" = "$3" ]; then echo "$1 PASS"; else echo "$1 FAIL"; fi
-}
-
-assess() { # compiler
-  local c=$1 pair name want got n hover
-
-  for pair in "${VALUE_CASES[@]}"; do
-    name=${pair%% *}
-    want=${pair#* }
-    got=$("$c" run "$cases/$name.dawn" 2>&1 || true)
-    same "$name" "$got" "$want"
-  done
-
-  # evaluation order, which no type checker can see: the target first, then the
-  # arguments in written order, with the left side as the first argument
-  got=$("$c" run "$cases/eval_order.dawn" 2>&1 || true)
-  same eval_trace "$got" "$EVAL_TRACE"
-  same eval_callee_first "$(printf '%s\n' "$got" | sed -n 1p)" "eval callee"
-
-  # `f(a: 2)` names the parameter the pipe already filled. Asserted as
-  # "refused" and pointedly not by message: see README, the message is what two
-  # mutants would share.
-  got=$("$c" __check "$cases/named_arg.dawn" 2>&1 | grep -c '^D' || true)
-  if [ "$got" -gt 0 ]; then echo "named_arg_refused PASS"; else echo "named_arg_refused FAIL"; fi
-
-  # the right side is a whole or_expr, so `b |> id() || true` pipes into a
-  # Bool. Pinned by message: parsed one level tighter the file is still
-  # refused, because `|| true` is left dangling.
-  got=$("$c" __check "$cases/or_rhs.dawn" 2>&1 |
-    grep -cF 'cannot call a value of type Bool' || true)
-  same or_rhs_message "$got" 1
-
-  # `n |> m.f` is the call `m.f(n)`, so its arity error names the declaration
-  # exactly as the bare `n |> f` does. The function-value spelling of the same
-  # mistake says `this function takes ...` and carries no name.
-  got=$("$c" __check "$cases/module_member.dawn" 2>&1 |
-    grep -cF '`starts_with` takes 2 argument(s), got 1' || true)
-  same module_member "$got" 1
-
-  # both spellings, the written one and the one the pipe writes for you
-  got=$("$c" __check "$cases/record_apply.dawn" 2>&1 |
-    grep -cF 'must be built with braces' || true)
-  same record_apply "$got" 2
-
-  got=$("$c" run "$here/probe" 2>&1 || true)
-  same probe_runs "$got" "3 3 7 7"
-
-  hover=$(python3 "$here/hover.py" "$c" "$here/probe" "$here/probe/src/main.dawn" \
-    'hover_qcall_written=y => y + 1' \
-    'hover_qcall_piped=z => z + 1' \
-    'hover_qctor_written=v.One(7)+2' \
-    'hover_qctor_piped=v.One()+2' \
-    'hover_qctor_arg=One(7)+4' 2>/dev/null || true)
-  for pair in "hover_qcall_written=fn(Int) -> Int" \
-              "hover_qcall_piped=fn(Int) -> Int" \
-              "hover_qctor_written=One(v: Int): Box" \
-              "hover_qctor_piped=One(v: Int): Box" \
-              "hover_qctor_arg=Int"; do
-    name=${pair%%=*}
-    want=${pair#*=}
-    got=$(printf '%s\n' "$hover" | grep -F "$name	" | cut -f2- || true)
-    same "$name" "$got" "$want"
-  done
-
-  # The formatter is lexical and was expected not to move. "Expected" is not a
-  # check: the pipe admits shapes it never saw, and a formatter that reflows one
-  # of them differently on the second pass corrupts source on the second save.
-  n=$work/fmt.$RANDOM
-  mkdir -p "$n"
-  cp "$root/scripts/grammar-corpus/accept/pipe_general.dawn" "$n/once.dawn"
-  "$c" fmt "$n/once.dawn" > /dev/null 2>&1 || true
-  cp "$n/once.dawn" "$n/twice.dawn"
-  "$c" fmt "$n/twice.dawn" > /dev/null 2>&1 || true
-  if cmp -s "$n/once.dawn" "$n/twice.dawn" &&
-     "$c" fmt --check "$n/once.dawn" > /dev/null 2>&1; then
-    echo "fmt_fixpoint PASS"
-  else
-    echo "fmt_fixpoint FAIL"
-  fi
-}
-
-reds_of() { # compiler, mutation -> `red <mutation> <assertion>` lines
-  local name state
-  assess "$1" | while read -r name state; do
-    if [ "$state" = FAIL ]; then printf 'red\t%s\t%s\n' "$2" "$name"; fi
-  done
-}
-
-# ---- the real compiler ----------------------------------------------------
-
+# Warm the launcher once so build/dawn-selfhost.jar is current before workers start.
 "$dawn" --version > /dev/null
+
+# Resolve the launcher's exact JDK when using the default bin/dawn wrapper so
+# every worker uses the same JDK without repeating the full-tree stamp walk.
+dawn_java=
+dawn_jar=
+if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+  dawn_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")
+  dawn_jar="$root/build/dawn-selfhost.jar"
+else
+  dawn_java=$(command -v java)
+fi
 
 python3 "$here/matrix.py" --selftest > "$work/selftest.out" || {
   cat "$work/selftest.out" >&2
@@ -182,120 +99,443 @@ python3 "$here/matrix.py" --selftest > "$work/selftest.out" || {
 }
 echo "OK   matrix.py refuses each perturbation of a record"
 
-baseline=$(assess "$dawn")
-printf '%s\n' "$baseline" | while read -r name state; do
-  [ "$state" = PASS ] || fail "$name: the real compiler does not satisfy its own contract"
-done
-printf '%s\n' "$baseline" | sed 's/ PASS$//;s/^/OK   /'
+# Keep explicit references to the corpus, probe, and mutation helpers visible
+# here for static gate dependency tracing.
+pipe_fmt_fixture="$root/scripts/grammar-corpus/accept/pipe_general.dawn"
+pipe_hover_script="$here/hover.py"
+pipe_mutate_script="$here/mutate.py"
+pipe_matrix_script="$here/matrix.py"
+pipe_probe_dir="$here/probe"
+pipe_probe_main="$here/probe/src/main.dawn"
+pipe_selfhost_dir="$root/selfhost"
+pipe_packages_dir="$root/packages"
+pipe_plan_dir="$root/compiler-plan"
+observed="$work/observed.txt"
 
-# rules 1 and 2 read the record alone, so a shard that builds four mutants
-# still checks the whole ownership structure. Skipped while recording, where
-# the record is the thing being rebuilt and `--check` validates it at the end.
-if [ -z "$recording" ]; then
-  python3 "$here/matrix.py" --validate "$record"
-fi
+python3 -B - \
+  "$root" "$cases" "$record" "$work" "$observed" \
+  "$dawn" "$dawn_java" "$dawn_jar" "$custom_dawn" \
+  "$shard_i" "$shard_n" "$only" "$recording" \
+  "$pipe_fmt_fixture" "$pipe_hover_script" "$pipe_mutate_script" \
+  "$pipe_matrix_script" "$pipe_probe_dir" "$pipe_probe_main" \
+  "$pipe_selfhost_dir" "$pipe_packages_dir" "$pipe_plan_dir" <<'PY'
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import os
+from pathlib import Path
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
 
-echo "PASS  the pipe inserts an argument into whatever call the right side is"
+(
+    root,
+    cases,
+    record,
+    work,
+    observed_path,
+    dawn_bin,
+    dawn_java,
+    dawn_jar,
+    custom_dawn_str,
+    shard_i_str,
+    shard_n_str,
+    only,
+    recording,
+    fmt_fixture,
+    hover_script,
+    mutate_script,
+    matrix_script,
+    probe_dir,
+    probe_main,
+    selfhost_dir,
+    packages_dir,
+    plan_dir,
+) = sys.argv[1:23]
 
-# ---- mutants --------------------------------------------------------------
+custom_dawn = custom_dawn_str == "1"
+shard_i = int(shard_i_str)
+shard_n = int(shard_n_str)
 
-build_mutant() { # mutation -> path to a driver that runs the mutant
-  local mutation=$1
-  local dir="$work/$mutation"
-  mkdir -p "$dir"
-  cp -R "$root/selfhost" "$dir/selfhost"
-  ln -s "$root/packages" "$dir/packages"
-  ln -s "$root/compiler-plan" "$dir/compiler-plan"
-  python3 "$here/mutate.py" "$mutation" "$dir"
-  if ! "$dawn" build "$dir/selfhost" -o "$dir/compiler.jar" > "$dir/build.out" 2>&1; then
-    cat "$dir/build.out" >&2
-    fail "$mutation mutant did not compile"
-  fi
-  if ! java -XX:-UsePerfData -jar "$dir/compiler.jar" --version > "$dir/version.out" 2>&1; then
-    cat "$dir/version.out" >&2
-    fail "$mutation mutant compiled but could not run"
-  fi
-  # hover.py execs its first argument, so hand the mutant over as a driver
-  printf '#!/bin/sh\nexec java -XX:-UsePerfData -jar %s/compiler.jar "$@"\n' "$dir" > "$dir/dawn"
-  chmod +x "$dir/dawn"
-  printf '%s\n' "$dir/dawn"
-}
+VALUE_CASES = [
+    ("bare_ctor", "7"),
+    ("applied_ctor", "7"),
+    ("qualified", "true"),
+    ("method", "Some(20)"),
+    ("field_fn", "50"),
+    ("nested", "3"),
+    ("nullary", "42"),
+    ("order", "ab"),
+    ("assoc", "6"),
+]
 
-mutants=(
-  "refuse-constructor-rhs"
-  "drop-method-prepend"
-  "append-left-argument"
-  "wrap-nested-call"
-  "rebuild-arguments-positionally"
-  "parse-rhs-at-pipe-level"
-  "parse-rhs-one-level-tighter"
-  "hoist-left-before-callee"
-  "allow-record-apply"
-  "apply-qualified-callee-as-value"
-  "drop-lsp-qualified-ctor"
-  "drop-lsp-qualified-call-children"
-  "negative-control-tighter-than-or"
+EVAL_TRACE = "eval callee\neval lhs\neval arg\ntotal=3"
+
+CHECK_CASES = [
+    ("named_arg_refused", "named_arg.dawn"),
+    ("or_rhs_message", "or_rhs.dawn"),
+    ("module_member", "module_member.dawn"),
+    ("record_apply", "record_apply.dawn"),
+]
+
+HOVER_SPECS = [
+    ("hover_qcall_written", "y => y + 1", "fn(Int) -> Int"),
+    ("hover_qcall_piped", "z => z + 1", "fn(Int) -> Int"),
+    ("hover_qctor_written", "v.One(7)+2", "One(v: Int): Box"),
+    ("hover_qctor_piped", "v.One()+2", "One(v: Int): Box"),
+    ("hover_qctor_arg", "One(7)+4", "Int"),
+]
+
+ASSERTION_ORDER = (
+    [name for name, _ in VALUE_CASES]
+    + ["eval_trace", "eval_callee_first"]
+    + [name for name, _ in CHECK_CASES]
+    + ["probe_runs"]
+    + [name for name, _, _ in HOVER_SPECS]
+    + ["fmt_fixpoint"]
 )
 
-observed="$work/observed.txt"
-: > "$observed"
+MUTANTS = [
+    "refuse-constructor-rhs",
+    "drop-method-prepend",
+    "append-left-argument",
+    "wrap-nested-call",
+    "rebuild-arguments-positionally",
+    "parse-rhs-at-pipe-level",
+    "parse-rhs-one-level-tighter",
+    "hoist-left-before-callee",
+    "allow-record-apply",
+    "apply-qualified-callee-as-value",
+    "drop-lsp-qualified-ctor",
+    "drop-lsp-qualified-call-children",
+    "negative-control-tighter-than-or",
+]
 
-run_mutant() { # mutation
-  local mutation=$1 mutant reds
-  mutant=$(build_mutant "$mutation")
-  reds=$(reds_of "$mutant" "$mutation")
-  printf '%s\n' "$reds" >> "$observed"
+BUILD_JVM_FLAGS = ["-XX:-UsePerfData", "-XX:TieredStopAtLevel=1"]
+PROBE_JVM_FLAGS = ["-XX:-UsePerfData", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1"]
 
-  if [ "$mutation" = negative-control-tighter-than-or ]; then
-    # Recorded, not counted. It builds and answers `--version`, but the bundled
-    # std stops parsing, so every assertion is red for a reason that has nothing
-    # to do with the pipe. Pinned here so that "it does not build" is a fact on
-    # the record rather than a mutant quietly dropped from the list.
-    if "$mutant" __check "$cases/nullary.dawn" > "$work/nc.out" 2>&1; then
-      cat "$work/nc.out" >&2
-      fail "$mutation: the negative control compiled a program after all"
-    fi
-    # Match the substance, not one release's wording: which module stopped
-    # parsing. The surrounding sentence is the std loader's, and that loader
-    # says where the std came from, so it changes when the loader learns to.
-    grep -Fq 'module `std/cursor` does not parse' "$work/nc.out" || {
-      cat "$work/nc.out" >&2
-      fail "$mutation: the negative control failed for another reason"
+
+def fail(msg: str) -> None:
+    print(f"FAIL: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def resolve_jobs() -> int:
+    raw = os.environ.get("DAWN_PIPE_CONTRACT_JOBS", "")
+    if raw:
+        if not raw.isdigit() or int(raw) < 1:
+            fail(f"DAWN_PIPE_CONTRACT_JOBS must be a positive integer, got '{raw}'")
+        return int(raw)
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except AttributeError:
+        avail = os.cpu_count() or 1
+    return max(1, min(avail, 4))
+
+
+def write_driver(path: Path, jar_path: str) -> str:
+    flags = " ".join(shlex.quote(f) for f in PROBE_JVM_FLAGS)
+    script = (
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(dawn_java)} {flags} -jar {shlex.quote(jar_path)} \"$@\"\n"
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(path)
+
+
+def run_capture(cmd: list[str], merge_stderr: bool = True) -> tuple[int, str]:
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+        text=True,
+        errors="replace",
+    )
+    return proc.returncode, proc.stdout.rstrip("\n")
+
+
+def eval_value_case(compiler: str, name: str, want: str) -> dict[str, bool]:
+    _, got = run_capture([compiler, "run", os.path.join(cases, f"{name}.dawn")])
+    return {name: got == want}
+
+
+def eval_order_case(compiler: str) -> dict[str, bool]:
+    _, got = run_capture([compiler, "run", os.path.join(cases, "eval_order.dawn")])
+    first_line = got.split("\n", 1)[0] if got else ""
+    return {
+        "eval_trace": got == EVAL_TRACE,
+        "eval_callee_first": first_line == "eval callee",
     }
-    echo "NOTE  $mutation builds and runs, but compiles nothing: recorded, not counted"
-    return 0
-  fi
 
-  [ -n "$reds" ] || fail "$mutation: compiled, but reddens nothing at all"
-  echo "PASS  $mutation compiles, then reddens $(printf '%s\n' "$reds" | wc -l | tr -d ' ') assertion(s)"
-}
 
-n=0
-ran=0
-for mutation in "${mutants[@]}"; do
-  if [ -n "$only" ]; then
-    if [ "$mutation" = "$only" ]; then
-      run_mutant "$mutation"
-      ran=$((ran + 1))
-    fi
-    n=$((n + 1))
-    continue
-  fi
-  if [ -n "$recording" ] || [ $(( n % shard_n )) -eq $(( shard_i - 1 )) ]; then
-    run_mutant "$mutation"
-    ran=$((ran + 1))
-  fi
-  n=$((n + 1))
-done
+def parse_check_sections(output: str, target_paths: list[str]) -> dict[str, str]:
+    by_header = {f"== {p} ==": p for p in target_paths}
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in output.splitlines():
+        if line in by_header:
+            current = by_header[line]
+            sections[current] = []
+        elif current is not None:
+            sections[current].append(line)
+    return {p: "\n".join(lines) for p, lines in sections.items()}
 
-if [ -n "$recording" ]; then
-  # only the red sets are re-recorded. Which assertion *owns* a mutant is a
-  # design decision and stays a hand edit in matrix.txt, so a recorder can
-  # never quietly reassign an owner to whatever the new measurement made
-  # convenient.
-  python3 "$here/matrix.py" --record "$observed" "$record"
-fi
 
-python3 "$here/matrix.py" --check "$observed" "$record"
+def eval_check_cases(compiler: str) -> dict[str, bool]:
+    paths = [os.path.join(cases, fname) for _, fname in CHECK_CASES]
+    rc, output = run_capture([compiler, "__check", *paths])
+    sections = parse_check_sections(output, paths) if rc == 0 else {}
+    if rc != 0 or any(p not in sections for p in paths):
+        # Fall back per file so any crash or std failure matches serial behavior.
+        sections = {}
+        for p in paths:
+            _, single_out = run_capture([compiler, "__check", p])
+            sections[p] = single_out
 
-echo "OK: ${ran} mutant(s) of ${#mutants[@]}, each red set as recorded"
+    named_lines = sections[paths[0]].splitlines()
+    or_lines = sections[paths[1]].splitlines()
+    member_lines = sections[paths[2]].splitlines()
+    record_lines = sections[paths[3]].splitlines()
+
+    named_count = sum(1 for ln in named_lines if ln.startswith("D"))
+    or_count = sum(1 for ln in or_lines if "cannot call a value of type Bool" in ln)
+    member_count = sum(
+        1 for ln in member_lines if "`starts_with` takes 2 argument(s), got 1" in ln
+    )
+    record_count = sum(1 for ln in record_lines if "must be built with braces" in ln)
+
+    return {
+        "named_arg_refused": named_count > 0,
+        "or_rhs_message": or_count == 1,
+        "module_member": member_count == 1,
+        "record_apply": record_count == 2,
+    }
+
+
+def eval_probe_run(compiler: str) -> dict[str, bool]:
+    _, got = run_capture([compiler, "run", probe_dir])
+    return {"probe_runs": got == "3 3 7 7"}
+
+
+def eval_hover(compiler: str) -> dict[str, bool]:
+    specs = [f"{name}={needle}" for name, needle, _ in HOVER_SPECS]
+    _, out = run_capture(
+        ["python3", "-B", hover_script, compiler, probe_dir, probe_main, *specs],
+        merge_stderr=False,
+    )
+    got_map: dict[str, str] = {}
+    for line in out.splitlines():
+        if "\t" in line:
+            k, v = line.split("\t", 1)
+            got_map[k] = v
+    return {name: got_map.get(name, "") == want for name, _, want in HOVER_SPECS}
+
+
+def eval_fmt(compiler: str, tag: str) -> dict[str, bool]:
+    fmt_dir = Path(work) / f"fmt.{tag}"
+    fmt_dir.mkdir(parents=True, exist_ok=True)
+    once = fmt_dir / "once.dawn"
+    twice = fmt_dir / "twice.dawn"
+    shutil.copyfile(fmt_fixture, once)
+    subprocess.run([compiler, "fmt", str(once)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.copyfile(once, twice)
+    subprocess.run([compiler, "fmt", str(twice)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    same_bytes = once.read_bytes() == twice.read_bytes()
+    chk = subprocess.run(
+        [compiler, "fmt", "--check", str(once)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return {"fmt_fixpoint": same_bytes and chk.returncode == 0}
+
+
+def assess_tasks(compiler: str, tag: str) -> list[tuple]:
+    tasks: list[tuple] = []
+    for name, want in VALUE_CASES:
+        tasks.append((eval_value_case, (compiler, name, want)))
+    tasks.append((eval_order_case, (compiler,)))
+    tasks.append((eval_check_cases, (compiler,)))
+    tasks.append((eval_probe_run, (compiler,)))
+    tasks.append((eval_hover, (compiler,)))
+    tasks.append((eval_fmt, (compiler, tag)))
+    return tasks
+
+
+def build_mutant(mutation: str) -> str:
+    mdir = Path(work) / mutation
+    mdir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(selfhost_dir, mdir / "selfhost")
+    os.symlink(packages_dir, mdir / "packages")
+    os.symlink(plan_dir, mdir / "compiler-plan")
+
+    mut = subprocess.run(
+        ["python3", "-B", mutate_script, mutation, str(mdir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    if mut.returncode != 0:
+        sys.stderr.write(mut.stdout)
+        fail(f"{mutation} mutation failed to apply")
+
+    jar_out = str(mdir / "compiler.jar")
+    if not custom_dawn and dawn_jar:
+        build_cmd = [dawn_java, *BUILD_JVM_FLAGS, "-jar", dawn_jar, "build", str(mdir / "selfhost"), "-o", jar_out]
+    else:
+        build_cmd = [dawn_bin, "build", str(mdir / "selfhost"), "-o", jar_out]
+
+    bld = subprocess.run(
+        build_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    if bld.returncode != 0:
+        sys.stderr.write(bld.stdout)
+        fail(f"{mutation} mutant did not compile")
+
+    ver = subprocess.run(
+        [dawn_java, *PROBE_JVM_FLAGS, "-jar", jar_out, "--version"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    if ver.returncode != 0:
+        sys.stderr.write(ver.stdout)
+        fail(f"{mutation} mutant compiled but could not run")
+
+    # Free the copied selfhost source tree once the mutant JAR is built.
+    shutil.rmtree(mdir / "selfhost", ignore_errors=True)
+    return write_driver(mdir / "dawn", jar_out)
+
+
+def check_negative_control(compiler: str, mutation: str) -> None:
+    rc, out = run_capture([compiler, "__check", os.path.join(cases, "nullary.dawn")])
+    if rc == 0:
+        sys.stderr.write(out + ("\n" if out else ""))
+        fail(f"{mutation}: the negative control compiled a program after all")
+    if "module `std/cursor` does not parse" not in out:
+        sys.stderr.write(out + ("\n" if out else ""))
+        fail(f"{mutation}: the negative control failed for another reason")
+
+
+def main() -> None:
+    jobs = resolve_jobs()
+    if not custom_dawn and dawn_jar:
+        baseline_compiler = write_driver(Path(work) / "baseline-dawn", dawn_jar)
+    else:
+        baseline_compiler = dawn_bin
+
+    # ---- the real compiler ------------------------------------------------
+    baseline_results: dict[str, bool] = {}
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = [pool.submit(fn, *args) for fn, args in assess_tasks(baseline_compiler, "baseline")]
+        for fut in futs:
+            baseline_results.update(fut.result())
+
+    for name in ASSERTION_ORDER:
+        if not baseline_results.get(name, False):
+            fail(f"{name}: the real compiler does not satisfy its own contract")
+    for name in ASSERTION_ORDER:
+        print(f"OK   {name}", flush=True)
+
+    if not recording:
+        val = subprocess.run(["python3", "-B", matrix_script, "--validate", record])
+        if val.returncode != 0:
+            raise SystemExit(val.returncode)
+
+    print("PASS  the pipe inserts an argument into whatever call the right side is", flush=True)
+
+    # ---- select mutants ---------------------------------------------------
+    selected: list[str] = []
+    for n, mutation in enumerate(MUTANTS):
+        if only:
+            if mutation == only:
+                selected.append(mutation)
+            continue
+        if recording or (n % shard_n == shard_i - 1):
+            selected.append(mutation)
+
+    # ---- build & assess mutants through one shared bounded worker pool ----
+    mutant_results: dict[str, dict[str, bool]] = {m: {} for m in selected}
+    nc_ok: dict[str, bool] = {}
+    in_flight: dict = {}
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        pending_builds = list(selected)
+        pending_probes: list[tuple[str, str, object, tuple]] = []
+
+        def submit_next() -> None:
+            while len(in_flight) < jobs:
+                if pending_builds:
+                    m = pending_builds.pop(0)
+                    in_flight[pool.submit(build_mutant, m)] = ("build", m)
+                elif pending_probes:
+                    kind, m, fn, args = pending_probes.pop(0)
+                    in_flight[pool.submit(fn, *args)] = (kind, m)
+                else:
+                    break
+
+        submit_next()
+        while in_flight:
+            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for fut in done:
+                kind, m = in_flight.pop(fut)
+                res = fut.result()
+                if kind == "build":
+                    driver = res
+                    for fn, args in assess_tasks(driver, m):
+                        pending_probes.append(("probe", m, fn, args))
+                    if m == "negative-control-tighter-than-or":
+                        pending_probes.append(("nc", m, check_negative_control, (driver, m)))
+                elif kind == "probe":
+                    mutant_results[m].update(res)
+                elif kind == "nc":
+                    nc_ok[m] = True
+            submit_next()
+
+    # ---- emit observed red sets and reports in declaration order ----------
+    observed_lines: list[str] = []
+    for mutation in selected:
+        res = mutant_results[mutation]
+        reds = [name for name in ASSERTION_ORDER if not res.get(name, False)]
+        for name in reds:
+            observed_lines.append(f"red\t{mutation}\t{name}\n")
+
+        if mutation == "negative-control-tighter-than-or":
+            if not nc_ok.get(mutation, False):
+                fail(f"{mutation}: negative control check did not complete")
+            print(
+                f"NOTE  {mutation} builds and runs, but compiles nothing: recorded, not counted",
+                flush=True,
+            )
+            continue
+
+        if not reds:
+            fail(f"{mutation}: compiled, but reddens nothing at all")
+        print(
+            f"PASS  {mutation} compiles, then reddens {len(reds)} assertion(s)",
+            flush=True,
+        )
+
+    Path(observed_path).write_text("".join(observed_lines), encoding="utf-8")
+
+    if recording:
+        rec = subprocess.run(["python3", "-B", matrix_script, "--record", observed_path, record])
+        if rec.returncode != 0:
+            raise SystemExit(rec.returncode)
+
+    chk = subprocess.run(["python3", "-B", matrix_script, "--check", observed_path, record])
+    if chk.returncode != 0:
+        raise SystemExit(chk.returncode)
+
+    print(f"OK: {len(selected)} mutant(s) of {len(MUTANTS)}, each red set as recorded", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+PY
