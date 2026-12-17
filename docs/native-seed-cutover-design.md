@@ -1089,7 +1089,7 @@ JAR 侧最终执行当前 `build/dawn-selfhost.jar`，JAR generation/stamp 由�
 | `scripts/fp-contract-contract/run.py:18` | 123, 141 | JVM __emitc and floating point differential oracle | `jar` |
 | `scripts/slab-bench/run.py:371` | 936 | JVM __emitc benchmark producer | `jar` |
 | `scripts/xmap-samples/record.py:36` | 43 | JVM sample recording and javap metadata | `jar` |
-| `site/redeploy.sh:32` | `site/build.sh` 子进程 | 站点部署中的 JAR 引导与 JVM recording oracle | `jar` |
+| `site/redeploy.sh` | `site/build.sh` 子进程 | 已于 D12-4a 迁离：前置 `./site/prepare.sh`（native），不再导出 `DAWN_SEED_CHAIN=jar` | 无（native） |
 
 ### 16.2 独立对象与无需迁移的入口
 
@@ -1099,7 +1099,7 @@ JAR 侧最终执行当前 `build/dawn-selfhost.jar`，JAR generation/stamp 由�
 | `scripts/native_release.py chain`、`scripts/native-seed-qualify.py` | 原生 S→A→B→C、资格与独立 verify | 显式 ELF 和配对树参数，不自动转 JAR |
 | `bin/dawn` 的 native 分支、`scripts/native-launcher-test.py`、`scripts/native-seed-lock-test.py` | native 源码启动及两链拒绝边界 | selector 夹具逐项构造 jar/native 环境，禁止外层 jar 遮蔽 |
 | `scripts/bootstrap-guards/launcher-contract.sh`、`scripts/check-launcher-jvm-opts.py`、`scripts/dependency-heap-contract/run.py`、`scripts/example-main-contract/selftest.py` | launcher/JVM 策略及无源码 JAR 夹具 | 各私有 fixture 已显式 jar；非法/native 拒绝在独立空环境验 |
-| site 已制备 `dawnc`、SourcePlan、generator/search、TEA reactor | 同树 native 消费与 Java metadata 数据读取 | 直接 ELF；prepare 引导仍 jar，D12-3 另迁 |
+| site 已制备 `dawnc`、SourcePlan、generator/search、TEA reactor 与 `site/redeploy.sh` | 同树 native 准备、消费、站点部署与 Java metadata 数据读取 | 直接 ELF 与 `./site/prepare.sh`（native），无需 `DAWN_SEED_CHAIN=jar` |
 | Playground `/check`、C/tile view、native LSP gateway | native compiler/runner 独立身份 | 直接 ELF；`/run`、JVM view 的 shell 子进程在 service 和 sandbox 各选 jar |
 | `editors/vscode` 与 `editors/` JVM LSP 配置 | Java 类型解析 | 已有显式 `java -jar <versioned JAR>`；源码 launcher 用户在编辑器启动环境设 `DAWN_SEED_CHAIN=jar`，不按 import 猜链 |
 | `scripts/native-install-contract.py`、`scripts/install-native.py` | 原生发行 B 安装与无 Java smoke | installer 明确安装 ELF；日常启动没有 selector、Python 或 JVM |

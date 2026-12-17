@@ -285,14 +285,15 @@ runner rejects — which is the state the v0.51.0 upgrade had to unwind, the
 runner having sat thirteen days behind the tree with each half self-consistent.
 
 **The site is built on the deploying machine, with a native generator.**
-`site/redeploy.sh` runs `site/build.sh`, which runs the site generator and the
-search budget probe as native binaries built with `dawnc build` (dawnc itself
-built from the checked-out commit by `site/dawnc.sh`, or `DAWNC_BIN` if set;
-all cached under `site/build/` and keyed on their sources), so the
-machine needs a C compiler (`cc`) beside the JDK and `clang-20`. The first build
-of a new commit pays about 40 seconds to compile `dawnc`; later builds of the
-same compiler sources reuse it. Nothing about the server changes: it still only
-receives `site/dist`.
+Prepare the native tool first with `./site/prepare.sh`, then run
+`site/redeploy.sh`. `site/redeploy.sh` runs `site/build.sh`, which runs the
+site generator and the search budget probe as native binaries built with
+`dawnc build` (cached under `site/build/` and keyed on their sources), so site
+deployment needs a C compiler (`cc`) and `clang-20` with no JDK and no
+`DAWN_SEED_CHAIN=jar` (only `playground/deploy/redeploy.sh` still needs the JDK
+and `DAWN_SEED_CHAIN=jar`). The first build of a new commit pays to compile
+`dawnc`; later builds of the same compiler sources reuse it. Nothing about the
+server changes: it still only receives `site/dist`.
 
 `play-live-check.py` is the check that would have caught it: it runs every
 sample against the deployed `/api/run`, compares stdout byte-for-byte with the
@@ -518,12 +519,16 @@ release just replaced, which stay until the next deploy so that pages still
 open in a browser can load them. `.dawn-manifest` in the tree records what
 each release shipped; it is how the next deploy knows which assets to keep.
 
-With `cloudflare`, the purge runs on the deploying machine:
+Prepare the native site toolchain with `./site/prepare.sh` first; unlike
+`playground/deploy/redeploy.sh`, `site/redeploy.sh` runs completely without Java
+and does not take `DAWN_SEED_CHAIN=jar`. With `cloudflare`, the purge runs on
+the deploying machine:
 
 ```sh
+./site/prepare.sh
 DAWN_SITE_CDN=cloudflare DAWN_CF_ZONE_ID=<zone id> DAWN_CF_TOKEN_FILE=<path> \
   DEPLOY_USER=<server login> DEPLOY_HOST=<server> DAWN_SITE_PLAY_ORIGIN=<API origin> \
-  DAWN_SEED_CHAIN=jar DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) DAWN_WASM_CC=clang-20 ./site/redeploy.sh
+  DAWN_DEPLOY_COMMIT=$(git rev-parse HEAD) DAWN_WASM_CC=clang-20 ./site/redeploy.sh
 ```
 
 The token is an API token limited to Zone, Cache Purge, on that one zone, in

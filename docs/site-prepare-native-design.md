@@ -331,3 +331,11 @@ compilation 身份不变，无需重新资格。
 
 五个场景在最终树上全部通过：`prepare-hot` 134 次 exec、`prepare-cold` 380 次（launcher 已热）、`gpu-map` 28 次、
 `cache-keys` 96 次、`build` 1698 次，`selftest` 46 项控制。原始输出留在交付报告的证据目录。
+
+### 11.4 D12-4a 站点部署链零 Java 收口
+
+D12-3 将 `site/prepare.sh`、`site/build.sh` 与独立前端/脚本入口切至零 Java 后，`site/redeploy.sh` 内仍遗留一条未清理的 `export DAWN_SEED_CHAIN=jar` 与对应的 `scripts/seed-consumers.json` 登记项。D12-4a 完成最后一公里收口：
+
+1. 删除 `site/redeploy.sh` 的 `export DAWN_SEED_CHAIN=jar` 与 `scripts/seed-consumers.json` 对应条目（显式 JAR 消费者登记由 170 项降至 169 项）。
+2. 在 `CLAUDE.md`、`docs/bootstrap.md`、`docs/native-seed-cutover-design.md` 与 `playground/deploy/DEPLOY.md` 中明确站点部署前置为 `./site/prepare.sh`（native），`site/redeploy.sh` 不再携带 `DAWN_SEED_CHAIN=jar`；`playground/deploy/redeploy.sh` 保留 `DAWN_SEED_CHAIN=jar`。
+3. 在 `scripts/deploy-guards/run.sh` 新增 `c_s_no_java_chain` 与 `c_s_no_java_exec`（含回退注入 `export DAWN_SEED_CHAIN=jar` 与调用 `java` 哨兵两个必红变异体），并在 `site/no-java-trace.py` 的 `selftest` 与新增 `redeploy` 场景中以哨兵加 `strace` 守护部署脚本的零 Java 与零 JAR 选链边界。
