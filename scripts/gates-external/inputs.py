@@ -548,6 +548,34 @@ def conda_unpack(args):
     return 0
 
 
+def apply_conda_removals(target, entry, relocated=None):
+    """Delete lock-declared post-unpack files (such as default clang .cfg files)
+    and drop them from the relocation map before hashing the tree."""
+    removed = []
+    for rel in entry.get("remove_files", []):
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise SystemExit(f"inputs: unsafe remove_files entry {rel!r} in {entry['name']}")
+        path = Path(target) / rel_path
+        if not path.exists() and not path.is_symlink():
+            raise SystemExit(f"inputs: {entry['name']} remove_files entry {rel} not found after unpack")
+        path.unlink()
+        if relocated is not None:
+            relocated.pop(rel, None)
+        removed.append(rel)
+    return removed
+
+
+def check_conda_removed(target, entry):
+    """Verify every lock-declared removed file is absent from the unpacked toolchain."""
+    problems = []
+    for rel in entry.get("remove_files", []):
+        path = Path(target) / rel
+        if path.exists() or path.is_symlink():
+            problems.append(f"unexpected file {rel} still present (rebuild or reinstall the pack)")
+    return problems
+
+
 def extract_conda(entry, prefix, log):
     """Unpack every package of one conda toolchain and relocate it.
 
@@ -583,10 +611,12 @@ def extract_conda(entry, prefix, log):
     for rel, placeholder in relocated.items():
         path = tmp / rel
         path.write_bytes(path.read_bytes().replace(placeholder.encode(), str(target).encode()))
+    removed = apply_conda_removals(tmp, entry, relocated)
     shutil.rmtree(target, ignore_errors=True)
     tmp.rename(target)
+    removed_note = f", {len(removed)} removed" if removed else ""
     log(f"{entry['name']}: {len(archives)} conda packages unpacked into toolchain/{entry['dir']}, "
-        f"{len(relocated)} file(s) relocated, in {time.monotonic() - t0:.1f}s")
+        f"{len(relocated)} file(s) relocated{removed_note}, in {time.monotonic() - t0:.1f}s")
     return relocated
 
 
@@ -906,7 +936,8 @@ def install(args):
                 raise SystemExit(f"inputs: {archive_name(item)} does not match the lock")
         target = prefix / "toolchain" / entry["dir"]
         row = rows.get(entry["name"], {})
-        if target.exists() and tree_digest(target, row.get("relocated"))[0] == row.get("tree_sha256"):
+        removed_ok = not check_conda_removed(target, entry)
+        if target.exists() and removed_ok and tree_digest(target, row.get("relocated"))[0] == row.get("tree_sha256"):
             log(f"{entry['name']}: toolchain/{entry['dir']} already matches")
             continue
         extract_conda(entry, prefix, log)
@@ -923,6 +954,7 @@ def verify(args):
     full_lock = prefix_mod.load_lock()
     lock = pinned_archives(full_lock)
     npm_lock = {item["name"]: item for item in full_lock.get("npm_caches", [])}
+    conda_entries = {entry["name"]: entry for entry in full_lock.get("conda_toolchains", [])}
     bad = 0
     t0 = time.monotonic()
     for row in manifest["items"] + conda_rows(manifest):
@@ -973,6 +1005,8 @@ def verify(args):
                 problems += check_shims(path, row.get("launcher_sha256"))
             if row["kind"] == "toolchain" and row["name"] == "python":
                 problems += check_python_wheels(path, full_lock)
+            if row["kind"] == "toolchain" and row["name"] in conda_entries:
+                problems += check_conda_removed(path, conda_entries[row["name"]])
             if row["kind"] == "std-seed":
                 seed_sha = seed_tree_sha(path)
                 if seed_sha != row["seed_tree_sha256"]:
@@ -1086,6 +1120,10 @@ def lockcheck_problems(repo, lock):
                    and w.get("install") is True and w.get("import_name") == "yaml"]
     if len(pyyaml_rows) != 1 or len(pyyaml_rows[0].get("sha256", "")) != 64:
         problems.append("inputs.lock.json must pin installable wheel pyyaml==6.0.3 (import_name=yaml)")
+    clang_rows = [entry for entry in lock.get("conda_toolchains", []) if entry.get("name") == "clang"]
+    want_removed = {"bin/x86_64-conda-linux-gnu-clang.cfg", "bin/x86_64-conda-linux-gnu.cfg"}
+    if len(clang_rows) != 1 or not want_removed.issubset(set(clang_rows[0].get("remove_files", []))):
+        problems.append("inputs.lock.json clang entry must strip default-target conda sysroot .cfg files")
     return problems
 
 
@@ -1111,6 +1149,13 @@ def lockcheck_selftest():
     bad_yaml["wheels"] = [w for w in bad_yaml.get("wheels", []) if w.get("name") != "pyyaml"]
     if not lockcheck_problems(repo, bad_yaml):
         print("inputs lockcheck selftest: RED, missing pyyaml==6.0.3 wheel was accepted")
+        return 1
+    bad_clang_cfg = json.loads(json.dumps(lock))
+    for entry in bad_clang_cfg.get("conda_toolchains", []):
+        if entry.get("name") == "clang":
+            entry["remove_files"] = []
+    if not lockcheck_problems(repo, bad_clang_cfg):
+        print("inputs lockcheck selftest: RED, clang without remove_files .cfg strip was accepted")
         return 1
     # the mode control: a 0600 file must be reported, and repaired by make_world_readable
     with tempfile.TemporaryDirectory() as tmp:
@@ -1237,6 +1282,72 @@ def lockcheck_selftest():
         if ok_missing:
             print("inputs lockcheck selftest: RED, missing prefix native-seed was accepted by _seed_native_cache")
             return 1
+
+        # Conda remove_files red/green control (clang default sysroot .cfg stripping).
+        clang_dir = fx_prefix / "toolchain/clang-fake"
+        (clang_dir / "bin").mkdir(parents=True)
+        cfg_a = "bin/x86_64-conda-linux-gnu-clang.cfg"
+        cfg_b = "bin/x86_64-conda-linux-gnu.cfg"
+        (clang_dir / cfg_a).write_text("--sysroot /conda/sysroot\n")
+        (clang_dir / cfg_b).write_text("--sysroot=/conda/sysroot\n")
+        (clang_dir / "bin/clang-18").write_bytes(b"\x7fELF")
+        (clang_dir / "bin/clang-18").chmod(0o755)
+        fake_entry = {"name": "clang", "version": "18.1.3", "dir": "clang-fake",
+                      "remove_files": [cfg_a, cfg_b]}
+        if len(check_conda_removed(clang_dir, fake_entry)) != 2:
+            print("inputs lockcheck selftest: RED, check_conda_removed missed present .cfg files")
+            return 1
+        reloc = {cfg_a: "/placeholder", cfg_b: "/placeholder", "bin/keep": "/placeholder"}
+        removed = apply_conda_removals(clang_dir, fake_entry, reloc)
+        if removed != [cfg_a, cfg_b] or cfg_a in reloc or cfg_b in reloc or "bin/keep" not in reloc:
+            print("inputs lockcheck selftest: RED, apply_conda_removals did not prune files and reloc map")
+            return 1
+        if check_conda_removed(clang_dir, fake_entry):
+            print("inputs lockcheck selftest: RED, check_conda_removed failed after removal")
+            return 1
+        try:
+            apply_conda_removals(clang_dir, fake_entry, {})
+            print("inputs lockcheck selftest: RED, missing remove_files target did not fail loud")
+            return 1
+        except SystemExit:
+            pass
+        # verify() rejects a toolchain if a removed .cfg file reappears even when tree_sha256 matches.
+        (clang_dir / cfg_a).write_text("--sysroot /conda/sysroot\n")
+        t_sha, t_bytes, t_files = tree_digest(clang_dir)
+        saved_load_lock2 = prefix_mod.load_lock
+        prefix_mod.load_lock = lambda: {
+            "schema": 1, "downloads": [], "wheels": [], "fixture_archives": [], "npm_caches": [],
+            "conda_toolchains": [{"name": "clang", "version": "18.1.3", "dir": "clang-fake",
+                                  "manifest_key": "pinned_cc_items", "packages": [],
+                                  "remove_files": [cfg_a, cfg_b]}],
+        }
+        try:
+            manifest_path = fx_prefix / "inputs/MANIFEST.json"
+            row = {"name": "clang", "version": "18.1.3", "kind": "toolchain",
+                   "path": "toolchain/clang-fake", "bytes": t_bytes, "files": t_files,
+                   "tree_sha256": t_sha, "source": "selftest", "packages": [], "relocated": {}}
+            # Restore native-seed ELF so native-seed verification passes during this check.
+            elf_path.write_bytes(elf_bytes)
+            elf_path.chmod(0o555)
+            manifest_path.write_text(json.dumps({
+                "schema": 1, "items": [], "native_seed_items": native_rows,
+                "pinned_cc_items": [row],
+            }))
+            if verify(argparse.Namespace(prefix=str(fx_prefix), repo=str(fixture_repo))) == 0:
+                print("inputs lockcheck selftest: RED, verify accepted toolchain with forbidden .cfg present")
+                return 1
+            (clang_dir / cfg_a).unlink()
+            t_sha2, t_bytes2, t_files2 = tree_digest(clang_dir)
+            row.update(bytes=t_bytes2, files=t_files2, tree_sha256=t_sha2)
+            manifest_path.write_text(json.dumps({
+                "schema": 1, "items": [], "native_seed_items": native_rows,
+                "pinned_cc_items": [row],
+            }))
+            if verify(argparse.Namespace(prefix=str(fx_prefix), repo=str(fixture_repo))) != 0:
+                print("inputs lockcheck selftest: RED, verify rejected clean toolchain after .cfg removal")
+                return 1
+        finally:
+            prefix_mod.load_lock = saved_load_lock2
     print("inputs lockcheck selftest: green")
     return 0
 
