@@ -1,0 +1,16 @@
+# Production GQA/MQA FlashAttention factories only offer BF16 and F16 input
+# impls. Unsupported F32 or integer inputs must fail in the type checker before
+# any recording or assembly runs.
+use std/int/i32.{I32}
+use std/narrow.{F32}
+use kernels.{Generic, GqaFaShape, gqa_flash_attn_record, causal_gqa_flash_attn_record}
+
+pub fn no_f32_gqa_fa() -> Unit = {
+  let _p = gqa_flash_attn_record("g", F32, F32, Generic,
+    GqaFaShape { batch = 1, hq = 4, hkv = 2, seq_q = 64, cap_kv = 64, d = 64 })
+}
+
+pub fn no_i32_causal_gqa_fa() -> Unit = {
+  let _p = causal_gqa_flash_attn_record("g", I32, F32, Generic,
+    GqaFaShape { batch = 1, hq = 4, hkv = 2, seq_q = 64, cap_kv = 64, d = 64 })
+}
