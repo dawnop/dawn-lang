@@ -86,9 +86,10 @@ fn read_ready(s: InputStream, n: Int) -> Bytes !io = {
   }
 }
 
-# Move a source to `out` a chunk at a time and say how many bytes moved. It
-# stops at the first empty read; a read or a write that fails raises, and
-# `pump_with` is what classifies that.
+# Move a source to `out` a chunk at a time, flushing each non-empty chunk so
+# SSE and slow upstreams reach the client immediately instead of waiting for
+# jdk.httpserver's output buffer to fill or close. Stops at the first empty
+# read; a read or write that fails raises, and `pump_with` classifies that.
 fn copy_source(src: BodySource, out: OutputStream) -> Int !io = {
   var total = 0
   var more = true
@@ -98,6 +99,7 @@ fn copy_source(src: BodySource, out: OutputStream) -> Int !io = {
       more = false
     } else {
       out.write(chunk)
+      out.flush()
       total = total + len(chunk)
     }
   }
@@ -901,15 +903,6 @@ fn show_raw(resp: String) -> String =
     }
   }
 
-# Test-only: the feature release of the running JVM (21, 26, ...), for the one
-# test whose wire bytes depend on jdk.httpserver's version. The property is
-# always set on a JVM; 0 stands for a value this cannot read.
-fn jdk_feature() -> Int !io =
-  match System.getProperty("java.specification.version") {
-    Some(v) -> unwrap_or(parse_int(v), 0)
-    None -> 0
-  }
-
 fn get_line(path: String) -> String =
   "GET " ++ path ++ " HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
 
@@ -1134,6 +1127,59 @@ test "write_response pumps an upstream stream to the client byte-exact (>8KB, mu
   dn.stop(0)
 }
 
+test "streaming flushes each chunk to the client immediately instead of buffering until EOF (#1090)" {
+  # Four 16-byte SSE events spaced 150 ms apart. Without per-chunk flush(),
+  # jdk.httpserver's 4 KiB ChunkedOutputStream holds all 64 bytes until close(),
+  # so every event arrives together at stream end (~0 ms between chunk 0 and 3).
+  let interval_ms: Int = 150
+  let src = BodySource {
+    read = (pos, _n) => {
+      if pos >= 64 {
+        bytes.utf8("")
+      } else {
+        Thread.sleep(interval_ms)
+        bytes.utf8("data: event 0${to_string(pos / 16)}\n\n")
+      }
+    },
+    close = () => ()
+  }
+  let cfg = ServerConfig {
+    host = "127.0.0.1",
+    port = 0,
+    max_body = DEFAULT_MAX_BODY,
+    errors = default_errors(),
+  }
+  let h = start(cfg, [route_get("/sse", _req => Ok(streaming(200, "text/event-stream", src)))], [])
+  with held <- bracket(h, srv => stop(srv, 0))
+  let port = handle_port(held)
+  let conn = test_connect("GET", "http://127.0.0.1:${port}/sse")
+  assert conn.getResponseCode() == 200
+  let stream = conn.getInputStream()!
+  var times_ns: List[Int] = []
+  var got_chunks: List[Bytes] = []
+  for i in range(0, 4) {
+    let chunk = stream.readNBytes(16)!
+    let now = System.nanoTime()
+    got_chunks = got_chunks ++ [chunk]
+    times_ns = times_ns ++ [now]
+  }
+  assert len(stream.readNBytes(1)!) == 0
+  assert got_chunks == [
+    bytes.utf8("data: event 00\n\n"),
+    bytes.utf8("data: event 01\n\n"),
+    bytes.utf8("data: event 02\n\n"),
+    bytes.utf8("data: event 03\n\n"),
+  ]
+  # Every consecutive event must arrive after a real delay (not batched at EOF).
+  let g1 = (times_ns[1] - times_ns[0]) / 1000000
+  let g2 = (times_ns[2] - times_ns[1]) / 1000000
+  let g3 = (times_ns[3] - times_ns[2]) / 1000000
+  let span = (times_ns[3] - times_ns[0]) / 1000000
+  if g1 < 80 || g2 < 80 || g3 < 80 || span < 300 {
+    panic("streaming chunks arrived batched instead of per chunk: gaps=${to_string(g1)},${to_string(g2)},${to_string(g3)}ms span=${to_string(span)}ms")
+  }
+}
+
 test "an InputStream source reads what is ready, in chunks no larger than asked, and ends with an empty read" {
   let big = bytes.utf8(join_with(map(range(0, 2000), i => "0123456789"), ""))
   let src = test_source_of(big)
@@ -1238,28 +1284,14 @@ test "a sized stream goes out with its exact Content-Length, and a short one end
   assert whole.getHeaderField("Content-Length") == Some("8")
   assert whole.getHeaderField("Transfer-encoding") == None
   assert whole.getInputStream()!.readAllBytes()! == bytes.utf8("streamed")
-  # The short stream promises ten bytes and has three. Either way the client
-  # can see it was cut short, which a chunked stream ending the same way would
-  # have hidden behind its last chunk; what it sees depends on the JDK.
-  #
-  # Through JDK 22, sendResponseHeaders flushed the headers and the body went
-  # to the socket unbuffered, so the promise is on the wire before the upstream
-  # runs dry and the connection ends three bytes into ten. JDK 23 (JDK-6968351,
-  # "HttpServer No Longer Immediately Sends Response Headers") buffers headers
-  # and a small body together, and the JDK's fixed-length stream, closed short,
-  # closes the connection without flushing that buffer: the client gets no
-  # bytes at all, a connection that ends before any response. Both are the
-  # truncation made visible; neither is a complete response, which is what
-  # this test forbids. The branch is on the running JDK so that each side still
-  # pins one exact outcome rather than accepting either.
+  # The short stream promises ten bytes and has three. Because copy_source
+  # flushes every non-empty chunk, both JDK 21 and JDK 23+ (JDK-6968351) put
+  # the status, Content-Length: 10 header and the three bytes on the wire
+  # before FixedLengthOutputStream.close() cuts the connection short.
   let short = raw_http(port, get_line("/short"))
-  if jdk_feature() >= 23 {
-    assert short == ""
-  } else {
-    expect_status(port, short, "HTTP/1.1 200")
-    assert str.contains(str.to_lower(short), "content-length: 10")
-    assert str.ends_with(short, "\r\n\r\nabc")
-  }
+  expect_status(port, short, "HTTP/1.1 200")
+  assert str.contains(str.to_lower(short), "content-length: 10")
+  assert str.ends_with(short, "\r\n\r\nabc")
   srv.stop(0)
 }
 
