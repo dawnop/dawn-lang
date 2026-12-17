@@ -1079,13 +1079,13 @@ pub fn run_lsp_configured(std_flag: Option[String], host: LspLeaseHost,
         } else {
           let current = inbox[at]
           at = at + 1
-          answered_unflushed = false
           match current {
             Eof -> { serving = false }
             Message(msg) -> {
               let gate = lifecycle_gate(st.lifecycle, msg)
               match gate {
                 LgActivate -> {
+                  answered_unflushed = false
                   st = LspState { ..st, lifecycle = Running }
                   st = handle(st, msg)
                 }
@@ -1110,6 +1110,7 @@ pub fn run_lsp_configured(std_flag: Option[String], host: LspLeaseHost,
                           None -> ()
                         }
                         pending = Some((uri, text, version))
+                        answered_unflushed = false
                       }
                       None ->
                         match msg_class(ostr(msg, "method")) {
@@ -1122,21 +1123,43 @@ pub fn run_lsp_configured(std_flag: Option[String], host: LspLeaseHost,
                               answered_unflushed = true
                             }
                           }
-                          # Reads and writes nothing about a document.
+                          # Reads and writes nothing about a document. A
+                          # trailing inert notification (such as $/cancelRequest
+                          # or $/setTrace) preserves `answered_unflushed` so it
+                          # does not re-impose the debounce window after a
+                          # TextOnly or cancelled request.
                           Inert -> {
                             st = handle(st, msg)
-                            answered_unflushed = has_request_id(msg)
+                            if has_request_id(msg) { answered_unflushed = true }
                           }
                           # Reads the analysed program or writes about it, so
                           # the deferred work has to have happened first. Only
                           # what came *before* this message is analysed: a sync
                           # queued behind it waits its turn, which is what keeps
                           # a hover or a rename answering the text it was asked
-                          # about.
+                          # about. After flushing a pending edit for a request,
+                          # drain stdin once more so a $/cancelRequest that
+                          # arrived during the flush still cancels the query
+                          # handler (such as semanticTokens or completion).
                           Analysed -> {
+                            answered_unflushed = false
+                            let had_pending = pending != None
                             st = flush(st, pending)
                             pending = None
-                            st = handle(st, msg)
+                            if had_pending && key != "" {
+                              while reading && io.stdin_ready(0) {
+                                let next = read_message()
+                                cancelled = cancelled ++ cancel_target(inbox, at - 1, next)
+                                inbox = inbox ++ [next]
+                                reading = frame_continues(next)
+                              }
+                            }
+                            if key != "" && list.contains(cancelled, key) {
+                              cancelled = list.filter(cancelled, k => k != key)
+                              respond_error(get_or_null(msg, "id"), REQUEST_CANCELLED, "Request cancelled")
+                            } else {
+                              st = handle(st, msg)
+                            }
                           }
                         }
                     }
@@ -1149,6 +1172,7 @@ pub fn run_lsp_configured(std_flag: Option[String], host: LspLeaseHost,
                   st = close_all_leases(st)
                 }
                 LgReject(code, message) -> {
+                  answered_unflushed = false
                   let id = match oget(msg, "id") {
                     Some(value) -> value
                     None -> JNull
@@ -1166,6 +1190,7 @@ pub fn run_lsp_configured(std_flag: Option[String], host: LspLeaseHost,
             # The declared body was read in full, so malformed JSON leaves the
             # next frame boundary known and the session can continue.
             Malformed(code, why) -> {
+              answered_unflushed = false
               st = flush(st, pending)
               pending = None
               send(jobj([("jsonrpc", JStr("2.0")), ("id", JNull),
@@ -1312,12 +1337,17 @@ fn cancel_target(inbox: List[Frame], at: Int, next: Frame) -> List[String] = {
 
 test "a cancel names a request only while that request still waits" {
   let req = Message(jobj([("jsonrpc", JStr("2.0")), ("id", JInt(7)), ("method", JStr("textDocument/hover"))]))
+  let sem = Message(jobj([("jsonrpc", JStr("2.0")), ("id", JInt(8)), ("method", JStr("textDocument/semanticTokens/full"))]))
   let named = Message(jobj([("jsonrpc", JStr("2.0")), ("id", JStr("7")), ("method", JStr("textDocument/hover"))]))
   let cancel = Message(jobj([("jsonrpc", JStr("2.0")), ("method", JStr("$/cancelRequest")),
     ("params", jobj([("id", JNum(7.0))]))]))
+  let cancel_sem = Message(jobj([("jsonrpc", JStr("2.0")), ("method", JStr("$/cancelRequest")),
+    ("params", jobj([("id", JInt(8))]))]))
   assert cancel_target([req], 0, cancel) == ["7"]
   # already handled
   assert cancel_target([req], 1, cancel) == []
+  # in-flight request at index `at - 1` during post-flush drain is still cancellable
+  assert cancel_target([req, sem], 1, cancel_sem) == ["8"]
   # a string id is a different id
   assert cancel_target([named], 0, cancel) == []
   assert cancel_target([req], 0, req) == []
@@ -4419,22 +4449,50 @@ fn handle_semantic_tokens(st: LspState, params: Json, ranged: Bool) -> Json = {
 ## The text a text-only request reads, and the tables its positions need.
 type DocText = { text: String, view: SourceView, ls: List[Int] }
 
-## The newest text the client sent for `uri`: the pending one when the sync
-## waiting for analysis names this document, else the open document's. A
-## pending text has not reached `st.docs` yet, and must not without its
-## analysis: a query reads a `Doc`'s view against its analysed tree.
-fn text_now(st: LspState, pending: Option[(String, String, Int)], uri: String) -> Option[DocText] = {
+## The newest raw text the client sent for `uri`: the pending sync when it
+## names this document, else the open document's. A pending text has not
+## reached `st.docs` yet, and must not without its analysis: a query reads a
+## `Doc`'s view against its analysed tree. Returning the raw string lets
+## formatting and empty codeAction requests skip building `SourceView` and
+## line starts.
+fn text_string_now(st: LspState, pending: Option[(String, String, Int)], uri: String) -> Option[String] = {
   match pending {
     Some(p) -> {
       let (puri, text, _) = p
-      if puri == uri { return Some(DocText { text = text, view = view_of(text), ls = line_starts_of(text) }) }
+      if puri == uri { return Some(text) }
     }
     None -> ()
   }
   match map.get(st.docs, uri) {
-    Some(d) -> Some(DocText { text = d.text, view = d.view, ls = d.ls })
+    Some(d) -> Some(d.text)
     None -> None
   }
+}
+
+fn doc_text_of(st: LspState, uri: String, text: String) -> DocText =
+  match map.get(st.docs, uri) {
+    Some(d) -> if d.text == text {
+      DocText { text = d.text, view = d.view, ls = d.ls }
+    } else {
+      DocText { text = text, view = view_of(text), ls = line_starts_of(text) }
+    }
+    None -> DocText { text = text, view = view_of(text), ls = line_starts_of(text) }
+  }
+
+fn unused_import_diags(params: Json) -> List[(Json, String)] = {
+  let given = match oget(get_or_null(params, "context"), "diagnostics") {
+    Some(JArr(xs)) -> xs
+    _ -> []
+  }
+  var out: List[(Json, String)] = []
+  for dj in given {
+    let first = str.split(ostr(dj, "message"), "\n")[0]
+    match str.strip_prefix(first, "unused import: ") {
+      Some(name) -> { out = out ++ [(dj, name)] }
+      None -> ()
+    }
+  }
+  out
 }
 
 ## A `TextOnly` request's answer, from the newest text and without analysing
@@ -4442,16 +4500,19 @@ fn text_now(st: LspState, pending: Option[(String, String, Int)], uri: String) -
 fn text_reply(st: LspState, pending: Option[(String, String, Int)], msg: Json) -> Json !io = {
   let method = ostr(msg, "method")
   let params = get_or_null(msg, "params")
-  let t = match text_now(st, pending, ostr(get_or_null(params, "textDocument"), "uri")) {
+  let uri = ostr(get_or_null(params, "textDocument"), "uri")
+  let raw = match text_string_now(st, pending, uri) {
     Some(found) -> found
     None -> return JArr([])
   }
   if method == "textDocument/formatting" {
-    handle_formatting(t)
+    handle_formatting(raw)
   } else if method == "textDocument/codeAction" {
-    handle_code_action(t, params)
+    let unused = unused_import_diags(params)
+    if len(unused) == 0 { return JArr([]) }
+    handle_code_action(doc_text_of(st, uri, raw), uri, unused)
   } else {
-    handle_symbols(st, t, params)
+    handle_symbols(st, doc_text_of(st, uri, raw), params)
   }
 }
 
@@ -4542,18 +4603,18 @@ fn decl_symbol(analysed: Option[QCx], d: DocText, dc: Decl) -> Option[Json] !io 
   }
 }
 
-fn handle_formatting(d: DocText) -> Json !io = {
+fn handle_formatting(text: String) -> Json !io = {
   # No edits when the document does not lex. The formatter reprints tokens,
   # and an unrecognized character produces none, so an edit built from a
   # failed lex deletes what the lexer skipped -- which format-on-save would
   # then apply to a file the user is in the middle of typing.
-  let formatted = match fmt.format(d.text) {
+  let formatted = match fmt.format(text) {
     Ok(s) -> s
     Err(_) -> return JArr([])
   }
-  if formatted == d.text { return JArr([]) }
+  if formatted == text { return JArr([]) }
   # replace the whole document
-  let lines = str.split(d.text, "\n")
+  let lines = str.split(text, "\n")
   let last = lines[len(lines) - 1]
   JArr([jobj([
     ("range", jobj([
@@ -4573,40 +4634,42 @@ fn handle_formatting(d: DocText) -> Json !io = {
 ## none, gets no action. The edit is computed on the buffer as it is now, and
 ## a buffer that no longer has that import at that place gets nothing rather
 ## than a guess.
-fn handle_code_action(d: DocText, params: Json) -> Json = {
-  let uri = ostr(get_or_null(params, "textDocument"), "uri")
-  let given = match oget(get_or_null(params, "context"), "diagnostics") {
-    Some(JArr(xs)) -> xs
-    _ -> []
-  }
+fn handle_code_action(d: DocText, uri: String, unused: List[(Json, String)]) -> Json = {
   let (m, _) = source_parser.parse_module(d.text)
   var out: List[Json] = []
-  for dj in given {
-    let first = str.split(ostr(dj, "message"), "\n")[0]
-    match str.strip_prefix(first, "unused import: ") {
-      Some(name) -> {
-        let start = get_or_null(get_or_null(dj, "range"), "start")
-        let at = lsp_offset(d.view, d.ls, oint(start, "line"), oint(start, "character"))
-        match import_use.removal_span(m, at, name) {
-          Some((lo, hi0, whole)) -> {
-            # a whole declaration takes its line break with it
-            let hi = if whole && hi0 < len(d.view.cps) && d.view.cps[hi0] == '\n' { hi0 + 1 } else { hi0 }
-            let edit = jobj([("range", jrange(d.view, d.ls, lo, hi)), ("newText", JStr(""))])
-            out = out ++ [jobj([
-              ("title", JStr("Remove unused import `" ++ name ++ "`")),
-              ("kind", JStr("quickfix")),
-              ("diagnostics", JArr([dj])),
-              ("isPreferred", JBool(true)),
-              ("edit", jobj([("changes", jobj([(uri, JArr([edit]))]))]))
-            ])]
-          }
-          None -> ()
-        }
+  for item in unused {
+    let (dj, name) = item
+    let start = get_or_null(get_or_null(dj, "range"), "start")
+    let at = lsp_offset(d.view, d.ls, oint(start, "line"), oint(start, "character"))
+    match import_use.removal_span(m, at, name) {
+      Some((lo, hi0, whole)) -> {
+        # a whole declaration takes its line break with it
+        let hi = if whole && hi0 < len(d.view.cps) && d.view.cps[hi0] == '\n' { hi0 + 1 } else { hi0 }
+        let edit = jobj([("range", jrange(d.view, d.ls, lo, hi)), ("newText", JStr(""))])
+        out = out ++ [jobj([
+          ("title", JStr("Remove unused import `" ++ name ++ "`")),
+          ("kind", JStr("quickfix")),
+          ("diagnostics", JArr([dj])),
+          ("isPreferred", JBool(true)),
+          ("edit", jobj([("changes", jobj([(uri, JArr([edit]))]))]))
+        ])]
       }
       None -> ()
     }
   }
   JArr(out)
+}
+
+test "unused_import_diags filters non-import diagnostics before parsing" {
+  let other = jobj([("message", JStr("type mismatch\nhint: check types"))])
+  let unused = jobj([("message", JStr("unused import: std/map\nnote: remove it"))])
+  let empty_params = jobj([("context", jobj([("diagnostics", JArr([other]))]))])
+  assert len(unused_import_diags(empty_params)) == 0
+  let hit_params = jobj([("context", jobj([("diagnostics", JArr([other, unused]))]))])
+  let hits = unused_import_diags(hit_params)
+  assert len(hits) == 1
+  let (_, name) = hits[0]
+  assert name == "std/map"
 }
 
 test "a bundled std buffer keeps its std identity through the document seam" {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nine assertions about the language server's *scheduling*, which every other
+"""Eleven assertions about the language server's *scheduling*, which every other
 LSP gate is blind to.
 
 scripts/selfhost-lsp-diff.sh compares output bytes; a server that answers
@@ -9,21 +9,25 @@ debounced read loop can introduce (docs/audit/lsp-robustness-design.md §2.2),
 so the first three experiments existed *before* the loop changed, recording the
 undebounced numbers as the baseline the change had to hold.
 
-  hangup    after the client closes its end, the server exits 0 by itself.
-  liveness  before the silent window starts, the server has already published
-            diagnostics.
-  idle      over the silent window, the server's CPU time stays near zero.
-  debounce  a burst of edits is analysed fewer times than it has edits.
-  freshness the one analysis it does run is of the *newest* text.
-  cancel    a request the client cancelled while it still waited in the queue
-            is answered RequestCancelled, and does not get its text analysed.
-  coalesce  two edits with a code action after each are analysed once, as the
-            newer text; code actions read the text, not the analysis.
-  order     an edit, a hover, an edit: the hover answers the text it was asked
-            about, so both texts are analysed, in order.
-  edit-first in a two-module project, an edit to the imported module publishes
-            that module's diagnostics before its open importer's, and each
-            document once.
+  hangup       after the client closes its end, the server exits 0 by itself.
+  liveness     before the silent window starts, the server has already published
+               diagnostics.
+  idle         over the silent window, the server's CPU time stays near zero.
+  debounce     a burst of edits is analysed fewer times than it has edits.
+  freshness    the one analysis it does run is of the *newest* text.
+  cancel       a request the client cancelled while it still waited in the queue
+               is answered RequestCancelled, and does not get its text analysed.
+  cancel-inert a $/cancelRequest naming no queued request between two edits
+               triggers neither an error nor an intermediate analysis.
+  coalesce     two edits with a code action after each are analysed once, as the
+               newer text; code actions read the text, not the analysis.
+  symbols      two edits with a documentSymbol after each answer from each
+               pending text's parse without forcing an analysis of the first.
+  order        an edit, a hover, an edit: the hover answers the text it was
+               asked about, so both texts are analysed, in order.
+  edit-first   in a two-module project, an edit to the imported module publishes
+               that module's diagnostics before its open importer's, and each
+               document once.
 
 They are reported separately and on purpose, because each is red for its own
 reason and none of them covers another. `liveness` is load-bearing rather than
@@ -441,6 +445,7 @@ BURST_SETTLE_S = 30.0
 # v1 of the `order` text has a function only it declares, and the hover asks
 # about it; v2 does not have it, so the hover's answer says which text it read.
 ORDER_V1 = "pub fn only_in_one() -> Int = 1\\npub fn main() -> Unit = zzz_1()\\n"
+SYMBOLS_V2 = "pub fn only_in_two() -> Int = 2\\npub fn main() -> Unit = zzz_2()\\n"
 
 
 def request(rid, method, params):
@@ -556,6 +561,42 @@ def exp_coalesce(cmd, results):
                     None if ok else "        stdout: " + json.dumps(msgs)[:400]))
 
 
+def exp_cancel_inert(cmd, results):
+    """didChange v1, stray $/cancelRequest, didChange v2: no error and one analysis, of v2."""
+    msgs = burst(cmd, ["cancel-inert"], results,
+                 did_change(1, edit_text(1))
+                 + frame('{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":9999}}')
+                 + did_change(2, edit_text(2)))
+    if msgs is None:
+        return
+    errors = [m for m in msgs if "error" in m]
+    vs = versions(msgs)
+    ok = not errors and vs == [2]
+    results.append(("cancel-inert", ok,
+                    "stray cancel produced %d errors; versions published: %s (want 0 and [2])"
+                    % (len(errors), vs),
+                    None if ok else "        stdout: " + json.dumps(msgs)[:400]))
+
+
+def exp_symbols(cmd, results):
+    """didChange v1, documentSymbol, didChange v2, documentSymbol: parsed per version, one analysis of v2."""
+    sym_params = text_document() + "}"
+    msgs = burst(cmd, ["symbols"], results,
+                 did_change(1, ORDER_V1) + request(211, "textDocument/documentSymbol", sym_params)
+                 + did_change(2, SYMBOLS_V2) + request(212, "textDocument/documentSymbol", sym_params))
+    if msgs is None:
+        return
+    r1 = json.dumps((reply(msgs, 211) or {}).get("result"))
+    r2 = json.dumps((reply(msgs, 212) or {}).get("result"))
+    vs = versions(msgs)
+    ok = "only_in_one" in r1 and "only_in_two" in r2 and vs == [2]
+    results.append(("symbols", ok,
+                    "symbols v1 has only_in_one=%s, v2 has only_in_two=%s; versions published: %s "
+                    "(want True, True, [2])"
+                    % ("only_in_one" in r1, "only_in_two" in r2, vs),
+                    None if ok else "        stdout: " + json.dumps(msgs)[:400]))
+
+
 def exp_order(cmd, results):
     """didChange v1, hover on a name only v1 has, didChange v2."""
     hover = text_document() + ',"position":{"line":0,"character":8}}'
@@ -655,11 +696,13 @@ def main():
     exp_idle(cmd, results)
     exp_debounce(cmd, results)
     exp_cancel(cmd, results)
+    exp_cancel_inert(cmd, results)
     exp_coalesce(cmd, results)
+    exp_symbols(cmd, results)
     exp_order(cmd, results)
     exp_edit_first(cmd, results)
     for name, ok, why, detail in results:
-        print("%-10s %s -- %s" % (name + ":", "PASS" if ok else "FAIL", why))
+        print("%-13s %s -- %s" % (name + ":", "PASS" if ok else "FAIL", why))
         if detail:
             print(detail)
     bad = [n for n, ok, _, _ in results if not ok]
@@ -667,7 +710,7 @@ def main():
         print("lsp-liveness: FAILED (%s)" % ", ".join(bad))
         return 1
     print("lsp-liveness: OK (hangup, liveness, idle, debounce, freshness, "
-          "cancel, coalesce, order, edit-first)")
+          "cancel, cancel-inert, coalesce, symbols, order, edit-first)")
     return 0
 
 
