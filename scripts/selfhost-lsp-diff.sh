@@ -32,6 +32,27 @@ ROOT=$(pwd)
 . scripts/emitrange.sh
 range_enter
 SELF=${DAWN_SELF:-./bin/dawn}
+detect_jobs() {
+  local raw="${DAWN_DIFF_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_DIFF_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_DIFF_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+JOBS="$(detect_jobs)"
 OUT=${TMPDIR:-/tmp}/selfhost-lsp-diff.$$
 mkdir -p "$OUT/proj/src"
 # The wrapper runs from a seed_root: the repo with std/ swapped for the
@@ -48,10 +69,20 @@ mkdir -p "$OUT/proj/src"
 SEEDJAR="$(seed_jar)"
 SEEDJAVA="$(seed_java)"
 seed_root "$OUT/seed-root"
-printf '#!/bin/sh\ncd "%s" && DAWN_STD="%s" exec "%s" -XX:-UsePerfData -Xss512m -jar "%s" "$@"\n' \
+printf '#!/bin/sh\ncd "%s" && DAWN_STD="%s" exec "%s" -XX:-UsePerfData -Xss512m -XX:+UseSerialGC -jar "%s" "$@"\n' \
   "$OUT/seed-root" "$OUT/seed-root/std" "$SEEDJAVA" "$SEEDJAR" > "$OUT/seed-cli"
 chmod +x "$OUT/seed-cli"
 REF=${DAWN_BIN:-"$OUT/seed-cli"}
+SELF_RUN="$SELF"
+if [ -z "${DAWN_SELF:-}" ]; then
+  ./bin/dawn --version > /dev/null
+  HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)"
+  HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
+  printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+    "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/head-cli"
+  chmod +x "$OUT/head-cli"
+  SELF_RUN="$OUT/head-cli"
+fi
 if [ -z "${KEEP:-}" ]; then trap 'rm -rf "$OUT"' EXIT; fi
 
 cat > "$OUT/proj/src/util.dawn" <<'EOF'
@@ -202,7 +233,7 @@ EOF
 
 # This is a valid range-hover fixture, so a protocol header refusal must not
 # silently turn the staged-body queries into recovery-only coverage.
-DAWN_STD="${DAWN_STD:-$ROOT/std}" "$SELF" check "$OUT/proj/src/ranges.dawn"
+# Checked in parallel with the two read-only LSP sessions below.
 
 # A std opaque type written in a signature: hover names it, and definition
 # names the declaration's own name in std's file (#589).
@@ -931,11 +962,42 @@ for f in frames:
 PYEOF
 }
 
-run_session "$REF" lsp > "$OUT/kotlin.txt"
-# The subject on the checkout's std. ./bin/dawn exports exactly this itself;
-# a subject without a launcher (DAWN_SELF=dawnc) never reads the cwd's `std`
-# (#291), so it is told here, unless the caller already chose one.
-DAWN_STD="${DAWN_STD:-$ROOT/std}" run_session "$SELF" lsp > "$OUT/self.txt"
+# Run the reference session, the subject session, and the ranges.dawn check
+# in parallel when >= 2 cores are available; all three only read $OUT/proj.
+if [ "$JOBS" -ge 2 ]; then
+  (
+    rc=0
+    DAWN_STD="${DAWN_STD:-$ROOT/std}" "$SELF_RUN" check "$OUT/proj/src/ranges.dawn" > "$OUT/ranges-check.out" 2>&1 || rc=$?
+    printf '%s\n' "$rc" > "$OUT/ranges-check.status"
+  ) &
+  chk_pid=$!
+  (
+    rc=0
+    run_session "$REF" lsp > "$OUT/kotlin.txt" || rc=$?
+    printf '%s\n' "$rc" > "$OUT/ref.status"
+  ) &
+  ref_pid=$!
+  (
+    rc=0
+    DAWN_STD="${DAWN_STD:-$ROOT/std}" run_session "$SELF_RUN" lsp > "$OUT/self.txt" || rc=$?
+    printf '%s\n' "$rc" > "$OUT/self.status"
+  ) &
+  self_pid=$!
+  wait "$chk_pid" || true
+  wait "$ref_pid" || true
+  wait "$self_pid" || true
+  cat "$OUT/ranges-check.out"
+  [ "$(cat "$OUT/ranges-check.status")" = 0 ] || exit "$(cat "$OUT/ranges-check.status")"
+  [ "$(cat "$OUT/ref.status")" = 0 ] || exit "$(cat "$OUT/ref.status")"
+  [ "$(cat "$OUT/self.status")" = 0 ] || exit "$(cat "$OUT/self.status")"
+else
+  DAWN_STD="${DAWN_STD:-$ROOT/std}" "$SELF_RUN" check "$OUT/proj/src/ranges.dawn"
+  run_session "$REF" lsp > "$OUT/kotlin.txt"
+  # The subject on the checkout's std. ./bin/dawn exports exactly this itself;
+  # a subject without a launcher (DAWN_SELF=dawnc) never reads the cwd's `std`
+  # (#291), so it is told here, unless the caller already chose one.
+  DAWN_STD="${DAWN_STD:-$ROOT/std}" run_session "$SELF_RUN" lsp > "$OUT/self.txt"
+fi
 
 # Definition answers can point into a server's own std tree, and the two
 # servers run from different roots (the reference from its seed_root, the

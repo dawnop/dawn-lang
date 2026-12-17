@@ -43,6 +43,7 @@
 #   ./scripts/selfhost-prev-diff.sh --check-pin      # is the pin stale? (nightly)
 #   ./scripts/selfhost-prev-diff.sh --pack-corpus F  # write the corpus to tar F
 #   DAWN_ECO_CORPUS=F ./scripts/selfhost-prev-diff.sh --corpus site   # offline
+#   DAWN_DIFF_JOBS=4 ./scripts/selfhost-prev-diff.sh # bounded parallelism
 #
 # ---- the corpus without a network (2026-10-19) ----
 #
@@ -110,6 +111,28 @@ case $CORPUS in
   *) echo "error: --corpus takes 'site' or 'none', not '$CORPUS'" >&2; exit 2 ;;
 esac
 
+detect_jobs() {
+  local raw="${DAWN_DIFF_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*) echo "error: DAWN_DIFF_JOBS must be a positive integer: $raw" >&2; exit 2 ;;
+    esac
+    [ "$raw" -ge 1 ] || { echo "error: DAWN_DIFF_JOBS must be >= 1: $raw" >&2; exit 2; }
+    printf '%s\n' "$raw"
+    return
+  fi
+  local n=4
+  if command -v python3 >/dev/null 2>&1; then
+    n="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  elif command -v nproc >/dev/null 2>&1; then
+    n="$(nproc 2>/dev/null || echo 4)"
+  fi
+  [ "$n" -gt 4 ] && n=4
+  [ "$n" -lt 1 ] && n=1
+  printf '%s\n' "$n"
+}
+
+JOBS="$(detect_jobs)"
 ROOT=$(pwd)
 TAG=$(tr -d ' \n' < scripts/seed-release.txt)
 
@@ -231,7 +254,9 @@ fi
 range_enter
 TAG=${RANGE_TAG:-$TAG}
 # on bin/dawn's JDK, not PATH's java (seedjar.sh seed_java, issue #267)
-PREV=("$(seed_java)" -XX:-UsePerfData -Xss512m -jar "$(seed_jar)")
+SEED_JAVA="$(seed_java)"
+SEED_JAR="$(seed_jar)"
+PREV=("$SEED_JAVA" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$SEED_JAR")
 # the seed compiles against the std it released with, not today's std/ --
 # the repo std may use prelude machinery one generation ahead of the seed's
 # checker (seedjar.sh seed_std_dir). Std-source changes therefore show up in
@@ -260,15 +285,8 @@ else
   echo "SKIP backend-dawn corpus (--corpus site enables it; nightly.yml passes it)"
 fi
 
-# feature discipline: the previous release must compile today's selfhost.
-# The window leg owns it; the base of a change is not a seed.
-if [ "${EMITCHANGE_MODE:-}" != range ]; then
-  "${PREV[@]}" build selfhost "${PREV_STD[@]}" -o "$OUT/head-by-prev.jar" > /dev/null
-  echo "OK   $TAG compiles HEAD selfhost (seed feature discipline)"
-fi
-
-# HEAD toolchain (bin/dawn builds it on demand)
-./bin/dawn --version > /dev/null
+# HEAD toolchain (bin/dawn builds it on demand; warmed concurrently with the
+# independent seed build and prev-leg emits below when JOBS >= 2).
 HEAD_BIN=(./bin/dawn)
 
 . scripts/emitchange.sh
@@ -277,17 +295,169 @@ HEAD_BIN=(./bin/dawn)
 # that out before the first diff keeps the message legible
 emitchange_load
 
+pool_pids=()
+pool_running=0
+pool_limit="$JOBS"
+warm_head_pid=
+warm_done=0
+collect_warm_if_ready() {
+  if [ "$warm_done" = 0 ] && [ -n "$warm_head_pid" ]; then
+    if ! kill -0 "$warm_head_pid" 2>/dev/null; then
+      if ! wait "$warm_head_pid"; then
+        cat "$OUT/warm-head.err" >&2
+        pool_drain
+        exit 1
+      fi
+      warm_done=1
+      pool_limit="$JOBS"
+    fi
+  fi
+}
+wait_warm_head() {
+  if [ "$warm_done" = 0 ] && [ -n "$warm_head_pid" ]; then
+    if ! wait "$warm_head_pid"; then
+      cat "$OUT/warm-head.err" >&2
+      pool_drain
+      exit 1
+    fi
+    warm_done=1
+    pool_limit="$JOBS"
+  fi
+}
+pool_launch() {
+  if [ "$JOBS" -le 1 ]; then
+    "$@" || true
+    return
+  fi
+  collect_warm_if_ready
+  while [ "$pool_running" -ge "$pool_limit" ]; do
+    wait -n || true
+    pool_running=$((pool_running - 1))
+    collect_warm_if_ready
+  done
+  "$@" &
+  pool_pids+=("$!")
+  pool_running=$((pool_running + 1))
+}
+pool_drain() {
+  local pid
+  for pid in "${pool_pids[@]}"; do
+    wait "$pid" || true
+  done
+  pool_pids=()
+  pool_running=0
+}
+
+seed_build_job() {
+  if "${PREV[@]}" build selfhost "${PREV_STD[@]}" -o "$OUT/head-by-prev.jar" > /dev/null 2>"$OUT/seed-build.err"; then
+    printf '0\n' > "$OUT/seed-build.status"
+  else
+    printf '1\n' > "$OUT/seed-build.status"
+  fi
+}
+
+# Keep the exact prev/head emit invocations intact for gatemap rule D's static
+# structural premises (PREV_EMIT_WORDS / HEAD_EMIT_WORDS). Short single-file
+# and package targets use C1-only JIT (-XX:TieredStopAtLevel=1) to cut JVM
+# warmup without affecting emitted bytes; selfhost stays on default C2 JIT.
+emit_prev_job() { # <idx> <target>
+  local idx="$1" t="$2"
+  mkdir -p "$OUT/prev/$t"
+  if (
+    if [ "$t" != selfhost ]; then
+      PREV=("$SEED_JAVA" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$SEED_JAR")
+    fi
+    "${PREV[@]}" __emit "${PREV_STD[@]}" "$t" -o "$OUT/prev/$t" > /dev/null
+  ) 2>"$OUT/prev-$idx.err"; then
+    printf '0\n' > "$OUT/prev-$idx.status"
+  else
+    printf '1\n' > "$OUT/prev-$idx.status"
+  fi
+}
+
+emit_head_job() { # <idx> <target>
+  local idx="$1" t="$2"
+  mkdir -p "$OUT/head/$t"
+  if (
+    if [ "$t" != selfhost ] && [ -z "${DAWN_JVM_OPTS:-}" ]; then
+      export DAWN_JVM_OPTS="-XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC"
+    fi
+    "${HEAD_BIN[@]}" __emit "$t" -o "$OUT/head/$t" > /dev/null
+  ) 2>"$OUT/head-$idx.err"; then
+    printf '0\n' > "$OUT/head-$idx.status"
+  else
+    printf '1\n' > "$OUT/head-$idx.status"
+  fi
+}
+
+TARGETS=(
+  site
+  playground
+  packages/web
+  packages/web-jvm
+  packages/json
+  selfhost
+  examples/projects/calc.dawn
+  examples/interop/interop.dawn
+  examples/effects/handlers.dawn
+  examples/text/chars.dawn
+  examples/errors/barriers.dawn
+)
+
+# Overlap warming ./bin/dawn (which builds build/dawn-selfhost.jar on demand)
+# with the independent seed feature discipline build and prev-leg emits.
+if [ "$JOBS" -ge 2 ]; then
+  ./bin/dawn --version > /dev/null 2>"$OUT/warm-head.err" &
+  warm_head_pid=$!
+  pool_limit=$((JOBS - 1))
+else
+  ./bin/dawn --version > /dev/null
+  warm_done=1
+fi
+
+# Schedule the heaviest targets first (LPT): seed feature discipline build and
+# selfhost emit, followed by multi-module packages and small single-file examples.
+if [ "${EMITCHANGE_MODE:-}" != range ]; then
+  pool_launch seed_build_job
+fi
+for idx in 5 0 1 2 3 4 6 7 8 9 10; do
+  t="${TARGETS[$idx]}"
+  pool_launch emit_prev_job "$idx" "$t"
+done
+wait_warm_head
+for idx in 5 0 1 2 3 4 6 7 8 9 10; do
+  t="${TARGETS[$idx]}"
+  pool_launch emit_head_job "$idx" "$t"
+done
+pool_drain
+
+# feature discipline: the previous release must compile today's selfhost.
+# The window leg owns it; the base of a change is not a seed.
+if [ "${EMITCHANGE_MODE:-}" != range ]; then
+  if [ "$(cat "$OUT/seed-build.status")" != 0 ]; then
+    cat "$OUT/seed-build.err" >&2
+    exit 1
+  fi
+  echo "OK   $TAG compiles HEAD selfhost (seed feature discipline)"
+fi
+
 fail=0
 gate() { # label, differs (0 identical, 1 differs)
   emit_gate "$1" "$2" || fail=1
 }
 
-for t in site playground packages/web packages/web-jvm packages/json selfhost examples/projects/calc.dawn \
-    examples/interop/interop.dawn examples/effects/handlers.dawn \
-    examples/text/chars.dawn examples/errors/barriers.dawn; do
-  mkdir -p "$OUT/prev/$t" "$OUT/head/$t"
-  "${PREV[@]}" __emit "${PREV_STD[@]}" "$t" -o "$OUT/prev/$t" > /dev/null
-  "${HEAD_BIN[@]}" __emit "$t" -o "$OUT/head/$t" > /dev/null
+for idx in "${!TARGETS[@]}"; do
+  t="${TARGETS[$idx]}"
+  if [ "$(cat "$OUT/prev-$idx.status")" != 0 ]; then
+    echo "FAIL prev __emit $t failed:" >&2
+    cat "$OUT/prev-$idx.err" >&2
+    exit 1
+  fi
+  if [ "$(cat "$OUT/head-$idx.status")" != 0 ]; then
+    echo "FAIL head __emit $t failed:" >&2
+    cat "$OUT/head-$idx.err" >&2
+    exit 1
+  fi
   if diff -rq "$OUT/prev/$t" "$OUT/head/$t" > /dev/null; then
     gate "emit $t" 0
   else
@@ -303,25 +473,42 @@ if [ "$CORPUS" = site ]; then
     sources+=("$ECO/$rel")
   done
   files=$(find "${sources[@]}" -type f -name '*.dawn' | LC_ALL=C sort)
-  # shellcheck disable=SC2086
-  "${PREV[@]}" __lex $files > "$OUT/eco-lex-prev.txt"
-  # shellcheck disable=SC2086
-  "${HEAD_BIN[@]}" __lex $files > "$OUT/eco-lex-head.txt"
-  if diff "$OUT/eco-lex-prev.txt" "$OUT/eco-lex-head.txt" > /dev/null
-  then gate "lex backend-dawn" 0; else gate "lex backend-dawn" 1; fi
-  # shellcheck disable=SC2086
-  "${PREV[@]}" __parse $files > "$OUT/eco-parse-prev.txt"
-  # shellcheck disable=SC2086
-  "${HEAD_BIN[@]}" __parse $files > "$OUT/eco-parse-head.txt"
-  if diff "$OUT/eco-parse-prev.txt" "$OUT/eco-parse-head.txt" > /dev/null
-  then gate "parse backend-dawn" 0; else gate "parse backend-dawn" 1; fi
   for rel in "${ECO_ROOTS[@]}"; do
     mkdir -p "$OUT/fmt-prev/$(dirname "$rel")" "$OUT/fmt-head/$(dirname "$rel")"
     cp -r "$ECO/$rel" "$OUT/fmt-prev/$rel"
     cp -r "$ECO/$rel" "$OUT/fmt-head/$rel"
   done
-  "${PREV[@]}" fmt "$OUT/fmt-prev" > /dev/null
-  "${HEAD_BIN[@]}" fmt "$OUT/fmt-head" > /dev/null
+  eco_cmd_job() { # <name> <out_file> <cmd...>
+    local name="$1" out_file="$2"
+    shift 2
+    if "$@" > "$out_file" 2>"$OUT/eco-$name.err"; then
+      printf '0\n' > "$OUT/eco-$name.status"
+    else
+      printf '1\n' > "$OUT/eco-$name.status"
+    fi
+  }
+  # shellcheck disable=SC2086
+  pool_launch eco_cmd_job lex-prev "$OUT/eco-lex-prev.txt" "${PREV[@]}" __lex $files
+  # shellcheck disable=SC2086
+  pool_launch eco_cmd_job lex-head "$OUT/eco-lex-head.txt" "${HEAD_BIN[@]}" __lex $files
+  # shellcheck disable=SC2086
+  pool_launch eco_cmd_job parse-prev "$OUT/eco-parse-prev.txt" "${PREV[@]}" __parse $files
+  # shellcheck disable=SC2086
+  pool_launch eco_cmd_job parse-head "$OUT/eco-parse-head.txt" "${HEAD_BIN[@]}" __parse $files
+  pool_launch eco_cmd_job fmt-prev /dev/null "${PREV[@]}" fmt "$OUT/fmt-prev"
+  pool_launch eco_cmd_job fmt-head /dev/null "${HEAD_BIN[@]}" fmt "$OUT/fmt-head"
+  pool_drain
+  for step in lex-prev lex-head parse-prev parse-head fmt-prev fmt-head; do
+    if [ "$(cat "$OUT/eco-$step.status")" != 0 ]; then
+      echo "FAIL eco $step failed:" >&2
+      cat "$OUT/eco-$step.err" >&2
+      exit 1
+    fi
+  done
+  if diff "$OUT/eco-lex-prev.txt" "$OUT/eco-lex-head.txt" > /dev/null
+  then gate "lex backend-dawn" 0; else gate "lex backend-dawn" 1; fi
+  if diff "$OUT/eco-parse-prev.txt" "$OUT/eco-parse-head.txt" > /dev/null
+  then gate "parse backend-dawn" 0; else gate "parse backend-dawn" 1; fi
   if diff -r "$OUT/fmt-prev" "$OUT/fmt-head" > /dev/null
   then gate "fmt backend-dawn" 0; else gate "fmt backend-dawn" 1; fi
 fi
