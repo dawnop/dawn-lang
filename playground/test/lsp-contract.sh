@@ -16,9 +16,10 @@ PYTHONDONTWRITEBYTECODE=1 \
 # that must turn the pool's own checks red (see the file's docstring).
 PYTHONDONTWRITEBYTECODE=1 python3 -B playground/test/lsp_warm_pool_test.py
 
-# The same gateway in front of the real language server (`bin/dawn lsp`): a
-# program that imports tileir resolves it, as /run does. The fake child above
+# The same gateway in front of the real native language server (`dawnc lsp`):
+# a program that imports tileir resolves it, as /run does. The fake child above
 # cannot say whether an import resolves.
+PYTHONDONTWRITEBYTECODE=1 python3 -B playground/test/lsp_tileir_contract.py --self-test
 PYTHONDONTWRITEBYTECODE=1 python3 -B playground/test/lsp_tileir_contract.py
 
 negative="$(mktemp "${TMPDIR:-/tmp}/dawn-lsp-version-negative.XXXXXX")"
