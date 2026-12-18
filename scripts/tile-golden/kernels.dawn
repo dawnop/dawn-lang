@@ -8141,8 +8141,8 @@ pub trait SplitKvElem[D] {
 fn split_kv_default_plan(arch: Arch, d: Int) -> SplitKvPlan = match (arch, d) {
   (Sm90, 64) -> SplitKvPlan { bm = 16, bk = 128, part_hints = [for_arch(arch_name(arch), entry_hints(occupancy = Some(2)))], combine_hints = [] }
   (Sm90, 128) -> SplitKvPlan { bm = 16, bk = 64, part_hints = [for_arch(arch_name(arch), entry_hints(occupancy = Some(2)))], combine_hints = [] }
-  (Sm100, 64) -> SplitKvPlan { bm = 16, bk = 128, part_hints = [for_arch(arch_name(arch), entry_hints(occupancy = Some(2)))], combine_hints = [] }
-  (Sm100, 128) -> SplitKvPlan { bm = 16, bk = 64, part_hints = [for_arch(arch_name(arch), entry_hints(occupancy = Some(2)))], combine_hints = [] }
+  (Sm100, 64) -> SplitKvPlan { bm = 16, bk = 128, part_hints = [], combine_hints = [] }
+  (Sm100, 128) -> SplitKvPlan { bm = 16, bk = 64, part_hints = [], combine_hints = [] }
   _ -> SplitKvPlan { bm = 16, bk = 64, part_hints = [], combine_hints = [] }
 }
 
