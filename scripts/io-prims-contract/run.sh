@@ -131,13 +131,18 @@ native "$OUT/streams.c" "$ROOT/runtime/c" "$OUT/streams-asan" san
 # bounded.
 JVM_PROG=("$JAVA" -XX:-UsePerfData -Xmx64m -jar "$OUT/streams.jar")
 $CHECK ready -- "${JVM_PROG[@]}"
+$CHECK jvmclose -- "${JVM_PROG[@]}"
 $CHECK append --mb "$MB" -- "${JVM_PROG[@]}"
 $CHECK range --mb "$MB" -- "${JVM_PROG[@]}"
 $CHECK ready -- "$OUT/streams-native"
+$CHECK halfclose -- "$OUT/streams-native"
+$CHECK pipeclose -- "$OUT/streams-native"
 $CHECK append --mb "$MB" --max-rss-mb 32 -- "$OUT/streams-native"
 $CHECK range --mb "$MB" --max-rss-mb 32 -- "$OUT/streams-native"
 # under the sanitizers the quarantine inflates the resident set, so only the bytes are held
 ASAN_OPTIONS=detect_leaks=1 $CHECK ready -- "$OUT/streams-asan"
+ASAN_OPTIONS=detect_leaks=1 $CHECK halfclose -- "$OUT/streams-asan"
+ASAN_OPTIONS=detect_leaks=1 $CHECK pipeclose -- "$OUT/streams-asan"
 ASAN_OPTIONS=detect_leaks=1 $CHECK append --mb 32 -- "$OUT/streams-asan"
 ASAN_OPTIONS=detect_leaks=1 $CHECK range --mb 32 -- "$OUT/streams-asan"
 
@@ -204,6 +209,24 @@ if $CHECK range --mb 16 -- "$t/streams" > "$t/range.txt" 2>&1; then
 fi
 grep -q "^FAIL range" "$t/range.txt" || { cat "$t/range.txt"; echo "FAIL: control range-off-by-one did not fail on the range claim"; exit 1; }
 echo "OK   control: range-off-by-one turns the probe and the range drive red"
+
+t=$(control_native close-stdout-noop)
+if $CHECK halfclose -- "$t/streams" > "$OUT/ctl-close-stdout-noop.txt" 2>&1; then
+  cat "$OUT/ctl-close-stdout-noop.txt"
+  echo "FAIL: control close-stdout-noop: halfclose stayed green without shutdown(1, SHUT_WR)"
+  exit 1
+fi
+grep -q "^FAIL halfclose" "$OUT/ctl-close-stdout-noop.txt" || { cat "$OUT/ctl-close-stdout-noop.txt"; echo "FAIL: control close-stdout-noop did not fail on halfclose"; exit 1; }
+echo "OK   control: close-stdout-noop turns halfclose red"
+
+t=$(control_native close-stdout-fifo-raw-close)
+if $CHECK pipeclose -- "$t/streams" > "$OUT/ctl-close-stdout-fifo.txt" 2>&1; then
+  cat "$OUT/ctl-close-stdout-fifo.txt"
+  echo "FAIL: control close-stdout-fifo-raw-close: pipeclose stayed green with raw close(1)"
+  exit 1
+fi
+grep -q "^FAIL pipeclose" "$OUT/ctl-close-stdout-fifo.txt" || { cat "$OUT/ctl-close-stdout-fifo.txt"; echo "FAIL: control close-stdout-fifo-raw-close did not fail on pipeclose"; exit 1; }
+echo "OK   control: close-stdout-fifo-raw-close turns pipeclose red"
 
 # one layer up, on the JVM backend (and native, through --std)
 for m in std-append-truncates std-range-off-by-one; do

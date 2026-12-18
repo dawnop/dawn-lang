@@ -504,6 +504,34 @@ check_mutant_result noclean "$mut_a_stale" "mutant A is stale -- the raise walk'
 check_mutant_result nomatch "$mut_b_stale" "mutant B is stale -- the landing identity test moved" failure
 check_mutant_result immledger "$mut_c_stale" "mutant C is stale -- the drop's immediate guard moved" imm
 
+cat >"$work/close_stdout_wasi.dawn" <<'EOF'
+use std/io.{close_stdout_write}
+
+pub fn main() -> Unit !io =
+  match close_stdout_write() {
+    Ok(_) -> panic("expected io.unsupported_backend on wasm32-wasi")
+    Err(e) -> println("ok: " ++ e.kind)
+  }
+EOF
+if ! TMPDIR="$work" "$DAWNC" build --target wasm "$work/close_stdout_wasi.dawn" -o "$work/close_stdout_wasi.wasm" \
+  2>"$work/close_stdout_wasi.cc-err"; then
+  echo "FAIL: close_stdout_wasi did not compile for wasm:" >&2
+  cat "$work/close_stdout_wasi.cc-err" >&2
+  fail=1
+elif ! DAWN_RC_BALANCE=1 node --no-warnings "$here/runwasi.mjs" "$work/close_stdout_wasi.wasm" \
+  >"$work/close_stdout_wasi.out" 2>"$work/close_stdout_wasi.err"; then
+  echo "FAIL: close_stdout_wasi exited non-zero under wasi:" >&2
+  cat "$work/close_stdout_wasi.err" >&2
+  fail=1
+elif [ "$(cat "$work/close_stdout_wasi.out")" != "ok: io.unsupported_backend" ] ||
+  ! grep -q '^rc-balance: 0$' "$work/close_stdout_wasi.err"; then
+  echo "FAIL: close_stdout_wasi unexpected output or rc leak:" >&2
+  cat "$work/close_stdout_wasi.out" "$work/close_stdout_wasi.err" >&2
+  fail=1
+else
+  echo "OK   close_stdout_wasi: wasm32-wasi returns Err(io.unsupported_backend) with rc-balance: 0"
+fi
+
 if [ "$fail" != 0 ]; then
   if [ -n "$math_pid" ]; then
     wait "$math_pid" || true

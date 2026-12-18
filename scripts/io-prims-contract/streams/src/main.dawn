@@ -14,7 +14,7 @@
 #
 # Every mode prints nothing but its own bytes on stdout, so the harness can
 # hash what comes out.
-use std/io.{Fs, with_fs_real, with_exit_real, exit, eprintln, append_bytes, write_bytes, read_range, file_size, read_stdin, write_stdout, flush_stdout}
+use std/io.{Fs, with_fs_real, with_exit_real, exit, eprintln, append_bytes, write_bytes, read_range, file_size, read_stdin, write_stdout, flush_stdout, close_stdout_write}
 use std/bytes
 
 const BLOCK: Int = 65536
@@ -90,6 +90,57 @@ fn ready_mode() -> Unit !io = {
   write_stdout(bytes.utf8("\n"))
 }
 
+fn halfclose_mode(report_path: String) -> Unit !(Fs | io) = {
+  write_stdout(bytes.utf8("HTTP/1.1 413 Payload Too Large\r\n\r\n"))
+  match close_stdout_write() {
+    Ok(_) -> ()
+    Err(e) -> fail("halfclose first failed: ${e.kind}: ${e.message}")
+  }
+  match close_stdout_write() {
+    Ok(_) -> ()
+    Err(e) -> fail("halfclose second failed: ${e.kind}: ${e.message}")
+  }
+  var total = 0
+  var more = true
+  while more {
+    let chunk = read_stdin(4096)
+    if len(chunk) == 0 {
+      more = false
+    } else {
+      total = total + len(chunk)
+    }
+  }
+  match write_bytes(report_path, bytes.utf8("${total}\n")) {
+    Ok(_) -> ()
+    Err(e) -> fail("halfclose report failed: ${e.message}")
+  }
+}
+
+fn pipeclose_mode() -> Unit !io = {
+  write_stdout(bytes.utf8("pipe-payload\n"))
+  match close_stdout_write() {
+    Ok(_) -> ()
+    Err(e) -> fail("pipeclose first failed: ${e.kind}: ${e.message}")
+  }
+  match close_stdout_write() {
+    Ok(_) -> ()
+    Err(e) -> fail("pipeclose second failed: ${e.kind}: ${e.message}")
+  }
+  let _ = read_stdin(1)
+  ()
+}
+
+fn jvmclose_mode() -> Unit !io =
+  match close_stdout_write() {
+    Ok(_) -> fail("jvmclose: expected Err(io.unsupported_backend), got Ok")
+    Err(e) ->
+      if e.kind == "io.unsupported_backend" {
+        println("ok: ${e.kind}")
+      } else {
+        fail("jvmclose: expected kind io.unsupported_backend, got ${e.kind}: ${e.message}")
+      }
+  }
+
 pub fn main() -> Unit !io = {
   let a = args()
   match a {
@@ -97,6 +148,9 @@ pub fn main() -> Unit !io = {
     ["slurp", path] -> with_fs_real(() => slurp_mode(path))
     ["range", path] -> with_fs_real(() => range_mode(path))
     ["ready"] -> ready_mode()
-    _ -> fail("usage: streams (append|slurp|range) <path> | ready")
+    ["halfclose", report_path] -> with_fs_real(() => halfclose_mode(report_path))
+    ["pipeclose"] -> pipeclose_mode()
+    ["jvmclose"] -> jvmclose_mode()
+    _ -> fail("usage: streams (append|slurp|range|halfclose) <path> | ready | pipeclose | jvmclose")
   }
 }

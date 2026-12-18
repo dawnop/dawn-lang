@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 997c568c1f9b6fcb -->
+<!-- doc-check: translation-of docs/spec.md @ ea2850a14ccadb33 -->
 
 # Dawn Language Specification
 
@@ -4951,6 +4951,16 @@ behaviours are:
   descriptor. The process flushes when it ends normally (`main` returns, `exit`) and before
   `io.run` starts a child, so a child that inherits stdout cannot overtake bytes written
   before it
+- `io.close_stdout_write()` flushes standard output and half-closes its write direction,
+  returning `Result[Unit, ForeignError] !io` (not part of `Console`). On the native backend:
+  on a socket it calls `shutdown(1, SHUT_WR)` so the peer observes end of response while stdin
+  remains open for draining remaining request bytes (covering socket-activated `Accept=yes`
+  processes sharing fd 0 and fd 1); an already-closed or disconnected peer (`ENOTCONN`,
+  `EPIPE`, `ECONNRESET`, `EBADF`) returns `Ok(())` idempotently; on a pipe (`S_ISFIFO`) it
+  replaces fd 1 with `/dev/null` via `dup2` so the reader sees EOF while fd 1 cannot be reused
+  by a later `open`; on a regular file or character device it returns `Ok(())` idempotently
+  after flushing. On the JVM and `wasm32-wasi` backends it returns `Err` with `kind` equal to
+  `"io.unsupported_backend"`
 - `io.append_bytes(path, content)` appends to the end of a file (a missing file and missing
   parent directories are created, as `write_bytes` does), atomically within one call;
   `io.read_range(path, off, n)` returns at most `n` bytes from byte `off`, shorter when the

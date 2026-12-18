@@ -3881,6 +3881,12 @@ RFC 4648 section 4 的标准字母表，`Url*` 用 section 5 的 url/文件名�
 - `io.write_stdout(b)` 把原始字节写到标准输出，与 `print`、`println` 共用一个缓冲，文本与字节保持写入顺序。
   写是缓冲的；`io.flush_stdout()` 返回后此前写的字节都已交给描述符。进程正常结束（`main` 返回、`exit`）
   与 `io.run` 起子进程之前都会 flush，所以继承 stdout 的子进程不会抢在先前写的字节前面
+- `io.close_stdout_write()` 先刷出标准输出再半关闭写方向，返回 `Result[Unit, ForeignError] !io`（不进 `Console`）。
+  在 native 后端：对 socket 调用 `shutdown(1, SHUT_WR)`，使对端立即看到响应结束而本端仍可从 stdin 读取剩余请求字节
+  （覆盖 `systemd` `Accept=yes` 共享 fd 0/1 的场景）；对端已关或写端已关（`ENOTCONN`/`EPIPE`/`ECONNRESET`/`EBADF`）
+  幂等回 `Ok(())`；对管道（`S_ISFIFO`）以 `dup2(open("/dev/null", O_WRONLY | O_CLOEXEC), 1)` 向读端发 EOF 并占位 fd 1
+  防止后续 `open` 复用污染；普通文件或字符设备刷出后幂等回 `Ok(())`。在 JVM 与 `wasm32-wasi` 后端返回 `Err`，
+  其 `kind` 为 `"io.unsupported_backend"`
 - `io.append_bytes(path, content)` 在文件末尾追加（缺文件与缺父目录就创建，同 `write_bytes`），一次调用内原子；
   `io.read_range(path, off, n)` 回从字节 `off` 起至多 `n` 字节，文件先到头就变短，`off` 在末尾或之后就回空
   （不是错误）；负的 `off` 或 `n` 是 panic。`io.file_size(path)` 只认常规文件，目录、设备与不存在都是 `Err`；

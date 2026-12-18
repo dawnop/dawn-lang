@@ -64,6 +64,18 @@ MUTATIONS = {
         "fs_read_range(path, off, n) => catch_fault(() => io_read_range(path, off, n))",
         "fs_read_range(path, off, n) => catch_fault(() => io_read_range(path, off + 1, n))",
     ),),
+    # close_stdout_write stops calling shutdown(1, SHUT_WR) / dup2(/dev/null, 1)
+    "close-stdout-noop": ((
+        RT,
+        "  if (shutdown(STDOUT_FILENO, SHUT_WR) == 0) {",
+        "  if (STDOUT_FILENO >= 0) {",
+    ),),
+    # FIFO branch calls raw close(1) instead of dup2(/dev/null, 1), leaving fd 1 open to reuse
+    "close-stdout-fifo-raw-close": ((
+        RT,
+        "    if (S_ISFIFO(st.st_mode)) {\n      int devnull = open(\"/dev/null\", O_WRONLY | DAWN_O_CLOEXEC);",
+        "    if (S_ISFIFO(st.st_mode)) {\n      if (close(STDOUT_FILENO) == 0) return dawn_ok(dawn_box_unit(DAWN_UNIT));\n      int devnull = open(\"/dev/null\", O_WRONLY | DAWN_O_CLOEXEC);",
+    ),),
 }
 
 

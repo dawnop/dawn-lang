@@ -2619,6 +2619,22 @@ fn gen_io_stdout_bytes(cw: ClassWriter) -> Unit !io = {
   return_unit(fv)
   close_mv(fv)
 
+  # JVM cannot half-close an inherited stdout socket (System.out.close() only
+  # closes fd 1 and breaks shared fd 0/1); report a structured refusal.
+  let cv = open_static(cw, "io_close_stdout_write", "()LResult;")
+  cv.visitTypeInsn(OP_NEW, "Result\$Err")
+  cv.visitInsn(OP_DUP)
+  cv.visitTypeInsn(OP_NEW, FERR_CLASS)
+  cv.visitInsn(OP_DUP)
+  cv.visitLdcInsn("io.unsupported_backend")
+  cv.visitLdcInsn("io.close_stdout_write: half-closing stdout is not supported on the JVM backend")
+  cv.visitFieldInsn(OP_GETSTATIC, "Option\$None", "INSTANCE", "LOption\$None;")
+  cv.visitMethodInsn(OP_INVOKESPECIAL, FERR_CLASS, "<init>",
+    "(Ljava/lang/String;Ljava/lang/String;LOption;)V", false)
+  cv.visitMethodInsn(OP_INVOKESPECIAL, "Result\$Err", "<init>", "(Ljava/lang/Object;)V", false)
+  cv.visitInsn(OP_ARETURN)
+  close_mv(cv)
+
   let sv = open_static(cw, "io_sleep_ns", "(J)L" ++ UNIT_CLASS ++ ";")
   let done = Label.new()
   sv.visitVarInsn(OP_LLOAD, 0)

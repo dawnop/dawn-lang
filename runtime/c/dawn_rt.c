@@ -19,6 +19,7 @@
 #include <sys/ioctl.h>
 #ifndef __wasi__
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/statvfs.h>
 #endif
 #include <sys/stat.h>
@@ -5540,6 +5541,83 @@ bool dawn_io_stdin_ready(int64_t timeout_ms) {
    * `false` there is right rather than merely safe: there is nothing to read. */
   if (ioctl(0, FIONREAD, &queued) != 0) return false;
   return queued > 0;
+}
+
+static dawn_adt *dawn_io_foreign_err(const char *kind, const char *message) {
+  dawn_adt *a = dawn_adt_new(DAWN_TAG_FOREIGN_ERROR, 3, DAWN_MASK_THREE_BOXED);
+  a->fields[0].p = dawn_str_copy(kind, (int64_t)strlen(kind));
+  a->fields[1].p = dawn_str_copy(message, (int64_t)strlen(message));
+  a->fields[2].p = dawn_none();
+  return dawn_err(a);
+}
+
+/* Flush stdout and half-close its write direction so a peer sees EOF while
+ * stdin stays open for reading (systemd Accept=yes shares one socket across
+ * fd 0 and fd 1, so bare close(1) does not send FIN). On a pipe (S_ISFIFO),
+ * dup2(/dev/null, 1) sends EOF to the reader while keeping fd 1 occupied so a
+ * later open() cannot land on fd 1 and get written to by exit()'s fflush. */
+dawn_adt *dawn_io_close_stdout_write(void) {
+#ifdef __wasi__
+  return dawn_io_foreign_err(
+      "io.unsupported_backend",
+      "io.close_stdout_write: half-closing stdout is not supported on wasm32-wasi");
+#else
+  errno = 0;
+  if (fflush(stdout) == EOF) {
+    int err = errno;
+    if (err != 0 && err != EPIPE && err != ECONNRESET && err != EBADF) {
+      char msg[256];
+      snprintf(msg, sizeof msg, "io.close_stdout_write: fflush(stdout): %s", strerror(err));
+      return dawn_io_foreign_err("io.flush_failed", msg);
+    }
+  }
+  if (shutdown(STDOUT_FILENO, SHUT_WR) == 0) {
+    return dawn_ok(dawn_box_unit(DAWN_UNIT));
+  }
+  int err = errno;
+  if (err == ENOTCONN || err == EPIPE || err == ECONNRESET || err == EBADF) {
+    return dawn_ok(dawn_box_unit(DAWN_UNIT));
+  }
+  if (err == ENOTSOCK) {
+    struct stat st;
+    if (fstat(STDOUT_FILENO, &st) != 0) {
+      int serr = errno;
+      if (serr == EBADF) {
+        return dawn_ok(dawn_box_unit(DAWN_UNIT));
+      }
+      char msg[256];
+      snprintf(msg, sizeof msg, "io.close_stdout_write: fstat(stdout): %s", strerror(serr));
+      return dawn_io_foreign_err("io.shutdown_failed", msg);
+    }
+    if (S_ISFIFO(st.st_mode)) {
+      int devnull = open("/dev/null", O_WRONLY | DAWN_O_CLOEXEC);
+      if (devnull < 0) {
+        int oerr = errno;
+        char msg[256];
+        snprintf(msg, sizeof msg, "io.close_stdout_write: open(/dev/null): %s", strerror(oerr));
+        return dawn_io_foreign_err("io.shutdown_failed", msg);
+      }
+      int dup_rc;
+      do {
+        dup_rc = dup2(devnull, STDOUT_FILENO);
+      } while (dup_rc < 0 && errno == EINTR);
+      int derr = errno;
+      if (devnull != STDOUT_FILENO) {
+        close(devnull);
+      }
+      if (dup_rc < 0) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "io.close_stdout_write: dup2(/dev/null, stdout): %s", strerror(derr));
+        return dawn_io_foreign_err("io.shutdown_failed", msg);
+      }
+      return dawn_ok(dawn_box_unit(DAWN_UNIT));
+    }
+    return dawn_ok(dawn_box_unit(DAWN_UNIT));
+  }
+  char msg[256];
+  snprintf(msg, sizeof msg, "io.close_stdout_write: shutdown(stdout, SHUT_WR): %s", strerror(err));
+  return dawn_io_foreign_err("io.shutdown_failed", msg);
+#endif
 }
 
 /* The two clocks, as nanoseconds in an int64_t (docs/clock-design.md).
