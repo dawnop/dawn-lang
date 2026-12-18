@@ -54,6 +54,7 @@ python3 -I "$HERE/contract.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OU
 # These drivers share the fixture application but have independent oracles:
 # offsets and close events, then bounded memory and a bidirectional digest.
 python3 "$HERE/positions.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OUT/native"
+python3 -I "$HERE/finish_stdio.py" "$OUT/native"
 python3 -I "$HERE/transfer_memory.py" --java "$JAVA" --jvm "$OUT/jvm.jar" --native "$OUT/native" --mb "${WEB_SPILL_MB:-256}"
 
 # The memory of an upload. A "stream-body" route's body is appended to a temp
@@ -129,4 +130,21 @@ for side in native jvm; do
   position_control "$side" no-source-close close-success
   position_control "$side" head-reads-source head-never-reads
 done
+finish_control() {
+  local mutation=$1 case_name=$2
+  local t="$OUT/ctl-$mutation"
+  mkdir -p "$t/packages" "$t/scripts/web-exchange-contract"
+  cp -R packages/web packages/json "$t/packages/"
+  cp -R "$HERE/app" "$HERE/native" "$t/scripts/web-exchange-contract/"
+  python3 -I "$HERE/mutate.py" "$mutation" "$t"
+  "$DAWNC" build "$t/scripts/web-exchange-contract/native" -o "$t/native" > "$t/build.txt" 2>&1 || { cat "$t/build.txt"; echo "FAIL: control $mutation did not build"; exit 1; }
+  if python3 -I "$HERE/finish_stdio.py" "$t/native" --only "$case_name" > "$t/run.txt" 2>&1; then
+    cat "$t/run.txt"
+    echo "FAIL: control $mutation: finish_stdio stayed green without half-close"
+    exit 1
+  fi
+  grep -q "^FAIL $case_name:" "$t/run.txt" || { cat "$t/run.txt"; echo "FAIL: control $mutation: missing dedicated failure"; exit 1; }
+  echo "OK   control: $mutation turns $case_name red"
+}
+finish_control no-finish-halfclose halfclose-drain
 echo "web exchange contract: OK (wall $((SECONDS - contract_started))s)"

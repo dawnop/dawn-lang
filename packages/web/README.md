@@ -166,8 +166,8 @@ site, including through nested constructors. Wrappers declare and forward
 attributes an illegal error header to the rendering call. Returned 400 errors
 keep their wording; `json_ok` and `try_with_header` keep their signatures.
 
-The package identity is `web10` 10.0.0; the source callback remains the version 8
-`read(pos, n)` protocol and `Transport.write` now takes `(pos, b)` with the
+The package identity is `web10` 10.1.0; the source callback remains the version 8
+`read(pos, n)` protocol and `Transport.write` takes `(pos, b)` with the
 cumulative response wire offset. The JVM adapter remains `web_jvm2` 2.0.1.
 Upgrade both from the same release tag; keep the dependency aliases `web` and
 `web_jvm`. See [migration](MIGRATION.md).
@@ -200,11 +200,14 @@ middleware order, error shape and response framing. A contract
 compares the responses byte for byte.
 
 ```dawn
-use web/exchange.{serve_exchange, exchange_config, stdio_transport}
+use std/io.{with_clock_real}
+use web/exchange.{serve_exchange, exchange_config, stdio_transport, finish_stdio_exchange}
 use web/middleware.{with_logging_to_stderr}
 
-pub fn main() -> Unit !io =
+pub fn main() -> Unit !io = {
   serve_exchange(exchange_config(), routes, [with_logging_to_stderr], stdio_transport())
+  with_clock_real(() => finish_stdio_exchange(262144, 5000))
+}
 ```
 
 A `Transport` is `read(pos, n)` (up to `n` bytes of the request from offset
@@ -222,8 +225,12 @@ upload is appended to its temp file 64 KiB at a time, so the process holds a few
 pieces and not the body (a 256 MiB PUT peaks at 16 MiB resident).
 stdout is the wire, so the application must not print to it: use
 `with_logging_to_stderr`. There is no keep-alive, no HTTP/2 and no `Date`
-header; the proxy in front supplies what it needs. The process drains unread
-request bytes itself before it exits.
+header; the proxy in front supplies what it needs. Call
+`finish_stdio_exchange(max_bytes, max_ms)` after `serve_exchange` to flush and
+half-close stdout (`std/io.close_stdout_write`, ignoring unsupported-backend
+errors on JVM/WASI) and drain up to `max_bytes` unread request bytes within
+`max_ms` milliseconds before exiting, preventing a TCP reset after an early
+refusal such as `413`.
 
 ## CORS
 
