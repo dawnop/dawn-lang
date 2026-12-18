@@ -4,6 +4,7 @@
 #
 #   ./scripts/effect-evidence-contract/run.sh
 #   ./scripts/effect-evidence-contract/run.sh --self-test
+#   ./scripts/effect-evidence-contract/run.sh --dawnc <native dawnc> [--self-test]
 #
 # The golden files are not here: this script runs the programs named in
 # roster.txt out of scripts/spike-native/ and holds each to that directory's
@@ -64,8 +65,35 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/effect-evidence-contract"
 dawn="$root/bin/dawn"
+
+dawnc="${DAWNC_BIN:-}"
+run_selftest=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: $0 [--dawnc <native dawnc>] [--self-test]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --self-test)
+      run_selftest=1
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--dawnc <native dawnc>] [--self-test]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
 
 # The self-test points these at a synthetic tree; nothing else should.
 corpus="${EV_CORPUS_DIR:-$root/scripts/spike-native}"
@@ -101,15 +129,30 @@ cleanup_all() {
 }
 trap cleanup_all EXIT
 
-"$dawn" --version > /dev/null
-ev_head_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")"
-ev_head_jar="$root/build/dawn-selfhost.jar"
-dawn="$ev_tmp/head-cli"
-printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
-  "$root/std" "$ev_head_java" "$ev_head_jar" > "$dawn"
-chmod +x "$dawn"
+if [ -n "$dawnc" ]; then
+  dawn="$ev_tmp/head-cli"
+  cat > "$dawn" <<EOF
+#!/bin/sh
+cmd="\$1"
+shift
+case "\$cmd" in
+  run|test) exec "$dawnc" "\$cmd" -O0 "\$@" ;;
+  *) exec "$dawnc" "\$cmd" "\$@" ;;
+esac
+EOF
+  chmod +x "$dawn"
+else
+  "$dawn" --version > /dev/null
+  ev_head_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")"
+  ev_head_jar="$root/build/dawn-selfhost.jar"
+  dawn="$ev_tmp/head-cli"
+  printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+    "$root/std" "$ev_head_java" "$ev_head_jar" > "$dawn"
+  chmod +x "$dawn"
+fi
 
 fail=0
+jvm_only_verified=0
 
 say_fail() {
   printf '  %-34s FAIL\n' "$1"
@@ -175,7 +218,7 @@ check_corpus() {
     fi
   done
 
-  local -a present_ok=() has_tests=() run_pids=()
+  local -a present_ok=() has_tests=() is_java_only=() run_pids=()
   local pool_running=0 pid
   n=0
   while [ "$n" -lt "${#names[@]}" ]; do
@@ -185,12 +228,15 @@ check_corpus() {
     expect="$corpus/$name.expect"
     present_ok[$n]=1
     has_tests[$n]=0
+    is_java_only[$n]=0
     if [ ! -f "$prog" ]; then
       present_ok[$n]=0
     elif [ ! -f "$expect" ]; then
       present_ok[$n]=0
     else
-      if grep -qE '^test[[:space:]]' "$prog"; then
+      if [ -n "$dawnc" ] && grep -qE '^[[:space:]]*use[[:space:]]+java([[:space:]]|$)' "$prog"; then
+        is_java_only[$n]=1
+      elif grep -qE '^test[[:space:]]' "$prog"; then
         has_tests[$n]=1
       fi
     fi
@@ -223,14 +269,24 @@ check_corpus() {
     printf '%s\n' "$erc" > "$work/$ename.test.rc"
   }
 
+  run_entry_java_refusal() { # name prog
+    local ename="$1" eprog="$2" erc=0
+    "$dawn" check "$eprog" > "$work/$ename.jchk" 2>&1 < /dev/null || erc=$?
+    printf '%s\n' "$erc" > "$work/$ename.jchk.rc"
+  }
+
   n=0
   while [ "$n" -lt "${#names[@]}" ]; do
     if [ "${present_ok[$n]}" -eq 1 ]; then
       name="${names[$n]}"
       prog="$corpus/$name.dawn"
-      ev_pool_launch run_entry_main "$name" "$prog"
-      if [ "${has_tests[$n]}" -eq 1 ]; then
-        ev_pool_launch run_entry_test "$name" "$prog"
+      if [ "${is_java_only[$n]}" -eq 1 ]; then
+        ev_pool_launch run_entry_java_refusal "$name" "$prog"
+      else
+        ev_pool_launch run_entry_main "$name" "$prog"
+        if [ "${has_tests[$n]}" -eq 1 ]; then
+          ev_pool_launch run_entry_test "$name" "$prog"
+        fi
       fi
     fi
     n=$((n + 1))
@@ -253,6 +309,19 @@ check_corpus() {
     fi
     if [ ! -f "$expect" ]; then
       say_fail "$name:expect-file" "$expect does not exist"
+      n=$((n + 1))
+      continue
+    fi
+
+    if [ "${is_java_only[$n]}" -eq 1 ]; then
+      rc="$(cat "$work/$name.jchk.rc")"
+      if [ "$rc" -eq 0 ]; then
+        say_fail "$name:use-java" "use-java entry unexpectedly succeeded under --dawnc"
+      elif ! grep -Fq '`use java` is not available in this compiler' "$work/$name.jchk"; then
+        say_fail "$name:use-java" "$(head -20 "$work/$name.jchk")"
+      else
+        jvm_only_verified=$((jvm_only_verified + 1))
+      fi
       n=$((n + 1))
       continue
     fi
@@ -420,14 +489,9 @@ EOF
   return 0
 }
 
-if [ "${1:-}" = --self-test ]; then
+if [ "$run_selftest" -eq 1 ]; then
   self_test
   exit $?
-fi
-
-if [ "$#" -gt 0 ]; then
-  echo "usage: $0 [--self-test]" >&2
-  exit 2
 fi
 
 check_corpus || true
@@ -436,4 +500,8 @@ if [ "$fail" -ne 0 ]; then
   echo "effect evidence contract FAILED"
   exit 1
 fi
-echo "effect evidence contract ok"
+if [ -n "$dawnc" ] && [ "$jvm_only_verified" -gt 0 ]; then
+  echo "effect evidence contract ok (--dawnc; $jvm_only_verified jvm-only use-java entry parse/refusal-verified)"
+else
+  echo "effect evidence contract ok"
+fi

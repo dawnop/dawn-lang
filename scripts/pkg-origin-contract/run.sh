@@ -2,6 +2,7 @@
 # The url/hash guard on the package cache, end to end through the CLI.
 #
 #   ./scripts/pkg-origin-contract/run.sh
+#   ./scripts/pkg-origin-contract/run.sh --dawnc <native dawnc>
 #
 # The cache is content-addressed, so a manifest that bumps `[deps.x] url` to a
 # new tag and leaves `hash` alone resolves the *old* tree out of a warm cache
@@ -37,7 +38,31 @@ set -uo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")" || exit $?
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  dawn="$dawnc"
+else
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+fi
 
 out=$(mktemp -d "${TMPDIR:-/tmp}/pkg-origin-contract.XXXXXX")
 trap 'rm -rf "$out"' EXIT
@@ -96,7 +121,11 @@ EOF
 }
 
 run_app() { # -> exit code, transcript in $out/t.txt
-  DAWN_PKG_CACHE="$out/cache" "$dawn" run "$out/app" > "$out/t.txt" 2>&1
+  if [ -n "$dawnc" ]; then
+    DAWN_PKG_CACHE="$out/cache" "$dawn" run -O0 "$out/app" > "$out/t.txt" 2>&1
+  else
+    DAWN_PKG_CACHE="$out/cache" "$dawn" run "$out/app" > "$out/t.txt" 2>&1
+  fi
 }
 
 mk_pkg "$out/v1" hello
