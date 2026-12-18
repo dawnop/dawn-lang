@@ -2501,7 +2501,7 @@ fn run_check(rest0: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
       match project_plan_for_load(source_target(t)) {
         Err(rejected) -> { all = all ++ rejected.diags }
         Ok(plan) -> {
-          let loaded = load_planned(plan)
+          let loaded = load_planned(plan, true)
           wanted = union_imports(wanted, std_imports(loaded))
           planned = planned ++ [(plan, loaded)]
         }
@@ -2532,7 +2532,7 @@ fn run_check(rest0: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
           match project_plan_for_load(source_target(t)) {
             Err(rejected) -> { all = all ++ rejected.diags }
             Ok(plan) -> {
-              let loaded = load_planned(plan)
+              let loaded = load_planned(plan, true)
               match analyze_target_scoped(plan, loaded, std, opts, true) {
                 Ok(prog) -> { all = all ++ rendered_diags(prog) }
                 Err(e) -> return fail_target_setup(e)

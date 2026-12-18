@@ -78,7 +78,14 @@ pub fn source_digest(name: String, manifest: String, src_root: String) -> Result
   }
   # `dawn.toml` sorts before every `src/...`, and one prefix keeps the order
   # of the sorted relative paths, so the list is already in name order.
-  for rel in files { entries = entries ++ [(name ++ "/src/" ++ rel, src_root ++ "/" ++ rel)] }
+  # Companion test files (`*.test.dawn`, docs/companion-test-file-design.md)
+  # never enter production builds and must not perturb the production source
+  # digest.
+  for rel in files {
+    if not str.ends_with(rel, ".test.dawn") {
+      entries = entries ++ [(name ++ "/src/" ++ rel, src_root ++ "/" ++ rel)]
+    }
+  }
   var digest = sha256.new()
   for (entry, path) in entries {
     let content = match io.read_bytes(path) {
@@ -643,4 +650,16 @@ test "native C and header bytes change s1 b1 and reject the url d1 lock" {
     let (verified, _) = memfs.with_fs(changed, () => pkgfetch.verify_cached("/p/lib", hash))
     assert match verified { Err(_) -> true, Ok(_) -> false }
   }
+}
+
+test "companion test files do not change the production source digest" {
+  var st = memfs.empty(memfs.BASE)
+  st = lib_tree(st, "/c/lib", "pub fn tag() -> Int = 1\n")
+  let before = digest_in(st, "lib", "/c/lib")
+  let with_comp = memfs.put(st, "/c/lib/src/lib.test.dawn",
+    "test \"t\" {\n  assert tag() == 1\n}\n")
+  assert digest_in(with_comp, "lib", "/c/lib") == before
+  let edited_comp = memfs.put(st, "/c/lib/src/lib.test.dawn",
+    "use std/bytes\ntest \"t\" {\n  assert len(bytes.from_string(\"x\")) == 1\n}\n")
+  assert digest_in(edited_comp, "lib", "/c/lib") == before
 }

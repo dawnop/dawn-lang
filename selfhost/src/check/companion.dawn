@@ -1,0 +1,377 @@
+# Companion white-box test file preparation (`foo.test.dawn`,
+# docs/companion-test-file-design.md).
+#
+# Why a module of its own beside `decltests.dawn`: companion checking builds a
+# one-way read-only child `Cx` from the main module's post-check context,
+# enforces the declaration allowlist (refusing `pub`, `pub(pkg)`, `impl`,
+# `trait`, `effect`, and `test decl`), and rejects companion imports that
+# collide with the main module's top-level declarations before `pass_imports`
+# runs (where `bind_import` expects imports to precede local declarations).
+# Keeping that boundary here keeps `check/checker.dawn` small and separates
+# companion rules from ordinary module header passes.
+
+use std/map
+use std/set
+use std/str
+use front/ast.{
+  Module, Decl, DFn, DEffect, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest,
+  TypeRef, Vis, VisPrivate, VisPkg, VisPub, ImportName, import_local, example_spelling
+}
+use check/cx.{Cx, AliasE, ModExports, OLocal, cx_new, cerr_h}
+use check/passes.{seed_prelude}
+use check/types.{adt_of}
+
+pub(pkg) type CompanionPrep = {
+  cx: Cx,
+  m: Module
+}
+
+fn vis_word(v: Vis) -> String =
+  match v {
+    VisPub -> "pub"
+    VisPkg -> "pub(pkg)"
+    VisPrivate -> "private"
+  }
+
+fn java_simple_name(fqcn: String) -> String =
+  match str.last_index_of(fqcn, ".") {
+    Some(i) -> str.drop(fqcn, i + 1)
+    None -> fqcn
+  }
+
+fn no_tref() -> Option[TypeRef] = None
+
+## Build a one-way isolated child `Cx` from `base_cx` (the main module's
+## post-check context), plus the set of top-level names declared by the main
+## module itself.
+##
+## Every whole-module import, selective import, and `use java` of the main
+## module is stripped so companion files never inherit the main module's `use`
+## list. ID-keyed registries (`adts`, `traits`, `effect_infos`, `impl_table`)
+## and `owner_class` are preserved so main-module signatures and `sees_through`
+## on the main module's own `opaque type` declarations continue to work.
+fn isolated_child_cx(base_cx: Cx) -> (Cx, Set[String]) = {
+  let fresh = seed_prelude(cx_new(base_cx.owner_class, base_cx.src_path, base_cx.prelude))
+  var main_names: Set[String] = set.empty()
+
+  # Functions: start from prelude and overlay only the main module's own
+  # `OLocal` declarations (never `OImport`).
+  var fns = fresh.fns
+  var fn_origin = fresh.fn_origin
+  var fn_def_spans = fresh.fn_def_spans
+  for name in map.keys(base_cx.fns) {
+    match map.get(base_cx.fn_origin, name) {
+      Some(OLocal(kind)) -> {
+        match map.get(base_cx.fns, name) {
+          Some(sig) -> {
+            fns = map.insert(fns, name, sig)
+            fn_origin = map.insert(fn_origin, name, OLocal(kind))
+            main_names = set.insert(main_names, name)
+            match map.get(base_cx.fn_def_spans, name) {
+              Some(sp) -> { fn_def_spans = map.insert(fn_def_spans, name, sp) }
+              None -> ()
+            }
+          }
+          None -> ()
+        }
+      }
+      _ -> ()
+    }
+  }
+
+  # ADTs: prelude plus any non-imported ADT bound in the main module.
+  var adts_by_name = fresh.adts_by_name
+  for name in map.keys(base_cx.adts_by_name) {
+    if not map.has(base_cx.imported_names, name) && not map.has(fresh.adts_by_name, name) {
+      match map.get(base_cx.adts_by_name, name) {
+        Some(aid) -> {
+          adts_by_name = map.insert(adts_by_name, name, aid)
+          main_names = set.insert(main_names, name)
+        }
+        None -> ()
+      }
+    }
+  }
+
+  # Constructors: prelude plus constructors whose ADT is owned by the main module.
+  var ctors_by_name = fresh.ctors_by_name
+  for name in map.keys(base_cx.ctors_by_name) {
+    if not map.has(fresh.ctors_by_name, name) {
+      match map.get(base_cx.ctors_by_name, name) {
+        Some(pair) -> {
+          let (aid, _) = pair
+          let info = adt_of(base_cx.adts, aid)
+          if info.owner == base_cx.owner_class {
+            ctors_by_name = map.insert(ctors_by_name, name, pair)
+            main_names = set.insert(main_names, name)
+          }
+        }
+        None -> ()
+      }
+    }
+  }
+
+  # Type aliases and opaque types declared by the main module: clear `target`
+  # so `pass_resolve_aliases` and opaque envelope validation do not re-resolve
+  # main-module syntax against the companion's isolated import table.
+  var aliases = fresh.aliases
+  var alias_resolved = fresh.alias_resolved
+  for name in map.keys(base_cx.aliases) {
+    if not map.has(base_cx.imported_names, name) {
+      match map.get(base_cx.aliases, name) {
+        Some(ae) -> {
+          aliases = map.insert(aliases, name, AliasE { ..ae, target = no_tref() })
+          main_names = set.insert(main_names, name)
+          match map.get(base_cx.alias_resolved, name) {
+            Some(ty) -> { alias_resolved = map.insert(alias_resolved, name, ty) }
+            None -> ()
+          }
+        }
+        None -> ()
+      }
+    }
+  }
+
+  # Constants declared by the main module (excluding selectively imported ones).
+  var consts = fresh.consts
+  var const_order = fresh.const_order
+  for name in base_cx.const_order {
+    if not map.has(base_cx.imported_names, name) {
+      match map.get(base_cx.consts, name) {
+        Some(ty) -> {
+          consts = map.insert(consts, name, ty)
+          const_order = const_order ++ [name]
+          main_names = set.insert(main_names, name)
+        }
+        None -> ()
+      }
+    }
+  }
+
+  # Traits and effects declared by the main module.
+  var traits_by_name = fresh.traits_by_name
+  for name in map.keys(base_cx.traits_by_name) {
+    if not map.has(base_cx.imported_names, name) && not map.has(fresh.traits_by_name, name) {
+      match map.get(base_cx.traits_by_name, name) {
+        Some(tid) -> {
+          traits_by_name = map.insert(traits_by_name, name, tid)
+          main_names = set.insert(main_names, name)
+        }
+        None -> ()
+      }
+    }
+  }
+
+  var effects = fresh.effects
+  for name in map.keys(base_cx.effects) {
+    if not map.has(base_cx.imported_names, name) && not map.has(fresh.effects, name) {
+      match map.get(base_cx.effects, name) {
+        Some(eid) -> {
+          effects = map.insert(effects, name, eid)
+          main_names = set.insert(main_names, name)
+        }
+        None -> ()
+      }
+    }
+  }
+
+  let child = Cx {
+    ..fresh,
+    identities = base_cx.identities,
+    decl_slots = base_cx.decl_slots,
+    adts = base_cx.adts,
+    traits = base_cx.traits,
+    effect_infos = base_cx.effect_infos,
+    impl_table = base_cx.impl_table,
+    fns = fns,
+    fn_origin = fn_origin,
+    fn_def_spans = fn_def_spans,
+    std_fns = base_cx.std_fns,
+    adts_by_name = adts_by_name,
+    aliases = aliases,
+    alias_resolved = alias_resolved,
+    ctors_by_name = ctors_by_name,
+    traits_by_name = traits_by_name,
+    consts = consts,
+    const_order = const_order,
+    effects = effects,
+    jsig = base_cx.jsig,
+    is_std_module = base_cx.is_std_module,
+    dep_package = base_cx.dep_package,
+    owner_class = base_cx.owner_class,
+    src_path = base_cx.src_path,
+    site_path = base_cx.site_path,
+    mod_path = base_cx.mod_path,
+    line_starts = base_cx.line_starts,
+    source = base_cx.source,
+    moved = base_cx.moved,
+    is_entry_module = false
+  }
+  (child, main_names)
+}
+
+## Enforce the companion declaration allowlist (docs/companion-test-file-design.md
+## §3.3): allow `use`, `use java`, private `fn`/`type`/`alias`/`const`, and
+## string-named `test "..." { ... }`; refuse `pub`, `pub(pkg)`, `impl`,
+## `trait`, `effect`, and `test decl`.
+fn filter_companion_decls(cx0: Cx, m: Module) -> (Cx, Module) = {
+  var cx = cx0
+  var kept: List[Decl] = []
+  for d in m.decls {
+    match d {
+      DFn(fd) ->
+        if fd.vis != VisPrivate {
+          let w = vis_word(fd.vis)
+          cx = cerr_h(cx, "companion test files cannot declare `" ++ w ++ "` function `" ++ fd.name ++ "`",
+            fd.nlo, fd.nhi, "remove `" ++ w ++ "`; companion test files are not importable")
+        } else {
+          kept = kept ++ [d]
+        }
+      DType(td) ->
+        if td.vis != VisPrivate {
+          let w = vis_word(td.vis)
+          cx = cerr_h(cx, "companion test files cannot declare `" ++ w ++ "` type `" ++ td.name ++ "`",
+            td.nlo, td.nhi, "remove `" ++ w ++ "`; companion test files are not importable")
+        } else {
+          kept = kept ++ [d]
+        }
+      DConst(name, vis, _, _, _, _, nlo, nhi) ->
+        if vis != VisPrivate {
+          let w = vis_word(vis)
+          cx = cerr_h(cx, "companion test files cannot declare `" ++ w ++ "` constant `" ++ name ++ "`",
+            nlo, nhi, "remove `" ++ w ++ "`; companion test files are not importable")
+        } else {
+          kept = kept ++ [d]
+        }
+      DImpl(_, _, _, _, _, _, _, _, lo, hi, _, _) -> {
+        cx = cerr_h(cx, "companion test files cannot declare `impl` blocks",
+          lo, hi, "move trait implementations to a regular module so global coherence does not depend on test files")
+      }
+      DTrait(name, _, _, _, _, _, _, _, _, _, nlo, nhi, _) -> {
+        cx = cerr_h(cx, "companion test files cannot declare `trait` definitions (`" ++ name ++ "`)",
+          nlo, nhi, "declare traits in a regular module and import them with `use`")
+      }
+      DEffect(ed) -> {
+        cx = cerr_h(cx, "companion test files cannot declare `effect` definitions (`" ++ ed.name ++ "`)",
+          ed.nlo, ed.nhi, "declare effects in a regular module and import them with `use`")
+      }
+      DTest(_, _, _, _, nlo, nhi, example_of) ->
+        match example_of {
+          Some(of) -> {
+            cx = cerr_h(cx, "companion test files cannot declare documentation example tests (`test " ++
+                example_spelling(of) ++ "`)", nlo, nhi,
+              "write declaration example tests in the main module beside the declaration, or use `test \"...\" { ... }`")
+          }
+          None -> { kept = kept ++ [d] }
+        }
+      DUseJava(_, _, _, _, _) | DUseModule(_, _, _, _, _, _, _) -> {
+        kept = kept ++ [d]
+      }
+    }
+  }
+  (cx, Module { decls = kept })
+}
+
+## Does importing `imp` from `mod_path` bring in an effect operation whose name
+## collides with a main-module declaration?
+fn conflicting_effect_op(
+  env: Map[String, ModExports],
+  mod_path: String,
+  imp: ImportName,
+  main_names: Set[String]
+) -> Option[String] =
+  match map.get(env, mod_path) {
+    None -> None
+    Some(exp) ->
+      match map.get(exp.effects, imp.name) {
+        None -> None
+        Some(eid) ->
+          match map.get(exp.effect_infos, eid) {
+            None -> None
+            Some(info) -> {
+              for op in info.ops {
+                if set.has(main_names, op) { return Some(op) }
+              }
+              None
+            }
+          }
+      }
+  }
+
+## Refuse companion imports whose local bindings collide with a top-level
+## declaration of the main module, and drop the colliding entries before
+## `pass_imports` / `pass_java_uses` runs.
+fn filter_companion_uses(
+  cx0: Cx,
+  m: Module,
+  main_names: Set[String],
+  env: Map[String, ModExports]
+) -> (Cx, Module) = {
+  var cx = cx0
+  var kept: List[Decl] = []
+  for d in m.decls {
+    match d {
+      DUseModule(segs, sel, aname, lo, hi, nlo, nhi) -> {
+        let mod_path = join(segs, "/")
+        match sel {
+          None -> {
+            let alias_name = match aname {
+              Some(a) -> a.name
+              None -> if len(segs) > 0 { segs[len(segs) - 1] } else { "" }
+            }
+            if set.has(main_names, alias_name) {
+              cx = cerr_h(cx, "module alias `" ++ alias_name ++ "` conflicts with a declaration in the main module",
+                nlo, nhi, "rename the import with `as`")
+            } else {
+              kept = kept ++ [d]
+            }
+          }
+          Some(items) -> {
+            var good: List[ImportName] = []
+            for imp in items {
+              let local = import_local(imp)
+              if set.has(main_names, local) {
+                cx = cerr_h(cx, "imported name `" ++ local ++ "` conflicts with a declaration in the main module",
+                  imp.lo, imp.hi, "rename the import with `as`")
+              } else {
+                match conflicting_effect_op(env, mod_path, imp, main_names) {
+                  Some(op) -> {
+                    cx = cerr_h(cx, "imported effect `" ++ imp.name ++ "` brings operation `" ++ op ++
+                        "`, which conflicts with a declaration in the main module",
+                      imp.lo, imp.hi, "use qualified access for this effect instead")
+                  }
+                  None -> { good = good ++ [imp] }
+                }
+              }
+            }
+            if len(good) > 0 {
+              kept = kept ++ [DUseModule(segs, Some(good), aname, lo, hi, nlo, nhi)]
+            }
+          }
+        }
+      }
+      DUseJava(fqcn, _, _, nlo, nhi) -> {
+        let simple = java_simple_name(fqcn)
+        if set.has(main_names, simple) {
+          cx = cerr_h(cx, "imported Java class `" ++ simple ++ "` conflicts with a declaration in the main module",
+            nlo, nhi, "remove the conflicting `use java` import or rename the declaration")
+        } else {
+          kept = kept ++ [d]
+        }
+      }
+      _ -> { kept = kept ++ [d] }
+    }
+  }
+  (cx, Module { decls = kept })
+}
+
+pub(pkg) fn prepare_companion(
+  base_cx: Cx,
+  m: Module,
+  env: Map[String, ModExports]
+) -> CompanionPrep = {
+  let (cx0, main_names) = isolated_child_cx(base_cx)
+  let (cx1, m1) = filter_companion_decls(cx0, m)
+  let (cx2, m2) = filter_companion_uses(cx1, m1, main_names, env)
+  CompanionPrep { cx = cx2, m = m2 }
+}

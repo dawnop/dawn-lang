@@ -18,7 +18,7 @@ use compiler_plan/procmem
 use compiler_plan/source
 use compiler_plan/source.{canon, canon_identity}
 use check/cx.{ModExports, Cx, cx_new}
-use check/checker.{check_module, check_module_headers, check_module_bodies, ModuleHeaders, exports_of, exported_impl}
+use check/checker.{check_module, check_module_headers, check_module_bodies, check_companion_module, ModuleHeaders, exports_of, exported_impl}
 use check/identity
 use check/identity.{Minted, EffectDecl}
 use ir/interp.{eval_comptime_in, CtOut, CtOpts, ct_default, CtWorld, ConstScope, ct_world_add, ct_world_empty, ct_size}
@@ -32,6 +32,20 @@ use check/tast.{TModule}
 use check/types.{Sym, Impls, TyVar, EffVar}
 use front/parser
 use front/lexer
+
+## A sibling companion white-box test file (`foo.test.dawn`,
+## docs/companion-test-file-design.md) attached 1-to-1 to its main module.
+## Never an independent module and never loaded when `include_companions == false`.
+pub type LoadedCompanion = {
+  mod_path: String,
+  path: String,
+  text: String,
+  line_starts: List[Int],
+  m: Module,
+  pdiags: List[Diag],
+  marks: ParseMarks,
+  site_path: String
+}
 
 ## One loaded module: dotted path, JVM class name, display path, source text,
 ## parsed AST; lex/parse diagnostics ride along. `pkg` = the `[deps]` source
@@ -66,7 +80,10 @@ pub type LoadedModule = {
   # its constraints (spec §10.5); a `main` anywhere else is an ordinary
   # function. Settled by the load, which is the only place that knows which
   # file the command named.
-  entry: Bool
+  entry: Bool,
+  # Optional sibling `<module>.test.dawn` companion test file when loaded with
+  # `include_companions == true`. Always `None` for production builds.
+  companion: Option[LoadedCompanion]
 }
 
 ## A diagnostic paired with where it should be reported (a module path for
@@ -141,6 +158,39 @@ fn bad_segments(mod_path: String) -> List[String] = {
 ## the loader has already made independent of how the file was reached.
 fn tree_site(root_abs: String, mod_path: String) -> String =
   if str.ends_with(root_abs, "/src") { "src/" ++ mod_path ++ ".dawn" } else { mod_path ++ ".dawn" }
+
+pub fn is_companion_file(path: String) -> Bool = str.ends_with(path, ".test.dawn")
+
+pub fn companion_main_file(path: String) -> String =
+  str.strip_suffix(path, ".test.dawn").unwrap_or(path) ++ ".dawn"
+
+pub fn main_companion_file(path: String) -> String =
+  str.strip_suffix(path, ".dawn").unwrap_or(path) ++ ".test.dawn"
+
+fn companion_site(root_abs: String, main_mod_path: String) -> String =
+  if str.ends_with(root_abs, "/src") {
+    "src/" ++ main_mod_path ++ ".test.dawn"
+  } else {
+    main_mod_path ++ ".test.dawn"
+  }
+
+fn filter_non_companion(files: List[String]) -> List[String] = {
+  var out: List[String] = []
+  for f in files {
+    if not is_companion_file(f) { out = out ++ [f] }
+  }
+  out
+}
+
+fn invalid_companion_diag(path: String, bad_seg: String) -> LocDiag =
+  synthetic(path,
+    "`" ++ bad_seg ++ "` is not a valid companion test file name segment",
+    "name companion test files <module>.test.dawn beside <module>.dawn where every segment matches [a-z_][a-z0-9_]*")
+
+fn orphan_companion_diag(path: String, main_file: String) -> LocDiag =
+  synthetic(path,
+    "orphan companion test file `" ++ path ++ "`: missing main module `" ++ main_file ++ "`",
+    "companion test files require a sibling main module `" ++ base_name(main_file) ++ "` in the same directory")
 
 ## The last segment of a path: what a file with no tree around it is called.
 fn base_name(path: String) -> String =
@@ -351,7 +401,11 @@ pub fn project_plan_for_load(
     }
   }
 
-fn load_directory_planned(dir: String, plan: ProjectPlan) -> LoadResult !Fs !Env !io = {
+fn load_directory_planned(
+  dir: String,
+  plan: ProjectPlan,
+  include_companions: Bool = false
+) -> LoadResult !Fs !Env !io = {
   let root = "${dir}/src"
   if not io.is_dir(root) { return missing_source_root(dir) }
   var diags: List[LocDiag] = []
@@ -373,24 +427,32 @@ fn load_directory_planned(dir: String, plan: ProjectPlan) -> LoadResult !Fs !Env
   }
   # load every module under src/ (spec §10.5: unreferenced modules still check)
   let no_over: Map[String, String] = map.empty()
-  let loaded = load_entries_over(plan, plan.modules.project_files, no_over)
+  let loaded = if include_companions {
+    load_entries_with_companions(plan, plan.modules.project_files, no_over)
+  } else {
+    load_entries_over(plan, filter_non_companion(plan.modules.project_files), no_over)
+  }
   LoadResult { ..loaded, diags = diags ++ loaded.diags }
 }
 
 ## Load exactly the target captured by `plan`, without source replanning.
-pub fn load_planned(plan: ProjectPlan) -> LoadResult !Fs !Env !io =
+pub fn load_planned(plan: ProjectPlan, include_companions: Bool = false) -> LoadResult !Fs !Env !io =
   match plan.source.target {
-    source.ProjectDirectory(dir) -> load_directory_planned(dir, plan)
+    source.ProjectDirectory(dir) -> load_directory_planned(dir, plan, include_companions)
     source.SourceFile(file) -> {
       let no_over: Map[String, String] = map.empty()
-      load_entries_over(plan, [file], no_over)
+      if include_companions {
+        load_file_with_companions(plan, file, no_over)
+      } else {
+        load_entries_over(plan, [file], no_over)
+      }
     }
   }
 
 ## Directory mode: root = <dir>/src, entry = <dir>/src/main.dawn (spec §10.1).
-pub fn load_directory(dir: String) -> LoadResult !Fs !Proc !Env !io =
+pub fn load_directory(dir: String, include_companions: Bool = false) -> LoadResult !Fs !Proc !Env !io =
   match project_plan_for_load(source.ProjectDirectory(dir)) {
-    Ok(plan) -> load_planned(plan)
+    Ok(plan) -> load_planned(plan, include_companions)
     Err(rejected) -> rejected
   }
 
@@ -454,6 +516,13 @@ pub(pkg) fn syntax_failure_diags(loaded: LoadResult) -> Option[List[LocDiag]] = 
     }
     for d in mf.pdiags { diags = diags ++ [LocDiag { path = mf.path, d = d }] }
     spans = map.insert(spans, mf.mod_path, identity.declaration_spans(mf.m))
+    match mf.companion {
+      Some(comp) -> {
+        for d in comp.pdiags { diags = diags ++ [LocDiag { path = comp.path, d = d }] }
+        spans = map.insert(spans, comp.mod_path, identity.declaration_spans(comp.m))
+      }
+      None -> ()
+    }
   }
   Some(rendered_diags(Program { modules = [], diags = diags, decl_spans = spans,
     ct_world = ct_world_empty() }))
@@ -486,6 +555,24 @@ pub(pkg) fn std_imports(loaded: LoadResult) -> Option[Set[String]] = {
         }
         out = set.insert(out, u.path)
       }
+    }
+    match lm.companion {
+      Some(comp) -> {
+        if len(comp.pdiags) > 0 {
+          let none: Option[Set[String]] = None
+          return none
+        }
+        for u in module_uses(comp.m) {
+          if len(u.segs) > 0 && u.segs[0] == "std" {
+            if not set.has(known, u.path) {
+              let none: Option[Set[String]] = None
+              return none
+            }
+            out = set.insert(out, u.path)
+          }
+        }
+      }
+      None -> ()
     }
   }
   Some(out)
@@ -799,7 +886,8 @@ fn resolve(
             marks = parsed.marks,
             pkg = None,
             site_path = tree_site(root_abs, mod_path),
-            entry = entry == Some(c)
+            entry = entry == Some(c),
+            companion = None
           }
           loaded_as = set.insert(loaded_as, (c, mod_path))
           by_path = map.insert(by_path, mod_path, mf)
@@ -959,7 +1047,8 @@ fn resolve(
                   Some(_) -> mod_path ++ ".dawn"
                   None -> tree_site(root_abs, mod_path)
                 },
-                entry = false
+                entry = false,
+                companion = None
               }
               loaded_as = set.insert(loaded_as, (dep_canon, mod_path))
               by_path = map.insert(by_path, mod_path, mf2)
@@ -1030,6 +1119,460 @@ fn resolve(
   ReusingLoad {
     loaded = LoadResult { modules = ordered, diags = diags2 },
     parses = ParseMemo { by_path = parses, reused = reused }
+  }
+}
+
+fn duplicate_use_diags(path: String, m: Module) -> List[LocDiag] = {
+  var out: List[LocDiag] = []
+  var seen: Set[(String, Bool)] = set.empty()
+  for u in module_uses(m) {
+    var all_ok = true
+    for s in u.segs {
+      if not seg_ok(s) { all_ok = false }
+    }
+    if all_ok {
+      let sel = match u.selective {
+        Some(_) -> true
+        None -> false
+      }
+      if set.has(seen, (u.path, sel)) {
+        out = out ++ [LocDiag { path = path, d = mk_diag(
+          "module `" ++ u.path ++ "` is imported more than once",
+          u.nlo,
+          u.nhi,
+          ""
+        ) }]
+      }
+      seen = set.insert(seen, (u.path, sel))
+    }
+  }
+  out
+}
+
+## Load extra regular modules referenced only by companion `use` declarations,
+## plus their transitive `use` closure, without adding back-edges into the
+## companions' main modules (so a test helper module may `use` the main module
+## without creating a cycle).
+fn load_extra_dep_closure(
+  sp: source.SourcePlan,
+  existing: List[LoadedModule],
+  starts: List[(String, Option[source.PkgR])],
+  over: Map[String, String]
+) -> (List[LoadedModule], List[LocDiag]) !Fs !Env !io = {
+  if len(starts) == 0 { return (existing, []) }
+  let root = sp.source_root
+  let root_abs = canon(root)
+  let root_id = canon_identity(root)
+  var by_path: Map[String, LoadedModule] = map.empty()
+  var existing_set: Set[String] = set.empty()
+  for lm in existing {
+    by_path = map.insert(by_path, lm.mod_path, lm)
+    existing_set = set.insert(existing_set, lm.mod_path)
+  }
+  var diags: List[LocDiag] = []
+  var extra_order: List[String] = []
+  var queue: List[String] = []
+  var identities: Map[String, String] = map.empty()
+  for start in starts {
+    let (dep_file, dep_pkg) = start
+    let dep_canon = canon_identity(dep_file)
+    let (mod_path, cls) = match dep_pkg {
+      Some(p) -> {
+        let internal = module_path_of(p.root, canon(dep_file))
+        (p.name ++ "/" ++ internal, "dawn\$pkg\$" ++ p.name ++ "/" ++ internal)
+      }
+      None -> {
+        let mp = module_path_at(root_abs, root_id, dep_file, dep_canon)
+        (mp, mp)
+      }
+    }
+    if not map.has(by_path, mod_path) {
+      match read_over(over, dep_canon, dep_file) {
+        Ok(text) -> {
+          let parsed = fresh_parse(text)
+          let m2 = match dep_pkg {
+            Some(p) -> qualify_uses(parsed.m, p)
+            None -> parsed.m
+          }
+          let mf2 = LoadedModule {
+            mod_path = mod_path,
+            class_name = cls,
+            path = dep_file,
+            text = text,
+            line_starts = parsed.line_starts,
+            m = m2,
+            pdiags = parsed.pdiags,
+            marks = parsed.marks,
+            pkg = dep_pkg,
+            site_path = match dep_pkg {
+              Some(_) -> mod_path ++ ".dawn"
+              None -> tree_site(root_abs, mod_path)
+            },
+            entry = false,
+            companion = None
+          }
+          by_path = map.insert(by_path, mod_path, mf2)
+          extra_order = extra_order ++ [mod_path]
+          queue = queue ++ [mod_path]
+        }
+        Err(_) -> ()
+      }
+    }
+  }
+  var visited: Set[String] = set.empty()
+  while len(queue) > 0 {
+    let mp = queue[0]
+    queue = list.drop(queue, 1)
+    if not set.has(visited, mp) && not set.has(existing_set, mp) {
+      visited = set.insert(visited, mp)
+      let mf = map.get(by_path, mp).expect("queued extra module")
+      var rewrites: Map[String, List[String]] = map.empty()
+      for u in module_uses(mf.m) {
+        var bad: Option[String] = None
+        for s in u.segs {
+          if bad == None && not seg_ok(s) { bad = Some(s) }
+        }
+        match bad {
+          Some(b) -> {
+            diags = diags ++ [LocDiag { path = mf.path, d = mk_diag(
+              "invalid module path segment `" ++ b ++ "`",
+              u.nlo,
+              u.nhi,
+              "path segments are lowercase identifiers: [a-z_][a-z0-9_]*"
+            ) }]
+            continue
+          }
+          None -> ()
+        }
+        if u.segs[0] == "std" { continue }
+        var dep_file = ""
+        var dep_pkg: Option[source.PkgR] = None
+        var edge_ok = true
+        match mf.pkg {
+          Some(p) ->
+            match dep_by_name(p, u.segs[0]) {
+              Some(info) -> {
+                dep_file = info.root ++ "/" ++ join(list.drop(u.segs, 1), "/") ++ ".dawn"
+                dep_pkg = Some(info)
+              }
+              None -> {
+                dep_file = p.root ++ "/" ++ join(list.drop(u.segs, 1), "/") ++ ".dawn"
+                dep_pkg = mf.pkg
+              }
+            }
+          None ->
+            match map.get(sp.pkgs, u.segs[0]) {
+              Some(info) -> {
+                let local = root ++ "/" ++ join(u.segs, "/") ++ ".dawn"
+                let local_hit = match io.read_file(local) {
+                  Ok(_) -> true
+                  Err(_) -> false
+                }
+                if local_hit {
+                  diags = diags ++ [LocDiag { path = mf.path, d = mk_diag(
+                    "`" ++ u.path ++ "` is ambiguous: `" ++ u.segs[0] ++
+                      "` is both a [deps] package and a local module path",
+                    u.nlo,
+                    u.nhi,
+                    "rename the src/" ++ u.segs[0] ++ "/ directory or the dependency alias"
+                  ) }]
+                  edge_ok = false
+                } else if len(u.segs) == 1 {
+                  diags = diags ++ [LocDiag { path = mf.path, d = mk_diag(
+                    "cannot import the package `" ++ u.segs[0] ++ "` itself",
+                    u.nlo,
+                    u.nhi,
+                    "import one of its modules: `use " ++ u.segs[0] ++ "/<module>`"
+                  ) }]
+                  edge_ok = false
+                } else {
+                  if info.name != u.segs[0] {
+                    rewrites = map.insert(rewrites, u.path, [info.name] ++ list.drop(u.segs, 1))
+                  }
+                  dep_file = info.root ++ "/" ++ join(list.drop(u.segs, 1), "/") ++ ".dawn"
+                  dep_pkg = Some(info)
+                }
+              }
+              None -> {
+                dep_file = root ++ "/" ++ join(u.segs, "/") ++ ".dawn"
+              }
+            }
+        }
+        if not edge_ok { continue }
+        let dep_canon = match map.get(identities, dep_file) {
+          Some(known) -> known
+          None -> {
+            let found = canon_identity(dep_file)
+            identities = map.insert(identities, dep_file, found)
+            found
+          }
+        }
+        let (dep_mp, dep_cls) = match dep_pkg {
+          Some(p) -> {
+            let internal = module_path_of(p.root, canon(dep_file))
+            (p.name ++ "/" ++ internal, "dawn\$pkg\$" ++ p.name ++ "/" ++ internal)
+          }
+          None -> {
+            let dmp = module_path_at(root_abs, root_id, dep_file, dep_canon)
+            (dmp, dmp)
+          }
+        }
+        if not map.has(by_path, dep_mp) {
+          match read_over(over, dep_canon, dep_file) {
+            Ok(text) -> {
+              let parsed = fresh_parse(text)
+              let m2 = match dep_pkg {
+                Some(p) -> qualify_uses(parsed.m, p)
+                None -> parsed.m
+              }
+              let mf2 = LoadedModule {
+                mod_path = dep_mp,
+                class_name = dep_cls,
+                path = dep_file,
+                text = text,
+                line_starts = parsed.line_starts,
+                m = m2,
+                pdiags = parsed.pdiags,
+                marks = parsed.marks,
+                pkg = dep_pkg,
+                site_path = match dep_pkg {
+                  Some(_) -> dep_mp ++ ".dawn"
+                  None -> tree_site(root_abs, dep_mp)
+                },
+                entry = false,
+                companion = None
+              }
+              by_path = map.insert(by_path, dep_mp, mf2)
+              extra_order = extra_order ++ [dep_mp]
+              queue = queue ++ [dep_mp]
+            }
+            Err(_) -> {
+              diags = diags ++ [LocDiag { path = mf.path, d = mk_diag(
+                "cannot find module `" ++ u.path ++ "`",
+                u.nlo,
+                u.nhi,
+                "expected a file at ${dep_file}"
+              ) }]
+            }
+          }
+        }
+      }
+      if len(map.keys(rewrites)) > 0 {
+        by_path = map.insert(by_path, mp,
+          LoadedModule { ..mf, m = apply_rewrites(mf.m, rewrites) })
+      }
+    }
+  }
+  for mp in extra_order {
+    let mf = map.get(by_path, mp).expect("extra module")
+    diags = diags ++ duplicate_use_diags(mf.path, mf.m)
+  }
+  var extra_by_path: Map[String, LoadedModule] = map.empty()
+  for mp in extra_order {
+    extra_by_path = map.insert(extra_by_path, mp, map.get(by_path, mp).expect("extra module"))
+  }
+  let (extra_sorted, diags2) = topo_sort(extra_order, extra_by_path, diags)
+  (existing ++ extra_sorted, diags2)
+}
+
+## Attach companion test files 1-to-1 to already-loaded regular modules,
+## reporting orphans and invalid multi-segment names, and loading any extra
+## modules imported only by companions without adding back-edges into their
+## main modules.
+fn attach_companions(
+  sp: source.SourcePlan,
+  base: LoadResult,
+  companion_seeds: List[String],
+  over: Map[String, String]
+) -> LoadResult !Fs !Env !io = {
+  if len(companion_seeds) == 0 { return base }
+  let root = sp.source_root
+  let root_abs = canon(root)
+  let root_id = canon_identity(root)
+  var loaded_mods: Set[String] = set.empty()
+  for lm in base.modules { loaded_mods = set.insert(loaded_mods, lm.mod_path) }
+  var diags = base.diags
+  var comp_by_main: Map[String, LoadedCompanion] = map.empty()
+  var extra_starts: List[(String, Option[source.PkgR])] = []
+  for cf in companion_seeds {
+    let c = canon_identity(cf)
+    let raw_mp = module_path_at(root_abs, root_id, cf, c)
+    let main_mp = str.strip_suffix(raw_mp, ".test").unwrap_or(raw_mp)
+    let bad = bad_segments(main_mp)
+    if len(bad) > 0 {
+      diags = diags ++ [invalid_companion_diag(cf, bad[0])]
+      continue
+    }
+    if main_mp == "std" || str.starts_with(main_mp, "std/") {
+      diags = diags ++ [LocDiag { path = cf, d = mk_diag(
+        "the module path `" ++ main_mp ++ "` is reserved for the bundled standard library",
+        0,
+        0,
+        "move the file out of src/std"
+      ) }]
+      continue
+    }
+    if not set.has(loaded_mods, main_mp) {
+      diags = diags ++ [orphan_companion_diag(cf, companion_main_file(cf))]
+      continue
+    }
+    match read_over(over, c, cf) {
+      Err(e) -> {
+        diags = diags ++ [synthetic(cf, "cannot read source file: " ++ e.message,
+          "the companion test file was not loaded, so this project was not checked in full")]
+      }
+      Ok(text) -> {
+        let parsed = fresh_parse(text)
+        var rewrites: Map[String, List[String]] = map.empty()
+        for u in module_uses(parsed.m) {
+          var bad_u: Option[String] = None
+          for s in u.segs {
+            if bad_u == None && not seg_ok(s) { bad_u = Some(s) }
+          }
+          match bad_u {
+            Some(b) -> {
+              diags = diags ++ [LocDiag { path = cf, d = mk_diag(
+                "invalid module path segment `" ++ b ++ "`",
+                u.nlo,
+                u.nhi,
+                "path segments are lowercase identifiers: [a-z_][a-z0-9_]*"
+              ) }]
+              continue
+            }
+            None -> ()
+          }
+          if u.segs[0] == "std" { continue }
+          var dep_file = ""
+          var dep_pkg: Option[source.PkgR] = None
+          var edge_ok = true
+          match map.get(sp.pkgs, u.segs[0]) {
+            Some(info) -> {
+              let local = root ++ "/" ++ join(u.segs, "/") ++ ".dawn"
+              let local_hit = match io.read_file(local) {
+                Ok(_) -> true
+                Err(_) -> false
+              }
+              if local_hit {
+                diags = diags ++ [LocDiag { path = cf, d = mk_diag(
+                  "`" ++ u.path ++ "` is ambiguous: `" ++ u.segs[0] ++
+                    "` is both a [deps] package and a local module path",
+                  u.nlo,
+                  u.nhi,
+                  "rename the src/" ++ u.segs[0] ++ "/ directory or the dependency alias"
+                ) }]
+                edge_ok = false
+              } else if len(u.segs) == 1 {
+                diags = diags ++ [LocDiag { path = cf, d = mk_diag(
+                  "cannot import the package `" ++ u.segs[0] ++ "` itself",
+                  u.nlo,
+                  u.nhi,
+                  "import one of its modules: `use " ++ u.segs[0] ++ "/<module>`"
+                ) }]
+                edge_ok = false
+              } else {
+                if info.name != u.segs[0] {
+                  rewrites = map.insert(rewrites, u.path, [info.name] ++ list.drop(u.segs, 1))
+                }
+                dep_file = info.root ++ "/" ++ join(list.drop(u.segs, 1), "/") ++ ".dawn"
+                dep_pkg = Some(info)
+              }
+            }
+            None -> {
+              dep_file = root ++ "/" ++ join(u.segs, "/") ++ ".dawn"
+            }
+          }
+          if not edge_ok { continue }
+          let dep_canon = canon_identity(dep_file)
+          let dep_mp = match dep_pkg {
+            Some(p) -> p.name ++ "/" ++ module_path_of(p.root, canon(dep_file))
+            None -> module_path_at(root_abs, root_id, dep_file, dep_canon)
+          }
+          if not set.has(loaded_mods, dep_mp) {
+            match read_over(over, dep_canon, dep_file) {
+              Ok(_) -> { extra_starts = extra_starts ++ [(dep_file, dep_pkg)] }
+              Err(_) -> {
+                diags = diags ++ [LocDiag { path = cf, d = mk_diag(
+                  "cannot find module `" ++ u.path ++ "`",
+                  u.nlo,
+                  u.nhi,
+                  "expected a file at ${dep_file}"
+                ) }]
+              }
+            }
+          }
+        }
+        let m_final = if len(map.keys(rewrites)) > 0 {
+          apply_rewrites(parsed.m, rewrites)
+        } else {
+          parsed.m
+        }
+        diags = diags ++ duplicate_use_diags(cf, m_final)
+        let comp = LoadedCompanion {
+          mod_path = main_mp ++ "\$test",
+          path = cf,
+          text = text,
+          line_starts = parsed.line_starts,
+          m = m_final,
+          pdiags = parsed.pdiags,
+          marks = parsed.marks,
+          site_path = companion_site(root_abs, main_mp)
+        }
+        comp_by_main = map.insert(comp_by_main, main_mp, comp)
+      }
+    }
+  }
+  let (all_mods, extra_diags) = load_extra_dep_closure(sp, base.modules, extra_starts, over)
+  var out_mods: List[LoadedModule] = []
+  for lm in all_mods {
+    match map.get(comp_by_main, lm.mod_path) {
+      Some(comp) -> { out_mods = out_mods ++ [LoadedModule { ..lm, companion = Some(comp) }] }
+      None -> { out_mods = out_mods ++ [lm] }
+    }
+  }
+  LoadResult { modules = out_mods, diags = diags ++ extra_diags }
+}
+
+fn load_entries_with_companions(
+  plan: ProjectPlan,
+  entries: List[String],
+  over: Map[String, String]
+) -> LoadResult !Fs !Env !io = {
+  var regular: List[String] = []
+  var companions: List[String] = []
+  for f in entries {
+    if is_companion_file(f) { companions = companions ++ [f] } else { regular = regular ++ [f] }
+  }
+  let base = load_entries_over(plan, regular, over)
+  attach_companions(plan.source, base, companions, over)
+}
+
+fn load_file_with_companions(
+  plan: ProjectPlan,
+  file: String,
+  over: Map[String, String]
+) -> LoadResult !Fs !Env !io = {
+  if is_companion_file(file) {
+    let root_abs = canon(plan.source.source_root)
+    let root_id = canon_identity(plan.source.source_root)
+    let raw_mp = module_path_at(root_abs, root_id, file, canon_identity(file))
+    let main_mp = str.strip_suffix(raw_mp, ".test").unwrap_or(raw_mp)
+    let bad = bad_segments(main_mp)
+    if len(bad) > 0 {
+      return LoadResult { modules = [], diags = [invalid_companion_diag(file, bad[0])] }
+    }
+    let main_file = companion_main_file(file)
+    let main_exists = io.exists(main_file) || map.has(over, canon_identity(main_file))
+    if not main_exists {
+      return LoadResult { modules = [], diags = [orphan_companion_diag(file, main_file)] }
+    }
+    return load_entries_with_companions(plan, [main_file, file], over)
+  }
+  let comp_file = main_companion_file(file)
+  let comp_exists = io.exists(comp_file) || map.has(over, canon_identity(comp_file))
+  if comp_exists {
+    load_entries_with_companions(plan, [file, comp_file], over)
+  } else {
+    load_entries_over(plan, [file], over)
   }
 }
 
@@ -1267,6 +1810,59 @@ pub(pkg) fn analyze_product(loaded: LoadResult, std: StdCtx, opts: CtOpts, js: J
 ## The cold path remains the production entry. Observation is opt-in and
 ## cannot add diagnostics, change the wire protocol, or turn an error into a
 ## cached success. The caller owns any timing and counter state.
+## Check every attached companion test file after all regular modules have
+## completed topological analysis, without writing back to `exports`, `impls`,
+## or `ct_world`.
+fn analyze_companions(
+  modules: List[LoadedModule],
+  checked_cx: Map[String, Cx],
+  comptime_ok: Set[String],
+  carry: AnalysisCarry,
+  std: StdCtx,
+  opts: CtOpts
+) -> (List[LocDiag], Map[String, identity.DeclSpans]) !io = {
+  var out_diags: List[LocDiag] = []
+  var spans = carry.decl_spans
+  for mf in modules {
+    match mf.companion {
+      None -> ()
+      Some(comp) -> {
+        spans = map.insert(spans, comp.mod_path, identity.declaration_spans(comp.m))
+        if len(comp.pdiags) > 0 {
+          for d in comp.pdiags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
+        } else if len(mf.pdiags) == 0 {
+          match map.get(checked_cx, mf.mod_path) {
+            None -> ()
+            Some(main_cx) -> {
+              let comp_input = Cx {
+                ..main_cx,
+                impl_table = carry.impls,
+                identities = carry.identities,
+                src_path = Some(comp.path),
+                site_path = Some(comp.site_path),
+                mod_path = Some(comp.mod_path),
+                line_starts = comp.line_starts,
+                source = comp.text,
+                is_entry_module = false
+              }
+              let (ccx, ctm) = check_companion_module(comp_input, comp.m, carry.exports)
+              for d in ccx.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
+              if len(ccx.diags) == 0 && set.has(comptime_ok, mf.mod_path) {
+                let scope = ConstScope { path = comp.mod_path, imported = ccx.imported_names,
+                  renames = ccx.import_renames }
+                let ct = eval_comptime_in(ctm, carry.ct_world, scope, std.fn_decls, std.by_owner,
+                  std.impl_fns, std.std_names, ccx.adts, ccx.traits, ccx.impl_table, mf.class_name, opts)
+                for d in ct.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  (out_diags, spans)
+}
+
 pub(pkg) fn analyze_observed(
   loaded: LoadResult, std: StdCtx, opts: CtOpts, js: Jsig,
   observer: Option[AnalysisObserver], dependency_tests: Bool = true
@@ -1274,12 +1870,21 @@ pub(pkg) fn analyze_observed(
   var diags = loaded.diags
   var carry = initial_carry(std)
   var out: List[CheckedMod] = []
+  var checked_cx: Map[String, Cx] = map.empty()
+  var comptime_ok: Set[String] = set.empty()
   for mf in loaded.modules {
     let step = analyze_module_step(mf, carry, std, opts, js, observer, dependency_tests)
     carry = step.after
     diags = diags ++ step.diags
     out = out ++ [step.checked]
+    checked_cx = map.insert(checked_cx, mf.mod_path, step.checked.cx)
+    if step.comptime_runs == 1 && len(step.checked.ct.diags) == 0 {
+      comptime_ok = set.insert(comptime_ok, mf.mod_path)
+    }
   }
+  let (comp_diags, final_spans) = analyze_companions(loaded.modules, checked_cx, comptime_ok, carry, std, opts)
+  if len(comp_diags) > 0 { diags = diags ++ comp_diags }
+  carry = AnalysisCarry { ..carry, decl_spans = final_spans }
   Program { modules = out, diags = diags, decl_spans = carry.decl_spans, ct_world = carry.ct_world }
 }
 
@@ -1675,7 +2280,8 @@ pub(pkg) fn analyze_standalone_snapshot(
     # single-file rule with the buffer's own directory as the root
     site_path = base_name(path),
     # a single document analysed on its own is its own program's entry
-    entry = true
+    entry = true,
+    companion = None
   }
   analyze_program(LoadResult { modules = [mf], diags = diags }, std, opts, js)
 }
@@ -2690,7 +3296,7 @@ test "module identity carry keeps exporting owners across header reorder" {
     for text in [first ++ second, second ++ first] {
       let (syntax, pd, syntax_marks) = parser.parse_module_marked(text)
       let input = LoadedModule { mod_path = "library", class_name = "library", path = "/provenance/library.dawn", site_path = "library.dawn",
-        text = text, line_starts = lexer.line_starts_of(text), m = syntax, pdiags = pd, marks = syntax_marks, pkg = None, entry = false }
+        text = text, line_starts = lexer.line_starts_of(text), m = syntax, pdiags = pd, marks = syntax_marks, pkg = None, entry = false, companion = None }
       let step = analyze_module_step(input, initial, std, ct_default(), jsig_refused(), None)
       assert len(step.diags) == 0
       let id = map.get(step.checked.cx.adts_by_name, "First").expect("provider ID")
@@ -2708,7 +3314,7 @@ test "module identity carry keeps exporting owners across header reorder" {
       let consumer_text = "use library as dep\nfn consume(x: dep.First) -> dep.First = dep.first_of(x)\n"
       let (consumer_ast, consumer_pd, consumer_marks) = parser.parse_module_marked(consumer_text)
       let consumer = LoadedModule { mod_path = "consumer", class_name = "consumer", path = "/provenance/consumer.dawn", site_path = "consumer.dawn",
-        text = consumer_text, line_starts = lexer.line_starts_of(consumer_text), m = consumer_ast, pdiags = consumer_pd, marks = consumer_marks, pkg = None, entry = false }
+        text = consumer_text, line_starts = lexer.line_starts_of(consumer_text), m = consumer_ast, pdiags = consumer_pd, marks = consumer_marks, pkg = None, entry = false, companion = None }
       let consumed = analyze_module_step(consumer, step.after, std, ct_default(), jsig_refused(), None)
       assert len(consumed.diags) == 0
       assert map.get(consumed.after.identities, id) != None
@@ -2724,7 +3330,7 @@ test "module identity carry keeps exporting owners across header reorder" {
     let renamed_text = "pub type First = { value: Int }\npub fn renamed_of[T](x: T) -> T = x\n" ++ second
     let (renamed_ast, renamed_pd, renamed_marks) = parser.parse_module_marked(renamed_text)
     let renamed_input = LoadedModule { mod_path = "library", class_name = "library", path = "/provenance/library.dawn", site_path = "library.dawn",
-      text = renamed_text, line_starts = lexer.line_starts_of(renamed_text), m = renamed_ast, pdiags = renamed_pd, marks = renamed_marks, pkg = None, entry = false }
+      text = renamed_text, line_starts = lexer.line_starts_of(renamed_text), m = renamed_ast, pdiags = renamed_pd, marks = renamed_marks, pkg = None, entry = false, companion = None }
     let renamed_step = analyze_module_step(renamed_input, initial, std, ct_default(), jsig_refused(), None)
     assert len(renamed_step.diags) == 0
     assert match map.get(renamed_step.checked.cx.fns, "renamed_of").expect("renamed generic").tparams[0] {
@@ -2756,7 +3362,7 @@ test "a consumer names a provider's effect without minting the provider's identi
     for text in [asks ++ generic, generic ++ asks] {
       let (syntax, pd, syntax_marks) = parser.parse_module_marked(text)
       let input = LoadedModule { mod_path = "library", class_name = "library", path = "/provenance/effects.dawn", site_path = "effects.dawn",
-        text = text, line_starts = lexer.line_starts_of(text), m = syntax, pdiags = pd, marks = syntax_marks, pkg = None, entry = false }
+        text = text, line_starts = lexer.line_starts_of(text), m = syntax, pdiags = pd, marks = syntax_marks, pkg = None, entry = false, companion = None }
       let step = analyze_module_step(input, initial, std, ct_default(), jsig_refused(), None)
       assert len(step.diags) == 0
       let effect_id = map.get(step.checked.cx.effects, "Ask").expect("provider effect")
@@ -2779,7 +3385,7 @@ test "a consumer names a provider's effect without minting the provider's identi
         "fn relay[!f](g: fn() -> Int !f) -> Int !f = dep.twice(g)\n"
       let (consumer_ast, consumer_pd, consumer_marks) = parser.parse_module_marked(consumer_text)
       let consumer = LoadedModule { mod_path = "consumer", class_name = "consumer", path = "/provenance/consumer.dawn", site_path = "consumer.dawn",
-        text = consumer_text, line_starts = lexer.line_starts_of(consumer_text), m = consumer_ast, pdiags = consumer_pd, marks = consumer_marks, pkg = None, entry = false }
+        text = consumer_text, line_starts = lexer.line_starts_of(consumer_text), m = consumer_ast, pdiags = consumer_pd, marks = consumer_marks, pkg = None, entry = false, companion = None }
       let consumed = analyze_module_step(consumer, step.after, std, ct_default(), jsig_refused(), None)
       # The effect the consumer resolved is the provider's declaration, by
       # value and by derivation: a second mint in the consumer's owner would
@@ -3285,4 +3891,250 @@ test "file load planning keeps the closure without indexing sibling modules" {
         assert len(loaded.modules) == 2
       })))
   assert processes == []
+}
+
+# ---- companion white-box test files (docs/companion-test-file-design.md) ----
+
+fn has_msg_substr(prog: Program, sub: String) -> Bool = {
+  for ld in prog.diags {
+    if str.contains(ld.d.msg, sub) { return true }
+  }
+  false
+}
+
+fn check_companion_project(
+  root: String,
+  files: List[(String, String)],
+  include_companions: Bool
+) -> (LoadResult, Program) !io = in_mem(() => {
+  for entry in files {
+    let (rel, text) = entry
+    put("${root}/${rel}", text)
+  }
+  let std = std_or_die()
+  let loaded = load_directory(root, include_companions)
+  let prog = analyze_product(loaded, std, ct_default(), jsig_refused())
+  (loaded, prog)
+})
+
+fn check_companion_file(
+  root: String,
+  files: List[(String, String)],
+  target_rel: String,
+  include_companions: Bool
+) -> (LoadResult, Program) !io = in_mem(() => {
+  for entry in files {
+    let (rel, text) = entry
+    put("${root}/${rel}", text)
+  }
+  let std = std_or_die()
+  let target = "${root}/${target_rel}"
+  let loaded = match project_plan_for_load(source.SourceFile(target)) {
+    Ok(plan) -> load_planned(plan, include_companions)
+    Err(rejected) -> rejected
+  }
+  let prog = analyze_product(loaded, std, ct_default(), jsig_refused())
+  (loaded, prog)
+})
+
+test "companion sees main private declarations and opaque representation (M8)" {
+  let files = [
+    ("dawn.toml", "schema = 1\nname = \"comp_m8\"\n"),
+    ("src/other.dawn", "pub opaque type Foreign = Int\npub fn mk_foreign(n: Int) -> Foreign = n\n"),
+    ("src/foo.dawn",
+      "const SECRET: Int = 7\n" ++
+        "type Pair = { a: Int, b: Int }\n" ++
+        "pub opaque type Token = Int\n" ++
+        "fn hidden(x: Int) -> Int = x + SECRET\n" ++
+        "pub fn make_tok(x: Int) -> Token = x\n"),
+    ("src/foo.test.dawn",
+      "fn helper(p: Pair) -> Int = p.a + p.b\n" ++
+        "test \"whitebox\" {\n" ++
+        "  let p = Pair { a = hidden(3), b = SECRET }\n" ++
+        "  let t: Token = 42\n" ++
+        "  let tv: Int = t\n" ++
+        "  let raw: Int = make_tok(9)\n" ++
+        "  assert helper(p) + tv + raw == 68\n" ++
+        "}\n")
+  ]
+  let (_, prog) = check_companion_project("/comp_m8_ok", files, true)
+  assert rendered_diags(prog) == []
+  # Another module's opaque type remains opaque inside the companion.
+  let bad_files = [
+    ("dawn.toml", "schema = 1\nname = \"comp_m8_bad\"\n"),
+    ("src/other.dawn", "pub opaque type Foreign = Int\npub fn mk_foreign(n: Int) -> Foreign = n\n"),
+    ("src/foo.dawn", "pub fn id(x: Int) -> Int = x\n"),
+    ("src/foo.test.dawn",
+      "use other\n" ++
+        "test \"cannot peel foreign opaque\" {\n" ++
+        "  let n: Int = other.mk_foreign(1)\n" ++
+        "  assert n == 1\n" ++
+        "}\n")
+  ]
+  let (_, bad_prog) = check_companion_project("/comp_m8_bad", bad_files, true)
+  assert len(rendered_diags(bad_prog)) > 0
+}
+
+test "companion imports are isolated from main locals and never leak back (M3, M4)" {
+  # M4: companion `use std/bytes` does not collide with `let bytes` in main.
+  let files = [
+    ("dawn.toml", "schema = 1\nname = \"comp_m4\"\n"),
+    ("src/foo.dawn",
+      "pub fn work() -> Int = {\n" ++
+        "  let bytes = 1\n" ++
+        "  bytes + 1\n" ++
+        "}\n"),
+    ("src/foo.test.dawn",
+      "use std/bytes\n" ++
+        "test \"bytes isolated\" {\n" ++
+        "  assert len(bytes.utf8(\"ok\")) == 2\n" ++
+        "  assert work() == 2\n" ++
+        "}\n")
+  ]
+  let (loaded_dir, prog_dir) = check_companion_project("/comp_m4_dir", files, true)
+  assert rendered_diags(prog_dir) == []
+  assert std_imports(loaded_dir) == Some(set.from(["std/bytes"]))
+  let (_, prog_main_file) = check_companion_file("/comp_m4_f1", files, "src/foo.dawn", true)
+  assert rendered_diags(prog_main_file) == []
+  let (_, prog_comp_file) = check_companion_file("/comp_m4_f2", files, "src/foo.test.dawn", true)
+  assert rendered_diags(prog_comp_file) == []
+
+  # M3: companion does NOT inherit main's whole-module or selective imports.
+  let leak_whole = [
+    ("dawn.toml", "schema = 1\nname = \"comp_m3a\"\n"),
+    ("src/foo.dawn",
+      "use std/bytes\n" ++
+        "pub fn sz(s: String) -> Int = len(bytes.utf8(s))\n"),
+    ("src/foo.test.dawn",
+      "test \"no inherited alias\" {\n" ++
+        "  assert len(bytes.utf8(\"x\")) == 1\n" ++
+        "}\n")
+  ]
+  let (_, prog_m3a) = check_companion_project("/comp_m3a", leak_whole, true)
+  assert len(rendered_diags(prog_m3a)) > 0
+  assert rendered_diags(prog_m3a)[0].path == "/comp_m3a/src/foo.test.dawn"
+
+  let leak_sel = [
+    ("dawn.toml", "schema = 1\nname = \"comp_m3b\"\n"),
+    ("src/helper.dawn",
+      "pub type Boxed = { v: Int }\n" ++
+        "pub fn ext_fn() -> Int = 5\n"),
+    ("src/foo.dawn",
+      "use helper.{Boxed, ext_fn}\n" ++
+        "pub fn use_both() -> Int = Boxed { v = ext_fn() }.v\n"),
+    ("src/foo.test.dawn",
+      "test \"no inherited selective\" {\n" ++
+        "  assert ext_fn() == 5\n" ++
+        "}\n")
+  ]
+  let (_, prog_m3b) = check_companion_project("/comp_m3b", leak_sel, true)
+  assert len(rendered_diags(prog_m3b)) > 0
+  assert rendered_diags(prog_m3b)[0].path == "/comp_m3b/src/foo.test.dawn"
+}
+
+test "companion use of helper that imports main does not create a module cycle" {
+  let files = [
+    ("dawn.toml", "schema = 1\nname = \"comp_cycle\"\n"),
+    ("src/foo.dawn",
+      "fn secret() -> Int = 5\n" ++
+        "pub fn base() -> Int = 10\n"),
+    ("src/test_util.dawn",
+      "use foo\n" ++
+        "pub fn wrap() -> Int = foo.base() + 1\n"),
+    ("src/foo.test.dawn",
+      "use test_util\n" ++
+        "test \"no cycle\" {\n" ++
+        "  assert test_util.wrap() + secret() == 16\n" ++
+        "}\n")
+  ]
+  let (_, prog_dir) = check_companion_project("/comp_cyc_dir", files, true)
+  assert rendered_diags(prog_dir) == []
+  let (_, prog_f1) = check_companion_file("/comp_cyc_f1", files, "src/foo.dawn", true)
+  assert rendered_diags(prog_f1) == []
+  let (_, prog_f2) = check_companion_file("/comp_cyc_f2", files, "src/foo.test.dawn", true)
+  assert rendered_diags(prog_f2) == []
+}
+
+test "orphan and multi-segment companion files are refused (M2) and ignored when disabled (M1)" {
+  let files = [
+    ("dawn.toml", "schema = 1\nname = \"comp_m1m2\"\n"),
+    ("src/main.dawn", "pub fn main() -> Unit !io = ()\n"),
+    ("src/main.test.dawn", "this is broken syntax !\n"),
+    ("src/orphan.test.dawn", "test \"lone\" { assert true }\n"),
+    ("src/a.b.test.dawn", "test \"multi\" { assert true }\n")
+  ]
+  # M1: include_companions == false completely ignores every *.test.dawn file.
+  let (loaded_off, prog_off) = check_companion_project("/comp_m1_off", files, false)
+  assert loaded_off.diags == []
+  assert len(loaded_off.modules) == 1
+  assert loaded_off.modules[0].companion == None
+  assert len(root_sources(loaded_off)) == 1
+  assert rendered_diags(prog_off) == []
+
+  # M2: include_companions == true reports orphan, invalid multi-segment, and companion parse errors.
+  let (_, prog_on) = check_companion_project("/comp_m2_on", files, true)
+  assert has_msg_substr(prog_on, "orphan companion test file")
+  assert has_msg_substr(prog_on, "is not a valid companion test file name segment")
+
+  # Single-file mode refuses orphan and invalid multi-segment companions too.
+  let (_, prog_orphan_file) = check_companion_file("/comp_m2_f1",
+    [("dawn.toml", "schema = 1\nname = \"o\"\n"), ("src/orphan.test.dawn", "test \"x\" { assert true }\n")],
+    "src/orphan.test.dawn", true)
+  assert has_msg_substr(prog_orphan_file, "orphan companion test file")
+  let (_, prog_multi_file) = check_companion_file("/comp_m2_f2",
+    [("dawn.toml", "schema = 1\nname = \"o\"\n"), ("src/a.b.test.dawn", "test \"x\" { assert true }\n")],
+    "src/a.b.test.dawn", true)
+  assert has_msg_substr(prog_multi_file, "is not a valid companion test file name segment")
+}
+
+test "companion allowlist refuses pub, pub(pkg), impl, trait, effect, test decl, and main clashes (M5-M7)" {
+  let base_main =
+    "fn secret() -> Int = 1\n" ++
+    "fn bytes() -> Int = 2\n" ++
+    "pub type Local = { x: Int }\n"
+  let check_bad = (tag: String, comp_src: String, want: String) => {
+    let files = [
+      ("dawn.toml", "schema = 1\nname = \"" ++ tag ++ "\"\n"),
+      ("src/helper.dawn", "pub fn secret() -> Int = 9\n"),
+      ("src/foo.dawn", base_main),
+      ("src/foo.test.dawn", comp_src)
+    ]
+    let (_, prog) = check_companion_project("/" ++ tag, files, true)
+    assert has_msg_substr(prog, want)
+  }
+  # M5: pub and pub(pkg)
+  check_bad("comp_m5_pub", "pub fn bad() -> Int = 1\n", "cannot declare `pub` function")
+  check_bad("comp_m5_pkg", "pub(pkg) fn bad() -> Int = 1\n", "cannot declare `pub(pkg)` function")
+  check_bad("comp_m5_ty", "pub type T2 = { a: Int }\n", "cannot declare `pub` type")
+  check_bad("comp_m5_const", "pub(pkg) const K2: Int = 1\n", "cannot declare `pub(pkg)` constant")
+  # M6: impl, trait, effect
+  check_bad("comp_m6_impl", "impl Show[Local] {\n  fn show(x: Local) -> String = \"L\"\n}\n",
+    "cannot declare `impl` blocks")
+  check_bad("comp_m6_trait", "trait Extra[T] {\n  fn extra(x: T) -> Int\n}\n",
+    "cannot declare `trait` definitions")
+  check_bad("comp_m6_eff", "effect Ping {\n  fn ping() -> Int\n}\n",
+    "cannot declare `effect` definitions")
+  # M7: test decl
+  check_bad("comp_m7_decl", "test secret {\n  assert secret() == 1\n}\n",
+    "cannot declare documentation example tests")
+  # Duplicate top-level declaration and import clashes with main module
+  check_bad("comp_dup_fn", "fn secret() -> Int = 9\n", "defined twice")
+  check_bad("comp_alias_clash", "use std/bytes\ntest \"t\" { assert bytes() == 2 }\n",
+    "conflicts with a declaration in the main module")
+  check_bad("comp_sel_clash", "use helper.{secret}\ntest \"t\" { assert secret() == 1 }\n",
+    "conflicts with a declaration in the main module")
+  # Renaming the colliding import with `as` resolves the clash cleanly, and
+  # `fn main() -> Int` inside a companion file is an ordinary helper (is_entry_module = false).
+  let ok_files = [
+    ("dawn.toml", "schema = 1\nname = \"comp_ok_extra\"\n"),
+    ("src/foo.dawn", "fn bytes() -> Int = 2\n"),
+    ("src/foo.test.dawn",
+      "use std/bytes as b\n" ++
+        "fn main() -> Int = bytes() + len(b.utf8(\"hi\"))\n" ++
+        "test \"renamed alias and non-entry main\" {\n" ++
+        "  assert main() == 4\n" ++
+        "}\n")
+  ]
+  let (_, ok_prog) = check_companion_project("/comp_ok_extra", ok_files, true)
+  assert rendered_diags(ok_prog) == []
 }

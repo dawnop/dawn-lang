@@ -111,6 +111,7 @@ use check/tast_positions
 use check/import_use
 use check/selfrec
 use check/decltests
+use check/companion
 use check/passes.{
   seed_prelude, pass_java_uses, pass_imports, pass_type_shells, pass_ctor_fields,
   pass_effects, pass_resolve_aliases, pass_register_traits, pass_register_impls,
@@ -17139,6 +17140,39 @@ fn no_tfun() -> Option[TFun] = None
 ## trait defaults, tests.
 pub(pkg) fn check_module(cx: Cx, m: Module, env: Map[String, ModExports], tests: Bool = true) -> (Cx, TModule) !io =
   check_module_bodies(check_module_headers(cx, m, env, tests))
+
+## Check a sibling companion white-box test file (`foo.test.dawn`,
+## docs/companion-test-file-design.md) against its main module's post-check
+## context. The child context sees all declarations and `opaque type`
+## representations of the main module, isolates its own `use` table completely,
+## refuses forbidden declarations (`pub`, `pub(pkg)`, `impl`, `trait`, `effect`,
+## `test decl`), and never writes back to the main module's exports or impls.
+pub(pkg) fn check_companion_module(base_cx: Cx, m: Module, env: Map[String, ModExports]) -> (Cx, TModule) !io = {
+  let prep = companion.prepare_companion(base_cx, m, env)
+  var cx1 = Cx { ..prep.cx, record_ty_spans = false }
+  let cm = prep.m
+  cx1 = pass_java_uses(cx1, cm)
+  cx1 = pass_imports(cx1, cm, env)
+  let (cxa, shells) = pass_type_shells(cx1, cm)
+  cx1 = pass_ctor_fields(cxa, cm, shells)
+  cx1 = pass_resolve_aliases(cx1)
+  cx1 = Cx { ..cx1, adts = data_capture.settle_owned(cx1.adts, cx1.owner_class), summaries_pending = false }
+  cx1 = discharge_capture_obligations(cx1)
+  let (cxb, impl_sigs) = pass_register_impls(cx1, cm, shells)
+  let (cxc, sigs) = pass_fn_signatures(cxb, cm)
+  let (cxd, const_tys) = pass_const_decls(cxc, cm)
+  cx1 = leave_decl_owner(cxd)
+  check_module_bodies(ModuleHeaders {
+    syntax = cm,
+    cx = cx1,
+    sigs = sigs,
+    impl_sigs = impl_sigs,
+    const_tys = const_tys,
+    check_tests = true,
+    recovered = false,
+    damaged = set.empty()
+  })
+}
 
 ## A same-revision stage product. Syntax and the header tables travel
 ## together; this is not permission to reuse headers in a different environment.
