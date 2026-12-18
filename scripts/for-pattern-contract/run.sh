@@ -16,13 +16,43 @@ export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/for-pattern-contract"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+
+dawnc="${DAWNC_BIN:-}"
+passthrough_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "for-pattern-contract: --dawnc requires a path" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "for-pattern-contract: --dawnc requires a path" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      passthrough_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  dawn="$dawnc"
+else
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+fi
 
 # shellcheck source=scripts/mutant-coverage/shard.sh
 source "$root/scripts/mutant-coverage/shard.sh"
 # shellcheck source=scripts/syntax-pool/phase.sh
 source "$root/scripts/syntax-pool/phase.sh"
-shard_parse "$@"
+shard_parse "${passthrough_args[@]}"
 syntax_phase_parse "${shard_rest[@]}"
 shard_rest=("${syntax_phase_rest[@]}")
 if [ "${#shard_rest[@]}" -gt 0 ]; then
@@ -56,9 +86,15 @@ fail() {
   exit 1
 }
 
-for command in java python3 timeout; do
-  command -v "$command" > /dev/null || fail "missing required command: $command"
-done
+if [ -n "$dawnc" ]; then
+  for command in python3 timeout "${CC:-cc}"; do
+    command -v "$command" > /dev/null || fail "missing required command: $command"
+  done
+else
+  for command in java python3 timeout; do
+    command -v "$command" > /dev/null || fail "missing required command: $command"
+  done
+fi
 
 ASSERT_SYNTAX='for headers reuse the complete recursive pattern grammar'
 ASSERT_IRREFUTABLE='refutable for patterns are rejected rather than filtered'
@@ -197,7 +233,7 @@ fi
 java_bin="${DAWN_SYNTAX_POOL_JAVA:-java}"
 compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
 use_direct_jar=0
-if [ -z "${DAWN_BIN:-}" ]; then
+if [ -z "$dawnc" ] && [ -z "${DAWN_BIN:-}" ]; then
   if [ -z "${DAWN_SYNTAX_POOL_JAVA:-}" ]; then
     "$dawn" --version > /dev/null
     java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")"
@@ -207,8 +243,91 @@ if [ -z "${DAWN_BIN:-}" ]; then
   fi
 fi
 
+build_native_compiler() {
+  local source=$1 output=$2 label=$3
+  local c_dir="$output.units"
+  rm -rf "$c_dir"
+  python3 - "$source/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+  if ! "$dawnc" emitc "$source/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
+      > "$work/$label-build.out" 2>&1; then
+    cat "$work/$label-build.out" >&2
+    fail "$label compiler did not emit C"
+  fi
+  if ! python3 - "$c_dir" "$root/runtime/c" "$output" >> "$work/$label-build.out" 2>&1 <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+units_dir = Path(sys.argv[1])
+rt_dir = Path(sys.argv[2])
+out_bin = sys.argv[3]
+cc = os.environ.get("CC") or "cc"
+raw_jobs = os.environ.get("CC_JOBS")
+if raw_jobs:
+    jobs = max(1, int(raw_jobs))
+else:
+    avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    jobs = max(1, min(avail, 4))
+
+srcs = sorted(units_dir.glob("tu*.c"))
+if not srcs:
+    srcs = [units_dir / "main.c"]
+srcs.append(rt_dir / "dawn_rt.c")
+
+flags = [
+    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+    "-I", str(units_dir), "-I", str(rt_dir),
+]
+
+with tempfile.TemporaryDirectory(prefix="dawn-for-pattern-cc-") as objdir:
+    items = [(p.stat().st_size, idx, str(p), os.path.join(objdir, f"{idx:03d}.o"))
+             for idx, p in enumerate(srcs)]
+
+    def compile_one(item):
+        _, _, src, obj = item
+        return subprocess.run([cc] + flags + ["-c", src, "-o", obj]).returncode
+
+    with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as pool:
+        rcs = list(pool.map(compile_one, sorted(items, reverse=True)))
+    for rc in rcs:
+        if rc != 0:
+            sys.exit(rc)
+
+    objs = [obj for _, _, _, obj in sorted(items, key=lambda item: item[1])]
+    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
+    sys.exit(link.returncode)
+PY
+  then
+    cat "$work/$label-build.out" >&2
+    fail "$label compiler did not compile"
+  fi
+  "$output" --version > /dev/null ||
+    fail "$label compiler did not initialize"
+}
+
 build_compiler() {
   local source=$1 output=$2 label=$3
+  if [ -n "$dawnc" ]; then
+    build_native_compiler "$source" "$output" "$label"
+    return
+  fi
   if [ "$use_direct_jar" = 1 ]; then
     if ! DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" \
         -jar "$root/build/dawn-selfhost.jar" build "$source" -o "$output" \
@@ -234,20 +353,39 @@ record_status() {
 
 capture_parse() {
   local jar=$1 source=$2 output=$3
-  record_status "$output" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" __parse "$source" \
-    > "$output" 2>&1
+  if [ -n "$dawnc" ]; then
+    record_status "$output" timeout --kill-after=5s 30s "$jar" __parse "$source" \
+      > "$output" 2>&1
+  else
+    record_status "$output" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" __parse "$source" \
+      > "$output" 2>&1
+  fi
 }
 
 capture_diagnostics() {
   local jar=$1 source=$2 output=$3
-  record_status "$output" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" __check "$source" \
-    > "$output.raw" 2>&1
+  if [ -n "$dawnc" ]; then
+    record_status "$output" timeout --kill-after=5s 30s "$jar" __check "$source" \
+      > "$output.raw" 2>&1
+  else
+    record_status "$output" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" __check "$source" \
+      > "$output.raw" 2>&1
+  fi
   grep '^D' "$output.raw" > "$output" || true
 }
 
 run_lower_dump() {
   local jar=$1 dump_dir=$2 source=$3
-  if [ "${DAWN_SYNTAX_POOL_STD_EMBEDDED:-0}" = 1 ]; then
+  if [ -n "$dawnc" ]; then
+    if [ "${DAWN_SYNTAX_POOL_STD_EMBEDDED:-0}" = 1 ]; then
+      (
+        unset DAWN_STD
+        exec timeout --kill-after=5s 45s "$jar" __lower --dump "$dump_dir" "$source"
+      )
+    else
+      timeout --kill-after=5s 45s "$jar" __lower --std "$root/std" --dump "$dump_dir" "$source"
+    fi
+  elif [ "${DAWN_SYNTAX_POOL_STD_EMBEDDED:-0}" = 1 ]; then
     (
       unset DAWN_STD
       exec timeout --kill-after=5s 45s "$java_bin" "${compiler_jvm_opts[@]}" \
@@ -281,8 +419,13 @@ syntax_ok() {
   [ "$(grep -Fc 'PQual q.Only ' "$output/parse.out")" -eq 1 ] || return 1
   [ "$(grep -Fc 'POr nalts=2' "$output/parse.out")" -eq 1 ] || return 1
   cp "$syntax" "$output/syntax_fmt.dawn"
-  record_status "$output/fmt.out" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" \
-    fmt "$output/syntax_fmt.dawn" --check > "$output/fmt.out" 2>&1 || return 1
+  if [ -n "$dawnc" ]; then
+    record_status "$output/fmt.out" timeout --kill-after=5s 30s "$jar" \
+      fmt "$output/syntax_fmt.dawn" --check > "$output/fmt.out" 2>&1 || return 1
+  else
+    record_status "$output/fmt.out" timeout --kill-after=5s 30s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" \
+      fmt "$output/syntax_fmt.dawn" --check > "$output/fmt.out" 2>&1 || return 1
+  fi
   cat > "$output/legacy.dawn" <<'EOF'
 fn legacy(xs: List[Int]) -> Unit = { for value in xs { let _ = value } }
 EOF
@@ -338,7 +481,14 @@ probe_compiler() {
     printf 'ASSERT: %s\n' "$ASSERT_BOTTOM" >> "$output/assertions.raw"
   fi
 
-  if ! record_status "$output/runtime" timeout --kill-after=5s 45s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" run "$runtime" \
+  if [ -n "$dawnc" ]; then
+    if ! record_status "$output/runtime" timeout --kill-after=5s 45s "$jar" run -O0 "$runtime" \
+        > "$output/runtime.out" 2> "$output/runtime.err" ||
+        ! cmp -s "$runtime_expected" "$output/runtime.out" ||
+        [ -s "$output/runtime.err" ]; then
+      printf 'ASSERT: %s\n' "$ASSERT_BINDINGS" >> "$output/assertions.raw"
+    fi
+  elif ! record_status "$output/runtime" timeout --kill-after=5s 45s "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar" run "$runtime" \
       > "$output/runtime.out" 2> "$output/runtime.err" ||
       ! cmp -s "$runtime_expected" "$output/runtime.out" ||
       [ -s "$output/runtime.err" ]; then
@@ -388,8 +538,13 @@ probe_compiler() {
   fi
 
   local lsp_status=0
-  python3 "$here/lsp.py" "$java_bin" "$jar" "$root" \
-    > "$output/lsp.out" 2> "$output/lsp.err" || lsp_status=$?
+  if [ -n "$dawnc" ]; then
+    python3 "$here/lsp.py" --native "$jar" "$root" \
+      > "$output/lsp.out" 2> "$output/lsp.err" || lsp_status=$?
+  else
+    python3 "$here/lsp.py" "$java_bin" "$jar" "$root" \
+      > "$output/lsp.out" 2> "$output/lsp.err" || lsp_status=$?
+  fi
   printf '%s\n' "$lsp_status" > "$output/lsp.rc"
   grep '^ASSERT: ' "$output/lsp.out" >> "$output/assertions.raw" || true
   if [ "$lsp_status" -ne 0 ] && ! grep -q '^ASSERT: ' "$output/lsp.out"; then
@@ -430,8 +585,12 @@ dump_probe() {
 }
 
 if [ "$syntax_phase" != case ]; then
-observed="$work/observed.jar"
-build_compiler "$root/selfhost" "$observed" observed
+if [ -n "$dawnc" ]; then
+  observed="$dawnc"
+else
+  observed="$work/observed.jar"
+  build_compiler "$root/selfhost" "$observed" observed
+fi
 probe_compiler "$observed" "$work/observed"
 [ "$(cat "$work/observed/probe.complete" 2> /dev/null || true)" = complete ] ||
   fail "observed compiler probe did not run the complete assertion set"
@@ -458,8 +617,12 @@ expect_mutant_red() {
     fail "$name executable target disagrees with matrix.tsv"
   cmp -s "$root/selfhost/$relative" "$mutant/selfhost/$relative" &&
     fail "$name did not change production source"
-  build_compiler "$mutant/selfhost" "$mutant/compiler.jar" "$name"
-  probe_compiler "$mutant/compiler.jar" "$mutant/probe"
+  local artifact="$mutant/compiler.jar"
+  if [ -n "$dawnc" ]; then
+    artifact="$mutant/compiler"
+  fi
+  build_compiler "$mutant/selfhost" "$artifact" "$name"
+  probe_compiler "$artifact" "$mutant/probe"
   [ "$(cat "$mutant/probe/probe.complete" 2> /dev/null || true)" = complete ] ||
     fail "$name probe did not run the complete assertion set"
   printf 'ASSERT: %s\n' "$owner" > "$mutant/assert.expected"
