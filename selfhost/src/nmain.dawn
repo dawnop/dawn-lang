@@ -45,16 +45,24 @@ use check/classmeta.{MetadataError}
 use driver/jmetadata
 use front/ast.{module_java_uses}
 use driver/analyze.{
-  Program, LocDiag, LoadResult, project_plan_for_load, load_planned, is_companion_file,
+  Program, LocDiag, LoadResult, project_plan_for_load, load_planned, load_target, is_companion_file,
   std_dir_target, syntax_failure_diags, analyze_program, analyze_product,
   rendered_diags, dawn_files_under, std_imports, union_imports,
   own_module_paths
 }
+use driver/checkdump
 use driver/clifail.{fail_compile, fail_planner}
 use driver/fmtwrite
 use check/identity
 use check/tast.{TModule}
+use ir/core.{CModule, CMode}
+use ir/lower.{lower_module}
+use ir/coredump
+use ir/coresites
 use c/cdriver
+use c/unalias.{elim_module}
+use c/infer.{infer_modes, stamp_modes}
+use c/rc.{rc_module}
 use c/natives
 use compiler_plan/nativeplan
 use compiler_plan/nativeplan.{NativePackage}
@@ -62,6 +70,8 @@ use c/emitc
 use c/binfo
 use version.{VERSION}
 use front/fmt
+use front/lexer
+use front/lexdump
 use front/parser
 use front/astdump
 use doc
@@ -219,8 +229,7 @@ fn is_public_command(cmd: String) -> Bool =
     "add", "cache", "lsp", "parse", "version"])
 
 fn is_jvm_command(cmd: String) -> Bool =
-  one_of(cmd, ["lock", "lex", "__lex", "__parse", "emit", "emitrt", "__emit",
-    "__emitc", "__check", "__lower", "__marks"])
+  one_of(cmd, ["lock", "lex", "emit", "emitrt", "__emit", "__emitc", "__marks"])
 
 ## This query describes sources, including manifests with Java coordinates;
 ## it does not load a program or grant native Java compilation capabilities.
@@ -1646,7 +1655,22 @@ pub fn main() -> Unit !io =
   io.with_fs_real(() => io.with_proc_real(() => io.with_env_real(() =>
       io.with_exit_real(() => io.with_console_real(() => dispatch())))))
 
-## `parse <file>...`: the AST dump, byte for byte what `dawn parse` prints.
+## `__lex <file>...`: the token stream dump, byte for byte what `dawn __lex` prints.
+fn cmd_lex(files: List[String]) -> Unit !Fs !Console !io = {
+  for pth in files {
+    console_println("== " ++ pth ++ " ==")
+    match io.read_file(pth) {
+      Ok(text) -> {
+        let (toks, diags) = lexer.lex(text)
+        console_println(lexdump.render(toks, diags))
+      }
+      Err(e) -> panic("cannot read " ++ pth ++ ": " ++ e.message)
+    }
+  }
+}
+
+## `parse <file>...` and `__parse <file>...`: the AST dump, byte for byte what
+## `dawn parse` / `dawn __parse` prints.
 ## The dump code lives in front/ and knows no backend; this is the same loop
 ## as main.dawn's, so the two drivers cannot answer differently about a file
 ## (scripts/native-cli-diff.sh holds them to it over every tracked .dawn file).
@@ -1661,6 +1685,170 @@ fn cmd_parse(files: List[String]) -> Unit !Fs !Console !io = {
       }
       Err(e) -> panic("cannot read " ++ pth ++ ": " ++ e.message)
     }
+  }
+}
+
+## `__check [--std <dir>] <target>...`: the golden dump (driver/checkdump.dawn),
+## one block per target, exit 0 either way. Matches main.dawn's `run_checkdump`
+## for all pure-Dawn targets (using `jsig_refused` so `use java` is refused
+## without any JVM or Maven call).
+fn cmd_checkdump(rest: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
+  let (std_flag, targets) = check_args(rest)
+  let std = load_or_die(std_flag)
+  for t in targets {
+    console_println("== " ++ t ++ " ==")
+    let loaded = load_target(std, t, true)
+    let prog = analyze_program(loaded, std, ct_default(), jsig_refused())
+    console_print(checkdump.render(prog))
+  }
+}
+
+fn parse_lower_args(rest: List[String]) -> (Option[String], String, String, List[String]) = {
+  var std_flag: Option[String] = None
+  var dump_dir = ""
+  var sites_dir = ""
+  var targets: List[String] = []
+  var i = 0
+  while i < len(rest) {
+    if rest[i] == "--std" && i + 1 < len(rest) {
+      std_flag = Some(rest[i + 1])
+      i = i + 2
+    } else if rest[i] == "--dump" && i + 1 < len(rest) {
+      dump_dir = rest[i + 1]
+      i = i + 2
+    } else if rest[i] == "--sites" && i + 1 < len(rest) {
+      sites_dir = rest[i + 1]
+      i = i + 2
+    } else {
+      targets = targets ++ [rest[i]]
+      i = i + 1
+    }
+  }
+  (std_flag, dump_dir, sites_dir, targets)
+}
+
+## Force the lowered module so a panic happens inside catch_panic rather
+## than lazily afterwards.
+fn lower_size(m: CModule) -> Int = {
+  var n = 0
+  for f in m.fns {
+    n = n + len(f.params) + len(f.dicts) + 1
+  }
+  n + len(m.dicts)
+}
+
+fn write_lower_artifact(path: String, text: String) -> Unit !Fs !io =
+  match io.write_file(path, text) {
+    Ok(_u) -> ()
+    Err(e) -> panic("cannot write " ++ path ++ ": " ++ e.message)
+  }
+
+## `__lower [--std <dir>] [--dump <dir>] [--sites <dir>] <target>`:
+## lower every module of a pure-Dawn program to Core IR and optionally write
+## `.core` and `.sites` files, matching main.dawn's `run_lower` byte for byte.
+fn cmd_lower(rest: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
+  let (std_flag, dump_dir, sites_dir, targets) = parse_lower_args(rest)
+  if len(targets) != 1 {
+    return cli_error("__lower takes exactly one target")
+  }
+  let std = load_or_die(std_flag)
+  let t = targets[0]
+  let loaded = load_target(std, t)
+  let prog = analyze_program(loaded, std, ct_default(), jsig_refused())
+  if len(prog.diags) > 0 { return fail_compile(rendered_diags(prog)) }
+  let (adts, traits, impl_table, prog_fns) = cdriver.program_tables(std, prog.modules)
+
+  let dump_to = dump_dir
+  let dumping = dump_to != ""
+  var site_bases: Map[String, Map[String, Int]] = map.empty()
+  if sites_dir != "" {
+    for sm in std.mods {
+      let (cls, _cx, tm, _ct) = sm
+      site_bases = map.insert(site_bases, cls, coresites.decl_bases(tm))
+    }
+    for cm in prog.modules {
+      site_bases = map.insert(site_bases, cm.class_name, coresites.decl_bases(cm.tm))
+    }
+  }
+  let bases_all = site_bases
+  let listing = sites_dir != ""
+  let bases_of = (cls: String) => match map.get(bases_all, cls) {
+    Some(b) -> b
+    None -> map.empty()
+  }
+
+  fn one(cls: String, tm: TModule) -> CModule =
+    elim_module(lower_module(cls, tm, traits, impl_table, adts, prog_fns))
+
+  fn two(cls: String, core: CModule, modes: Map[(String, String), List[CMode]]) -> (Int, String, String) = {
+    let m = rc_module(stamp_modes(core, modes), modes)
+    let text = if dumping { coredump.render(adts, m) } else { "" }
+    let listed = if listing { coresites.render(m, bases_of(cls)) } else { "" }
+    (lower_size(m), text, listed)
+  }
+
+  var ok = 0
+  var bad = 0
+  var seen: Set[String] = set.empty()
+  var cores: List[(String, CModule)] = []
+  for sm in std.mods {
+    let (cls, _cx, tm, _ct) = sm
+    match catch_panic(() => one(cls, tm)) {
+      Ok(m) -> { cores = cores ++ [(cls, m)] }
+      Err(e) -> {
+        bad = bad + 1
+        if not set.has(seen, e.message) {
+          seen = set.insert(seen, e.message)
+          console_println("GAP  " ++ cls ++ ": " ++ e.message)
+        }
+      }
+    }
+  }
+  for cm in prog.modules {
+    match catch_panic(() => one(cm.class_name, cm.tm)) {
+      Ok(m) -> { cores = cores ++ [(cm.class_name, m)] }
+      Err(e) -> {
+        bad = bad + 1
+        if not set.has(seen, e.message) {
+          seen = set.insert(seen, e.message)
+          console_println("GAP  " ++ cm.class_name ++ ": " ++ e.message)
+        }
+      }
+    }
+  }
+  var bare: List[CModule] = []
+  for pr in cores {
+    let (_cls, m) = pr
+    bare = bare ++ [m]
+  }
+  let modes = infer_modes(bare)
+  for pr in cores {
+    let (cls, m) = pr
+    match catch_panic(() => two(cls, m, modes)) {
+      Ok(counted) -> {
+        let (_n, text, listed) = counted
+        if dumping {
+          write_lower_artifact(dump_to ++ "/" ++ join(str.split(cls, "/"), ".") ++ ".core", text)
+        }
+        if sites_dir != "" {
+          write_lower_artifact(sites_dir ++ "/" ++ join(str.split(cls, "/"), ".") ++ ".sites", listed)
+        }
+        ok = ok + 1
+      }
+      Err(e) -> {
+        bad = bad + 1
+        if not set.has(seen, e.message) {
+          seen = set.insert(seen, e.message)
+          console_println("GAP  " ++ cls ++ ": " ++ e.message)
+        }
+      }
+    }
+  }
+  console_println("")
+  console_println("lowered " ++ to_string(ok) ++ " module(s), " ++ to_string(bad) ++ " failed")
+  if bad > 0 {
+    let _ = io.exit(1)
+    ()
   }
 }
 
@@ -1703,8 +1891,14 @@ fn dispatch_argv(argv: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io =
           project = native_lsp_target_lease,
           ct = ct_lsp()
         })
-      } else if mode == "parse" {
+      } else if mode == "__lex" {
+        cmd_lex(rest)
+      } else if mode == "parse" || mode == "__parse" {
         cmd_parse(rest)
+      } else if mode == "__check" {
+        cmd_checkdump(rest)
+      } else if mode == "__lower" {
+        cmd_lower(rest)
       } else if mode == "version" {
         cmd_version(rest)
       } else if mode == "--version" || mode == "-V" {
@@ -1782,8 +1976,7 @@ test "public help and command errors finish before asking the host" {
 }
 
 test "native capabilities are refused by name without checking classpath entries" {
-  for cmd in ["lock", "lex", "__lex", "__parse", "emit", "emitrt", "__emit",
-    "__emitc", "__check", "__lower", "__marks"] {
+  for cmd in ["lock", "lex", "emit", "emitrt", "__emit", "__emitc", "__marks"] {
     assert cli_read(() => dispatch_argv([cmd]))
       == (Some(2), "error: " ++ cmd ++ " is not supported by the native compiler; " ++
           "use java -jar /path/to/dawn-selfhost.jar " ++ cmd ++ " ...\n", "")
@@ -1796,6 +1989,16 @@ test "native capabilities are refused by name without checking classpath entries
   assert cli_read(() => dispatch_argv(["build", "--target", "jvm"]))
     == (Some(2), "error: --target jvm is not supported by the native compiler; " ++
         "use java -jar /path/to/dawn-selfhost.jar build ...\n", "")
+}
+
+test "hidden dump subcommands stay out of usage and validate __lower arity" {
+  for cmd in ["__lex", "__parse", "__check", "__lower"] {
+    assert not str.contains(usage(), cmd)
+  }
+  for rest in [[], ["a.dawn", "b.dawn"]] {
+    assert cli_read(() => dispatch_argv(["__lower"] ++ rest))
+      == (Some(2), "error: __lower takes exactly one target\n", "")
+  }
 }
 
 test "source input query stays hidden and validates its own argument shape" {
@@ -2683,4 +2886,65 @@ test "native LSP keeps planner errors and permits a pure source plan" {
           }
         })))
   }
+}
+
+test "native __lex, __parse, __check and __lower run in memory with shared dump formats" {
+  let src_a = "fn helper(x: Int) -> Int = x + 1\npub fn main() -> Unit !io = println(to_string(helper(41)))\n"
+  let src_a_test = "test \"helper\" { assert helper(1) == 2 }\n"
+  let src_bad = "pub fn broken() -> Int = \"not an int\"\n"
+  let src_b = "fn hidden() -> Int = 1\n"
+  let src_b_test = "test \"bad_comp\" { let x: String = hidden() }\n"
+  var fs = memfs.empty("/w")
+  fs = memfs.put(fs, "/w/a.dawn", src_a)
+  fs = memfs.put(fs, "/w/a.test.dawn", src_a_test)
+  fs = memfs.put(fs, "/w/bad.dawn", src_bad)
+  fs = memfs.put(fs, "/w/b.dawn", src_b)
+  fs = memfs.put(fs, "/w/b.test.dawn", src_b_test)
+  let ((((lex_status, lex_log), _), _), _) = memfs.with_fs(fs, () =>
+      procmem.with_proc_table([], () =>
+          envmem.with_env_table("/w", [], () =>
+              consolemem.with_console_table(() =>
+                  exitmem.with_exit_capture(() => dispatch_argv(["__lex", "/w/a.dawn", "/w/bad.dawn"]))))))
+  assert lex_status == None
+  assert consolemem.err_text(lex_log) == ""
+  let (t1, d1) = lexer.lex(src_a)
+  let (t2, d2) = lexer.lex(src_bad)
+  assert consolemem.out_text(lex_log) ==
+    "== /w/a.dawn ==\n" ++ lexdump.render(t1, d1) ++ "\n== /w/bad.dawn ==\n" ++ lexdump.render(t2, d2) ++ "\n"
+
+  let ((((parse_status, parse_log), _), _), _) = memfs.with_fs(fs, () =>
+      procmem.with_proc_table([], () =>
+          envmem.with_env_table("/w", [], () =>
+              consolemem.with_console_table(() =>
+                  exitmem.with_exit_capture(() => dispatch_argv(["__parse", "/w/a.dawn", "/w/bad.dawn"]))))))
+  assert parse_status == None
+  assert consolemem.err_text(parse_log) == ""
+  let (m1, pd1) = parser.parse_module(src_a)
+  let (m2, pd2) = parser.parse_module(src_bad)
+  assert consolemem.out_text(parse_log) ==
+    "== /w/a.dawn ==\n" ++ astdump.render_module(m1, pd1) ++ "\n== /w/bad.dawn ==\n" ++ astdump.render_module(m2, pd2) ++ "\n"
+
+  let ((((chk_status, chk_log), _), _), _) = memfs.with_fs(fs, () =>
+      procmem.with_proc_table([], () =>
+          envmem.with_env_table("/w", [], () =>
+              consolemem.with_console_table(() =>
+                  exitmem.with_exit_capture(() => dispatch_argv(["__check", "/w/a.dawn", "/w/bad.dawn", "/w/b.dawn"]))))))
+  assert chk_status == None
+  assert consolemem.err_text(chk_log) == ""
+  let chk_out = consolemem.out_text(chk_log)
+  assert str.contains(chk_out, "== /w/a.dawn ==\nM\ta\nF\tfn main()")
+  assert str.contains(chk_out, "== /w/bad.dawn ==\nD\t/w/bad.dawn\t")
+  assert str.contains(chk_out, "== /w/b.dawn ==\nD\t/w/b.test.dawn\t")
+
+  let ((((low_status, low_log), _), _), fs_after) = memfs.with_fs(fs, () =>
+      procmem.with_proc_table([], () =>
+          envmem.with_env_table("/w", [], () =>
+              consolemem.with_console_table(() =>
+                  exitmem.with_exit_capture(() =>
+                      dispatch_argv(["__lower", "--dump", "/w/core", "--sites", "/w/sites", "/w/a.dawn"]))))))
+  assert low_status == None
+  assert consolemem.err_text(low_log) == ""
+  assert str.contains(consolemem.out_text(low_log), ", 0 failed\n")
+  assert memfs.text(fs_after, "/w/core/a.core") != None
+  assert memfs.text(fs_after, "/w/sites/a.sites") != None
 }
