@@ -20,7 +20,31 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  dawn="$dawnc"
+else
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/comptime-eval-closed-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -68,8 +92,29 @@ if section.count(old) != 1:
 path.write_text(text[:start] + section.replace(old, new) + text[end:])
 PY
 
-if "$dawn" test "$mutant" > "$work/mutant.out" 2>&1; then
-  fail "selfhost without the eval_closed barrier stayed green"
+if [ -n "$dawnc" ]; then
+  # Strip [java-deps] from the throwaway copy of selfhost/dawn.toml so the
+  # native driver can test the pure-Dawn ir/interp_test.dawn module directly.
+  python3 - "$mutant/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out, skipping = [], False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+  if "$dawn" test -O0 "$mutant/src/ir/interp_test.dawn" > "$work/mutant.out" 2>&1; then
+    fail "selfhost without the eval_closed barrier stayed green"
+  fi
+else
+  if "$dawn" test "$mutant" > "$work/mutant.out" 2>&1; then
+    fail "selfhost without the eval_closed barrier stayed green"
+  fi
 fi
 # the test's FAIL line, then the panic it let through, indented under it
 python3 - "$work/mutant.out" "$test_name" "$panic_text" <<'PY'
