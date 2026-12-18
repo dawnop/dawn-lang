@@ -13,11 +13,30 @@ os.environ["DAWN_SEED_CHAIN"] = "jar"
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+NATIVE_DRIVER_CONTRACT = ROOT / "scripts/native_driver_contract.py"
+NATIVE_SOURCE_TREE = ROOT / "scripts/native-source-tree.py"
+CC_UNITS = ROOT / "scripts/cc-units.sh"
+
+
+def resolve_native_driver(raw_dawnc):
+    candidate = Path(raw_dawnc)
+    if not candidate.is_absolute():
+        candidate = candidate if candidate.exists() else (ROOT / candidate)
+    probe = subprocess.run(
+        [sys.executable, "-B", str(NATIVE_DRIVER_CONTRACT), str(candidate)],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        sys.stderr.write(probe.stderr or probe.stdout)
+        raise SystemExit(2)
+    return probe.stdout.strip()
 
 
 def run(cmd, ok=True):
@@ -133,15 +152,56 @@ def mutant(work):
     print('PASS retain-dependency-tests mutant builds and turns both owning oracles red', flush=True)
 
 
+def mutant_native(work, dawnc):
+    tree = work / 'mutant'
+    native_entry = run([sys.executable, '-B', NATIVE_SOURCE_TREE, tree]).strip()
+    run([sys.executable, HERE / 'mutate.py', 'retain-dependency-tests', tree])
+    cdir = tree / 'c'
+    cdir.mkdir(parents=True, exist_ok=True)
+    mutant_bin = tree / 'dawnc-mutant'
+    run([dawnc, 'emitc', native_entry, '--split', cdir])
+    avail = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    cc_jobs = str(max(1, min(avail, 8)))
+    p = subprocess.run([str(CC_UNITS), '-o', str(mutant_bin), str(cdir)], cwd=ROOT, text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       env=dict(os.environ, CC_JOBS=cc_jobs))
+    assert p.returncode == 0, p.stdout
+    cmd = [mutant_bin]
+    app, dep, _ = fixture(work / 'mutant-fixture')
+    # The native emitter omits test bodies by construction; its owning red oracle
+    # is the test-only type error reaching analysis again in check and emitc.
+    (work / 'mutant-fixture/dep/src/lib.dawn').write_text(dep + 'test "type error" { let x: Int = "bad"\n  assert x == 0 }\n')
+    for mode in ('check', 'emitc'):
+        refusal(cmd + [mode, app], 'annotated type is Int but the initializer is String')
+    print('PASS retain-dependency-tests mutant builds natively and turns both native owning oracles red', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--native-host')
+    parser.add_argument('--dawnc', default=None)
     args = parser.parse_args()
+    if args.dawnc == '':
+        print('error: --dawnc requires a non-empty path', file=sys.stderr)
+        raise SystemExit(2)
+    dawnc = None
+    raw_dawnc = args.dawnc if args.dawnc is not None else os.environ.get('DAWNC_BIN', '')
+    if raw_dawnc and not args.native_host:
+        dawnc = resolve_native_driver(raw_dawnc)
+        os.environ.pop('DAWN_SEED_CHAIN', None)
+        os.environ.pop('DAWN_SEED', None)
+    elif args.dawnc is not None and args.native_host:
+        print('error: --dawnc cannot be combined with --native-host', file=sys.stderr)
+        raise SystemExit(2)
     with tempfile.TemporaryDirectory(prefix='dependency-tests-', dir=os.environ.get('TMPDIR')) as d:
         work = Path(d)
-        cmd = [args.native_host] if args.native_host else [ROOT / 'bin/dawn']
-        probe(work / 'fixture', cmd, bool(args.native_host))
-        if not args.native_host:
+        if args.native_host:
+            probe(work / 'fixture', [args.native_host], True)
+        elif dawnc:
+            probe(work / 'fixture', [dawnc], True)
+            mutant_native(work, dawnc)
+        else:
+            probe(work / 'fixture', [ROOT / 'bin/dawn'], False)
             mutant(work)
 
 

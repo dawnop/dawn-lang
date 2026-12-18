@@ -21,7 +21,36 @@ set -euo pipefail
 # JVM CLI regression oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
 
-cd "$(dirname "$0")/.."
+root="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: example-tests.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: example-tests.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: example-tests.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
+
+cd "$root"
 
 units=()
 for group in examples/*/; do
@@ -60,25 +89,59 @@ detect_jobs() {
   printf '%s\n' "$n"
 }
 
-root="$(pwd)"
 jobs="$(detect_jobs)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/example-tests.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
-./bin/dawn --version > /dev/null
-head_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn 2>/dev/null || true)"
-head_jar="$root/build/dawn-selfhost.jar"
+unit_uses_java() {
+  local u="$1"
+  if [ -d "$u" ]; then
+    if [ -f "$u/dawn.toml" ] && grep -Eq '^[[:space:]]*\[java-deps\]' "$u/dawn.toml"; then
+      return 0
+    fi
+    if [ -d "$u/src" ] && grep -Eqr '^[[:space:]]*use[[:space:]]+java[[:space:]]' "$u/src"; then
+      return 0
+    fi
+    return 1
+  fi
+  grep -Eq '^[[:space:]]*use[[:space:]]+java[[:space:]]' "$u"
+}
+
+run_units=("${units[@]}")
+skipped_java=()
+if [ -n "$dawnc" ]; then
+  run_units=()
+  for u in "${units[@]}"; do
+    if unit_uses_java "$u"; then
+      skipped_java+=("$u")
+    else
+      run_units+=("$u")
+    fi
+  done
+  if [ "${#run_units[@]}" -lt 10 ]; then
+    echo "FAIL: found only ${#run_units[@]} pure-Dawn example unit(s) under --dawnc" >&2
+    exit 1
+  fi
+fi
+
 head_cli=""
-if [ -n "$head_java" ] && [ -x "$head_java" ] && [ -f "$head_jar" ]; then
-  head_cli="$work/head-cli"
-  printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
-    "$root/std" "$head_java" "$head_jar" > "$head_cli"
-  chmod +x "$head_cli"
+if [ -z "$dawnc" ]; then
+  ./bin/dawn --version > /dev/null
+  head_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn 2>/dev/null || true)"
+  head_jar="$root/build/dawn-selfhost.jar"
+  if [ -n "$head_java" ] && [ -x "$head_java" ] && [ -f "$head_jar" ]; then
+    head_cli="$work/head-cli"
+    printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+      "$root/std" "$head_java" "$head_jar" > "$head_cli"
+    chmod +x "$head_cli"
+  fi
 fi
 
 run_unit() {
   local u="$1"
-  if [ -n "$head_cli" ]; then
+  if [ -n "$dawnc" ]; then
+    "$dawnc" test "$u"
+  elif [ -n "$head_cli" ]; then
     "$head_cli" test "$u"
   else
     ./bin/dawn test "$u"
@@ -86,8 +149,22 @@ run_unit() {
 }
 
 fail=0
-if [ "$jobs" -le 1 ] || [ "${#units[@]}" -le 1 ]; then
-  for u in "${units[@]}"; do
+if [ -n "$dawnc" ] && [ "${#skipped_java[@]}" -gt 0 ]; then
+  for u in "${skipped_java[@]}"; do
+    rc=0
+    "$dawnc" check "$u" > "$work/skip.out" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ] || ! grep -Fq '`use java` is not available in this compiler' "$work/skip.out"; then
+      cat "$work/skip.out" >&2
+      echo "FAIL: $u was classified as use-java but native check did not refuse it (rc=$rc)" >&2
+      fail=1
+    else
+      echo "SKIP (use java; native refusal verified): $u"
+    fi
+  done
+fi
+
+if [ "$jobs" -le 1 ] || [ "${#run_units[@]}" -le 1 ]; then
+  for u in "${run_units[@]}"; do
     echo "== $u"
     if ! run_unit "$u"; then
       fail=1
@@ -96,8 +173,8 @@ if [ "$jobs" -le 1 ] || [ "${#units[@]}" -le 1 ]; then
 else
   pool_pids=()
   pool_running=0
-  for idx in "${!units[@]}"; do
-    u="${units[$idx]}"
+  for idx in "${!run_units[@]}"; do
+    u="${run_units[$idx]}"
     while [ "$pool_running" -ge "$jobs" ]; do
       wait -n || true
       pool_running=$((pool_running - 1))
@@ -114,8 +191,8 @@ else
     wait "$pid" || true
   done
 
-  for idx in "${!units[@]}"; do
-    u="${units[$idx]}"
+  for idx in "${!run_units[@]}"; do
+    u="${run_units[$idx]}"
     echo "== $u"
     if [ -f "$work/$idx.out" ]; then
       cat "$work/$idx.out"
@@ -130,4 +207,8 @@ if [ "$fail" != 0 ]; then
   echo "FAIL: an example's test blocks did not pass" >&2
   exit 1
 fi
-echo "OK: ${#units[@]} example unit(s), every test block run"
+if [ -n "$dawnc" ]; then
+  echo "OK: ${#run_units[@]} native example unit(s) passed; ${#skipped_java[@]} use-java unit(s) skipped under --dawnc (${skipped_java[*]:-none})"
+else
+  echo "OK: ${#units[@]} example unit(s), every test block run"
+fi

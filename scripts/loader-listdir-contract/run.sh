@@ -2,6 +2,7 @@
 # A source directory the loader cannot list must not be taken for an empty one.
 #
 #   ./scripts/loader-listdir-contract/run.sh
+#   ./scripts/loader-listdir-contract/run.sh --dawnc <native dawnc>
 #
 # Its own gates.yml step, in the java-member-dispatch job (lsp-workspace, where
 # it first sat beside project-plan-contract, had no room for its ~55s).
@@ -35,7 +36,35 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/loader-listdir-contract"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
+
 work="$(mktemp -d)"
 trap 'chmod -R u+rwX "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
 
@@ -96,7 +125,13 @@ probe() {
   for cmd in check test doc build; do
     rc=0
     case "$cmd" in
-      build) "$@" build "$p" -o "$work/out.jar" > "$work/last.out" 2>&1 || rc=$? ;;
+      build)
+        if [ -n "$dawnc" ]; then
+          "$@" build "$p" -o "$work/out.bin" > "$work/last.out" 2>&1 || rc=$?
+        else
+          "$@" build "$p" -o "$work/out.jar" > "$work/last.out" 2>&1 || rc=$?
+        fi
+        ;;
       *) "$@" "$cmd" "$p" > "$work/last.out" 2>&1 || rc=$? ;;
     esac
     echo "unreadable $cmd exit nonzero = $([ "$rc" != 0 ] && echo true || echo false)" >> "$out"
@@ -126,13 +161,36 @@ private_compiler() { # name [mutation] -- a private selfhost jar, optionally mut
   CJAR="$dir/compiler.jar"
 }
 
+private_native_compiler() { # name [mutation] -- a private native dawnc, optionally mutated
+  local name="$1" mutation="${2:-}" dir="$work/build-$1" native_entry avail_cpus cc_jobs
+  rm -rf "$dir"
+  mkdir -p "$dir/c"
+  native_entry="$(python3 -B "$root/scripts/native-source-tree.py" "$dir/src")"
+  [ -z "$mutation" ] || python3 "$here/mutate.py" "$mutation" "$dir/src"
+  avail_cpus="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  cc_jobs="$avail_cpus"
+  [ "$cc_jobs" -lt 1 ] && cc_jobs=1
+  [ "$cc_jobs" -gt 8 ] && cc_jobs=8
+  if ! "$dawnc" emitc "$native_entry" --split "$dir/c" > "$dir/build.out" 2>&1 ||
+      ! CC="${CC:-cc}" CC_JOBS="$cc_jobs" "$root/scripts/cc-units.sh" -o "$dir/dawnc" "$dir/c" \
+      >> "$dir/build.out" 2>&1; then
+    cat "$dir/build.out" >&2
+    fail "$name private native selfhost did not compile"
+  fi
+  CBIN="$dir/dawnc"
+}
+
 jar_cmd() { # jar
   CMD=(env DAWN_SELFHOST_CP= java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$1")
 }
 
-private_compiler baseline
-jar_cmd "$CJAR"
-BASE_JAR="$CJAR"
+if [ -n "$dawnc" ]; then
+  CMD=("$dawnc")
+else
+  private_compiler baseline
+  jar_cmd "$CJAR"
+  BASE_JAR="$CJAR"
+fi
 probe "$work/base.out" "${CMD[@]}"
 cmp -s "$here/expected.txt" "$work/base.out" || {
   diff -u "$here/expected.txt" "$work/base.out" >&2 || true
@@ -158,8 +216,13 @@ expect_red() { # label, out, owned-prefix, untouched-prefix
   echo "PASS  mutant: $1 (the '$3' lines turned red; the '$4' lines did not move)"
 }
 
-private_compiler walk-silent walk-silent
-jar_cmd "$CJAR"
+if [ -n "$dawnc" ]; then
+  private_native_compiler walk-silent walk-silent
+  CMD=("$CBIN")
+else
+  private_compiler walk-silent walk-silent
+  jar_cmd "$CJAR"
+fi
 probe "$work/m-walk.out" "${CMD[@]}"
 expect_red "unlistable directory answered with nothing" "$work/m-walk.out" 'unreadable ' 'readable '
 p="$work/lsp-proj-m"
