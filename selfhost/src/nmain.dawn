@@ -105,7 +105,7 @@ fn native_java_problem(plan: source.SourcePlan) -> Option[LocDiag] = {
 
 ## Reject and load the same captured plan. File targets keep a closure-only
 ## plan; directory targets keep the loader's missing-src precedence and walk.
-fn native_load_target_unstd(target: String) -> LoadResult !Fs !Proc !Env !Exit !Console !io = {
+fn native_load_target_unstd(target: String, include_companions: Bool = false) -> LoadResult !Fs !Proc !Env !Exit !Console !io = {
   let kind = if io.is_dir(target) { source.ProjectDirectory(target) } else { source.SourceFile(target) }
   match project_plan_for_load(kind) {
     Err(rejected) -> rejected
@@ -114,15 +114,15 @@ fn native_load_target_unstd(target: String) -> LoadResult !Fs !Proc !Env !Exit !
         Some(problem) -> { cli_error(problem.d.msg ++ "; " ++ problem.d.hint) }
         None -> ()
       }
-      load_planned(plan)
+      load_planned(plan, include_companions)
     }
   }
 }
 
-fn native_load_target(std: StdCtx, target: String) -> LoadResult !Fs !Proc !Env !Exit !Console !io =
+fn native_load_target(std: StdCtx, target: String, include_companions: Bool = false) -> LoadResult !Fs !Proc !Env !Exit !Console !io =
   match std_dir_target(std, target) {
     Some(refusal) -> refusal
-    None -> native_load_target_unstd(target)
+    None -> native_load_target_unstd(target, include_companions)
   }
 
 fn usage() -> String =
@@ -1158,7 +1158,7 @@ fn cmd_check(rest0: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
     var order: List[(LoadResult, Option[List[LocDiag]])] = []
     var wanted: Option[Set[String]] = Some(set.empty())
     for target in targets {
-      let loaded = native_load_target_unstd(target)
+      let loaded = native_load_target_unstd(target, true)
       let syn = syntax_failure_diags(loaded)
       order = order ++ [(loaded, syn)]
       if syn == None {
@@ -1186,7 +1186,7 @@ fn cmd_check(rest0: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
   } else {
     let std = load_or_die(std_flag)
     for target in targets {
-      let loaded = native_load_target(std, target)
+      let loaded = native_load_target(std, target, true)
       let prog = analyze_product(loaded, std, opts, jsig_refused())
       all = all ++ rendered_diags(prog)
     }
