@@ -43,6 +43,10 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+custom_dawn=0
+if [ -n "${DAWN_BIN:-}" ]; then
+  custom_dawn=1
+fi
 dawn=${DAWN_BIN:-"$root/bin/dawn"}
 work=$(mktemp -d "${TMPDIR:-/tmp}/std-version-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -54,9 +58,49 @@ fail() {
 
 command -v python3 > /dev/null || fail "missing required command: python3"
 
+detect_jobs() {
+  if [ "${DAWN_STD_VERSION_JOBS+x}" = x ]; then
+    case "$DAWN_STD_VERSION_JOBS" in
+      ''|*[!0-9]*|0)
+        fail "DAWN_STD_VERSION_JOBS must be a positive integer, got: $DAWN_STD_VERSION_JOBS"
+        ;;
+    esac
+    printf '%s\n' "$DAWN_STD_VERSION_JOBS"
+    return
+  fi
+  python3 -c '
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+'
+}
+
+jobs=$(detect_jobs)
+
 # a built toolchain before anything is timed or run: a cold tree spends
 # minutes here, and every failure below would read as the contract's
 "$dawn" --version > /dev/null
+
+# Reuse the warmed compiler jar and resolved JVM with fast short-lived compiler
+# flags (C1 + SerialGC) when driving the default launcher; keep explicit
+# DAWN_BIN overrides intact.
+compiler_java="java"
+build_dawn="$dawn"
+if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+  resolved_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null | head -n 1 || true)
+  if [ -n "$resolved_java" ] && [ -x "$resolved_java" ]; then
+    compiler_java="$resolved_java"
+  fi
+  cat > "$work/compiler-dawn" <<EOF
+#!/bin/sh
+exec "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" "\$@"
+EOF
+  chmod +x "$work/compiler-dawn"
+  build_dawn="$work/compiler-dawn"
+fi
 
 version=$(sed -n 's/^pub const VERSION: String = "\(.*\)"$/\1/p' "$root/selfhost/src/version.dawn")
 [ -n "$version" ] || fail "cannot read VERSION from selfhost/src/version.dawn"
@@ -160,7 +204,7 @@ run_all_assertions() { # cli label
   fi
 }
 
-run_all_assertions "$dawn" subject > "$work/subject.assert"
+run_all_assertions "$build_dawn" subject > "$work/subject.assert"
 if [ -s "$work/subject.assert" ]; then
   cat "$work/subject.assert" >&2
   echo "--- skew ---" >&2; cat "$work/subject.skew" >&2
@@ -250,16 +294,19 @@ check_mutant() {
   local dir="$work/mutant-$name"
   mkdir -p "$dir"
   cp -R "$root/selfhost" "$dir/selfhost"
-  cp -R "$root/compiler-plan" "$dir/compiler-plan"
+  ln -s "$root/compiler-plan" "$dir/compiler-plan"
   ln -s "$root/packages" "$dir/packages"
   mutate "$name" "$dir/selfhost"
 
-  if ! "$dawn" build "$dir/selfhost" -o "$dir/compiler.jar" > "$dir/build.out" 2>&1; then
+  if ! "$build_dawn" build "$dir/selfhost" -o "$dir/compiler.jar" > "$dir/build.out" 2>&1; then
     cat "$dir/build.out" >&2
     fail "$name mutant did not compile"
   fi
 
-  printf '#!/bin/sh\nexec java -XX:-UsePerfData -Xss512m -Xmx2g -jar "%s" "$@"\n' "$dir/compiler.jar" > "$dir/cli"
+  cat > "$dir/cli" <<EOF
+#!/bin/sh
+exec "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$dir/compiler.jar" "\$@"
+EOF
   chmod +x "$dir/cli"
 
   run_all_assertions "$dir/cli" "$name" > "$dir/assert"
@@ -278,13 +325,6 @@ check_mutant() {
   echo "PASS  $name compiles, then reds: $owns"
 }
 
-check_mutant drop-version-check "$ASSERT_SKEW"
-check_mutant anonymous-toolchain "$ASSERT_NAMES"
-check_mutant drop-skew-advice "$ASSERT_ACTION"
-check_mutant anonymous-dir "$ASSERT_ORIGIN"
-check_mutant absent-stamp-means-current "$ASSERT_UNSTAMPED"
-check_mutant every-failure-is-a-bug "$ASSERT_NOT_BUG"
-
 # ---- the compiled-in copy ---------------------------------------------------
 #
 # No argument reaches this arm: a binary's embedded std is compiled in beside
@@ -292,12 +332,13 @@ check_mutant every-failure-is-a-bug "$ASSERT_NOT_BUG"
 # reachable, and the answer has to be the opposite of every assertion above --
 # this one really is the compiler's fault, and says so.
 
-probe="$work/embedded"
-mkdir -p "$probe"
-cp -R "$root/selfhost" "$probe/selfhost"
-cp -R "$root/compiler-plan" "$probe/compiler-plan"
-ln -s "$root/packages" "$probe/packages"
-python3 - "$probe/selfhost/src/embed/stdsrc.dawn" <<'PY'
+check_embedded_probe() {
+  local probe="$work/embedded"
+  mkdir -p "$probe"
+  cp -R "$root/selfhost" "$probe/selfhost"
+  ln -s "$root/compiler-plan" "$probe/compiler-plan"
+  ln -s "$root/packages" "$probe/packages"
+  python3 - "$probe/selfhost/src/embed/stdsrc.dawn" <<'PY'
 from pathlib import Path
 import sys
 
@@ -309,21 +350,96 @@ if text.count(anchor) != 1:
 path.write_text(text.replace(anchor, '  if name == "modules.txt-corrupted-by-the-probe" {'))
 PY
 
-if ! "$dawn" build "$probe/selfhost" -o "$probe/compiler.jar" > "$probe/build.out" 2>&1; then
-  cat "$probe/build.out" >&2
-  fail "the embedded-std probe did not compile"
-fi
-set +e
-java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$probe/compiler.jar" check --std "$work/there-is-no-std-here" \
-  "$work/proj/hello.dawn" > "$probe/out" 2>&1
-probe_status=$?
-set -e
-if [ "$probe_status" -eq 0 ] ||
-    ! has "$probe/out" 'the std compiled into this toolchain does not load' ||
-    ! has "$probe/out" "This is a bug in dawn $version"; then
-  cat "$probe/out" >&2
-  fail "a corrupt compiled-in std was not reported as a compiler bug"
-fi
-echo "PASS  a corrupt compiled-in std is the one case that is the compiler's fault"
+  if ! "$build_dawn" build "$probe/selfhost" -o "$probe/compiler.jar" > "$probe/build.out" 2>&1; then
+    cat "$probe/build.out" >&2
+    fail "the embedded-std probe did not compile"
+  fi
+  set +e
+  "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+    -jar "$probe/compiler.jar" check --std "$work/there-is-no-std-here" \
+    "$work/proj/hello.dawn" > "$probe/out" 2>&1
+  local probe_status=$?
+  set -e
+  if [ "$probe_status" -eq 0 ] ||
+      ! has "$probe/out" 'the std compiled into this toolchain does not load' ||
+      ! has "$probe/out" "This is a bug in dawn $version"; then
+    cat "$probe/out" >&2
+    fail "a corrupt compiled-in std was not reported as a compiler bug"
+  fi
+  echo "PASS  a corrupt compiled-in std is the one case that is the compiler's fault"
+}
+
+mutant_names=(
+  drop-version-check
+  anonymous-toolchain
+  drop-skew-advice
+  anonymous-dir
+  absent-stamp-means-current
+  every-failure-is-a-bug
+)
+mutant_owns=(
+  "$ASSERT_SKEW"
+  "$ASSERT_NAMES"
+  "$ASSERT_ACTION"
+  "$ASSERT_ORIGIN"
+  "$ASSERT_UNSTAMPED"
+  "$ASSERT_NOT_BUG"
+)
+
+wait_slot() {
+  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do
+    wait -n 2>/dev/null || true
+  done
+}
+
+task_dirs=()
+task_pids=()
+
+for i in "${!mutant_names[@]}"; do
+  wait_slot
+  name="${mutant_names[$i]}"
+  owns="${mutant_owns[$i]}"
+  tdir="$work/task-$name"
+  mkdir -p "$tdir"
+  task_dirs+=("$tdir")
+  (
+    set +e
+    ( set -euo pipefail; check_mutant "$name" "$owns" ) > "$tdir/out" 2> "$tdir/err"
+    rc=$?
+    printf '%s\n' "$rc" > "$tdir/rc"
+    exit "$rc"
+  ) &
+  task_pids+=("$!")
+done
+
+wait_slot
+tdir="$work/task-embedded"
+mkdir -p "$tdir"
+task_dirs+=("$tdir")
+(
+  set +e
+  ( set -euo pipefail; check_embedded_probe ) > "$tdir/out" 2> "$tdir/err"
+  rc=$?
+  printf '%s\n' "$rc" > "$tdir/rc"
+  exit "$rc"
+) &
+task_pids+=("$!")
+
+for pid in "${task_pids[@]}"; do
+  wait "$pid" || true
+done
+
+for tdir in "${task_dirs[@]}"; do
+  if [ ! -s "$tdir/rc" ]; then
+    [ -s "$tdir/err" ] && cat "$tdir/err" >&2
+    fail "worker did not record an exit status ($tdir)"
+  fi
+  rc=$(cat "$tdir/rc")
+  if [ "$rc" -ne 0 ]; then
+    [ -s "$tdir/err" ] && cat "$tdir/err" >&2
+    exit "$rc"
+  fi
+  cat "$tdir/out"
+done
 
 echo "std-version-contract: OK"

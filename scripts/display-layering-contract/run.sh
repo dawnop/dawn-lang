@@ -38,6 +38,10 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/display-layering-contract"
 probe="$here/probe.dawn"
 expect="$here/probe.expect"
+custom_dawn=0
+if [ -n "${DAWN_BIN:-}" ]; then
+  custom_dawn=1
+fi
 dawn=${DAWN_BIN:-"$root/bin/dawn"}
 work=$(mktemp -d "${TMPDIR:-/tmp}/display-layering-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -46,6 +50,28 @@ fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
+
+detect_jobs() {
+  if [ "${DAWN_DISPLAY_LAYERING_JOBS+x}" = x ]; then
+    case "$DAWN_DISPLAY_LAYERING_JOBS" in
+      ''|*[!0-9]*|0)
+        fail "DAWN_DISPLAY_LAYERING_JOBS must be a positive integer, got: $DAWN_DISPLAY_LAYERING_JOBS"
+        ;;
+    esac
+    printf '%s\n' "$DAWN_DISPLAY_LAYERING_JOBS"
+    return
+  fi
+  python3 -c '
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+'
+}
+
+jobs=$(detect_jobs)
 
 control=show_stays_the_nested_rendering
 
@@ -98,29 +124,53 @@ assess() { # compiler tag
 }
 
 "$dawn" --version > /dev/null
-baseline=$(assess "$dawn" baseline)
-printf '%s\n' "$baseline" | while read -r name state; do
-  [ "$state" = PASS ] || fail "$name: the real compiler does not satisfy the contract"
-done
-printf '%s\n' "$baseline" | sed 's/ PASS$//;s/^/OK   /'
 
-observed="$work/observed.txt"
-: > "$observed"
-for mutation in "${mutations[@]}"; do
-  mutant="$work/$mutation"
+# Reuse the warmed compiler jar and resolved JVM with fast short-lived compiler
+# flags (C1 + SerialGC) when driving the default launcher; keep explicit
+# DAWN_BIN overrides intact.
+compiler_java="java"
+build_dawn="$dawn"
+if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+  resolved_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null | head -n 1 || true)
+  if [ -n "$resolved_java" ] && [ -x "$resolved_java" ]; then
+    compiler_java="$resolved_java"
+  fi
+  cat > "$work/compiler-dawn" <<EOF
+#!/bin/sh
+exec "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" "\$@"
+EOF
+  chmod +x "$work/compiler-dawn"
+  build_dawn="$work/compiler-dawn"
+fi
+
+run_baseline_job() {
+  local baseline
+  baseline=$(assess "$build_dawn" baseline)
+  printf '%s\n' "$baseline" | while read -r name state; do
+    [ "$state" = PASS ] || fail "$name: the real compiler does not satisfy the contract"
+  done
+  printf '%s\n' "$baseline" | sed 's/ PASS$//;s/^/OK   /'
+}
+
+run_mutation_job() {
+  local mutation=$1
+  local mutant="$work/$mutation"
+  local mobserved="$mutant/observed.txt"
+  local owner needle
   mkdir -p "$mutant"
+  : > "$mobserved"
   cp -R "$root/selfhost" "$mutant/selfhost"
   ln -s "$root/packages" "$mutant/packages"
   ln -s "$root/compiler-plan" "$mutant/compiler-plan"
   python3 "$here/mutate.py" "$mutation" "$mutant"
 
-  if ! "$dawn" build "$mutant/selfhost" -o "$mutant/compiler.jar" \
+  if ! "$build_dawn" build "$mutant/selfhost" -o "$mutant/compiler.jar" \
       > "$mutant/build.out" 2>&1; then
     cat "$mutant/build.out" >&2
     fail "$mutation mutant did not compile"
   fi
-  if ! java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$mutant/compiler.jar" --version \
-      > "$mutant/version.out" 2>&1; then
+  if ! "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+      -jar "$mutant/compiler.jar" --version > "$mutant/version.out" 2>&1; then
     cat "$mutant/version.out" >&2
     fail "$mutation mutant compiled but --version exited nonzero"
   fi
@@ -130,24 +180,92 @@ for mutation in "${mutations[@]}"; do
   fi
   cat > "$mutant/dawn" <<EOF
 #!/bin/sh
-exec java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$mutant/compiler.jar" "\$@"
+exec "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$mutant/compiler.jar" "\$@"
 EOF
   chmod +x "$mutant/dawn"
 
   assess "$mutant/dawn" "$mutation" | while read -r name state; do
     if [ "$state" = FAIL ]; then printf 'red\t%s\t%s\n' "$mutation" "$name"; fi
-  done >> "$observed"
+  done >> "$mobserved"
 
   owner=$(awk -F '\t' -v m="$mutation" '$1 == "owner" && $2 == m { print $3 }' \
     "$here/matrix.txt")
   [ -n "$owner" ] || fail "$mutation has no owner row in matrix.txt"
   needle=$'red\t'"$mutation"$'\t'"$owner"
-  [ "$(grep -Fxc "$needle" "$observed")" -eq 1 ] ||
+  [ "$(grep -Fxc "$needle" "$mobserved")" -eq 1 ] ||
     fail "$mutation did not redden the assertion it owns ($owner)"
-  if grep -Fq $'red\t'"$mutation"$'\t'"$control" "$observed"; then
+  if grep -Fq $'red\t'"$mutation"$'\t'"$control" "$mobserved"; then
     fail "$mutation reddened the static control ($control)"
   fi
   echo "PASS  $mutation builds, answers --version, and turns $owner red"
+}
+
+wait_slot() {
+  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do
+    wait -n 2>/dev/null || true
+  done
+}
+
+task_pids=()
+base_dir="$work/task-baseline"
+mkdir -p "$base_dir"
+wait_slot
+(
+  set +e
+  ( set -euo pipefail; run_baseline_job ) > "$base_dir/out" 2> "$base_dir/err"
+  rc=$?
+  printf '%s\n' "$rc" > "$base_dir/rc"
+  exit "$rc"
+) &
+task_pids+=("$!")
+
+mut_task_dirs=()
+for mutation in "${mutations[@]}"; do
+  wait_slot
+  tdir="$work/task-$mutation"
+  mkdir -p "$tdir"
+  mut_task_dirs+=("$tdir")
+  (
+    set +e
+    ( set -euo pipefail; run_mutation_job "$mutation" ) > "$tdir/out" 2> "$tdir/err"
+    rc=$?
+    printf '%s\n' "$rc" > "$tdir/rc"
+    exit "$rc"
+  ) &
+  task_pids+=("$!")
+done
+
+for pid in "${task_pids[@]}"; do
+  wait "$pid" || true
+done
+
+if [ ! -s "$base_dir/rc" ]; then
+  [ -s "$base_dir/err" ] && cat "$base_dir/err" >&2
+  fail "baseline worker did not record an exit status"
+fi
+base_rc=$(cat "$base_dir/rc")
+if [ "$base_rc" -ne 0 ]; then
+  [ -s "$base_dir/err" ] && cat "$base_dir/err" >&2
+  exit "$base_rc"
+fi
+cat "$base_dir/out"
+
+observed="$work/observed.txt"
+: > "$observed"
+for i in "${!mutations[@]}"; do
+  mutation="${mutations[$i]}"
+  tdir="${mut_task_dirs[$i]}"
+  if [ ! -s "$tdir/rc" ]; then
+    [ -s "$tdir/err" ] && cat "$tdir/err" >&2
+    fail "$mutation worker did not record an exit status"
+  fi
+  mrc=$(cat "$tdir/rc")
+  if [ "$mrc" -ne 0 ]; then
+    [ -s "$tdir/err" ] && cat "$tdir/err" >&2
+    exit "$mrc"
+  fi
+  cat "$work/$mutation/observed.txt" >> "$observed"
+  cat "$tdir/out"
 done
 
 expected="$work/expected.txt"
