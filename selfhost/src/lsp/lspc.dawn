@@ -1305,6 +1305,17 @@ pub(pkg) fn completions_at(
     }
   }
   it = add_adt_completions(qc, it, true)
+  if str.ends_with(qc.entry.mod_path, "\$test") {
+    for pr in map.entries(qc.entry.cx.aliases) {
+      let (name, al) = pr
+      let kind_word = if al.is_opaque { "opaque type " } else { "alias " }
+      it = add(it, name, 7, Some(kind_word ++ name), "1")
+    }
+    for pr in map.entries(qc.entry.cx.consts) {
+      let (name, cty) = pr
+      it = add(it, name, 21, Some("const " ++ name ++ ": " ++ ty_show(qc.entry.cx.adts, cty)), "1")
+    }
+  }
   for tv in module_traits(qc.entry.m) {
     it = add(it, tv.name, 8, Some("trait " ++ tv.name ++ "[" ++ tv.tp ++ "]"), "1")
   }
