@@ -29,7 +29,7 @@ use driver/stdlib.{
   StdCtx, load_std, std_load_error_text, std_module_of, is_std_dir, read_index, embedded_module_paths
 }
 use check/tast.{TModule}
-use check/types.{Sym, Impls, TyVar, EffVar}
+use check/types.{Sym, Impls, TyVar, EffVar, adt_of}
 use front/parser
 use front/lexer
 
@@ -485,17 +485,53 @@ pub(pkg) fn std_dir_target(std: StdCtx, target: String) -> Option[LoadResult] !F
 
 ## One command-line target, loaded as a file or a project directory, with the
 ## std directory answered by `std_dir_target` instead.
-pub(pkg) fn load_target(std: StdCtx, target: String) -> LoadResult !Fs !Proc !Env !io =
+pub(pkg) fn load_target(
+  std: StdCtx,
+  target: String,
+  include_companions: Bool = false
+) -> LoadResult !Fs !Proc !Env !io =
   match std_dir_target(std, target) {
     Some(refusal) -> refusal
-    None -> load_target_unstd(target)
+    None -> load_target_unstd(target, include_companions)
   }
 
 ## `load_target` for a caller with no std in hand, which is right whenever the
 ## std is the embedded copy: `std_dir_target` has nothing to refuse then, since
 ## no directory is the bundled library.
-pub(pkg) fn load_target_unstd(target: String) -> LoadResult !Fs !Proc !Env !io =
-  if io.is_dir(target) { load_directory(target) } else { load_file(target) }
+pub(pkg) fn load_target_unstd(
+  target: String,
+  include_companions: Bool = false
+) -> LoadResult !Fs !Proc !Env !io =
+  if io.is_dir(target) {
+    load_directory(target, include_companions)
+  } else if include_companions {
+    let sp = source.source_plan(source.SourceFile(target))
+    let no_over: Map[String, String] = map.empty()
+    load_file_with_companions_source(sp, target, no_over)
+  } else {
+    load_file(target)
+  }
+
+## Closure mode with companions (`dawn test <dir> --closure`,
+## docs/companion-test-file-design.md §3.4): load the entry `use` closure and
+## attach any sibling `*.test.dawn` belonging to loaded project modules (never
+## `[deps]` packages), plus the companions' extra dependency closure.
+pub(pkg) fn load_closure_with_companions(entry_file: String) -> LoadResult !Fs !Proc !Env !io = {
+  let sp = source.source_plan(source.SourceFile(entry_file))
+  let no_over: Map[String, String] = map.empty()
+  let base = load_source_entries(sp, [entry_file], no_over, no_parses()).loaded
+  var companions: List[String] = []
+  for lm in base.modules {
+    match lm.pkg {
+      None -> {
+        let cf = main_companion_file(lm.path)
+        if io.exists(cf) { companions = companions ++ [cf] }
+      }
+      Some(_) -> ()
+    }
+  }
+  if len(companions) == 0 { base } else { attach_companions(sp, base, companions, no_over) }
+}
 
 ## What analysis would report for `loaded`, when it can be said without std:
 ## every module failed to parse, so none is checked and the diagnostics are the
@@ -1546,14 +1582,14 @@ fn load_entries_with_companions(
   attach_companions(plan.source, base, companions, over)
 }
 
-fn load_file_with_companions(
-  plan: ProjectPlan,
+fn load_file_with_companions_source(
+  sp: source.SourcePlan,
   file: String,
   over: Map[String, String]
 ) -> LoadResult !Fs !Env !io = {
   if is_companion_file(file) {
-    let root_abs = canon(plan.source.source_root)
-    let root_id = canon_identity(plan.source.source_root)
+    let root_abs = canon(sp.source_root)
+    let root_id = canon_identity(sp.source_root)
     let raw_mp = module_path_at(root_abs, root_id, file, canon_identity(file))
     let main_mp = str.strip_suffix(raw_mp, ".test").unwrap_or(raw_mp)
     let bad = bad_segments(main_mp)
@@ -1565,16 +1601,21 @@ fn load_file_with_companions(
     if not main_exists {
       return LoadResult { modules = [], diags = [orphan_companion_diag(file, main_file)] }
     }
-    return load_entries_with_companions(plan, [main_file, file], over)
+    let base = load_source_entries(sp, [main_file], over, no_parses()).loaded
+    return attach_companions(sp, base, [file], over)
   }
   let comp_file = main_companion_file(file)
   let comp_exists = io.exists(comp_file) || map.has(over, canon_identity(comp_file))
-  if comp_exists {
-    load_entries_with_companions(plan, [file, comp_file], over)
-  } else {
-    load_entries_over(plan, [file], over)
-  }
+  let base = load_source_entries(sp, [file], over, no_parses()).loaded
+  if comp_exists { attach_companions(sp, base, [comp_file], over) } else { base }
 }
+
+fn load_file_with_companions(
+  plan: ProjectPlan,
+  file: String,
+  over: Map[String, String]
+) -> LoadResult !Fs !Env !io =
+  load_file_with_companions_source(plan.source, file, over)
 
 ## Depth-first topological sort; on the first back edge, report the cycle path.
 fn topo_sort(
@@ -1812,7 +1853,8 @@ pub(pkg) fn analyze_product(loaded: LoadResult, std: StdCtx, opts: CtOpts, js: J
 ## cached success. The caller owns any timing and counter state.
 ## Check every attached companion test file after all regular modules have
 ## completed topological analysis, without writing back to `exports`, `impls`,
-## or `ct_world`.
+## or `ct_world`. Each checked companion becomes a test-only `CheckedMod`
+## owned by `<main_class>$test` for `dawn test` lowering and execution.
 fn analyze_companions(
   modules: List[LoadedModule],
   checked_cx: Map[String, Cx],
@@ -1820,7 +1862,8 @@ fn analyze_companions(
   carry: AnalysisCarry,
   std: StdCtx,
   opts: CtOpts
-) -> (List[LocDiag], Map[String, identity.DeclSpans]) !io = {
+) -> (List[CheckedMod], List[LocDiag], Map[String, identity.DeclSpans]) !io = {
+  var out_mods: List[CheckedMod] = []
   var out_diags: List[LocDiag] = []
   var spans = carry.decl_spans
   for mf in modules {
@@ -1834,6 +1877,7 @@ fn analyze_companions(
           match map.get(checked_cx, mf.mod_path) {
             None -> ()
             Some(main_cx) -> {
+              let comp_class = mf.class_name ++ "\$test"
               let comp_input = Cx {
                 ..main_cx,
                 impl_table = carry.impls,
@@ -1847,20 +1891,30 @@ fn analyze_companions(
               }
               let (ccx, ctm) = check_companion_module(comp_input, comp.m, carry.exports)
               for d in ccx.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
+              var comp_ct = empty_ctout()
               if len(ccx.diags) == 0 && set.has(comptime_ok, mf.mod_path) {
                 let scope = ConstScope { path = comp.mod_path, imported = ccx.imported_names,
                   renames = ccx.import_renames }
-                let ct = eval_comptime_in(ctm, carry.ct_world, scope, std.fn_decls, std.by_owner,
-                  std.impl_fns, std.std_names, ccx.adts, ccx.traits, ccx.impl_table, mf.class_name, opts)
-                for d in ct.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
+                comp_ct = eval_comptime_in(ctm, carry.ct_world, scope, std.fn_decls, std.by_owner,
+                  std.impl_fns, std.std_names, ccx.adts, ccx.traits, ccx.impl_table, comp_class, opts)
+                for d in comp_ct.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
               }
+              out_mods = out_mods ++ [CheckedMod {
+                mod_path = comp.mod_path,
+                class_name = comp_class,
+                path = comp.path,
+                m = comp.m,
+                cx = ccx,
+                tm = ctm,
+                ct = comp_ct
+              }]
             }
           }
         }
       }
     }
   }
-  (out_diags, spans)
+  (out_mods, out_diags, spans)
 }
 
 pub(pkg) fn analyze_observed(
@@ -1882,7 +1936,8 @@ pub(pkg) fn analyze_observed(
       comptime_ok = set.insert(comptime_ok, mf.mod_path)
     }
   }
-  let (comp_diags, final_spans) = analyze_companions(loaded.modules, checked_cx, comptime_ok, carry, std, opts)
+  let (comp_mods, comp_diags, final_spans) = analyze_companions(loaded.modules, checked_cx, comptime_ok, carry, std, opts)
+  if len(comp_mods) > 0 { out = out ++ comp_mods }
   if len(comp_diags) > 0 { diags = diags ++ comp_diags }
   carry = AnalysisCarry { ..carry, decl_spans = final_spans }
   Program { modules = out, diags = diags, decl_spans = carry.decl_spans, ct_world = carry.ct_world }
@@ -4137,4 +4192,86 @@ test "companion allowlist refuses pub, pub(pkg), impl, trait, effect, test decl,
   ]
   let (_, ok_prog) = check_companion_project("/comp_ok_extra", ok_files, true)
   assert rendered_diags(ok_prog) == []
+}
+
+test "companion analysis emits <mod>\$test CheckedMod with isolated owner_class and folded main constants" {
+  let files = [
+    ("dawn.toml", "schema = 1\nname = \"comp_slice2\"\n"),
+    ("src/foo.dawn",
+      "const SECRET: Int = 20\n" ++
+        "type Hidden = { n: Int }\n" ++
+        "opaque type Tok = Int\n" ++
+        "fn secret_fn(x: Int) -> Int = x + SECRET\n" ++
+        "fn wrap(n: Int) -> Tok = n\n"),
+    ("src/foo.test.dawn",
+      "type Fixture = { h: Hidden, t: Tok }\n" ++
+        "const DERIVED: Int = SECRET * 2 + secret_fn(2)\n" ++
+        "fn make_fix() -> Fixture = Fixture { h = Hidden { n = DERIVED }, t = wrap(7) }\n" ++
+        "test \"companion white-box\" {\n" ++
+        "  let f = make_fix()\n" ++
+        "  let raw: Int = f.t\n" ++
+        "  assert f.h.n == 62 && raw == 7\n" ++
+        "}\n")
+  ]
+  let (_, prog) = check_companion_project("/comp_slice2", files, true)
+  assert rendered_diags(prog) == []
+  var found_main = false
+  var found_comp = false
+  for cm in prog.modules {
+    if cm.mod_path == "foo" { found_main = true }
+    if cm.mod_path == "foo\$test" {
+      found_comp = true
+      assert cm.class_name == "foo\$test"
+      assert cm.cx.owner_class == Some("foo\$test")
+      assert len(cm.tm.tests) == 1
+      assert cm.tm.tests[0].name == "companion white-box"
+      assert map.has(cm.ct.consts, "DERIVED")
+      match map.get(cm.cx.adts_by_name, "Fixture") {
+        Some(aid) -> {
+          let info = adt_of(cm.cx.adts, aid)
+          assert info.owner == Some("foo\$test")
+        }
+        None -> { assert false }
+      }
+      match map.get(cm.cx.adts_by_name, "Hidden") {
+        Some(aid) -> {
+          let info = adt_of(cm.cx.adts, aid)
+          assert info.owner == Some("foo")
+        }
+        None -> { assert false }
+      }
+    }
+  }
+  assert found_main && found_comp
+}
+
+test "load_closure_with_companions attaches companions only to reachable project modules" {
+  let root = "/comp_closure"
+  let files = [
+    ("dawn.toml", "schema = 1\nname = \"comp_closure\"\n"),
+    ("src/main.dawn", "use a\npub fn main() -> Unit = { let _ = a.val() }\n"),
+    ("src/a.dawn", "fn priv_a() -> Int = 10\npub fn val() -> Int = priv_a()\n"),
+    ("src/a.test.dawn", "use helper\ntest \"a comp\" { assert priv_a() + helper.h() == 15 }\n"),
+    ("src/helper.dawn", "pub fn h() -> Int = 5\n"),
+    ("src/unused.dawn", "pub fn u() -> Int = 1\n"),
+    ("src/unused.test.dawn", "test \"unused comp\" { assert u() == 1 }\n")
+  ]
+  let (_, prog) = in_mem(() => {
+    for entry in files {
+      let (rel, text) = entry
+      put("${root}/${rel}", text)
+    }
+    let std = std_or_die()
+    let loaded = load_closure_with_companions(root ++ "/src/main.dawn")
+    (loaded, analyze_program(loaded, std, ct_default(), jsig_refused()))
+  })
+  assert rendered_diags(prog) == []
+  var names: List[String] = []
+  for cm in prog.modules { names = names ++ [cm.mod_path] }
+  assert list.contains(names, "main")
+  assert list.contains(names, "a")
+  assert list.contains(names, "helper")
+  assert list.contains(names, "a\$test")
+  assert not list.contains(names, "unused")
+  assert not list.contains(names, "unused\$test")
 }

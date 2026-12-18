@@ -19,7 +19,7 @@ use front/ast.{
 }
 use check/cx.{Cx, AliasE, ModExports, OLocal, cx_new, cerr_h}
 use check/passes.{seed_prelude}
-use check/types.{adt_of}
+use check/types.{Sig, adt_of}
 
 pub(pkg) type CompanionPrep = {
   cx: Cx,
@@ -48,14 +48,25 @@ fn no_tref() -> Option[TypeRef] = None
 ## Every whole-module import, selective import, and `use java` of the main
 ## module is stripped so companion files never inherit the main module's `use`
 ## list. ID-keyed registries (`adts`, `traits`, `effect_infos`, `impl_table`)
-## and `owner_class` are preserved so main-module signatures and `sees_through`
-## on the main module's own `opaque type` declarations continue to work.
+## are preserved; `owner_class` switches to `<main>$test` so companion-declared
+## ADTs and functions land in `<main>$test` while `sees_through` grants white-box
+## transparency for the main module's `opaque type` declarations.
 fn isolated_child_cx(base_cx: Cx) -> (Cx, Set[String]) = {
-  let fresh = seed_prelude(cx_new(base_cx.owner_class, base_cx.src_path, base_cx.prelude))
+  let main_owner = base_cx.owner_class
+  let comp_owner = match main_owner {
+    Some(c) -> Some(c ++ "\$test")
+    None -> base_cx.mod_path
+  }
+  let main_mod = match base_cx.mod_path {
+    Some(mp) -> str.strip_suffix(mp, "\$test").unwrap_or(mp)
+    None -> ""
+  }
+  let fresh = seed_prelude(cx_new(comp_owner, base_cx.src_path, base_cx.prelude))
   var main_names: Set[String] = set.empty()
 
   # Functions: start from prelude and overlay only the main module's own
-  # `OLocal` declarations (never `OImport`).
+  # `OLocal` declarations (never `OImport`), ensuring each inherited signature
+  # names `main_owner` so calls lower to `<main>` rather than `<main>$test`.
   var fns = fresh.fns
   var fn_origin = fresh.fn_origin
   var fn_def_spans = fresh.fn_def_spans
@@ -64,7 +75,16 @@ fn isolated_child_cx(base_cx: Cx) -> (Cx, Set[String]) = {
       Some(OLocal(kind)) -> {
         match map.get(base_cx.fns, name) {
           Some(sig) -> {
-            fns = map.insert(fns, name, sig)
+            let owned_sig = match sig.owner {
+              Some(_) -> sig
+              None ->
+                if sig.trait_id == None && sig.op_of == None {
+                  Sig { ..sig, owner = main_owner }
+                } else {
+                  sig
+                }
+            }
+            fns = map.insert(fns, name, owned_sig)
             fn_origin = map.insert(fn_origin, name, OLocal(kind))
             main_names = set.insert(main_names, name)
             match map.get(base_cx.fn_def_spans, name) {
@@ -133,8 +153,12 @@ fn isolated_child_cx(base_cx: Cx) -> (Cx, Set[String]) = {
   }
 
   # Constants declared by the main module (excluding selectively imported ones).
+  # Record their declaring module in `imported_names` so both comptime folding
+  # (`eval_comptime_in`) and backend constant materialization (`merged_consts`)
+  # resolve reads of the main module's private constants from `main_mod`.
   var consts = fresh.consts
   var const_order = fresh.const_order
+  var imported_names = fresh.imported_names
   for name in base_cx.const_order {
     if not map.has(base_cx.imported_names, name) {
       match map.get(base_cx.consts, name) {
@@ -142,6 +166,7 @@ fn isolated_child_cx(base_cx: Cx) -> (Cx, Set[String]) = {
           consts = map.insert(consts, name, ty)
           const_order = const_order ++ [name]
           main_names = set.insert(main_names, name)
+          if main_mod != "" { imported_names = map.insert(imported_names, name, main_mod) }
         }
         None -> ()
       }
@@ -194,11 +219,12 @@ fn isolated_child_cx(base_cx: Cx) -> (Cx, Set[String]) = {
     traits_by_name = traits_by_name,
     consts = consts,
     const_order = const_order,
+    imported_names = imported_names,
     effects = effects,
     jsig = base_cx.jsig,
     is_std_module = base_cx.is_std_module,
     dep_package = base_cx.dep_package,
-    owner_class = base_cx.owner_class,
+    owner_class = comp_owner,
     src_path = base_cx.src_path,
     site_path = base_cx.site_path,
     mod_path = base_cx.mod_path,

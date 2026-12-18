@@ -1045,12 +1045,13 @@ test "declare and lookup with scope discipline" {
 
 # ---- assignability, unification, printability ----
 
-## The declaring module -- and only it -- may convert between an opaque type
+## The declaring module -- and its sibling companion test file (`<owner>$test`,
+## docs/companion-test-file-design.md) -- may convert between an opaque type
 ## and its target. This is the whole of opacity: one line of checking, no
 ## run-time representation of its own, and nothing for a backend to know.
 fn sees_through(cx: Cx, owner: String) -> Bool =
   match cx.owner_class {
-    Some(c) -> c == owner
+    Some(c) -> c == owner || c == owner ++ "\$test"
     None -> false
   }
 
