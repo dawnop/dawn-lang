@@ -3,6 +3,7 @@
 # what it does and does not claim.
 #
 #   ./scripts/grammar-corpus/run.sh
+#   ./scripts/grammar-corpus/run.sh --dawnc <native dawnc>
 #
 # Nothing to re-record: a case carries its own expectation in its header, so
 # there is no golden file and no `--record`. checker-corpus, which does have
@@ -30,10 +31,35 @@ set -euo pipefail
 
 # JVM CLI regression oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
-cd "$(dirname "$0")/../.."
+repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$repo_root/scripts/native_driver_contract.sh"
+cd "$repo_root"
 here=${GRAMMAR_CORPUS_DIR:-scripts/grammar-corpus}
 
-./bin/dawn --version > /dev/null
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$repo_root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  compiler="$dawnc"
+else
+  ./bin/dawn --version > /dev/null
+  compiler="./bin/dawn"
+fi
 
 # The leading run of `# expect: ` lines, in order. It stops at the first line
 # that is not one, so the prose comment every fixture carries below the header
@@ -51,7 +77,7 @@ fail=0
 n_ok=0
 for f in "$here"/accept/*.dawn; do
   [ -e "$f" ] || continue
-  out=$(./bin/dawn __parse "$f" 2>&1)
+  out=$("$compiler" __parse "$f" 2>&1)
   if grep -q '^!' <<<"$out"; then
     echo "FAIL accept $(basename "$f") did not parse:" >&2
     printf '%s\n' "$out" | grep '^!' | sed -n '1,5p' >&2
@@ -71,7 +97,7 @@ for f in "$here"/reject/*.dawn; do
     fail=1
     continue
   fi
-  mapfile -t got < <(./bin/dawn __parse "$f" 2>&1 | grep '^!' || true)
+  mapfile -t got < <("$compiler" __parse "$f" 2>&1 | grep '^!' || true)
   if [ "${#got[@]}" -eq 0 ]; then
     echo "FAIL reject $name parsed cleanly; it must be rejected" >&2
     fail=1
@@ -121,14 +147,14 @@ if [ "${#acc[@]}" -gt 0 ]; then
       *"$marks_clean") ;;
       *) echo "FAIL accept ${line%%	*} carries a repair mark: ${line#*	}" >&2; fail=1 ;;
     esac
-  done < <(./bin/dawn __marks "${acc[@]}" 2>&1)
+  done < <("$compiler" __marks "${acc[@]}" 2>&1)
 fi
 if [ "${#rej[@]}" -gt 0 ]; then
   while IFS= read -r line; do
     case "$line" in
       *"$marks_clean") echo "FAIL reject ${line%%	*} carries no repair mark" >&2; fail=1 ;;
     esac
-  done < <(./bin/dawn __marks "${rej[@]}" 2>&1)
+  done < <("$compiler" __marks "${rej[@]}" 2>&1)
 fi
 
 if [ "$fail" != 0 ]; then
@@ -165,7 +191,11 @@ expect_verdict() { # name, want-exit, why
   local root want why status
   root="$st/$1"; want=$2; why=$3
   status=0
-  GRAMMAR_CORPUS_DIR="$root" "$0" > "$st/$1.log" 2>&1 || status=$?
+  if [ -n "$dawnc" ]; then
+    GRAMMAR_CORPUS_DIR="$root" "$0" --dawnc "$dawnc" > "$st/$1.log" 2>&1 || status=$?
+  else
+    GRAMMAR_CORPUS_DIR="$root" "$0" > "$st/$1.log" 2>&1 || status=$?
+  fi
   if [ "$status" != "$want" ]; then
     echo "FAIL selftest: $why (harness exited $status, expected $want)" >&2
     sed -n '1,10p' "$st/$1.log" >&2
