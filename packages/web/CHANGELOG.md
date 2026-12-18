@@ -1,5 +1,19 @@
 # web changelog
 
+## 10.1.0
+
+Added, nothing removed or changed for a caller of 10.0:
+
+- **`web/exchange.finish_stdio_exchange(max_bytes, max_ms)`** (`-> Unit !Clock !io`):
+  flushes stdout, calls `std/io.close_stdout_write()` (ignoring `Err` on
+  backends that do not support half-closing stdout, such as JVM and
+  `wasm32-wasi`), and drains up to `max_bytes` unread bytes from stdin within
+  `max_ms` milliseconds using `Clock` and `std/io.stdin_ready`. Passing
+  non-positive `max_bytes` or `max_ms` flushes and half-closes without reading
+  stdin. Designed to pair with `serve_exchange(..., stdio_transport())` in
+  socket-activated (`systemd` `Accept=yes`, `inetd`) servers so early refusals
+  such as `413` reach the proxy cleanly without a TCP reset.
+
 ## 10.0.0
 
 - **Breaking:** the package identity is `web10`. `Transport.write(b)` becomes

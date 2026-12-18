@@ -4,7 +4,8 @@
 # has, after web_jvm/server (jdk.httpserver), and the one the native backend can
 # build: no `use java`, no socket, no thread. A process that is handed one
 # accepted connection as stdin and stdout (systemd `Accept=yes`, inetd, CGI's
-# cousin) serves its request with `serve_exchange` and exits.
+# cousin) serves its request with `serve_exchange`, closes and drains with
+# `finish_stdio_exchange`, and exits.
 #
 # Why it lives in `web` and not in a package of its own: it needs nothing but
 # std (bytes, str, a temp file for a spilled body), so `web` stays checkable,
@@ -46,7 +47,7 @@ use std/bytes
 use std/io
 use std/list
 use std/map
-use std/io.{eprintln, with_fs_real, with_env_real, getenv, temp_file, append_bytes, delete, Deleted, NotFound, read_stdin, write_stdout, flush_stdout}
+use std/io.{eprintln, with_fs_real, with_env_real, getenv, temp_file, append_bytes, delete, Deleted, NotFound, read_stdin, write_stdout, flush_stdout, stdin_ready, Clock}
 use types.{Request, Response, response_status, response_content_type, response_headers, response_body, ResponseBody, BodySource, Empty, Text, Binary, Stream, HttpError, ErrorFormat, Handler, Guard, Middleware, RouteMeta, http_error, error_response, default_errors, log_request, escape_field, DEFAULT_MAX_BODY, text, binary, streaming}
 use wire.{raw_segs, decode_path_seg, has_dot_segment, parse_query, multimap}
 use router.{Route, Dispatch, Found, NoPath, WrongMethod, dispatch_segs, route_meta, validate_routes, route_get}
@@ -64,6 +65,10 @@ const READ_CHUNK: Int = 8192
 # How much one piece of a spilled request body is: read, appended to the file,
 # dropped. The resident set of an upload is a few of these and not the body.
 const SPILL_CHUNK: Int = 65536
+# How much one drain read asks for, and nanoseconds per millisecond for
+# monotonic deadline accounting in `finish_stdio_exchange`.
+const DRAIN_CHUNK: Int = 8192
+const NS_PER_MS: Int = 1000000
 
 # ---- the decisions both servers make ----
 
@@ -259,8 +264,8 @@ pub fn pump_report(outcome: PumpOutcome) -> Option[String] =
 ## response head is written in one non-empty call at `pos == 0`, and every body
 ## or chunk write follows with `pos > 0` advancing by `len(b)`. A stream ignores
 ## `pos`; a head-rewriting wrapper branches on `pos == 0` with no mutable state.
-## The process owning the stream does whatever must follow (flush, drain the
-## unread rest of a refused body so the close does not turn into a reset).
+## A stdio server calls `finish_stdio_exchange` afterwards to flush, half-close
+## stdout, and drain unread request bytes before exiting.
 pub type Transport = {
   read: fn(Int, Int) -> Bytes !io,
   write: fn(Int, Bytes) -> Unit !io,
@@ -272,8 +277,8 @@ pub type Transport = {
 ## them (ignoring the position), so a streamed body reaches the peer piece by
 ## piece and the head does not sit in a buffer while the handler works. Stdout
 ## is the wire, so nothing else may print there: log to stderr
-## (`with_logging_to_stderr`). The unread rest of stdin after a refused body is
-## the caller's to drain.
+## (`with_logging_to_stderr`). Follow `serve_exchange` with
+## `finish_stdio_exchange` to half-close stdout and drain unread stdin bytes.
 pub fn stdio_transport() -> Transport =
   Transport {
     read = (_pos, n) => read_stdin(n),
@@ -282,6 +287,61 @@ pub fn stdio_transport() -> Transport =
       flush_stdout()
     },
   }
+
+# Drain up to `max_bytes` unread bytes within `max_ms` milliseconds using
+# injectable readiness and read callbacks so unit tests can exercise every stop
+# condition deterministically under a fake `Clock` handler.
+fn drain_bounded[!e](
+  max_bytes: Int,
+  max_ms: Int,
+  ready: fn(Int) -> Bool !e,
+  read: fn(Int) -> Bytes !e,
+) -> Int !Clock !e = {
+  if max_bytes <= 0 || max_ms <= 0 {
+    return 0
+  }
+  let start = io.now()
+  var drained = 0
+  var done = false
+  while not done && drained < max_bytes {
+    let elapsed_ms = io.elapsed_ns(start, io.now()) / NS_PER_MS
+    let rem_ms = max_ms - elapsed_ms
+    if rem_ms <= 0 {
+      done = true
+    } else if not ready(rem_ms) {
+      done = true
+    } else {
+      let rem_bytes = max_bytes - drained
+      let want = if rem_bytes < DRAIN_CHUNK { rem_bytes } else { DRAIN_CHUNK }
+      let chunk = read(want)
+      if len(chunk) == 0 {
+        done = true
+      } else {
+        drained = drained + len(chunk)
+      }
+    }
+  }
+  drained
+}
+
+## Flush standard output, half-close its write direction so the peer sees end
+## of response immediately, and drain up to `max_bytes` unread bytes from
+## standard input within `max_ms` milliseconds.
+##
+## Call after `serve_exchange(..., stdio_transport())` in a
+## one-request-per-process server (systemd `Accept=yes`, inetd) so an early
+## refusal (such as `413` or a failing guard) reaches the proxy while the
+## process absorbs remaining request bytes instead of sending a TCP reset on
+## exit. On backends where `std/io.close_stdout_write` returns `Err` (such as
+## JVM and `wasm32-wasi`), the error is ignored after flushing stdout. Passing
+## `max_bytes <= 0` or `max_ms <= 0` flushes and half-closes without reading
+## from stdin.
+pub fn finish_stdio_exchange(max_bytes: Int, max_ms: Int) -> Unit !Clock !io = {
+  flush_stdout()
+  let _ = io.close_stdout_write()
+  let _ = drain_bounded(max_bytes, max_ms, stdin_ready, read_stdin)
+  ()
+}
 
 ## What an exchange is configured with: the in-memory body ceiling a request
 ## gets (a positive byte count; routes that need more carry the "raw-body" or
@@ -1635,4 +1695,196 @@ test "a pure Dawn head-rewriting Transport wrapper branches on pos == 0 with no 
   let (w_404, _) = run_wrapped("GET /missing HTTP/1.1\r\nHost: h\r\n\r\n")
   assert str.contains(w_404, "HTTP/1.1 404 Not Found")
   assert str.contains(w_404, "\r\nX-Outer: yes\r\nX-Inner: yes\r\n\r\n")
+}
+
+effect DrainStub {
+  fn stub_ready(rem: Int) -> Bool
+  fn stub_read(want: Int) -> Bytes
+}
+
+fn drain_stub(max_bytes: Int, max_ms: Int) -> Int !Clock !DrainStub =
+  drain_bounded(max_bytes, max_ms, rem => stub_ready(rem), want => stub_read(want))
+
+fn repeat_byte(n: Int) -> Bytes = {
+  var out = ""
+  var chunk = "a"
+  var rem = n
+  while rem > 0 {
+    if rem % 2 == 1 { out = out ++ chunk }
+    rem = rem / 2
+    if rem > 0 { chunk = chunk ++ chunk }
+  }
+  bytes.utf8(out)
+}
+
+test "drain_bounded stops on early EOF and drains all available pieces" {
+  with handle Clock {
+    clock_wall_ns() => 0
+    clock_mono() => io.instant_at_ns(0)
+    clock_sleep_ns(_ns) => ()
+  }
+  let pieces = [bytes.utf8("0123456789"), bytes.utf8("abcde")]
+  with handle DrainStub {
+    var idx: Int = 0
+    var ready_calls: Int = 0
+    stub_ready(_rem) => {
+      ready_calls = ready_calls + 1
+      true
+    }
+    stub_read(_want) =>
+      if idx < len(pieces) {
+        let p = pieces[idx]
+        idx = idx + 1
+        p
+      } else {
+        bytes.utf8("")
+      }
+  }
+  let drained = drain_stub(1000, 500)
+  assert drained == 15
+  assert ready_calls == 3
+  assert idx == 2
+}
+
+test "drain_bounded enforces max_bytes and clamps each read to remaining quota" {
+  with handle Clock {
+    clock_wall_ns() => 0
+    clock_mono() => io.instant_at_ns(0)
+    clock_sleep_ns(_ns) => ()
+  }
+  let (drained, ready_calls, wants) = {
+    with handle DrainStub {
+      var calls: Int = 0
+      var asked: List[Int] = []
+      stub_ready(_rem) => {
+        calls = calls + 1
+        true
+      }
+      stub_read(want) => {
+        asked = asked ++ [want]
+        repeat_byte(want)
+      }
+    }
+    let n = drain_stub(10000, 500)
+    (n, calls, asked)
+  }
+  assert drained == 10000
+  assert ready_calls == 2
+  assert wants == [8192, 1808]
+
+  # Cap smaller than DRAIN_CHUNK asks for only max_bytes on the first read
+  let (small_drained, small_wants) = {
+    with handle DrainStub {
+      var asked: List[Int] = []
+      stub_ready(_rem) => true
+      stub_read(want) => {
+        asked = asked ++ [want]
+        repeat_byte(want)
+      }
+    }
+    let n = drain_stub(5, 500)
+    (n, asked)
+  }
+  assert small_drained == 5
+  assert small_wants == [5]
+}
+
+test "drain_bounded enforces max_ms using monotonic elapsed time" {
+  with handle Clock {
+    var tick: Int = 0
+    clock_wall_ns() => 0
+    clock_mono() => {
+      tick = tick + 1
+      # start at 40 ms, then 80 ms (rem 60), 120 ms (rem 20), 160 ms (rem -20 -> stop)
+      io.instant_at_ns(tick * 40_000_000)
+    }
+    clock_sleep_ns(_ns) => ()
+  }
+  with handle DrainStub {
+    var seen_rem: List[Int] = []
+    var read_calls: Int = 0
+    stub_ready(rem) => {
+      seen_rem = seen_rem ++ [rem]
+      true
+    }
+    stub_read(_want) => {
+      read_calls = read_calls + 1
+      bytes.utf8("0123456789")
+    }
+  }
+  let drained = drain_stub(100000, 100)
+  assert drained == 20
+  assert read_calls == 2
+  assert seen_rem == [60, 20]
+}
+
+test "drain_bounded returns immediately on non-positive byte or time bounds" {
+  with handle Clock {
+    clock_wall_ns() => 0
+    clock_mono() => panic("clock must not be read when bounds are non-positive")
+    clock_sleep_ns(_ns) => ()
+  }
+  with handle DrainStub {
+    var ready_calls: Int = 0
+    var read_calls: Int = 0
+    stub_ready(_rem) => {
+      ready_calls = ready_calls + 1
+      true
+    }
+    stub_read(_want) => {
+      read_calls = read_calls + 1
+      bytes.utf8("x")
+    }
+  }
+  assert drain_stub(0, 100) == 0
+  assert drain_stub(-1, 100) == 0
+  assert drain_stub(100, 0) == 0
+  assert drain_stub(100, -5) == 0
+  assert drain_stub(0, 0) == 0
+  assert ready_calls == 0
+  assert read_calls == 0
+}
+
+test "drain_bounded stops cleanly when readiness returns false" {
+  with handle Clock {
+    clock_wall_ns() => 0
+    clock_mono() => io.instant_at_ns(0)
+    clock_sleep_ns(_ns) => ()
+  }
+  # Immediate not-ready: never calls read
+  let (d0, read_calls0) = {
+    with handle DrainStub {
+      var calls: Int = 0
+      stub_ready(_rem) => false
+      stub_read(_want) => {
+        calls = calls + 1
+        bytes.utf8("x")
+      }
+    }
+    let n = drain_stub(1000, 500)
+    (n, calls)
+  }
+  assert d0 == 0
+  assert read_calls0 == 0
+
+  # Ready once, then times out / peer silent
+  let (d1, ready_n, read_n) = {
+    with handle DrainStub {
+      var rn: Int = 0
+      var rdn: Int = 0
+      stub_ready(_rem) => {
+        rn = rn + 1
+        rn == 1
+      }
+      stub_read(_want) => {
+        rdn = rdn + 1
+        bytes.utf8("1234567")
+      }
+    }
+    let n = drain_stub(1000, 500)
+    (n, rn, rdn)
+  }
+  assert d1 == 7
+  assert ready_n == 2
+  assert read_n == 1
 }

@@ -4,8 +4,8 @@
 #
 # The wire is stdout and stdin through web/exchange.stdio_transport, which
 # writes raw bytes and flushes them (std/io.write_stdout, flush_stdout).
-use std/io.{read_stdin, stdin_ready}
-use web/exchange.{ExchangeConfig, serve_exchange, stdio_transport}
+use std/io.{read_stdin, stdin_ready, with_clock_real}
+use web/exchange.{ExchangeConfig, serve_exchange, stdio_transport, finish_stdio_exchange}
 use contract_app/app.{routes, middleware, errors, MAX_BODY}
 
 # Take what has already arrived and drop it, without waiting, so that exiting
@@ -23,6 +23,13 @@ fn drain() -> Unit !io = {
 }
 
 pub fn main() -> Unit !io = {
-  serve_exchange(ExchangeConfig { max_body= MAX_BODY, errors= errors() }, routes(), middleware(), stdio_transport())
-  drain()
+  serve_exchange(ExchangeConfig { max_body = MAX_BODY, errors = errors() }, routes(), middleware(), stdio_transport())
+  let argv = args()
+  if len(argv) > 0 && argv[0] == "--finish-stdio" {
+    with_clock_real(() => finish_stdio_exchange(262144, 5000))
+  } else if len(argv) > 0 && argv[0] == "--finish-stdio-short" {
+    with_clock_real(() => finish_stdio_exchange(16384, 300))
+  } else {
+    drain()
+  }
 }
