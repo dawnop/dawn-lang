@@ -251,6 +251,7 @@ gone blind, and this repository has been bitten by that difference.
 from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import hashlib
+import importlib.util
 import os
 
 # JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
@@ -271,6 +272,23 @@ SELFHOST_JAR = ROOT / "build" / "dawn-selfhost.jar"
 
 _DAWN_CMD_PREFIX: list[str] | None = None
 _DAWN_JAVA: str | None = None
+_DAWNC_BIN: str | None = None
+
+
+def configure_native_driver(candidate: str) -> None:
+    """Validate and bind a real native ELF `dawnc` driver for Java-free runs."""
+    global _DAWNC_BIN, _DAWN_CMD_PREFIX
+    os.environ.pop("DAWN_SEED_CHAIN", None)
+    os.environ.pop("DAWN_SEED", None)
+    spec = importlib.util.spec_from_file_location(
+        "native_driver_contract", ROOT / "scripts" / "native_driver_contract.py")
+    if spec is None or spec.loader is None:
+        raise ValueError("cannot load scripts/native_driver_contract.py")
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+    resolved, _banner = contract.verify_native_dawnc(candidate)
+    _DAWNC_BIN = resolved
+    _DAWN_CMD_PREFIX = [resolved]
 
 
 def doc_check_workers() -> int:
@@ -282,7 +300,11 @@ def doc_check_workers() -> int:
         except ValueError:
             n = 1
         return max(1, n)
-    return min(max(os.cpu_count() or 1, 1), 8)
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        avail = os.cpu_count() or 1
+    return min(max(avail, 1), 8)
 
 
 def _launcher_compile_jvm_opts() -> list[str]:
@@ -312,7 +334,11 @@ def dawn_java() -> str | None:
 
 
 def dawn_cmd(*args: str) -> list[str]:
-    """Run a subcommand on the warmed selfhost JAR, or via bin/dawn if unwarmed."""
+    """Run a subcommand on native dawnc, the warmed selfhost JAR, or bin/dawn."""
+    if _DAWNC_BIN is not None:
+        if args and args[0] in ("run", "build"):
+            return [_DAWNC_BIN, args[0], "-O0", *args[1:]]
+        return [_DAWNC_BIN, *args]
     if _DAWN_CMD_PREFIX is not None:
         return [*_DAWN_CMD_PREFIX, *args]
     return [str(DAWN), *args]
@@ -872,23 +898,34 @@ def check_flash_runtime_guards(text: str) -> list[str]:
         (work / "src").mkdir()
         (work / "src/main.dawn").write_text(text.replace(anchor, replacement), encoding="utf-8")
         (work / "dawn.toml").write_text(tileir_manifest(), encoding="utf-8")
-        jar = work / "guard.jar"
-        built = run_example(dawn_cmd("build", str(work), "-o", str(jar)), cwd=ROOT)
-        if built is None:
-            return ["flash_attn: runtime guard fixture build timed out"]
-        if built.returncode != 0:
-            detail = (built.stderr or built.stdout).strip().splitlines()
-            return ["flash_attn: runtime guard fixture did not build: " + (detail[0] if detail else str(built.returncode))]
-        java = dawn_java()
-        if not java:
-            return ["flash_attn: runtime guard probe has no matching JVM"]
+        if _DAWNC_BIN is not None:
+            guard_bin = work / "guard"
+            built = run_example(dawn_cmd("build", str(work), "-o", str(guard_bin)), cwd=ROOT)
+            if built is None:
+                return ["flash_attn: runtime guard fixture build timed out"]
+            if built.returncode != 0:
+                detail = (built.stderr or built.stdout).strip().splitlines()
+                return ["flash_attn: runtime guard fixture did not build: " + (detail[0] if detail else str(built.returncode))]
+            exec_prefix = [str(guard_bin)]
+        else:
+            jar = work / "guard.jar"
+            built = run_example(dawn_cmd("build", str(work), "-o", str(jar)), cwd=ROOT)
+            if built is None:
+                return ["flash_attn: runtime guard fixture build timed out"]
+            if built.returncode != 0:
+                detail = (built.stderr or built.stdout).strip().splitlines()
+                return ["flash_attn: runtime guard fixture did not build: " + (detail[0] if detail else str(built.returncode))]
+            java = dawn_java()
+            if not java:
+                return ["flash_attn: runtime guard probe has no matching JVM"]
+            exec_prefix = [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx256m", "-jar", str(jar)]
         cases = [("nan", "non-finite result"), ("inf", "non-finite result"),
                  ("wrong", "mixed precision tolerance")]
         with ThreadPoolExecutor(max_workers=min(len(cases), doc_check_workers())) as pool:
             futs = [
                 (mode, oracle, pool.submit(
                     run_example,
-                    [java, "-XX:-UsePerfData", "-Xss512m", "-Xmx256m", "-jar", str(jar), mode],
+                    [*exec_prefix, mode],
                     cwd=ROOT,
                 ))
                 for mode, oracle in cases
@@ -4775,10 +4812,13 @@ def deps_project(block_dir: pathlib.Path, deps: list[str], body: str) -> pathlib
 # it would run is byte for byte the one check_blocks already ran: a cache keeps
 # the negative control from costing a second compile of the package.
 _RUN_CACHE: dict[tuple[str, tuple[str, ...], str], subprocess.CompletedProcess | None] = {}
+USE_JAVA_BLOCK_RE = re.compile(r"^\s*use\s+java\b", re.M)
+NATIVE_NO_JAVA_ERR = "`use java` is not available in this compiler"
 
 
 def check_blocks(path: pathlib.Path, text: str,
-                 work: pathlib.Path) -> tuple[list[str], int, int]:
+                 work: pathlib.Path,
+                 jvm_only_out: list[str] | None = None) -> tuple[list[str], int, int]:
     """Compile (and run) the marked blocks, and hold the run ones to the output
     the document prints beside them.
 
@@ -4823,14 +4863,26 @@ def check_blocks(path: pathlib.Path, text: str,
             src = doc_dir / f"block_{i}.dawn"
             src.write_text(body, encoding="utf-8")
         key = (mode, tuple(deps), body)
+        native_java_only = _DAWNC_BIN is not None and USE_JAVA_BLOCK_RE.search(body) is not None
         if key not in _RUN_CACHE:
-            cmd = dawn_cmd("run" if mode == "run" else "check", str(src))
+            cmd = dawn_cmd("check" if (mode != "run" or native_java_only) else "run", str(src))
             _RUN_CACHE[key] = run_example(cmd)
         r = _RUN_CACHE[key]
         if r is None:
             bad.append(f"{rel}:{line}: ```{info} block did not finish within "
                        f"{EXAMPLE_TIMEOUT}s (an example that loops or waits on "
                        f"stdin hangs this gate rather than failing it)")
+            continue
+        if native_java_only:
+            combined = (r.stderr or "") + (r.stdout or "")
+            if r.returncode == 0:
+                bad.append(f"{rel}:{line}: ```{info} use-java block unexpectedly succeeded under --dawnc")
+            elif NATIVE_NO_JAVA_ERR not in combined:
+                head = combined.strip().splitlines()
+                detail = head[0] if head else f"exit {r.returncode}"
+                bad.append(f"{rel}:{line}: ```{info} use-java block failed before native Java refusal: {detail}")
+            elif jvm_only_out is not None:
+                jvm_only_out.append(f"{rel}:{line}")
             continue
         if r.returncode != 0:
             head = (r.stderr or r.stdout).strip().splitlines()
@@ -5077,7 +5129,8 @@ def _collect_unique_block_jobs(texts: dict[pathlib.Path, str],
                 src = work / f"unique_block_{idx}.dawn"
                 src.write_text(body, encoding="utf-8")
                 priority = 2 if mode == "run" else 3
-            cmd = dawn_cmd("run" if mode == "run" else "check", str(src))
+            native_java_only = _DAWNC_BIN is not None and USE_JAVA_BLOCK_RE.search(body) is not None
+            cmd = dawn_cmd("check" if (mode != "run" or native_java_only) else "run", str(src))
             jobs.append((priority, key, cmd))
     jobs.sort(key=lambda item: item[0])
     return jobs
@@ -5100,6 +5153,8 @@ def warm_toolchain() -> list[str]:
     will not build is one named failure instead of a cascade of wrong ones.
     """
     global _DAWN_CMD_PREFIX
+    if _DAWNC_BIN is not None:
+        return []
     p = subprocess.run([str(ROOT / "bin" / "dawn"), "--version"],
                        capture_output=True, text=True, cwd=ROOT)
     if p.returncode != 0:
@@ -5123,11 +5178,27 @@ def warm_toolchain() -> list[str]:
 
 
 def main() -> None:
-    if sys.argv[1:] == ["--fix-translation-digests"]:
+    argv = sys.argv[1:]
+    if argv == ["--fix-translation-digests"]:
         sys.exit(fix_translation_digests())
-    if sys.argv[1:]:
-        print("usage: doc-check.py [--fix-translation-digests]", file=sys.stderr)
-        sys.exit(2)
+    dawnc_arg = os.environ.get("DAWNC_BIN", "").strip()
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--dawnc":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                print("usage: doc-check.py [--fix-translation-digests | --dawnc <path>]", file=sys.stderr)
+                sys.exit(2)
+            dawnc_arg = argv[i + 1]
+            i += 2
+        else:
+            print("usage: doc-check.py [--fix-translation-digests | --dawnc <path>]", file=sys.stderr)
+            sys.exit(2)
+    if dawnc_arg:
+        try:
+            configure_native_driver(dawnc_arg)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(2)
     problems: list[str] = []
 
     # Before anything that spawns `bin/dawn` -- the examples, the tutorial
@@ -5297,6 +5368,7 @@ def main() -> None:
         )
         problems += idx_bad + site_bad + pre_probe_bad + probe_bad + post_probe_bad
 
+        jvm_only_blocks: list[str] = []
         for path in DOCS:
             text = texts[path]
             problems += check_links(path, text, anchors)
@@ -5313,7 +5385,7 @@ def main() -> None:
             bad, n = check_fence_policy(path, text)
             problems += bad
             fences_seen += n
-            bad, n, m = check_blocks(path, text, work)
+            bad, n, m = check_blocks(path, text, work, jvm_only_out=jvm_only_blocks)
             problems += bad
             blocks += n
             recorded += m
@@ -5328,6 +5400,10 @@ def main() -> None:
         print(f"FAIL: {len(problems)} documentation problem(s)", file=sys.stderr)
         sys.exit(1)
     in_docs = sum(1 for p in DOCS if p.is_relative_to(ROOT / "docs"))
+    jvm_note = (
+        f"; {len(jvm_only_blocks)} jvm-only use-java block(s) parse/refusal-verified under --dawnc"
+        if jvm_only_blocks else ""
+    )
     print(f"OK: {len(DOCS)} documents ({in_docs} under docs/), {blocks} checked block(s) "
           f"({recorded} held to a recorded output), {fences_seen} tutorial "
           f"fence(s), {pages_seen} site program(s); "
@@ -5338,7 +5414,7 @@ def main() -> None:
           f"spec contract clause(s), {policies_seen} repository policy check(s) and "
           f"{audit_seen} audit status check(s), {selftests_seen} negative-control "
           f"self-test(s), "
-          f"0 unknown")
+          f"0 unknown{jvm_note}")
 
 
 if __name__ == "__main__":
