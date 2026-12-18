@@ -406,3 +406,4 @@ GitHub URL——那套实现不在 main。
 - [GPU N5：混合精度 RoPE 旋转位置编码核（Half-Split 与 Interleaved）与三卡契约](gpu-n5-rope-design.md)
 - [GPU N6：混合精度 SwiGLU 门控激活核（双缓冲与打包 `[M, 2*D]`）与三卡契约](gpu-n6-swiglu-design.md)
 - [GPU N7：生产级 GQA/MQA FlashAttention 核与三卡契约](gpu-n7-gqa-flash-attn-design.md)
+- [GPU N8：FlashDecoding / Split-KV GQA Decode Attention 核与三卡契约](gpu-n8-split-kv-decode-design.md)
