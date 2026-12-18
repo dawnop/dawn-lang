@@ -4,9 +4,12 @@
 The sentinels cover probes as well as compilation. The answer-store fixtures
 use wire bytes, so normalization cannot hide a schema or field-order change.
 """
+import argparse
 import hashlib
+import importlib.util
 import json
 import os
+import sys
 
 # JVM CLI regression oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
@@ -14,10 +17,26 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
-import sys
 import tempfile
 
-runner, dawnc = map(str, map(Path, sys.argv[1:3]))
+ROOT = Path(__file__).resolve().parents[2]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--native-only', action='store_true',
+                    help='run only the Java-free native C HTTP and cache isolation contract')
+parser.add_argument('runner', type=Path)
+parser.add_argument('dawnc', type=Path)
+args = parser.parse_args()
+if args.native_only:
+    os.environ.pop('DAWN_SEED_CHAIN', None)
+    os.environ.pop('DAWN_SEED', None)
+    spec = importlib.util.spec_from_file_location(
+        'native_driver_contract', ROOT / 'scripts/native_driver_contract.py')
+    contract = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(contract)
+    dawnc, _ = contract.verify_native_dawnc(str(args.dawnc))
+else:
+    dawnc = str(args.dawnc)
+runner = str(args.runner)
 hello = 'pub fn main() -> Unit !io = println("native-only")\n'
 canonical = os.environ['PLAY_TOOLCHAIN_ID']
 
@@ -109,13 +128,14 @@ with tempfile.TemporaryDirectory(prefix='play-c-contract.') as work:
     assert not calls.exists(), 'a C cache path reached a JVM executable'
     print('OK: legacy/schema/target/source/toolchain isolation, javap-independent C hit, hit/live byte equality, read-only store')
 
-    # Tool presence and tool execution are different failures on the retained
-    # JVM path. Restore only the real compiler, then fail javap itself.
-    real_dawn = os.environ.get('DAWN_BIN', str(Path(__file__).resolve().parents[2] / 'bin/dawn'))
-    assert request(target='jvm', changes={'PLAY_JAVAP': '/nonexistent/javap'})[0] == 503
-    status, d, _ = request(code=hello + ' ', target='jvm', changes={'DAWN_BIN': real_dawn, 'PATH': os.environ['PATH'], 'JAVA_HOME': os.environ.get('JAVA_HOME', '')})
-    assert status == 500 and 'listing tool failed' in d['output'], d
-    assert calls.exists(), 'the JVM probe did not reach the failing listing tool'
-    calls.unlink()
-    assert request()[1]['cached'] is True and not calls.exists()
-    print('OK: JVM javap execution failure is 500; C hit remains usable and independent')
+    if not args.native_only:
+        # Tool presence and tool execution are different failures on the retained
+        # JVM path. Restore only the real compiler, then fail javap itself.
+        real_dawn = os.environ.get('DAWN_BIN', str(Path(__file__).resolve().parents[2] / 'bin/dawn'))
+        assert request(target='jvm', changes={'PLAY_JAVAP': '/nonexistent/javap'})[0] == 503
+        status, d, _ = request(code=hello + ' ', target='jvm', changes={'DAWN_BIN': real_dawn, 'PATH': os.environ['PATH'], 'JAVA_HOME': os.environ.get('JAVA_HOME', '')})
+        assert status == 500 and 'listing tool failed' in d['output'], d
+        assert calls.exists(), 'the JVM probe did not reach the failing listing tool'
+        calls.unlink()
+        assert request()[1]['cached'] is True and not calls.exists()
+        print('OK: JVM javap execution failure is 500; C hit remains usable and independent')

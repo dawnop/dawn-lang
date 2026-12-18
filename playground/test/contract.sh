@@ -11,10 +11,11 @@
 # every request is a fresh process, and curl reaches it with
 # --abstract-unix-socket.
 # (`systemd-socket-activate -a --inetd` does the same, but is not on every
-# machine this runs on.) The binary is built here from this tree with the JVM
-# toolchain (`dawn __emitc playground` and scripts/cc-units.sh), so the test
-# needs no native `dawnc`; PLAY_TEST_NATIVE_BIN names one built elsewhere
-# (`dawnc build playground -o dawn-play-linux-x86_64`, what a deploy ships).
+# machine this runs on.) The runner binary is built with this tree's native
+# `dawnc` (`dawnc build playground`, matching what a deploy ships) with no JVM;
+# PLAY_TEST_NATIVE_BIN names one built elsewhere. The script itself keeps
+# DAWN_SEED_CHAIN=jar because the contract exercises the retained JVM routes
+# (/run, /compile target=jvm, javap, and JVM/native parity checks).
 # Until K5 (docs/playground-native-runner-design.md) the default was the
 # long-lived JVM server on a TCP port and this was a second mode; that server
 # is gone, and with it the cases that were about it (its startup sweep and
@@ -119,6 +120,8 @@ export PLAY_UNSAFE_LOCAL=1
 DAWNC_DIR=""
 if [ -n "${PLAY_TEST_DAWNC:-}" ]; then
   DAWNC_REAL=$PLAY_TEST_DAWNC
+  case "$DAWNC_REAL" in /*) ;; *) DAWNC_REAL="$ROOT/$DAWNC_REAL" ;; esac
+  DAWNC_REAL=$(python3 -I -B "$ROOT/scripts/native_driver_contract.py" "$DAWNC_REAL") || exit 2
 else
   DAWNC_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dawn-play-dawnc.XXXXXX")
   "$DAWN_BIN" __emitc "$ROOT/selfhost/src/nmain.dawn" --split "$DAWNC_DIR/c" >"$DAWNC_DIR/build.log" 2>&1 &&
@@ -126,7 +129,6 @@ else
     { echo "FAIL: cannot build dawnc"; tail -n 20 "$DAWNC_DIR/build.log"; rm -rf "${DAWNC_DIR:?}"; exit 1; }
   DAWNC_REAL=$DAWNC_DIR/dawnc
 fi
-case "$DAWNC_REAL" in /*) ;; *) DAWNC_REAL="$ROOT/$DAWNC_REAL" ;; esac
 NATIVE_DIR=""
 want_ver=$("$DAWN_BIN" --version 2>/dev/null | sed -n 's/^dawn \([0-9][0-9.]*\) .*/\1/p' | tail -n 1)
 have_ver=""
@@ -183,11 +185,13 @@ if [ -n "${PLAY_TEST_NATIVE_BIN:-}" ]; then
   NATIVE_BIN=$PLAY_TEST_NATIVE_BIN
   [ -x "$NATIVE_BIN" ] || { echo "FAIL: PLAY_TEST_NATIVE_BIN=$NATIVE_BIN is not an executable"; exit 1; }
 else
-  # The runner of this tree, built the way the toolchain builds any native
-  # program without dawnc: the C text, then the shared compile and link.
-  mkdir -p "$WORK.bin/c"
-  "$DAWN_BIN" __emitc "$ROOT/playground" -o "$WORK.bin/c/main.c" >"$WORK.bin/build.log" 2>&1 &&
-    "$ROOT/scripts/cc-units.sh" -o "$WORK.bin/dawn-play" "$WORK.bin/c" >>"$WORK.bin/build.log" 2>&1 ||
+  # Build the runner natively with this tree's `dawnc`, matching production
+  # (`dawnc build playground`) with no JVM compiler invocation.
+  mkdir -p "$WORK.bin"
+  (
+    unset DAWN_SEED_CHAIN DAWN_SEED
+    JAVA_HOME=/nonexistent "$DAWNC_REAL" build "$ROOT/playground" -o "$WORK.bin/dawn-play"
+  ) >"$WORK.bin/build.log" 2>&1 ||
     { echo "FAIL: cannot build the runner"; tail -n 20 "$WORK.bin/build.log"; exit 1; }
   NATIVE_BIN="$WORK.bin/dawn-play"
 fi
