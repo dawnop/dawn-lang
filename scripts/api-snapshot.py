@@ -48,7 +48,7 @@ that quietly ignored it would keep passing while the surface it claims to
 cover stopped being covered. That failure mode is invisible from the outside,
 so the script refuses instead.
 
-    scripts/api-snapshot.py [-o FILE] [--dawn CMD] [--root DIR]
+    scripts/api-snapshot.py [-o FILE] [--dawn CMD | --dawnc PATH] [--root DIR]
                            [--java-signatures TARGET=MANIFEST ...]
 
 `--dawn` takes a whole command line. Releases use the native artifact they
@@ -68,6 +68,8 @@ os.environ["DAWN_SEED_CHAIN"] = "jar"
 import shlex
 import subprocess
 import sys
+
+from native_driver_contract import verify_native_dawnc
 
 SCHEMA = 1
 
@@ -452,8 +454,10 @@ def main() -> int:
     ap.add_argument("-o", "--out", help="write here instead of stdout")
     ap.add_argument("--self-test", action="store_true",
                     help="run the shape and target-input contracts and stop")
-    ap.add_argument("--dawn", default="./bin/dawn",
+    ap.add_argument("--dawn", default=None,
                     help="the toolchain command line (default: ./bin/dawn)")
+    ap.add_argument("--dawnc", default=None,
+                    help="path to native ELF dawnc binary (also DAWNC_BIN)")
     ap.add_argument("--root", default=os.path.join(os.path.dirname(__file__), ".."),
                     help="repository root (default: the one holding this script)")
     ap.add_argument("--java-signatures", action="append", default=[], metavar="TARGET=MANIFEST",
@@ -462,9 +466,32 @@ def main() -> int:
     if args.self_test:
         return self_test()
 
+    dawnc = ""
+    if args.dawnc is not None:
+        if not args.dawnc:
+            print("error: --dawnc requires a non-empty path", file=sys.stderr)
+            return 2
+        dawnc = args.dawnc
+    elif args.dawn is None:
+        dawnc = os.environ.get("DAWNC_BIN", "")
+    if dawnc:
+        if args.dawn is not None:
+            print("error: --dawnc cannot be combined with --dawn", file=sys.stderr)
+            return 2
+        try:
+            dawnc, _banner = verify_native_dawnc(dawnc)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        dawn_cmd = [dawnc]
+    else:
+        dawn_cmd = shlex.split(args.dawn if args.dawn is not None else "./bin/dawn")
+
     root = os.path.abspath(args.root)
     try:
-        snap = snapshot(root, shlex.split(args.dawn), java_signature_inputs(args.java_signatures))
+        snap = snapshot(root, dawn_cmd, java_signature_inputs(args.java_signatures))
     except SnapshotError as exc:
         print(f"api-snapshot: {exc}", file=sys.stderr)
         return 1
