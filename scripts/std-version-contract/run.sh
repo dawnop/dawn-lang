@@ -37,17 +37,49 @@
 # in which the old sentence was telling the truth.
 #
 #   ./scripts/std-version-contract/run.sh
+#   ./scripts/std-version-contract/run.sh --dawnc <native dawnc>
 set -euo pipefail
 
 # JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 custom_dawn=0
-if [ -n "${DAWN_BIN:-}" ]; then
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
   custom_dawn=1
+  dawn="$dawnc"
+else
+  if [ -n "${DAWN_BIN:-}" ]; then
+    custom_dawn=1
+  fi
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
 fi
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
 work=$(mktemp -d "${TMPDIR:-/tmp}/std-version-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -101,6 +133,72 @@ EOF
   chmod +x "$work/compiler-dawn"
   build_dawn="$work/compiler-dawn"
 fi
+
+if [ -n "$dawnc" ]; then
+  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
+    -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" \
+    -c -o "$work/dawn_rt_o0.o" "$root/runtime/c/dawn_rt.c"
+fi
+
+build_native_compiler() { # source-dir output-bin build-log
+  local source_dir=$1 output_bin=$2 build_log=$3
+  local c_dir="$output_bin.units"
+  rm -rf "$c_dir"
+  python3 - "$source_dir/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+  if ! "$dawnc" emitc "$source_dir/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
+      > "$build_log" 2>&1; then
+    return 1
+  fi
+  python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$output_bin" \
+      >> "$build_log" 2>&1 <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+units_dir = Path(sys.argv[1])
+rt_dir = Path(sys.argv[2])
+rt_obj = sys.argv[3]
+out_bin = sys.argv[4]
+cc = os.environ.get("CC") or "cc"
+
+srcs = sorted(units_dir.glob("tu*.c"))
+if not srcs:
+    srcs = [units_dir / "main.c"]
+
+flags = [
+    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+    "-I", str(units_dir), "-I", str(rt_dir),
+]
+
+with tempfile.TemporaryDirectory(prefix="dawn-std-ver-cc-") as objdir:
+    objs = []
+    for idx, src in enumerate(srcs):
+        obj = os.path.join(objdir, f"{idx:03d}.o")
+        rc = subprocess.run([cc] + flags + ["-c", str(src), "-o", obj]).returncode
+        if rc != 0:
+            sys.exit(rc)
+        objs.append(obj)
+    objs.append(rt_obj)
+    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
+    sys.exit(link.returncode)
+PY
+}
 
 version=$(sed -n 's/^pub const VERSION: String = "\(.*\)"$/\1/p' "$root/selfhost/src/version.dawn")
 [ -n "$version" ] || fail "cannot read VERSION from selfhost/src/version.dawn"
@@ -298,16 +396,23 @@ check_mutant() {
   ln -s "$root/packages" "$dir/packages"
   mutate "$name" "$dir/selfhost"
 
-  if ! "$build_dawn" build "$dir/selfhost" -o "$dir/compiler.jar" > "$dir/build.out" 2>&1; then
-    cat "$dir/build.out" >&2
-    fail "$name mutant did not compile"
-  fi
+  if [ -n "$dawnc" ]; then
+    if ! build_native_compiler "$dir/selfhost" "$dir/cli" "$dir/build.out"; then
+      cat "$dir/build.out" >&2
+      fail "$name mutant did not compile"
+    fi
+  else
+    if ! "$build_dawn" build "$dir/selfhost" -o "$dir/compiler.jar" > "$dir/build.out" 2>&1; then
+      cat "$dir/build.out" >&2
+      fail "$name mutant did not compile"
+    fi
 
-  cat > "$dir/cli" <<EOF
+    cat > "$dir/cli" <<EOF
 #!/bin/sh
 exec "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$dir/compiler.jar" "\$@"
 EOF
-  chmod +x "$dir/cli"
+    chmod +x "$dir/cli"
+  fi
 
   run_all_assertions "$dir/cli" "$name" > "$dir/assert"
   if ! grep -Fxq "ASSERT: $owns" "$dir/assert"; then
@@ -350,16 +455,28 @@ if text.count(anchor) != 1:
 path.write_text(text.replace(anchor, '  if name == "modules.txt-corrupted-by-the-probe" {'))
 PY
 
-  if ! "$build_dawn" build "$probe/selfhost" -o "$probe/compiler.jar" > "$probe/build.out" 2>&1; then
-    cat "$probe/build.out" >&2
-    fail "the embedded-std probe did not compile"
+  if [ -n "$dawnc" ]; then
+    if ! build_native_compiler "$probe/selfhost" "$probe/cli" "$probe/build.out"; then
+      cat "$probe/build.out" >&2
+      fail "the embedded-std probe did not compile"
+    fi
+    set +e
+    "$probe/cli" check --std "$work/there-is-no-std-here" \
+      "$work/proj/hello.dawn" > "$probe/out" 2>&1
+    local probe_status=$?
+    set -e
+  else
+    if ! "$build_dawn" build "$probe/selfhost" -o "$probe/compiler.jar" > "$probe/build.out" 2>&1; then
+      cat "$probe/build.out" >&2
+      fail "the embedded-std probe did not compile"
+    fi
+    set +e
+    "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+      -jar "$probe/compiler.jar" check --std "$work/there-is-no-std-here" \
+      "$work/proj/hello.dawn" > "$probe/out" 2>&1
+    local probe_status=$?
+    set -e
   fi
-  set +e
-  "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
-    -jar "$probe/compiler.jar" check --std "$work/there-is-no-std-here" \
-    "$work/proj/hello.dawn" > "$probe/out" 2>&1
-  local probe_status=$?
-  set -e
   if [ "$probe_status" -eq 0 ] ||
       ! has "$probe/out" 'the std compiled into this toolchain does not load' ||
       ! has "$probe/out" "This is a bug in dawn $version"; then
