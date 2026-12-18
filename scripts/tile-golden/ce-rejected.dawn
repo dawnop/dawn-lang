@@ -1,0 +1,14 @@
+# Cross-entropy factories only offer BF16, F16, and F32 input impls.
+# Unsupported F64 or integer inputs must fail in the type checker before any
+# recording or assembly runs.
+use std/dtype.{F64}
+use std/int/i32.{I32}
+use kernels.{Generic, CrossEntropyShape, cross_entropy_record, smooth_cross_entropy_record}
+
+pub fn no_i32_cross_entropy() -> Unit = {
+  let _p = cross_entropy_record("c", I32, Generic, CrossEntropyShape { rows = 4, vocab = 128 })
+}
+
+pub fn no_f64_smooth_cross_entropy() -> Unit = {
+  let _p = smooth_cross_entropy_record("s", F64, Generic, CrossEntropyShape { rows = 4, vocab = 128 })
+}

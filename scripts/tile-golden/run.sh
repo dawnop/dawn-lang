@@ -572,6 +572,7 @@ kernels=(
   swiglu_bf16 swiglu_bf16_tail swiglu_f16_tail swiglu_f32_large swiglu_packed_bf16_odd swiglu_packed_bf16_tail swiglu_packed_f16_large swiglu_packed_f32_large
   gqa_fa_bf16_g4 gqa_fa_bf16_g3_tail gqa_fa_f16_mqa gqa_fa_bf16_decode causal_gqa_fa_bf16_g4 causal_gqa_fa_bf16_prefill causal_gqa_fa_f16_d128 causal_gqa_fa_bf16_mqa_dec
   split_kv_bf16_g4_s4_part split_kv_bf16_g4_s4_combine split_kv_bf16_g7_tail_s8_part split_kv_bf16_g7_tail_s8_combine split_kv_f16_g8_s16_part split_kv_f16_g8_s16_combine split_kv_bf16_g1_s1_part split_kv_bf16_g1_s1_combine
+  ce_bf16_tail ce_bf16_v32k ce_bf16_v50257 ce_bf16_v128k ce_f16_v152k ce_f32_v32k ce_smooth_bf16_v50257 ce_reduce_mean
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -750,6 +751,7 @@ mutants=(
   swiglu-type-rejections swiglu-drop-silu swiglu-swap-gate-up swiglu-exp-pos-sign swiglu-drop-one swiglu-drop-up swiglu-packed-pad-offset swiglu-packed-wrong-stride swiglu-narrow-silu swiglu-early-narrow-mul swiglu-narrow-trunc swiglu-out-roundup
   gqa-fa-type-rejections gqa-fa-drop-scale gqa-fa-drop-log2e gqa-fa-drop-prefix-mask gqa-fa-drop-causal-mask gqa-fa-causal-strict-lt gqa-fa-causal-drop-offset gqa-fa-causal-early-stop-short gqa-fa-drop-online-alpha gqa-fa-drop-v-rescale gqa-fa-ignore-kv-len gqa-fa-out-roundup
   splitkv-type-rejections splitkv-bad-kv-start splitkv-short-kv-end splitkv-drop-scale splitkv-drop-log2e splitkv-drop-tail-mask splitkv-ignore-kv-len splitkv-drop-empty-guard splitkv-part-drop-online-alpha splitkv-part-wrong-lse splitkv-combine-drop-lse-max splitkv-combine-unweighted-avg
+  ce-type-rejections ce-drop-pad-neginf ce-drop-online-alpha ce-drop-shift-m ce-drop-target-sub ce-bad-tgt-block ce-drop-tgt-col-mask ce-drop-ignore-guard ce-hardcode-ignore-100 ce-lse-wrong-sign ce-smooth-drop-tail-mask ce-reduce-count-ignored
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -4012,6 +4014,67 @@ if run_item splitkv-combine-drop-lse-max; then
 fi
 if run_item splitkv-combine-unweighted-avg; then
   gemm_mutant splitkv-combine-unweighted-avg split_kv_bf16_g7_tail_s8_combine
+fi
+
+if run_item ce-type-rejections; then
+  # Cross-entropy refuses unsupported I32/F64 inputs at check time and invalid
+  # shape, chunk-width, or reduce parameters at recording.
+  project "$work/ce-rejected" "$root/packages/tileir"
+  mv "$work/ce-rejected/src/main.dawn" "$work/ce-rejected/src/kernels.dawn"
+  cp "$here/ce-rejected.dawn" "$work/ce-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/ce-rejected" > "$work/ce-rejected.out" 2>&1; then
+    fail "ce-type-rejections: invalid Cross-Entropy input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/ce-rejected.out" > "$work/ce-rejected.errors"
+  cmp -s "$here/ce-rejected.expected" "$work/ce-rejected.errors" || {
+    diff -u "$here/ce-rejected.expected" "$work/ce-rejected.errors" >&2 || true
+    fail "ce-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/ce-domain" "$root/packages/tileir"
+  for probe in zero_rows zero_vocab bad_bv_non_pow2 bad_bv_small bad_bv_large bad_reduce_rows; do
+    if "$root/bin/dawn" run "$work/ce-domain" -- --cross-entropy-domain-probe "$probe" > "$work/ce-domain.$probe.out" 2>&1; then
+      fail "ce-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/ce-domain" -- --cross-entropy-domain-probe ok_all > "$work/ce-domain.ok.out" 2>&1 || {
+    cat "$work/ce-domain.ok.out" >&2
+    fail "ce-type-rejections: legal BF16/F16/F32 Cross-Entropy positive controls failed"
+  }
+  echo "PASS  ce factory: I32/F64 inputs and invalid shape/bv/reduce domains refused; legal BF16/F16/F32 and 64-bit N*V accepted"
+fi
+
+if run_item ce-drop-pad-neginf; then
+  gemm_mutant ce-drop-pad-neginf ce_bf16_v50257
+fi
+if run_item ce-drop-online-alpha; then
+  gemm_mutant ce-drop-online-alpha ce_bf16_v50257
+fi
+if run_item ce-drop-shift-m; then
+  gemm_mutant ce-drop-shift-m ce_bf16_v50257
+fi
+if run_item ce-drop-target-sub; then
+  gemm_mutant ce-drop-target-sub ce_bf16_v50257
+fi
+if run_item ce-bad-tgt-block; then
+  gemm_mutant ce-bad-tgt-block ce_bf16_v50257
+fi
+if run_item ce-drop-tgt-col-mask; then
+  gemm_mutant ce-drop-tgt-col-mask ce_bf16_v50257
+fi
+if run_item ce-drop-ignore-guard; then
+  gemm_mutant ce-drop-ignore-guard ce_bf16_v50257
+fi
+if run_item ce-hardcode-ignore-100; then
+  gemm_mutant ce-hardcode-ignore-100 ce_bf16_v50257
+fi
+if run_item ce-lse-wrong-sign; then
+  gemm_mutant ce-lse-wrong-sign ce_bf16_v50257
+fi
+if run_item ce-smooth-drop-tail-mask; then
+  gemm_mutant ce-smooth-drop-tail-mask ce_smooth_bf16_v50257
+fi
+if run_item ce-reduce-count-ignored; then
+  gemm_mutant ce-reduce-count-ignored ce_reduce_mean
 fi
 
 if run_item gemm-bias-after-convert; then

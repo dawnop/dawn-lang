@@ -23,7 +23,7 @@ use std/float.{INFINITY}
 use tileref/ref.{global_table_a, global_table_b, global_syms_c}
 use tileir/dev.{Dev, Param, Tile, Idx, TileBitsDtype, TileShiftDtype, FloatDtype, wire_entry, param, block_id, tile_at, load, store, row_major, permute, coord,
   in_range, axis_mask, gather, scatter, axis_strides, ge_i, mma, full, transpose, to, add, sub, mul, div, max, min,
-  abs, fma, f_const, lt, le, gt, ge, eq, ne, eq_i, select, tail_mask, idx_const, idx_eq,
+  abs, fma, f_const, lt, le, gt, ge, eq, ne, eq_i, ne_i, select, tail_mask, idx_const, idx_eq,
   d_loop, carry, get, set, lit, exp, exp2, log, log2, sqrt, rsqrt, tanh, floor, ceil, pow, lanes, d_reduce,
   d_reduce2, i_const, add_i, sub_i, mul_i, Overflow, div_i, rem_i, max_i, min_i, mulhi_i,
   lt_i, neg_i, abs_i, int_to_float, float_to_int, mask_to_int, int_to_mask,
@@ -5857,6 +5857,14 @@ fn trace(name: String) -> TileProg = match name {
   "split_kv_f16_g8_s16_combine" -> split_kv_combine_record("split_kv_f16_g8_s16_combine", F16, Generic, split_kv_shapes()[2])
   "split_kv_bf16_g1_s1_part" -> split_kv_part_record("split_kv_bf16_g1_s1_part", BF16, Generic, split_kv_shapes()[3])
   "split_kv_bf16_g1_s1_combine" -> split_kv_combine_record("split_kv_bf16_g1_s1_combine", F32, Generic, split_kv_shapes()[3])
+  "ce_bf16_tail" -> cross_entropy_record("ce_bf16_tail", BF16, Generic, CrossEntropyShape { rows = 17, vocab = 257 })
+  "ce_bf16_v32k" -> cross_entropy_record("ce_bf16_v32k", BF16, Generic, CrossEntropyShape { rows = 128, vocab = 32000 })
+  "ce_bf16_v50257" -> cross_entropy_record("ce_bf16_v50257", BF16, Generic, CrossEntropyShape { rows = 64, vocab = 50257 })
+  "ce_bf16_v128k" -> cross_entropy_record("ce_bf16_v128k", BF16, Generic, CrossEntropyShape { rows = 64, vocab = 128256 })
+  "ce_f16_v152k" -> cross_entropy_record("ce_f16_v152k", F16, Generic, CrossEntropyShape { rows = 64, vocab = 152064 })
+  "ce_f32_v32k" -> cross_entropy_record("ce_f32_v32k", F32, Generic, CrossEntropyShape { rows = 64, vocab = 32000 })
+  "ce_smooth_bf16_v50257" -> smooth_cross_entropy_record("ce_smooth_bf16_v50257", BF16, Generic, CrossEntropyShape { rows = 64, vocab = 50257 })
+  "ce_reduce_mean" -> cross_entropy_reduce_record("ce_reduce_mean", Generic, 128, true)
   "vadd" -> {
     let (p, _e) = trace3("vadd", In(F64, run_of(128)), In(F64, run_of(128)), Out(F64, run_of(128)), vadd)
     p
@@ -8346,6 +8354,254 @@ pub fn split_kv_shapes() -> List[SplitKvShape] = [
   SplitKvShape { batch = 1, hq = 8, hkv = 2, cap_kv = 195, d = 64, num_splits = 4 },
 ]
 
+# ---- N9: Fused Online Cross-Entropy Loss ----
+# Single-pass online chunked log-sum-exp over 64-bit PartitionView (bypassing
+# I32 N*V overflow), CTA-uniform ignore_index zero-read early exit, single-chunk
+# target logit extraction via select (no gather, no -inf*0 NaN), cancellation-free
+# (m - z_tgt) + log(l), single-pass label smoothing, and Stage 2 reduction.
+
+pub type CrossEntropyShape = { rows: Int, vocab: Int }
+pub type CrossEntropyPlan = { bv: Int, hints: ByArch[EntryHints] }
+
+pub trait CrossEntropyElem[D] {
+  fn ce_dtype() -> Dtype[D]
+  fn ce_plan(dt: Dtype[D], arch: Arch, vocab: Int) -> CrossEntropyPlan
+}
+
+fn ce_is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn ce_ceil_pow2(n: Int) -> Int = {
+  var p = 128
+  while p < n && p < 1024 { p = p * 2 }
+  p
+}
+
+fn ce_default_plan(arch: Arch, vocab: Int) -> CrossEntropyPlan = {
+  let bv = if vocab <= 1024 { ce_ceil_pow2(vocab) }
+  else {
+    match arch {
+      Sm90 -> 2048
+      Sm100 -> 2048
+      _ -> 1024
+    }
+  }
+  CrossEntropyPlan { bv = bv, hints = [] }
+}
+
+impl CrossEntropyElem[BF16] {
+  fn ce_dtype() -> Dtype[BF16] = BF16
+  fn ce_plan(_dt: Dtype[BF16], arch: Arch, vocab: Int) -> CrossEntropyPlan = ce_default_plan(arch, vocab)
+}
+
+impl CrossEntropyElem[F16] {
+  fn ce_dtype() -> Dtype[F16] = F16
+  fn ce_plan(_dt: Dtype[F16], arch: Arch, vocab: Int) -> CrossEntropyPlan = ce_default_plan(arch, vocab)
+}
+
+impl CrossEntropyElem[F32] {
+  fn ce_dtype() -> Dtype[F32] = F32
+  fn ce_plan(_dt: Dtype[F32], arch: Arch, vocab: Int) -> CrossEntropyPlan = ce_default_plan(arch, vocab)
+}
+
+fn ce_domain(arch: Arch, selected: CrossEntropyPlan, shape: CrossEntropyShape, at: Loc) -> Unit = {
+  recording_policy(arch, 1, selected.hints, at = at)
+  if shape.rows <= 0 || shape.vocab <= 0 {
+    panic("cross_entropy: rows and vocab must be positive", at = at)
+  } else { () }
+  if not ce_is_pow2(selected.bv) || selected.bv < 128 || selected.bv > 4096 {
+    panic("cross_entropy: bv must be a power of two in [128, 4096]", at = at)
+  } else { () }
+  let i32_max = 2147483647
+  let i64_max = 9223372036854775807
+  if shape.rows > i32_max || shape.vocab > i32_max {
+    panic("cross_entropy: rows or vocab exceeds I32 axis limit", at = at)
+  } else { () }
+  if shape.rows > i64_max / shape.vocab {
+    panic("cross_entropy: rows * vocab overflows I64", at = at)
+  } else { () }
+}
+
+# Single-anchor helpers targeted by scripts/tile-golden/mutate.py so every
+# padding, online-rescaling, max-shift, target-extraction, ignore-index, LSE,
+# smoothing-mask, and reduction invariant has a dedicated negative control.
+fn ce_in_cells(rows: Int, vocab: Int, bv: Int) -> Cells =
+  cells([rows, vocab], [1, bv], along = [Axis(0), Free], pad = PadNegInf)
+
+fn ce_online_add(l: Tile[F32], alpha: Tile[F32], sum_blk: Tile[F32]) -> Tile[F32] !Dev =
+  l * alpha + sum_blk
+
+fn ce_shift(t: Tile[F32], m: Tile[F32]) -> Tile[F32] !Dev =
+  t - m
+
+fn ce_nll_value(m: Tile[F32], z_tgt: Tile[F32], log_l: Tile[F32]) -> Tile[F32] !Dev =
+  (m - z_tgt) + log_l
+
+fn ce_target_block(tgt: Tile[I32], bv: Int) -> Tile[I32] !Dev =
+  div_i(tgt, i_const(bv))
+
+fn ce_tgt_mask(cols: Tile[I32], tgt: Tile[I32], vocab: Int) -> Tile[Bool] !Dev =
+  eq_i(cols, tgt) & lt_i(cols, i_const(vocab))
+
+fn ce_extract_target(t: Tile[F32], k: Idx, bv: Int, vocab: Int, tgt: Tile[I32]) -> Tile[F32] !Dev = {
+  let cols = coord(k * idx_const(bv), [1, bv], 1, 1)
+  let picked = select(ce_tgt_mask(cols, tgt, vocab), t, full([1, bv], f32(0.0)))
+  reduce_sum(reshape(picked, [bv]), dim = 0)
+}
+
+fn ce_ignore_value(ignore_index: Param[I32]) -> Tile[I32] !Dev =
+  scalar(ignore_index)
+
+fn ce_is_ignored(tgt: Tile[I32], ign: Tile[I32]) -> Tile[Bool] !Dev =
+  eq_i(tgt, ign)
+
+fn ce_lse_value(m: Tile[F32], log_l: Tile[F32]) -> Tile[F32] !Dev =
+  m + log_l
+
+fn ce_smooth_mask(cols: Tile[I32], vocab: Int) -> Tile[Bool] !Dev =
+  lt_i(cols, i_const(vocab))
+
+fn ce_smooth_chunk_sum(t: Tile[F32], k: Idx, bv: Int, vocab: Int) -> Tile[F32] !Dev = {
+  let cols = coord(k * idx_const(bv), [1, bv], 1, 1)
+  let clean = select(ce_smooth_mask(cols, vocab), t, full([1, bv], f32(0.0)))
+  reduce_sum(reshape(clean, [bv]), dim = 0)
+}
+
+fn ce_reduce_divide(total: Tile[F32], count: Tile[F32], rows: Int) -> Tile[F32] !Dev =
+  total / count
+
+fn ce_body[D: CrossEntropyElem](dt: Dtype[D], shape: CrossEntropyShape, bv: Int,
+  logits: Param[D], targets: Param[I32], loss: Param[F32], lse: Param[F32],
+  ignore_index: Param[I32], label_smoothing: Option[Param[F32]]) -> Unit !Dev = {
+  let tgt = reshape(load_cell(targets), [])
+  let ign = ce_ignore_value(ignore_index)
+  if ce_is_ignored(tgt, ign) {
+    store_cell(loss, reshape(f_const(F32, f32(0.0)), [1]))
+    store_cell(lse, reshape(f_const(F32, f32(0.0)), [1]))
+  } else {
+    let chunks = k_blocks(shape.vocab, bv)
+    let tgt_block = ce_target_block(tgt, bv)
+    var m = f_const(F32, f32(-INFINITY))
+    var l = f_const(F32, f32(0.0))
+    var z_tgt = f_const(F32, f32(0.0))
+    var sum_z = f_const(F32, f32(0.0))
+    for k in d_range(0, chunks) {
+      let t = load_at(logits, [k]).to(F32)
+      let m_blk = reduce_max(reshape(t, [bv]), dim = 0)
+      let m_new = max(m, m_blk)
+      let alpha = exp(m - m_new)
+      let p_blk = exp(ce_shift(t, m_new))
+      let sum_blk = reduce_sum(reshape(p_blk, [bv]), dim = 0)
+      l = ce_online_add(l, alpha, sum_blk)
+      m = m_new
+      if eq_i(idx_as_tile(k), tgt_block) {
+        z_tgt = ce_extract_target(t, k, bv, shape.vocab, tgt)
+      } else { () }
+      match label_smoothing {
+        Some(_eps) -> {
+          sum_z = sum_z + ce_smooth_chunk_sum(t, k, bv, shape.vocab)
+        }
+        None -> ()
+      }
+    }
+    let log_l = log(l)
+    let lse_val = ce_lse_value(m, log_l)
+    let nll = ce_nll_value(m, z_tgt, log_l)
+    let out_loss = match label_smoothing {
+      Some(eps_p) -> {
+        let eps = scalar(eps_p)
+        let one = f_const(F32, f32(1.0))
+        let inv_v = f_const(F32, f32(1.0 / to_float(shape.vocab)))
+        let smooth_term = (m - sum_z * inv_v) + log_l
+        (one - eps) * nll + eps * smooth_term
+      }
+      None -> nll
+    }
+    store_cell(loss, reshape(out_loss, [1]))
+    store_cell(lse, reshape(lse_val, [1]))
+  }
+}
+
+pub fn cross_entropy_record[D: CrossEntropyElem](name: String, dt: Dtype[D], arch: Arch,
+  shape: CrossEntropyShape, plan: Option[CrossEntropyPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> ce_plan(dt, arch, shape.vocab) }
+  ce_domain(arch, selected, shape, at)
+  let (p, _e) = trace5(name,
+    In(dt, ce_in_cells(shape.rows, shape.vocab, selected.bv)),
+    In(I32, cells([shape.rows], [1], along = [Axis(0)])),
+    Out(F32, cells([shape.rows], [1], along = [Axis(0)])),
+    Out(F32, cells([shape.rows], [1], along = [Axis(0)])),
+    Scalar(I32),
+    (logits, targets, loss, lse, ign) => ce_body(dt, shape, selected.bv, logits, targets, loss, lse, ign, None),
+    hints = selected.hints)
+  p
+}
+
+pub fn smooth_cross_entropy_record[D: CrossEntropyElem](name: String, dt: Dtype[D], arch: Arch,
+  shape: CrossEntropyShape, plan: Option[CrossEntropyPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> ce_plan(dt, arch, shape.vocab) }
+  ce_domain(arch, selected, shape, at)
+  let (p, _e) = trace6(name,
+    In(dt, ce_in_cells(shape.rows, shape.vocab, selected.bv)),
+    In(I32, cells([shape.rows], [1], along = [Axis(0)])),
+    Out(F32, cells([shape.rows], [1], along = [Axis(0)])),
+    Out(F32, cells([shape.rows], [1], along = [Axis(0)])),
+    Scalar(I32),
+    Scalar(F32),
+    (logits, targets, loss, lse, ign, eps) => ce_body(dt, shape, selected.bv, logits, targets, loss, lse, ign, Some(eps)),
+    hints = selected.hints)
+  p
+}
+
+fn ce_reduce_body(rows: Int, mean: Bool, block: Int,
+  loss: Param[F32], targets: Param[I32], out: Param[F32], ignore_index: Param[I32]) -> Unit !Dev = {
+  let chunks = k_blocks(rows, block)
+  let ign = ce_ignore_value(ignore_index)
+  var total = f_const(F32, f32(0.0))
+  var count = f_const(F32, f32(0.0))
+  for k in d_range(0, chunks) {
+    let lv = load_at(loss, [k])
+    let tv = load_at(targets, [k])
+    let cols = coord(k * idx_const(block), [block], 0, 1)
+    let valid = lt_i(cols, i_const(rows)) & ne_i(tv, ign)
+    let masked_l = select(valid, lv, full([block], f32(0.0)))
+    let ones = select(valid, full([block], f32(1.0)), full([block], f32(0.0)))
+    total = total + reduce_sum(masked_l, dim = 0)
+    count = count + reduce_sum(ones, dim = 0)
+  }
+  let ans = if mean { ce_reduce_divide(total, count, rows) } else { total }
+  store_cell(out, reshape(ans, [1]))
+}
+
+pub fn cross_entropy_reduce_record(name: String, arch: Arch, rows: Int, mean: Bool,
+  block: Int = 1024, at: Loc = caller()) -> TileProg = {
+  recording_policy(arch, 1, [], at = at)
+  if rows <= 0 || rows > 2147483647 {
+    panic("cross_entropy_reduce: rows must be in [1, 2147483647]", at = at)
+  } else { () }
+  if not ce_is_pow2(block) || block < 128 || block > 4096 {
+    panic("cross_entropy_reduce: block must be a power of two in [128, 4096]", at = at)
+  } else { () }
+  let (p, _e) = trace4(name,
+    In(F32, cells([rows], [block], along = [Free], pad = PadZero)),
+    In(I32, cells([rows], [block], along = [Free], pad = PadZero)),
+    Out(F32, cells([1], [1], along = [Axis(0)])),
+    Scalar(I32),
+    (loss, targets, out, ign) => ce_reduce_body(rows, mean, block, loss, targets, out, ign))
+  p
+}
+
+pub fn ce_shapes() -> List[CrossEntropyShape] = [
+  CrossEntropyShape { rows = 1, vocab = 1 },
+  CrossEntropyShape { rows = 17, vocab = 257 },
+  CrossEntropyShape { rows = 16, vocab = 1024 },
+  CrossEntropyShape { rows = 8, vocab = 32000 },
+  CrossEntropyShape { rows = 8, vocab = 50257 },
+  CrossEntropyShape { rows = 4, vocab = 128256 },
+  CrossEntropyShape { rows = 4, vocab = 152064 },
+]
+
 # Trace `name` twice and answer the record, or panic if the two runs differ.
 fn trace_twice(name: String) -> TileProg = {
   let first = trace(name)
@@ -9747,6 +10003,80 @@ fn split_kv_domain_probe(which: String) -> Unit = match which {
   _ -> panic("unknown split_kv domain probe: ${which}")
 }
 
+fn ce_write_prog(dir: String, name: String, p: TileProg) -> Unit !io =
+  match with_fs_real(() => write_bytes("${dir}/${name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(_e) -> panic("cross_entropy: cannot write ${dir}/${name}.tilebc")
+  }
+
+fn ce_emit[D: CrossEntropyElem](dir: String, name: String, kind: String, dt: Dtype[D], arch: Arch,
+  sh: CrossEntropyShape) -> Unit !io = {
+  let sel = ce_plan(dt, arch, sh.vocab)
+  let p = if kind == "smooth" { smooth_cross_entropy_record(name, dt, arch, sh) }
+  else { cross_entropy_record(name, dt, arch, sh) }
+  ce_write_prog(dir, name, p)
+  println("plan ${name} ${kind} ${sh.rows} ${sh.vocab} ${sel.bv} ${dtype_name(dt)}")
+}
+
+fn ce_reduce_emit(dir: String, name: String, arch: Arch, rows: Int, mean: Bool) -> Unit !io = {
+  let p = cross_entropy_reduce_record(name, arch, rows, mean)
+  ce_write_prog(dir, name, p)
+  let kind = if mean { "reduce_mean" } else { "reduce_sum" }
+  println("plan ${name} ${kind} ${rows} 1 1024 f32")
+}
+
+fn ce_records(arch: Arch, dir: String) -> Unit !io = {
+  let ss = ce_shapes()
+  ce_emit(dir, "ce_bf16_s0", "ce", BF16, arch, ss[0])
+  ce_emit(dir, "ce_bf16_s1", "ce", BF16, arch, ss[1])
+  ce_emit(dir, "ce_bf16_s2", "ce", BF16, arch, ss[2])
+  ce_emit(dir, "ce_bf16_s3", "ce", BF16, arch, ss[3])
+  ce_emit(dir, "ce_bf16_s4", "ce", BF16, arch, ss[4])
+  ce_emit(dir, "ce_bf16_s5", "ce", BF16, arch, ss[5])
+  ce_emit(dir, "ce_f16_s6", "ce", F16, arch, ss[6])
+  ce_emit(dir, "ce_f32_s3", "ce", F32, arch, ss[3])
+  ce_emit(dir, "ce_smooth_bf16_s2", "smooth", BF16, arch, ss[2])
+  ce_emit(dir, "ce_smooth_bf16_s4", "smooth", BF16, arch, ss[4])
+  ce_reduce_emit(dir, "ce_reduce_mean_s2", arch, ss[2].rows, true)
+  ce_reduce_emit(dir, "ce_reduce_sum_s2", arch, ss[2].rows, false)
+  println("kernels 12")
+}
+
+fn ce_bench_emit(arch: Arch, dir: String, id: String, kind: String, sh: CrossEntropyShape, dt_s: String) -> Unit !io =
+  if kind == "reduce_mean" { ce_reduce_emit(dir, id, arch, sh.rows, true) }
+  else if kind == "reduce_sum" { ce_reduce_emit(dir, id, arch, sh.rows, false) }
+  else if dt_s == "bf16" { ce_emit(dir, id, kind, BF16, arch, sh) }
+  else if dt_s == "f16" { ce_emit(dir, id, kind, F16, arch, sh) }
+  else if dt_s == "f32" { ce_emit(dir, id, kind, F32, arch, sh) }
+  else { panic("cross_entropy bench: unsupported dtype ${dt_s}") }
+
+fn ce_domain_probe(which: String) -> Unit = match which {
+  "zero_rows" -> { let _p = cross_entropy_record("p", BF16, Generic, CrossEntropyShape { rows = 0, vocab = 128 }) }
+  "zero_vocab" -> { let _p = cross_entropy_record("p", BF16, Generic, CrossEntropyShape { rows = 16, vocab = 0 }) }
+  "bad_bv_non_pow2" -> {
+    let _p = cross_entropy_record("p", BF16, Generic, CrossEntropyShape { rows = 16, vocab = 512 },
+      plan = Some(CrossEntropyPlan { bv = 384, hints = [] }))
+  }
+  "bad_bv_small" -> {
+    let _p = cross_entropy_record("p", BF16, Generic, CrossEntropyShape { rows = 16, vocab = 512 },
+      plan = Some(CrossEntropyPlan { bv = 64, hints = [] }))
+  }
+  "bad_bv_large" -> {
+    let _p = cross_entropy_record("p", BF16, Generic, CrossEntropyShape { rows = 16, vocab = 512 },
+      plan = Some(CrossEntropyPlan { bv = 8192, hints = [] }))
+  }
+  "bad_reduce_rows" -> { let _p = cross_entropy_reduce_record("p", Generic, 0, true) }
+  "ok_all" -> {
+    let _a = cross_entropy_record("a", BF16, Generic, ce_shapes()[1])
+    let _b = cross_entropy_record("b", F16, Generic, ce_shapes()[6])
+    let _c = cross_entropy_record("c", F32, Generic, ce_shapes()[3])
+    let _d = smooth_cross_entropy_record("d", BF16, Generic, ce_shapes()[4])
+    let _e = cross_entropy_reduce_record("e", Generic, 128, true)
+    let _big = cross_entropy_record("big", BF16, Sm90, CrossEntropyShape { rows = 16384, vocab = 152064 })
+  }
+  _ -> panic("unknown cross_entropy domain probe: ${which}")
+}
+
 pub fn main() -> Unit !io = match args() {
   ["--f16gemm-record", arch, dir] -> f16gemm_records(arch_from_name(arch), dir)
   ["--f32gemm-record", arch, dir] -> f32gemm_records(arch_from_name(arch), dir)
@@ -9772,6 +10102,15 @@ pub fn main() -> Unit !io = match args() {
       num_splits = split_kv_parse_int(sp_s, "num_splits"),
     }
     split_kv_bench_emit(arch_from_name(arch), dir, id, sh, in_dt, out_dt)
+  }
+  ["--cross-entropy-record", arch, dir] -> ce_records(arch_from_name(arch), dir)
+  ["--cross-entropy-domain-probe", which] -> ce_domain_probe(which)
+  ["--cross-entropy-bench-record", arch, dir, id, kind, r_s, v_s, dt_s] -> {
+    let sh = CrossEntropyShape {
+      rows = split_kv_parse_int(r_s, "rows"),
+      vocab = split_kv_parse_int(v_s, "vocab"),
+    }
+    ce_bench_emit(arch_from_name(arch), dir, id, kind, sh, dt_s)
   }
   ["--fatail-record", arch, dir] -> fatail_records(arch_from_name(arch), dir)
   ["--mmtail-record", arch, dir] -> mmtail_records(arch_from_name(arch), dir)
