@@ -813,7 +813,9 @@ def write(path, text):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--dawn", default=os.path.join(ROOT, "bin", "dawn"))
+    ap.add_argument("--dawn", default=None)
+    ap.add_argument("--dawnc", default=None,
+                    help="verified native dawnc binary (mutually exclusive with --dawn; or set DAWNC_BIN)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--break-share", type=float, default=0.25,
                     help="share of the eligible breaks the re-broken variant takes")
@@ -825,6 +827,22 @@ def main():
     ap.add_argument("--out", help="keep the work tree here (default: a temporary one)")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
+    dawnc_raw = a.dawnc if a.dawnc is not None else (os.environ.get("DAWNC_BIN") if a.dawn is None else None)
+    if dawnc_raw is not None:
+        if a.dawn is not None:
+            print("fmt-properties: --dawnc cannot be combined with --dawn", file=sys.stderr)
+            return 2
+        scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from native_driver_contract import verify_native_dawnc
+        try:
+            a.dawn, _ = verify_native_dawnc(dawnc_raw)
+        except ValueError as err:
+            print(f"fmt-properties: {err}", file=sys.stderr)
+            return 2
+    elif a.dawn is None:
+        a.dawn = os.path.join(ROOT, "bin", "dawn")
     if a.self_test:
         return self_test(a.dawn)
 
