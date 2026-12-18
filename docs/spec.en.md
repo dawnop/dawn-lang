@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ ea2850a14ccadb33 -->
+<!-- doc-check: translation-of docs/spec.md @ 9428e7f2163d9ba1 -->
 
 # Dawn Language Specification
 
@@ -4506,11 +4506,13 @@ use java "java.lang.Math"      # Java interop (§9), form unchanged
   side's resolution). **Pattern position** likewise supports qualified constructors
   `m.C(..)` / `m.Pt { .. }`: a lower-case name followed by `.Uppercase` in a pattern can
   only be a module alias. **Qualified constants `m.NAME` and qualified constructors
-  `m.C(..)` / `m.C` (expression position) are available too** (same day): this module may
-  have a constant or a constructor of the same name and the two do not interfere — in Core
-  the identity of a constant is (declaring module, name), not the name; a qualified
-  constructor goes through the same checks as the unqualified spelling, so field names,
-  arity, spread and generic instantiation all behave identically.
+  `m.C(..)` / `m.C` / `m.Pt { .. }` (including spread update `m.Pt { ..base, f = v }`,
+  expression position) are available too**: this module may have a constant or a
+  constructor of the same name and the two do not interfere — in Core the identity of a
+  constant is (declaring module, name), not the name; a qualified constructor goes through
+  the same checks as the unqualified spelling, so field names, field shorthand, arity,
+  spread, generic instantiation, and header brace disambiguation in `if`/`while`/`for`/`match`
+  all behave identically.
 - Selectively importing a `type` also imports **all of its constructors** (matching the
   rule that `pub type` exports the constructors and fields).
 - A selectively imported name clashing with a top-level declaration in this module or with

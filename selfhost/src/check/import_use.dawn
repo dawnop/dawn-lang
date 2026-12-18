@@ -27,7 +27,7 @@ use check/types.{adt_of}
 use front/ast.{TScoped, TCaptured, TKindArg,
   Module, Decl, DFn, DEffect, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest,
   FnDecl, Param, LambdaParam, TypeParamDecl, TypeRef, TNamed, TQual, TAssoc, TTuple, TFn, EffArg,
-  Expr, EVar, EApply, EMethod, ELambda, ECtor, ERecord, EFieldAcc, EListLit, ETupleLit, EPropagate,
+  Expr, EVar, EApply, EMethod, ELambda, ECtor, ERecord, EQualRecord, EFieldAcc, EListLit, ETupleLit, EPropagate,
   EUnwrap, EIndex, EReturn, EStr, EExtern, EComptime, EBinary, EUnary, EIf, EMatch, EBlock,
   EHandle, SPInterp, LeExpr, LeSpread, LeIf, Arg, Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr,
   SAssert, SWhile, SFor, Pattern, PLit, PBind, POr, PCtor, PRecord, PQual, PQualRecord, PTuple, PList, PatArg,
@@ -169,6 +169,14 @@ fn walk_expr(w: Walk, bound: Set[String], e: Expr) -> Walk =
     ECtor(name, _, _) -> note(w, name)
     ERecord(name, fields, spread, _, _, _, _) -> {
       var o = walk_args(note(w, name), bound, fields)
+      match spread {
+        Some(sp) -> { o = walk_expr(o, bound, sp) }
+        None -> ()
+      }
+      o
+    }
+    EQualRecord(q, _, fields, spread, _, _, _, _) -> {
+      var o = walk_args(note_qual(w, q), bound, fields)
       match spread {
         Some(sp) -> { o = walk_expr(o, bound, sp) }
         None -> ()
