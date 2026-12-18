@@ -229,7 +229,7 @@ fn is_public_command(cmd: String) -> Bool =
     "add", "cache", "lsp", "parse", "version"])
 
 fn is_jvm_command(cmd: String) -> Bool =
-  one_of(cmd, ["lock", "lex", "emit", "emitrt", "__emit", "__emitc", "__marks"])
+  one_of(cmd, ["lock", "lex", "emit", "emitrt", "__emit", "__emitc"])
 
 ## This query describes sources, including manifests with Java coordinates;
 ## it does not load a program or grant native Java compilation capabilities.
@@ -1655,6 +1655,27 @@ pub fn main() -> Unit !io =
   io.with_fs_real(() => io.with_proc_real(() => io.with_env_real(() =>
       io.with_exit_real(() => io.with_console_real(() => dispatch())))))
 
+## `__marks <file>...`: parser repair marks, one line per file (damaged
+## declaration indexes and whether one was dropped), matching main.dawn byte
+## for byte (docs/parser-recovery-design.md section 6).
+fn cmd_marks(files: List[String]) -> Unit !Fs !Console !io = {
+  for pth in files {
+    match io.read_file(pth) {
+      Ok(text) -> {
+        let (_, _, marks) = parser.parse_module_marked(text)
+        var hit: List[String] = []
+        var i = 0
+        for d in marks.damaged {
+          if d { hit = hit ++ [to_string(i)] }
+          i = i + 1
+        }
+        console_println(pth ++ "\tdamaged=" ++ join(hit, ",") ++ "\tlost=" ++ to_string(marks.lost))
+      }
+      Err(e) -> panic("cannot read " ++ pth ++ ": " ++ e.message)
+    }
+  }
+}
+
 ## `__lex <file>...`: the token stream dump, byte for byte what `dawn __lex` prints.
 fn cmd_lex(files: List[String]) -> Unit !Fs !Console !io = {
   for pth in files {
@@ -1895,6 +1916,8 @@ fn dispatch_argv(argv: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io =
         cmd_lex(rest)
       } else if mode == "parse" || mode == "__parse" {
         cmd_parse(rest)
+      } else if mode == "__marks" {
+        cmd_marks(rest)
       } else if mode == "__check" {
         cmd_checkdump(rest)
       } else if mode == "__lower" {
@@ -1976,7 +1999,7 @@ test "public help and command errors finish before asking the host" {
 }
 
 test "native capabilities are refused by name without checking classpath entries" {
-  for cmd in ["lock", "lex", "emit", "emitrt", "__emit", "__emitc", "__marks"] {
+  for cmd in ["lock", "lex", "emit", "emitrt", "__emit", "__emitc"] {
     assert cli_read(() => dispatch_argv([cmd]))
       == (Some(2), "error: " ++ cmd ++ " is not supported by the native compiler; " ++
           "use java -jar /path/to/dawn-selfhost.jar " ++ cmd ++ " ...\n", "")
@@ -1992,7 +2015,7 @@ test "native capabilities are refused by name without checking classpath entries
 }
 
 test "hidden dump subcommands stay out of usage and validate __lower arity" {
-  for cmd in ["__lex", "__parse", "__check", "__lower"] {
+  for cmd in ["__lex", "__parse", "__marks", "__check", "__lower"] {
     assert not str.contains(usage(), cmd)
   }
   for rest in [[], ["a.dawn", "b.dawn"]] {
@@ -2947,4 +2970,16 @@ test "native __lex, __parse, __check and __lower run in memory with shared dump 
   assert str.contains(consolemem.out_text(low_log), ", 0 failed\n")
   assert memfs.text(fs_after, "/w/core/a.core") != None
   assert memfs.text(fs_after, "/w/sites/a.sites") != None
+
+  let src_damaged = "fn f() -> Int = {\n  let alias = 1\n  alias\n}\n"
+  let fs_m = memfs.put(fs, "/w/damaged.dawn", src_damaged)
+  let ((((marks_status, marks_log), _), _), _) = memfs.with_fs(fs_m, () =>
+      procmem.with_proc_table([], () =>
+          envmem.with_env_table("/w", [], () =>
+              consolemem.with_console_table(() =>
+                  exitmem.with_exit_capture(() => dispatch_argv(["__marks", "/w/a.dawn", "/w/damaged.dawn"]))))))
+  assert marks_status == None
+  assert consolemem.err_text(marks_log) == ""
+  assert consolemem.out_text(marks_log) ==
+    "/w/a.dawn\tdamaged=\tlost=false\n/w/damaged.dawn\tdamaged=0\tlost=false\n"
 }
