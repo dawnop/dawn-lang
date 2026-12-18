@@ -1,7 +1,26 @@
 # json changelog
 
-Newest first. The manifest name is `json2` from 2.0.0 on; consumers keep
-`use json/...` by aliasing the dependency as `json`.
+Newest first. The manifest name carries the major from 2.0.0 on (`json2`,
+`json3`); consumers keep `use json/...` by aliasing the dependency as `json`.
+
+## 3.0.0
+
+- **Breaking:** the package identity is `json3`. `value.JsonErrorKind` gains
+  `Duplicate(name: String)`, and `parser.parse` gains a trailing defaulted
+  parameter `duplicates: Duplicates = LastWins` (`pub type Duplicates =
+  LastWins | Reject`).
+- Direct calls `parse(input)` keep `LastWins` behavior (RFC 8259 /
+  JSONTestSuite). Exhaustive matches over `JsonErrorKind` must add a
+  `Duplicate(_)` arm, and callers passing `parse` as a function value must
+  account for the second parameter.
+- Under `duplicates = Reject`, repeated object member names (compared after
+  string unescaping, scoped per object) fail in a single linear pass reusing
+  the object accumulator map, returning `Duplicate(key)` at the opening quote
+  code-point offset of the second key and truncating `message` to at most 64
+  characters of `key`.
+- Fixed the misleading header comment in `src/render.dawn` to clarify that
+  `render` is the canonical compact JSON encoder rather than derived `Show`.
+- See [the migration guide](MIGRATION.md) for the downstream dependency bump.
 
 ## 2.0.2 (2026-10-05)
 

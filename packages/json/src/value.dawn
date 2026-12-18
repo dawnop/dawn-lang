@@ -47,17 +47,24 @@ derive Show
 #                (RFC 8259 §6 leaves those limits to the implementation). It
 #                carries the literal, so a caller that needs exact decimals can
 #                keep the digits and re-read them itself.
+#   Duplicate    an object carried the same member name twice (compared after
+#                string unescaping, within one object) when `parse` was called
+#                with `duplicates = Reject`. It carries the decoded key name,
+#                and `offset` points at the opening quote of the second key.
 #   Syntax       everything else: the byte at `offset` cannot be there.
 ##
 ## Why a `parse` failed, in the terms a caller can act on: input that ran out,
 ## a value followed by more input, nesting past `MAX_DEPTH`, a number outside
-## Dawn's model (carrying its literal), or a plain syntax error.
+## Dawn's model (carrying its literal), a duplicate object key under
+## `duplicates = Reject` (carrying the decoded key name), or a plain syntax
+## error.
 pub type JsonErrorKind =
   | Syntax
   | Truncated
   | Trailing
   | Depth
   | NumberRange(literal: String)
+  | Duplicate(name: String)
 derive Show
 
 ## What `parse` returns on failure: the kind, the code-point offset it was
