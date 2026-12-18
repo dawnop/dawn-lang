@@ -2199,3 +2199,23 @@ test "Mem scope formatting preserves binders and canonicalizes capture sets" {
   assert format("fn f()=[@s] (b:I64Buf@s)=>b\n") == Ok("fn f() = [@s] (b: I64Buf@s) => b\n")
   assert format("fn f(x:Int,y:Int)->Int=x^ {y}\n") == Ok("fn f(x: Int, y: Int) -> Int = x ^ { y }\n")
 }
+
+test "module-qualified record literals and updates format idempotently (#1122)" {
+  let q1 = "fn q()->geo.Q=geo.Q{x=1}\n"
+  let q1_want = "fn q() -> geo.Q = geo.Q { x = 1 }\n"
+  assert format(q1) == Ok(q1_want)
+  assert format(q1_want) == Ok(q1_want)
+
+  let sh = "fn s(x:Int,y:Int)->geo.P=geo.P{x,y}\n"
+  let sh_want = "fn s(x: Int, y: Int) -> geo.P = geo.P { x, y }\n"
+  assert format(sh) == Ok(sh_want)
+  assert format(sh_want) == Ok(sh_want)
+
+  let upd = "fn u(p:geo.P)->geo.P=geo.P{..p,x=3}\n"
+  let upd_want = "fn u(p: geo.P) -> geo.P = geo.P { ..p, x = 3 }\n"
+  assert format(upd) == Ok(upd_want)
+  assert format(upd_want) == Ok(upd_want)
+
+  let multi = "fn m(p: geo.P) -> geo.P = geo.P {\n  ..p,\n  x = 1,\n  y = 2\n}\n"
+  assert format(multi) == Ok(multi)
+}

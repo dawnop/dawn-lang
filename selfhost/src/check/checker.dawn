@@ -62,7 +62,7 @@ use front/ast.{parameter_names,
   MatchArm,
   Arg, pos_arg, arg_exprs, first_named,
   StrPart, SPText, SPInterp, EFloat, EStr, EUnit, EBreak, EContinue, pat_lo, pat_hi, e_lo, e_hi,
-  EMethod, EApply, ELambda, EBlock, EIf, EMatch, ECtor, ERecord, EFieldAcc,
+  EMethod, EApply, ELambda, EBlock, EIf, EMatch, ECtor, ERecord, EQualRecord, EFieldAcc,
   EListLit, ETupleLit, EBinary, EUnary, EPropagate, EUnwrap, EIndex, EReturn,
   ListElem, LeExpr, LeSpread, LeIf, le_lo, le_hi,
   EExtern, EComptime, Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr,
@@ -4521,7 +4521,7 @@ pub fn name_refs(e: Expr, out: Set[String], sc: RefScope) -> Set[String] =
       }
       o
     }
-    ERecord(_, fields, spread, _, _, _, _) -> {
+    ERecord(_, fields, spread, _, _, _, _) | EQualRecord(_, _, fields, spread, _, _, _, _) -> {
       var o = out
       match spread {
         Some(sp) -> { o = name_refs(sp, o, sc) }
@@ -4993,6 +4993,11 @@ pub(pkg) fn needs_expected(cx: Cx, e: Expr) -> Bool =
       }
     ECtor(cname, _, _) -> ctor_needs_expected(cx, cname, true)
     ERecord(cname, _, _, _, _, _, _) -> ctor_needs_expected(cx, cname, false)
+    EQualRecord(q, cname, _, _, _, _, _, _) ->
+      match qual_ctor_key(cx, q, cname) {
+        Some(key) -> ctor_key_needs_expected(cx, key, false)
+        None -> false
+      }
     ELambda(params, _, _, _, _, _) -> {
       for p in params {
         match p.ann {
@@ -5045,15 +5050,17 @@ pub(pkg) fn needs_expected(cx: Cx, e: Expr) -> Bool =
 ## record literal. A nullary generic constructor takes its type arguments from
 ## the expected type either way; a bare constructor with fields is a function
 ## value, whose parameter types only the expected fn type gives.
+fn ctor_key_needs_expected(cx: Cx, key: (Int, Int), bare: Bool) -> Bool = {
+  let (aid, cslot) = key
+  let a = adt_of(cx.adts, aid)
+  let fields = len(a.ctors[cslot].fields)
+  (fields == 0 && len(a.tparams) > 0) || (bare && fields > 0 && not a.is_record)
+}
+
 fn ctor_needs_expected(cx: Cx, cname: String, bare: Bool) -> Bool =
   match map.get(cx.ctors_by_name, cname) {
     None -> false
-    Some(key) -> {
-      let (aid, cslot) = key
-      let a = adt_of(cx.adts, aid)
-      let fields = len(a.ctors[cslot].fields)
-      (fields == 0 && len(a.tparams) > 0) || (bare && fields > 0 && not a.is_record)
-    }
+    Some(key) -> ctor_key_needs_expected(cx, key, bare)
   }
 
 ## The value position of a branch: a block's tail expression, ignoring any
@@ -6575,6 +6582,8 @@ fn check_expr_at(cx: Cx, e: Expr, expected: Option[Ty]) -> (Cx, Ty, TExpr) !io =
     }
     ERecord(cname, fields, spread, nlo, nhi, lo, hi) ->
       check_ctor_call(cx, cname, fields, spread, CBraces, expected, None, nlo, nhi, lo, hi)
+    EQualRecord(q, cname, fields, spread, nlo, nhi, lo, hi) ->
+      check_qual_record(cx, q, cname, fields, spread, expected, nlo, nhi, lo, hi)
     ELambda(params, body, sugar, lo, hi, scopes) ->
       check_scope_lambda(cx, params, body, sugar, lo, hi, scopes, expected)
     EApply(target, args, lo, hi) -> check_apply(cx, target, args, expected, lo, hi)
@@ -8693,7 +8702,7 @@ fn cell_cannot_fail(e: Expr) -> Bool =
         ECtor(_, _, _) -> list.all(args, a => cell_cannot_fail(a.e))
         _ -> false
       }
-    ERecord(_, args, spread, _, _, _, _) -> {
+    ERecord(_, args, spread, _, _, _, _) | EQualRecord(_, _, args, spread, _, _, _, _) -> {
       let base = match spread {
         Some(sp) -> cell_cannot_fail(sp)
         None -> true
@@ -8750,7 +8759,7 @@ fn cell_occurrences(e: Expr, name: String) -> Int =
       o
     }
     ELambda(_, body, _, _, _, _) -> cell_repeated(cell_occurrences(body, name))
-    ERecord(_, args, spread, _, _, _, _) -> {
+    ERecord(_, args, spread, _, _, _, _) | EQualRecord(_, _, args, spread, _, _, _, _) -> {
       var o = 0
       match spread {
         Some(sp) -> { o = o + cell_occurrences(sp, name) }
@@ -13357,6 +13366,102 @@ test "pre-resolved constructors skip conflicting local names and constants" {
   let (cold, ty, _) = check_ctor_call(initial, "Empty", [], None, CBare, None, Some(key), 0, 5, 0, 5)
   assert cold.diags == [] && ty != TyString
 }
+
+fn export_ctor_diagnostic(cx: Cx, exp: ModExports, cname: String) -> ExportDiagnostic = {
+  if pkg_private(exp, cname) { return pkg_private_export(exp, cname) }
+  let msg = "module `" ++ exp.mod_path ++ "` has no exported constructor `" ++ cname ++ "`"
+  match map.get(exp.aliases, cname) {
+    Some(al) ->
+      if al.is_opaque {
+        return ExportDiagnostic {
+          message = msg,
+          hint = Some("`" ++ cname ++
+              "` is an opaque type; values of it come from functions exported by `" ++
+              exp.mod_path ++ "`")
+        }
+      }
+    None -> ()
+  }
+  match map.get(exp.types_by_name, cname) {
+    Some(aid) -> {
+      var cs: List[String] = []
+      for c in adt_of(exp.adt_infos, aid).ctors { cs = cs ++ [c.name] }
+      return ExportDiagnostic {
+        message = msg,
+        hint = Some("`" ++ cname ++ "` is a type there; a value of it comes from: " ++
+            join(cs, ", "))
+      }
+    }
+    None -> ()
+  }
+  var in_all = false
+  for existing in exp.all_names { if existing == cname { in_all = true } }
+  if in_all && map.get(exp.aliases, cname) == None {
+    return private_name_diagnostic(cx, exp, cname)
+  }
+  ExportDiagnostic {
+    message = msg,
+    hint = suggest.hint(cname, map.keys(exp.ctors))
+  }
+}
+
+fn check_qual_record_parts(cx: Cx, fields: List[Arg], spread: Option[Expr]) -> Cx !io = {
+  var cx1 = cx
+  match spread {
+    Some(sp) -> {
+      let (cxs, _, _) = check_expr(cx1, sp, no_expected())
+      cx1 = cxs
+    }
+    None -> ()
+  }
+  for a in fields {
+    let (cxa, _, _) = check_expr(cx1, a.e, no_expected())
+    cx1 = cxa
+  }
+  cx1
+}
+
+## `m.T { ... }` / `m.T { ..base, ... }` (LANG-06 / #1122): resolve through the
+## whole-module alias, then hand off to `check_ctor_call` with `CBraces` and
+## `expected` so bidirectional inference, field checking, spread and visibility
+## match unqualified record literals.
+fn check_qual_record(
+  cx: Cx,
+  q: String,
+  cname: String,
+  fields: List[Arg],
+  spread: Option[Expr],
+  expected: Option[Ty],
+  nlo: Int,
+  nhi: Int,
+  lo: Int,
+  hi: Int
+) -> (Cx, Ty, TExpr) !io =
+  match map.get(cx.module_exports, q) {
+    None -> {
+      let qhi = lo + len(q)
+      let cx1 = if lookup(cx, q) != None {
+        cerr_h(cx, "`" ++ q ++ "` is a local value, not a module alias", lo, qhi,
+          "qualified record literals require a whole-module import in scope: `use <path> as " ++
+            q ++ "`")
+      } else {
+        cerr_h(cx, "unknown module alias `" ++ q ++ "`", lo, qhi,
+          "a qualified record literal needs a whole-module import in scope: `use <path> as " ++
+            q ++ "`")
+      }
+      (check_qual_record_parts(cx1, fields, spread), TyError, XError(owner_off(cx, lo), owner_off(cx, hi)))
+    }
+    Some(exp) ->
+      match qual_ctor_key(cx, q, cname) {
+        None -> {
+          let d = export_ctor_diagnostic(cx, exp, cname)
+          let cx1 = cerr_o(cx, d.message, nlo, nhi, d.hint)
+          (check_qual_record_parts(cx1, fields, spread), TyError, XError(owner_off(cx, lo), owner_off(cx, hi)))
+        }
+        Some(key) ->
+          check_ctor_call(cx, cname, fields, spread, CBraces, expected, Some(key), nlo, nhi, lo, hi)
+      }
+  }
 
 fn check_ctor_call(
   cx: Cx,
@@ -21038,4 +21143,87 @@ test "prelude shadow notes respect std, qualified, and clean boundaries" {
   let (scx, _) = check_shadow_src(std_src, true, empty_env)
   assert len(scx.diags) == 2
   for d in scx.diags { assert len(d.notes) == 0 }
+}
+
+test "module-qualified record literals and updates check symmetrically (#1122)" {
+  let geo_src = "pub type P = { x: Int, y: Int }\n" ++
+    "pub type Q = { x: Int }\n" ++
+    "pub type Box[T] = { items: List[T] }\n" ++
+    "pub type Sum = A(v: Int) | B\n" ++
+    "pub opaque type Secret = Q\n" ++
+    "pub(pkg) type Seam = { n: Int }\n" ++
+    "type Hidden = { z: Int }\n"
+  let (gm, gp) = parser.parse_module(geo_src)
+  assert len(gp) == 0
+  let env0: Map[String, ModExports] = map.empty()
+  let lib_cx = Cx { ..cx_new(Some("a/geo"), None), dep_package = Some("lib") }
+  let (gcx, _) = check_module(lib_cx, gm, env0)
+  assert len(gcx.diags) == 0
+  let env = map.from([("a/geo", exports_of(gcx, gm, "a/geo", "a/geo"))])
+
+  # Positive cases: single-field, multi-field, shorthand, spread, bidirectional
+  # generic inference, sibling branch, and unused-import accounting (`use a/geo`
+  # is used ONLY through `geo.P { ... }` / `geo.Q { ... }`).
+  let ok_src = "use a/geo\n" ++
+    "type P = { a: String }\n" ++
+    "fn take_ints(xs: List[Int]) -> Int = 1\n" ++
+    "pub fn ok(flag: Bool, x: Int, y: Int, p: geo.P) -> Int = {\n" ++
+    "  let q = geo.Q { x = 1 }\n" ++
+    "  let p1 = geo.P { x, y }\n" ++
+    "  let p2 = geo.P { ..p, x = 3 }\n" ++
+    "  let p3 = geo.P { ..p1 }\n" ++
+    "  let b: geo.Box[Int] = geo.Box { items = [] }\n" ++
+    "  let b2: geo.Box[Int] = if flag { geo.Box { items = [] } } else { geo.Box { items = [7] } }\n" ++
+    "  let local_p = P { a = \"ok\" }\n" ++
+    "  let _ = local_p\n" ++
+    "  q.x + p2.x + p3.y + take_ints(b.items) + take_ints(b2.items)\n" ++
+    "}\n"
+  let (om, op) = parser.parse_module(ok_src)
+  assert len(op) == 0
+  let (ocx, _) = check_module(seed_prelude(cx_new(Some("main"), None)), om, env)
+  assert len(ocx.diags) == 0
+
+  # Unused-import check: `use a/geo` referenced ONLY via `EQualRecord` (no
+  # qualified type annotation or other qualified reference) must count as used.
+  let (um, up) = parser.parse_module("use a/geo\npub fn only_expr() -> Int = geo.Q { x = 1 }.x\n")
+  assert len(up) == 0
+  let (ucx, _) = check_module(seed_prelude(cx_new(Some("main"), None)), um, env)
+  assert len(ucx.diags) == 0
+
+  # Same-package `pub(pkg)` record literal is allowed.
+  let (pm, pp) = parser.parse_module("use a/geo\npub fn s() -> Int = geo.Seam { n = 4 }.n\n")
+  assert len(pp) == 0
+  let sib = Cx { ..cx_new(Some("a/user"), None), dep_package = Some("lib") }
+  let (pcx, _) = check_module(seed_prelude(sib), pm, env)
+  assert len(pcx.diags) == 0
+
+  # Negative cases: cross-package pub(pkg), private, opaque, sum type name,
+  # sum constructor with braces, local value as qualifier, unknown alias, and
+  # field mismatch.
+  let bad_cases = [
+    ("use a/geo\npub fn f() -> Int = geo.Seam { n = 1 }.n\n",
+      "`Seam` is package-private to package `lib`"),
+    ("use a/geo\npub fn f() -> Int = geo.Hidden { z = 1 }.z\n",
+      "`Hidden` is private to module `a/geo`"),
+    ("use a/geo\npub fn f() -> geo.Secret = geo.Secret { x = 1 }\n",
+      "module `a/geo` has no exported constructor `Secret`"),
+    ("use a/geo\npub fn f() -> geo.Sum = geo.Sum { v = 1 }\n",
+      "module `a/geo` has no exported constructor `Sum`"),
+    ("use a/geo\npub fn f() -> geo.Sum = geo.A { v = 1 }\n",
+      "constructor `A` is built with parentheses: A(...)"),
+    ("pub fn f(v: Int) -> Int = { let _ = v.P { x = 1 }\n 0 }\n",
+      "`v` is a local value, not a module alias"),
+    ("pub fn f() -> Int = { let _ = nope.P { x = 1 }\n 0 }\n",
+      "unknown module alias `nope`"),
+    ("use a/geo\npub fn f() -> geo.P = geo.P { x = 1 }\n",
+      "missing field(s) in `P`: y")
+  ]
+  for entry in bad_cases {
+    let (src, want) = entry
+    let (bm, bp) = parser.parse_module(src)
+    assert len(bp) == 0
+    let (bcx, _) = check_module(seed_prelude(cx_new(Some("main"), None)), bm, env)
+    assert len(bcx.diags) >= 1
+    assert str.contains(bcx.diags[0].msg, want)
+  }
 }

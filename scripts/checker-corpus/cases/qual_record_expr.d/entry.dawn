@@ -1,0 +1,33 @@
+# checker.dawn: module-qualified record literals (#1122).
+# Covers valid single-field, multi-field, shorthand and spread forms alongside
+# visibility, opaque, sum-constructor and qualifier diagnostics.
+use lib/geo
+
+pub fn ok(x: Int, y: Int, p: geo.P) -> Int = {
+  let q = geo.Q { x = 1 }
+  let p1 = geo.P { x, y }
+  let p2 = geo.P { ..p, x = 3 }
+  q.x + p1.y + p2.x
+}
+
+pub fn bad_pkg() -> Int = geo.Seam { n = 1 }.n
+
+pub fn bad_priv() -> Int = geo.Hidden { z = 1 }.z
+
+pub fn bad_opaque() -> geo.Secret = geo.Secret { x = 1 }
+
+pub fn bad_sum_type() -> geo.Sum = geo.Sum { v = 1 }
+
+pub fn bad_typo() -> geo.P = geo.Px { x = 1 }
+
+pub fn bad_sum_ctor() -> geo.Sum = geo.A { v = 1 }
+
+pub fn bad_local_val(v: Int) -> Int = {
+  let _ = v.P { x = 1 }
+  0
+}
+
+pub fn bad_unknown_alias() -> Int = {
+  let _ = nope.P { x = 1 }
+  0
+}

@@ -38,7 +38,7 @@ use front/ast.{no_scope_syntax,
   OpGt, OpGe, OpAnd, OpOr, OpBand, OpBor, OpBxor, OpShl, OpShr, OpUshr,
   OpNeg, OpNot, OpBnot,
   Arg, pos_arg, trail_arg, MatchArm, Expr, EInt, EChar, EFloat, EBool, EUnit, EStr, EVar,
-  EApply, EMethod, ELambda, ECtor, ERecord, EFieldAcc, EListLit, ETupleLit, EPropagate,
+  EApply, EMethod, ELambda, ECtor, ERecord, EQualRecord, EFieldAcc, EListLit, ETupleLit, EPropagate,
   ListElem, LeExpr, LeSpread, LeIf, ListIfArm,
   EUnwrap, EIndex, EReturn, EBreak, EContinue, EExtern, EComptime,
   EBinary, EUnary, EIf, EMatch, EBlock, EHandle, HandlerArm, HandlerCell,
@@ -3133,9 +3133,25 @@ fn postfix_tail(p: P, st: St, initial: Expr, nb: Bool) -> PR[Expr] = {
         # and the receiver, which one this is (SYN-09) -- the parser used to
         # claim uppercase meant "always a field, not a call", which silently
         # made Java members reachable or not by their host's naming style.
+        # When the receiver is a bare lowercase identifier and `{` follows
+        # directly, upgrade to a module-qualified record literal `m.T { ... }`
+        # (symmetric with `PQualRecord` and `ctor_expr`'s header disambiguation).
         let st3 = adv1(p, st2)
         e = EFieldAcc(e, nt.text, nt.lo, nt.hi, e_lo(e), nt.hi)
         st1 = st3
+        match e {
+          EFieldAcc(EVar(q, qlo, _), _, _, _, _, _) ->
+            if at_kind(p, st3, LBRACE) && not nb {
+              let (st4, rec) = record_lit_qual(p, st3, q, qlo, nt)?
+              e = rec
+              st1 = st4
+            } else if at_kind(p, st3, LBRACE) && braces_hold_fields(p, st3) {
+              let (st4, rec) = header_qual_record_lit(p, st3, q, qlo, nt)?
+              e = rec
+              st1 = st4
+            }
+          _ -> ()
+        }
       } else {
         # A member name after `.` may be any word — an identifier or a keyword
         # like `in`/`type` (Java members can be named that, e.g. `System.in`;
@@ -3477,6 +3493,25 @@ fn header_record_lit(p: P, st: St, name: Token) -> PR[Expr] = {
   }
 }
 
+fn header_qual_record_lit(p: P, st: St, q: String, qlo: Int, name: Token) -> PR[Expr] = {
+  let before = len(st.diags)
+  let brace = cur(p, st)
+  let hint = "in an `if`, `while`, `for` or `match` header a `{` after an expression opens " ++
+    "the body; write `(" ++ q ++ "." ++ name.text ++ " { ... })`"
+  match record_lit_qual(p, st, q, qlo, name) {
+    Ok(r) -> {
+      let (st2, e) = r
+      let d = pd_h("a record literal here needs parentheses", qlo, e_hi(e), hint)
+      Ok((St { ..st2, repairs = st2.repairs + 1, diags = insert_diag(st2.diags, before, d) }, e))
+    }
+    Err(fe) -> {
+      let (st2, d0) = fe
+      let d = pd_h("a record literal here needs parentheses", qlo, brace.hi, hint)
+      Err((St { ..st2, diags = insert_diag(st2.diags, before, d) }, d0))
+    }
+  }
+}
+
 fn insert_diag(ds: List[Diag], at: Int, d: Diag) -> List[Diag] =
   list.take(ds, at) ++ [d] ++ list.drop(ds, at)
 
@@ -3533,7 +3568,7 @@ fn call_args(p: P, st: St) -> Result[(St, List[Arg], Token), (St, Diag)] = {
   Ok((st5, args, close))
 }
 
-fn record_lit(p: P, st: St, name: Token) -> PR[Expr] = {
+fn record_lit_body(p: P, st: St, name: Token) -> Result[(St, List[Arg], Option[Expr], Token), (St, Diag)] = {
   var st1 = skip_nl(p, adv1(p, st))
   var spread: Option[Expr] = None
   if at_kind(p, st1, DOTDOT) {
@@ -3586,7 +3621,17 @@ fn record_lit(p: P, st: St, name: Token) -> PR[Expr] = {
     }
   }
   let (st5, close) = want(p, st1, RBRACE, "`}`")?
+  Ok((st5, args, spread, close))
+}
+
+fn record_lit(p: P, st: St, name: Token) -> PR[Expr] = {
+  let (st5, args, spread, close) = record_lit_body(p, st, name)?
   Ok((st5, ERecord(name.text, args, spread, name.lo, name.hi, name.lo, close.hi)))
+}
+
+fn record_lit_qual(p: P, st: St, q: String, qlo: Int, name: Token) -> PR[Expr] = {
+  let (st5, args, spread, close) = record_lit_body(p, st, name)?
+  Ok((st5, EQualRecord(q, name.text, args, spread, name.lo, name.hi, qlo, close.hi)))
 }
 
 ## A record-literal field starts here: a name followed by `=`, or a shorthand

@@ -2483,3 +2483,39 @@ test "a unit if without else does not swallow a following call while block and e
   let (_, d_paren) = parse_module("fn f(c: Bool) -> Int = (if c { g } else { h })(1)")
   assert d_paren == []
 }
+
+test "module-qualified record literals and updates parse symmetrically with unqualified ones (#1122)" {
+  let out1 = rendered("fn mk() -> geo.Q = geo.Q { x = 1 }")
+  assert str.contains(out1, "QualRecord geo.Q")
+  let out2 = rendered("fn mk(x: Int, y: Int) -> geo.P = geo.P { x, y }")
+  assert str.contains(out2, "QualRecord geo.P")
+  let out3 = rendered("fn upd(p: geo.P) -> geo.P = geo.P { ..p, x = 3 }")
+  assert str.contains(out3, "QualRecord geo.P")
+  let out4 = rendered("fn mk() -> geo.Q = geo\n  .Q { x = 1 }")
+  assert str.contains(out4, "QualRecord geo.Q")
+
+  # A newline before `{` keeps `geo.P` as a field/constructor access followed by a separate block.
+  let out_nl = rendered("fn f() -> Unit = {\n  geo.P\n  { 1 }\n}")
+  assert str.contains(out_nl, "FieldAccess P")
+  assert not str.contains(out_nl, "QualRecord")
+
+  # Header disambiguation (`nb`): `if x == geo.None { 1 } else { 2 }` keeps `{ 1 }` as the body.
+  let out_if = rendered("fn f(x: geo.Opt) -> Int = if x == geo.None { 1 } else { 2 }")
+  assert str.contains(out_if, "FieldAccess None")
+  assert not str.contains(out_if, "QualRecord")
+
+  # Header recovery: `if geo.P { x = 1, y = 2 } == p { ... }` reports a parenthesization hint.
+  let (_, dh) = parse_module("fn f(p: geo.P) -> Int = if geo.P { x = 1, y = 2 } == p { 1 } else { 2 }")
+  assert len(dh) == 1
+  assert dh[0].msg == "a record literal here needs parentheses"
+  assert str.contains(dh[0].hint, "(geo.P { ... })")
+
+  # Tail block after `}` is refused just like unqualified `P { x = 1 } { 2 }`.
+  let (_, dt) = parse_module("fn f() -> Int = geo.P { x = 1 } { 2 }")
+  assert len(dt) > 0
+  assert str.contains(dt[0].msg, "a tail block cannot follow `}`")
+
+  # Only a bare identifier receiver forms `EQualRecord`, not a chained `a.b.P { ... }`.
+  let out_chain = rendered("fn f() -> Int = a.b.P { x = 1 }")
+  assert not str.contains(out_chain, "QualRecord")
+}

@@ -1,0 +1,29 @@
+# Module-qualified record literals and updates in expression position (#1122):
+# single-field, multi-field, shorthand, spread update, bidirectional generic
+# inference, sibling empty-list branch, local record coexistence and header
+# brace disambiguation must evaluate identically on JVM and native backends.
+use geo as g
+
+type P = { label: String }
+
+pub fn main() -> Unit !io = {
+  let x = 4
+  let y = 5
+  let p = g.P { x = 1, y = 2 }
+  let q = g.Q { x = 10 }
+  let sh = g.P { x, y }
+  let upd = g.P { ..p, x = 30 }
+  let local = P { label = "mine" }
+  let boxed: g.Box[Int] = g.Box { items = [] }
+  let sib_a: g.Box[Int] = if true { g.Box { items = [] } } else { g.Box { items = [7] } }
+  let sib_b: g.Box[Int] = if false { g.Box { items = [] } } else { g.Box { items = [8, 9] } }
+  let hdr = if g.Zero == g.Zero { 100 } else { 200 }
+  let paren_hdr = if (g.Q { x = 10 }).x == q.x { 1 } else { 0 }
+  println("p=${p.x},${p.y}")
+  println("q=${q.x}")
+  println("sh=${sh.x},${sh.y}")
+  println("upd=${upd.x},${upd.y}")
+  println("local=${local.label}")
+  println("box=${len(boxed.items)},${len(sib_a.items)},${len(sib_b.items)}")
+  println("hdr=${hdr},${paren_hdr}")
+}

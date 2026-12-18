@@ -23,9 +23,9 @@ use front/ast.{ScopeSyntax, CaptureArg, t_lo, trait_header, capture_arg_show, TS
   TNamed, TQual, TAssoc, TTuple, TFn,
   StrPart, SPText, SPInterp,
   EInt, EChar, EFloat, EStr, EVar, EApply, EMethod, ELambda,
-  ECtor, ERecord, EFieldAcc, EListLit, ETupleLit, EPropagate, EUnwrap, EIndex, EReturn,
+  ECtor, ERecord, EQualRecord, EFieldAcc, EListLit, ETupleLit, EPropagate, EUnwrap, EIndex, EReturn,
   ListElem, LeExpr, LeSpread, LeIf,
-  EExtern, EComptime, EBinary, EUnary, EIf, EMatch,
+  EExtern, EComptime, EBinary, EUnary, EIf, EMatch, MatchArm,
   EBlock, EHandle, OpNeg,
   PBind, POr, PCtor, PRecord, PQual, PQualRecord, PTuple, PList,
   SLet, SLetPat, SLocalFn, SAssign, SExpr, SAssert, SWhile, SFor,
@@ -3511,6 +3511,9 @@ fn walk_e(qc: QCx, q0: Q, pe: Expr, te: Option[TExpr]) -> Q = {
     ERecord(_, fields, spread, nlo, nhi, _, _) -> {
       q = walk_ctor_call(qc, q, fields, spread, nlo, nhi, te)
     }
+    EQualRecord(qual, _, fields, spread, nlo, nhi, lo, _) -> {
+      q = walk_qual_record(qc, q, qual, fields, spread, nlo, nhi, lo, te)
+    }
     EFieldAcc(target, _, flo, fhi, _, _) ->
       match te {
         Some(XField(tt, fi, _, _, _)) -> {
@@ -3655,48 +3658,7 @@ fn walk_e(qc: QCx, q0: Q, pe: Expr, te: Option[TExpr]) -> Q = {
           }
         }
       }
-    EMatch(scrut, arms, _, _) -> {
-      let tarms = match te {
-        Some(XMatch(ts, ta, _, _, _)) -> {
-          q = walk_e(qc, q, scrut, Some(ts))
-          ta
-        }
-        _ -> {
-          q = walk_e(qc, q, scrut, None)
-          let none: List[TArm] = []
-          none
-        }
-      }
-      var i = 0
-      for arm in arms {
-        let ta = get(tarms, i)
-        let tp: Option[TPat] = match ta {
-          Some(a) -> Some(a.pat)
-          None -> None
-        }
-        q = visit_pat(qc, q, arm.pat, tp)
-        match tp {
-          Some(t) -> { q = hint_pattern_binders(qc, q, t) }
-          None -> ()
-        }
-        match arm.guard {
-          Some(g) -> {
-            let tg: Option[TExpr] = match ta {
-              Some(a) -> a.guard
-              None -> None
-            }
-            q = walk_e(qc, q, g, tg)
-          }
-          None -> ()
-        }
-        let tb: Option[TExpr] = match ta {
-          Some(a) -> Some(a.body)
-          None -> None
-        }
-        q = walk_e(qc, q, arm.body, tb)
-        i = i + 1
-      }
-    }
+    EMatch(scrut, arms, _, _) -> { q = walk_match(qc, q, scrut, arms, te) }
     EHandle(ename, cells, arms, rest, enlo, enhi, _, _) -> {
       q = offer_effect_atom(qc, q, ename, enlo, enhi)
       q = offer_arm_names(qc, q, ename, arms)
@@ -3916,6 +3878,74 @@ fn walk_named_call(
 
 ## A construction: `Some(1)`, `Point { x: 1 }`, a bare nullary constructor, or
 ## the SCREAMING_SNAKE constant that shares the spelling.
+## Extracted from `walk_e` to keep `walk_e` well under HotSpot's HugeMethodLimit.
+fn walk_qual_record(
+  qc: QCx,
+  q0: Q,
+  qual: String,
+  fields: List[Arg],
+  spread: Option[Expr],
+  nlo: Int,
+  nhi: Int,
+  lo: Int,
+  te: Option[TExpr]
+) -> Q = {
+  let q1 = offer_module_alias(qc, q0, qual, lo, lo + len(qual))
+  walk_ctor_call(qc, q1, fields, spread, nlo, nhi, te)
+}
+
+## Extracted from `walk_e` to keep `walk_e` well under HotSpot's HugeMethodLimit.
+fn walk_match(
+  qc: QCx,
+  q0: Q,
+  scrut: Expr,
+  arms: List[MatchArm],
+  te: Option[TExpr]
+) -> Q = {
+  var q = q0
+  let tarms = match te {
+    Some(XMatch(ts, ta, _, _, _)) -> {
+      q = walk_e(qc, q, scrut, Some(ts))
+      ta
+    }
+    _ -> {
+      q = walk_e(qc, q, scrut, None)
+      let none: List[TArm] = []
+      none
+    }
+  }
+  var i = 0
+  for arm in arms {
+    let ta = get(tarms, i)
+    let tp: Option[TPat] = match ta {
+      Some(a) -> Some(a.pat)
+      None -> None
+    }
+    q = visit_pat(qc, q, arm.pat, tp)
+    match tp {
+      Some(t) -> { q = hint_pattern_binders(qc, q, t) }
+      None -> ()
+    }
+    match arm.guard {
+      Some(g) -> {
+        let tg: Option[TExpr] = match ta {
+          Some(a) -> a.guard
+          None -> None
+        }
+        q = walk_e(qc, q, g, tg)
+      }
+      None -> ()
+    }
+    let tb: Option[TExpr] = match ta {
+      Some(a) -> Some(a.body)
+      None -> None
+    }
+    q = walk_e(qc, q, arm.body, tb)
+    i = i + 1
+  }
+  q
+}
+
 fn walk_ctor_call(
   qc: QCx,
   q0: Q,
@@ -4775,7 +4805,7 @@ fn collect_e(
         i = i + 1
       }
     }
-    ERecord(_, args, spread, _, _, _, _) -> {
+    ERecord(_, args, spread, _, _, _, _) | EQualRecord(_, _, args, spread, _, _, _, _) -> {
       let (tspread, written) = match te {
         Some(XCtor(_, _, w, _, sp, _, _, _)) -> (sp, w)
         _ -> {

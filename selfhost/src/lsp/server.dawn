@@ -8249,3 +8249,72 @@ test "prelude shadow call errors publish relatedInformation to the shadowing def
     assert str.contains(first_fold, "note: `join` resolves to this local function, shadowing prelude `fn join(xs: List[String], sep: String) -> String` (line 1)")
   }))
 }
+
+test "module-qualified record literals offer hover and definition on alias, type, field and spread (#1122)" {
+  let root = memfs.BASE ++ "/qual-record-lsp"
+  let geo_path = root ++ "/src/a/geo.dawn"
+  let main_path = root ++ "/src/main.dawn"
+  let uri = "file://" ++ main_path
+  let geo_text = "pub type P = { x: Int, y: Int }\npub type Q = { x: Int }\n"
+  let text = join([
+    "use a/geo",
+    "pub fn upd(p: geo.P) -> geo.P = geo.P { ..p, x = 3 }",
+    "pub fn q1() -> geo.Q = geo.Q { x = 1 }",
+    ""
+  ], "\n")
+  var files = fsmem.mem_std(memfs.BASE)
+  files = memfs.put(files, root ++ "/dawn.toml", "schema = 1\nname = \"qual_record_lsp\"\n")
+  files = memfs.put(files, geo_path, geo_text)
+  files = memfs.put(files, main_path, text)
+  let _ = memfs.with_fs(files, () => io.with_proc_real(() =>
+      envmem.with_env_table(memfs.BASE, [], () => {
+        let std = match load_std(fsmem.mem_std_dir(memfs.BASE)) {
+          Ok(s) -> s
+          Err(e) -> panic(std_load_error_text(e))
+        }
+        let plan = project_plan(source.SourceFile(main_path))
+        let identity = workspace_identity(plan)
+        let doc = Doc {
+          uri = uri, version = 1, path = Some(main_path), canonical_path = Some(main_path),
+          text = text, view = view_of(text), ls = line_starts_of(text),
+          analysis = WorkspaceMember(identity)
+        }
+        let base = def_probe_state(std)
+        let st0 = LspState { ..base, docs = map.insert(base.docs, uri, doc) }
+        let lease = jsig_refused_lease()
+        let empty = Workspace {
+          plan = plan, path_by_uri = map.insert(map.empty(), uri, main_path),
+          prog = None, entry_by_uri = map.empty(), lease = lease,
+          cache = incremental.new(std, ct_default(), lease.jsig, 128),
+          analysis_stats = None, parses = no_parses(), diag_by_uri = map.empty(),
+          refresh_problem = None, world = None
+        }
+        let ws = rebuild_workspace(st0, empty)
+        let st = LspState { ..st0, workspaces = map.insert(st0.workspaces, identity.lookup_key, Ready(ws)) }
+
+        # Module alias `geo` in `geo.P { ..p, x = 3 }`
+        let alias_t = def_probe_at(st, doc, text, "= geo.P {", 2)
+        assert str.contains(alias_t.hover, "a/geo")
+        assert alias_t.def != None
+
+        # Record constructor `P` in `geo.P { ..p, x = 3 }`
+        let ctor_t = def_probe_at(st, doc, text, "= geo.P {", 6)
+        assert str.contains(ctor_t.hover, "P")
+        assert ctor_t.def != None
+
+        # Field `x` in `geo.P { ..p, x = 3 }`
+        let field_t = def_probe_at(st, doc, text, "..p, x = 3", 5)
+        assert field_t.hover == "x: Int"
+        assert field_t.def != None
+
+        # Spread expression `p` in `geo.P { ..p, x = 3 }`
+        let spread_t = def_probe_at(st, doc, text, "..p, x = 3", 2)
+        assert str.contains(spread_t.hover, "p: ")
+        assert spread_t.def != None
+
+        # Single-field `geo.Q { x = 1 }`
+        let q_t = def_probe_at(st, doc, text, "= geo.Q {", 6)
+        assert str.contains(q_t.hover, "Q")
+        assert q_t.def != None
+      })))
+}

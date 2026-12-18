@@ -16,7 +16,7 @@ use front/ast.{capture_arg_show, trait_args_show, ScopeSyntax, no_scope_syntax, 
   SPText, SPInterp,
   bin_op_name, un_op_name,
   Arg, Expr, EInt, EChar, EFloat, EBool, EUnit, EStr, EVar,
-  EApply, EMethod, ELambda, ECtor, ERecord, EFieldAcc, EListLit, ETupleLit, EPropagate,
+  EApply, EMethod, ELambda, ECtor, ERecord, EQualRecord, EFieldAcc, EListLit, ETupleLit, EPropagate,
   ListElem, LeExpr, LeSpread, LeIf,
   EUnwrap, EIndex, EReturn, EBreak, EContinue, EExtern, EComptime,
   EBinary, EUnary, EIf, EMatch, EBlock, EHandle,
@@ -477,6 +477,20 @@ fn dump_expr(out: List[String], d: Int, e: Expr) -> List[String] =
         None -> false
       }
       var o = out ++ [ind(d) ++ "Record " ++ name ++ " spread=" ++ bstr(has_spread) ++
+          " name" ++ sp(nlo, nhi) ++ " " ++ sp(lo, hi)]
+      match spread {
+        Some(s) -> { o = dump_expr(o, d + 1, s) }
+        None -> ()
+      }
+      for a in fields { o = dump_arg(o, d + 1, a) }
+      o
+    }
+    EQualRecord(qual, name, fields, spread, nlo, nhi, lo, hi) -> {
+      let has_spread = match spread {
+        Some(_) -> true
+        None -> false
+      }
+      var o = out ++ [ind(d) ++ "QualRecord " ++ qual ++ "." ++ name ++ " spread=" ++ bstr(has_spread) ++
           " name" ++ sp(nlo, nhi) ++ " " ++ sp(lo, hi)]
       match spread {
         Some(s) -> { o = dump_expr(o, d + 1, s) }
