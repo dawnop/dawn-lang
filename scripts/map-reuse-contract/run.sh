@@ -62,27 +62,65 @@ fail() {
   exit 1
 }
 
+default_jobs() {
+  python3 - <<'PY'
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+PY
+}
+
+jobs="${DAWN_MAP_REUSE_JOBS:-$(default_jobs)}"
+case "$jobs" in
+  ''|*[!0-9]*|0) fail "invalid DAWN_MAP_REUSE_JOBS: $jobs (must be a positive integer)" ;;
+esac
+
+# Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
+# with C1/SerialGC for short-lived compiler driver invocations (build / __emitc);
+# emitted C and native -O2 probe compilation flags are unchanged.
+"$root/bin/dawn" --version > /dev/null
+java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
+compiler_cli="$root/bin/dawn"
+if [ -n "$java_bin" ] && [ -x "$java_bin" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+  compiler_cli="$work/compiler-cli"
+  cat > "$compiler_cli" <<EOF
+#!/bin/sh
+exec "$java_bin" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" "\$@"
+EOF
+  chmod +x "$compiler_cli"
+else
+  java_bin="java"
+fi
+
+# Precompile untouched runtime/c/dawn_rt.c once with exact -O2 probe flags;
+# all direct and record legs link the unmutated runtime.
+cc_o2_flags=(-std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread
+  -Wall -Wextra -Werror
+  -Wno-unused-variable -Wno-unused-but-set-variable
+  -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality)
+"$cc_bin" "${cc_o2_flags[@]}" -I "$root/runtime/c" \
+  -c -o "$work/dawn_rt_o2.o" "$root/runtime/c/dawn_rt.c"
+
 # Emit, compile and run the direct-hamt workload, appending one
-# `red <mutation> <assert>` line per failed assertion to $observed. $1 is the
+# `red <mutation> <assert>` line per failed assertion to <obs-file>. $1 is the
 # label ("" for the clean run), $2 the DAWN_RC_MODE_FLIPS spec ("" for none),
-# and $3 the compiler CLI (the production compiler unless a source mutant is
-# under test).
+# $3 the compiler CLI, $4 the obs file, and $5 optional std dir.
 observed="$work/observed.txt"
 : > "$observed"
-run_leg() { # label flips compiler [std-dir]
-  local label="$1" flips="$2" compiler="$3" std_dir="${4:-}"
+run_leg() { # label flips compiler obs-file [std-dir]
+  local label="$1" flips="$2" compiler="$3" obs="$4" std_dir="${5:-}"
   local std_args=()
   [ -z "$std_dir" ] || std_args=(--std "$std_dir")
   local dir="$work/${label:-clean}/direct"
   mkdir -p "$dir"
   DAWN_RC_MODE_FLIPS="$flips" "$compiler" __emitc "${std_args[@]}" "$here/insert_native.dawn" \
     -o "$dir/insert.c"
-  "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-    -Wall -Wextra -Werror \
-    -Wno-unused-variable -Wno-unused-but-set-variable \
-    -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
+  "$cc_bin" "${cc_o2_flags[@]}" \
     -I "$root/runtime/c" \
-    -o "$dir/insert" "$dir/insert.c" "$root/runtime/c/dawn_rt.c" -lm
+    -o "$dir/insert" "$dir/insert.c" "$work/dawn_rt_o2.o" -lm
 
   # a native binary has no -Xmx to fall back on, so cap it before trusting it
   ( ulimit -v 4000000 && DAWN_RC_STATS=1 timeout 300 "$dir/insert" \
@@ -94,7 +132,7 @@ run_leg() { # label flips compiler [std-dir]
     echo "     finished       ok"
   else
     echo "     finished       FAIL"
-    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" finished >> "$observed"
+    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" finished >> "$obs"
   fi
 
   local stats in_place copied stolen steal_dup total pct steal_total steal_pct
@@ -113,7 +151,7 @@ EOF
     echo "     hamt_in_place  ok    ${in_place}/${total} in place (${pct}%)"
   else
     echo "     hamt_in_place  FAIL  ${in_place}/${total} in place (${pct}%, budget ${hamt_rate_budget}%)"
-    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" hamt_in_place >> "$observed"
+    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" hamt_in_place >> "$obs"
     [ -n "$label" ] ||
       fail "the map/set write path lost in-place reuse. See c/infer.proj_demands
       and docs/perceus-design.md 6.4; scripts/array-contract cannot see this."
@@ -126,7 +164,7 @@ EOF
     echo "     child_steal_taken  ok    ${stolen}/${steal_total} taken (${steal_pct}%)"
   else
     echo "     child_steal_taken  FAIL  ${stolen}/${steal_total} taken (${steal_pct}%, budget ${steal_rate_budget}%)"
-    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" child_steal_taken >> "$observed"
+    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" child_steal_taken >> "$obs"
     [ -n "$label" ] ||
       fail "hamt.node_put stopped stealing its descent child"
   fi
@@ -137,20 +175,17 @@ EOF
 # answer stays correct but every hamt root arrives shared. Keeping the two
 # programs separate makes `hamt_in_place` a negative control for the record
 # mutant instead of letting one aggregate percentage hide which layer moved.
-run_record_leg() { # label flips compiler [std-dir]
-  local label="$1" flips="$2" compiler="$3" std_dir="${4:-}"
+run_record_leg() { # label flips compiler obs-file [std-dir]
+  local label="$1" flips="$2" compiler="$3" obs="$4" std_dir="${5:-}"
   local std_args=()
   [ -z "$std_dir" ] || std_args=(--std "$std_dir")
   local dir="$work/${label:-clean}/record"
   mkdir -p "$dir"
   DAWN_RC_MODE_FLIPS="$flips" "$compiler" __emitc "${std_args[@]}" "$here/record_update_native.dawn" \
     -o "$dir/record.c"
-  "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-    -Wall -Wextra -Werror \
-    -Wno-unused-variable -Wno-unused-but-set-variable \
-    -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
+  "$cc_bin" "${cc_o2_flags[@]}" \
     -I "$root/runtime/c" \
-    -o "$dir/record" "$dir/record.c" "$root/runtime/c/dawn_rt.c" -lm
+    -o "$dir/record" "$dir/record.c" "$work/dawn_rt_o2.o" -lm
 
   ( ulimit -v 4000000 && DAWN_RC_STATS=1 timeout 300 "$dir/record" \
       > "$dir/out.txt" 2> "$dir/err.txt" ) || true
@@ -159,7 +194,7 @@ run_record_leg() { # label flips compiler [std-dir]
     echo "     record_finished  ok"
   else
     echo "     record_finished  FAIL"
-    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" record_finished >> "$observed"
+    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" record_finished >> "$obs"
   fi
 
   local stats in_place copied total pct
@@ -176,7 +211,7 @@ EOF
     echo "     record_spread_in_place  ok    ${in_place}/${total} in place (${pct}%)"
   else
     echo "     record_spread_in_place  FAIL  ${in_place}/${total} in place (${pct}%, budget ${record_rate_budget}%)"
-    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" record_spread_in_place >> "$observed"
+    [ -z "$label" ] || printf 'red\t%s\t%s\n' "$label" record_spread_in_place >> "$obs"
     [ -n "$label" ] ||
       fail "record-update lowering kept the spread owner alive across map.insert"
   fi
@@ -193,70 +228,119 @@ printf 'borrow-hamt-assoc-again\nkeep-record-spread-source\nget-hamt-child-again
 diff -u "$work/mutants.txt" "$work/mutants.ran.txt" ||
   fail "matrix.txt names a different mutant roster than run.sh executes"
 
+run_clean_group() {
+  mkdir -p "$work/clean"
+  : > "$work/clean/obs.txt"
+  run_leg "" "" "$compiler_cli" "$work/clean/obs.txt"
+  run_record_leg "" "" "$compiler_cli" "$work/clean/obs.txt"
+}
+
+run_borrow_group() {
+  local mutation=borrow-hamt-assoc-again
+  local spec='std/hamt:assoc:3:0=both'
+  mkdir -p "$work/$mutation"
+  : > "$work/$mutation/obs.txt"
+  run_leg "$mutation" "$spec" "$compiler_cli" "$work/$mutation/obs.txt"
+  run_record_leg "$mutation" "$spec" "$compiler_cli" "$work/$mutation/obs.txt"
+}
+
+run_spread_group() {
+  local mutation=keep-record-spread-source
+  local mdir="$work/$mutation/compiler"
+  mkdir -p "$mdir"
+  : > "$work/$mutation/obs.txt"
+  cp -R "$root/selfhost" "$mdir/selfhost"
+  cp -R "$root/compiler-plan" "$mdir/compiler-plan"
+  ln -s "$root/packages" "$mdir/packages"
+  # The anchor lives in mutate.py, so mutation-anchor-preflight.py proves it
+  # matches exactly once before any build, not only when this contract runs.
+  python3 "$here/mutate.py" "$mutation" "$mdir"
+  if ! "$compiler_cli" build "$mdir/selfhost" -o "$mdir/compiler.jar" \
+      > "$mdir/build.out" 2>&1; then
+    cat "$mdir/build.out" >&2
+    fail "$mutation did not compile"
+  fi
+  printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "%s" "$@"\n' \
+    "$java_bin" "$mdir/compiler.jar" > "$mdir/dawn"
+  chmod +x "$mdir/dawn"
+  run_leg "$mutation" "" "$mdir/dawn" "$work/$mutation/obs.txt"
+  run_record_leg "$mutation" "" "$mdir/dawn" "$work/$mutation/obs.txt"
+}
+
+run_get_child_group() {
+  local mutation=get-hamt-child-again
+  local sdir="$work/$mutation/std"
+  mkdir -p "$work/$mutation"
+  : > "$work/$mutation/obs.txt"
+  cp -R "$root/std" "$sdir"
+  python3 "$here/mutate.py" "$mutation" "$work/$mutation"
+  run_leg "$mutation" "" "$compiler_cli" "$work/$mutation/obs.txt" "$sdir"
+  run_record_leg "$mutation" "" "$compiler_cli" "$work/$mutation/obs.txt" "$sdir"
+}
+
+# Schedule all 4 independent groups in LPT order (the compiler-build mutant
+# first) across a bounded pool, then replay stdout and fail-closed checks in
+# exact original order.
+mkdir -p "$work/logs"
+running=0
+launch_group() { # id fn
+  local id="$1" fn="$2"
+  while [ "$running" -ge "$jobs" ]; do
+    wait -n || true
+    running=$((running - 1))
+  done
+  (
+    (
+      set -euo pipefail
+      "$fn"
+    ) > "$work/logs/$id.out" 2> "$work/logs/$id.err"
+    printf '%d\n' "$?" > "$work/logs/$id.rc"
+  ) &
+  running=$((running + 1))
+}
+
+launch_group keep-record-spread-source run_spread_group
+launch_group clean run_clean_group
+launch_group borrow-hamt-assoc-again run_borrow_group
+launch_group get-hamt-child-again run_get_child_group
+while [ "$running" -gt 0 ]; do
+  wait -n || true
+  running=$((running - 1))
+done
+
 echo "== clean =="
-run_leg "" "" "$root/bin/dawn"
-run_record_leg "" "" "$root/bin/dawn"
-
-# The mutant. `DAWN_RC_MODE_FLIPS` (parsed in c/cdriver.dawn, the same channel
-# scripts/rc-mode-contract injects through) re-runs the whole fixpoint with
-# `std/hamt.assoc`'s map held at the opposite of what the inference decided --
-# a coherent other-world propagated to every caller, not an edit to a finished
-# table. With the rebuild-shape rule in force the inference says owned, so the
-# flip says borrowed: this is the pre-rule world, restored at the one position
-# the whole loss was traced to.
-#
-# Delete the rule itself and this gate reds without the mutant, because the
-# clean leg is then already the borrowed world.
-echo "== mutants =="
-mutation=borrow-hamt-assoc-again
-spec='std/hamt:assoc:3:0=both'
-echo "  $mutation"
-run_leg "$mutation" "$spec" "$root/bin/dawn"
-run_record_leg "$mutation" "$spec" "$root/bin/dawn"
-cmp -s "$work/clean/direct/insert.c" "$work/$mutation/direct/insert.c" &&
-  fail "$mutation changed nothing"
-
-# A source-level production mutant restores the pre-#30 RC walk in a private
-# compiler. It is deliberately not an environment branch in production code:
-# the exact scheduling call is replaced once, the mutant compiler is built,
-# and both workloads are judged with that compiler. The direct accumulator
-# remains the negative control while the record leg falls to zero reuse.
-mutation=keep-record-spread-source
-echo "  $mutation"
-mdir="$work/$mutation/compiler"
-mkdir -p "$mdir"
-cp -R "$root/selfhost" "$mdir/selfhost"
-cp -R "$root/compiler-plan" "$mdir/compiler-plan"
-ln -s "$root/packages" "$mdir/packages"
-# The anchor lives in mutate.py, so mutation-anchor-preflight.py proves it
-# matches exactly once before any build, not only when this contract runs.
-python3 "$here/mutate.py" "$mutation" "$mdir"
-if ! "$root/bin/dawn" build "$mdir/selfhost" -o "$mdir/compiler.jar" \
-    > "$mdir/build.out" 2>&1; then
-  cat "$mdir/build.out" >&2
-  fail "$mutation did not compile"
+cat "$work/logs/clean.out"
+rc="$(cat "$work/logs/clean.rc" 2>/dev/null || echo 1)"
+if [ "$rc" != "0" ]; then
+  cat "$work/logs/clean.err" >&2
+  exit "$rc"
 fi
-printf '#!/bin/sh\nexec java -XX:-UsePerfData -Xss512m -Xmx2g -jar "%s" "$@"\n' "$mdir/compiler.jar" > "$mdir/dawn"
-chmod +x "$mdir/dawn"
-run_leg "$mutation" "" "$mdir/dawn"
-run_record_leg "$mutation" "" "$mdir/dawn"
-cmp -s "$work/clean/record/record.c" "$work/$mutation/record/record.c" &&
-  fail "$mutation changed no record-update C"
 
-# The #31 N-1 mutant restores node_put's old get+recursive-call pair in a
-# private std tree. It needs no mutant compiler: --std is the normal input
-# boundary, and using the production compiler here keeps the mutation to the
-# one source line whose ownership contract the new assertion names.
-mutation=get-hamt-child-again
-echo "  $mutation"
-sdir="$work/$mutation/std"
-mkdir -p "$work/$mutation"
-cp -R "$root/std" "$sdir"
-python3 "$here/mutate.py" "$mutation" "$work/$mutation"
-run_leg "$mutation" "" "$root/bin/dawn" "$sdir"
-run_record_leg "$mutation" "" "$root/bin/dawn" "$sdir"
-cmp -s "$work/clean/direct/insert.c" "$work/$mutation/direct/insert.c" &&
-  fail "$mutation changed no hamt C"
+echo "== mutants =="
+for mutation in borrow-hamt-assoc-again keep-record-spread-source get-hamt-child-again; do
+  echo "  $mutation"
+  cat "$work/logs/$mutation.out"
+  rc="$(cat "$work/logs/$mutation.rc" 2>/dev/null || echo 1)"
+  if [ "$rc" != "0" ]; then
+    cat "$work/logs/$mutation.err" >&2
+    exit "$rc"
+  fi
+  case "$mutation" in
+    borrow-hamt-assoc-again)
+      cmp -s "$work/clean/direct/insert.c" "$work/$mutation/direct/insert.c" &&
+        fail "$mutation changed nothing"
+      ;;
+    keep-record-spread-source)
+      cmp -s "$work/clean/record/record.c" "$work/$mutation/record/record.c" &&
+        fail "$mutation changed no record-update C"
+      ;;
+    get-hamt-child-again)
+      cmp -s "$work/clean/direct/insert.c" "$work/$mutation/direct/insert.c" &&
+        fail "$mutation changed no hamt C"
+      ;;
+  esac
+  cat "$work/$mutation/obs.txt" >> "$observed"
+done
 
 expected="$work/expected.txt"
 awk -F '\t' '$1 == "red" { print }' "$here/matrix.txt" | LC_ALL=C sort > "$expected"
