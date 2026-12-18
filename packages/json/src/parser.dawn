@@ -16,7 +16,16 @@ use std/str
 use std/cursor
 use std/cursor.{Cursor}
 use lexer.{skip_ws, is_digit, scan_string, scan_number, err_at, err_kind}
-use value.{Json, JNull, JBool, JNum, JInt, JStr, JArr, JObj, JsonError, JsonErrorKind, Syntax, Truncated, Trailing, Depth, NumberRange, error_text}
+use value.{Json, JNull, JBool, JNum, JInt, JStr, JArr, JObj, JsonError, JsonErrorKind, Syntax, Truncated, Trailing, Depth, NumberRange, Duplicate, error_text}
+
+## What `parse` does when a JSON object carries the same member name more than
+## once (compared after string unescaping, within one object scope): `LastWins`
+## keeps the later value (RFC 8259 / JSONTestSuite default), `Reject` fails
+## with `value.Duplicate(name)` at the second occurrence's offset.
+pub type Duplicates =
+  | LastWins
+  | Reject
+derive Show
 
 ## How deeply arrays and objects may nest before `parse` gives up. Deeper input
 ## is a plain error, not a blown stack.
@@ -109,13 +118,19 @@ fn parse_lit(src: String, i: Cursor, word: String, val: Json) -> Result[(Json, C
     None -> Err(err_at(src, i, "invalid literal"))
   }
 
-fn parse_array_items(src: String, i: Cursor, depth: Int, acc: List[Json]) -> Result[(Json, Cursor), JsonError] = {
-  let (v, j) = parse_value(src, i, depth + 1)?
+fn parse_array_items(
+  src: String,
+  i: Cursor,
+  depth: Int,
+  acc: List[Json],
+  reject_dups: Bool,
+) -> Result[(Json, Cursor), JsonError] = {
+  let (v, j) = parse_value(src, i, depth + 1, reject_dups)?
   let acc2 = acc ++ [v]
   let k = skip_ws(src, j)
   let c = cursor.char(src, k)
   if c == char.code(',') {
-    parse_array_items(src, cursor.next(src, k), depth, acc2)
+    parse_array_items(src, cursor.next(src, k), depth, acc2, reject_dups)
   } else if c == char.code(']') {
     Ok((JArr(acc2), cursor.next(src, k)))
   } else {
@@ -123,50 +138,60 @@ fn parse_array_items(src: String, i: Cursor, depth: Int, acc: List[Json]) -> Res
   }
 }
 
-fn parse_array(src: String, i0: Cursor, depth: Int) -> Result[(Json, Cursor), JsonError] = {
+fn parse_array(src: String, i0: Cursor, depth: Int, reject_dups: Bool) -> Result[(Json, Cursor), JsonError] = {
   let i1 = skip_ws(src, cursor.next(src, i0))
   if cursor.char(src, i1) == char.code(']') {
     Ok((JArr([]), cursor.next(src, i1)))
   } else {
-    parse_array_items(src, i1, depth, [])
+    parse_array_items(src, i1, depth, [], reject_dups)
   }
 }
 
-fn parse_object_members(src: String, i: Cursor, depth: Int, acc: Map[String, Json]) -> Result[(Json, Cursor), JsonError] = {
+fn parse_object_members(
+  src: String,
+  i: Cursor,
+  depth: Int,
+  acc: Map[String, Json],
+  reject_dups: Bool,
+) -> Result[(Json, Cursor), JsonError] = {
   let ks = skip_ws(src, i)
   if cursor.char(src, ks) != char.code('"') {
     Err(err_at(src, ks, "expected a string key in object"))
   } else {
     let (key, j) = scan_string(src, ks)?
-    let jc = skip_ws(src, j)
-    if cursor.char(src, jc) != char.code(':') {
-      Err(err_at(src, jc, "expected ':' in object"))
+    if reject_dups && map.has(acc, key) {
+      Err(err_kind(src, ks, Duplicate(key), "duplicate object key: " ++ shown(key)))
     } else {
-      let (v, k) = parse_value(src, cursor.next(src, jc), depth + 1)?
-      let acc2 = map.insert(acc, key, v)
-      let kc = skip_ws(src, k)
-      let c = cursor.char(src, kc)
-      if c == char.code(',') {
-        parse_object_members(src, cursor.next(src, kc), depth, acc2)
-      } else if c == char.code('}') {
-        Ok((JObj(acc2), cursor.next(src, kc)))
+      let jc = skip_ws(src, j)
+      if cursor.char(src, jc) != char.code(':') {
+        Err(err_at(src, jc, "expected ':' in object"))
       } else {
-        Err(err_at(src, kc, "expected ',' or '}' in object"))
+        let (v, k) = parse_value(src, cursor.next(src, jc), depth + 1, reject_dups)?
+        let acc2 = map.insert(acc, key, v)
+        let kc = skip_ws(src, k)
+        let c = cursor.char(src, kc)
+        if c == char.code(',') {
+          parse_object_members(src, cursor.next(src, kc), depth, acc2, reject_dups)
+        } else if c == char.code('}') {
+          Ok((JObj(acc2), cursor.next(src, kc)))
+        } else {
+          Err(err_at(src, kc, "expected ',' or '}' in object"))
+        }
       }
     }
   }
 }
 
-fn parse_object(src: String, i0: Cursor, depth: Int) -> Result[(Json, Cursor), JsonError] = {
+fn parse_object(src: String, i0: Cursor, depth: Int, reject_dups: Bool) -> Result[(Json, Cursor), JsonError] = {
   let i1 = skip_ws(src, cursor.next(src, i0))
   if cursor.char(src, i1) == char.code('}') {
     Ok((JObj(map.empty()), cursor.next(src, i1)))
   } else {
-    parse_object_members(src, i1, depth, map.empty())
+    parse_object_members(src, i1, depth, map.empty(), reject_dups)
   }
 }
 
-fn parse_value(src: String, i0: Cursor, depth: Int) -> Result[(Json, Cursor), JsonError] = {
+fn parse_value(src: String, i0: Cursor, depth: Int, reject_dups: Bool) -> Result[(Json, Cursor), JsonError] = {
   if depth > MAX_DEPTH {
     Err(err_kind(src, i0, Depth, "maximum nesting depth exceeded"))
   } else {
@@ -176,9 +201,9 @@ fn parse_value(src: String, i0: Cursor, depth: Int) -> Result[(Json, Cursor), Js
       let (s, j) = scan_string(src, i)?
       Ok((JStr(s), j))
     } else if c == char.code('{') {
-      parse_object(src, i, depth)
+      parse_object(src, i, depth, reject_dups)
     } else if c == char.code('[') {
-      parse_array(src, i, depth)
+      parse_array(src, i, depth, reject_dups)
     } else if c == char.code('t') {
       parse_lit(src, i, "true", JBool(true))
     } else if c == char.code('f') {
@@ -205,9 +230,16 @@ fn parse_value(src: String, i0: Cursor, depth: Int) -> Result[(Json, Cursor), Js
 ## an error. Never panics. An integer literal becomes `JInt`, any other number
 ## `JNum`. Integers must fit `Int`; fraction/exponent literals use IEEE-754
 ## binary64 ties-to-even rounding, accept finite underflow as signed zero, and
-## reject overflow when the result is non-finite.
-pub fn parse(input: String) -> Result[Json, JsonError] = {
-  let (v, j) = parse_value(input, cursor.start(input), 0)?
+## reject overflow when the result is non-finite. `duplicates` controls how
+## repeated object member names are handled: `LastWins` (the default) keeps the
+## later value, while `Reject` returns `value.Duplicate(name)` at the opening
+## quote of the repeated key.
+pub fn parse(input: String, duplicates: Duplicates = LastWins) -> Result[Json, JsonError] = {
+  let reject_dups = match duplicates {
+    LastWins -> false
+    Reject -> true
+  }
+  let (v, j) = parse_value(input, cursor.start(input), 0, reject_dups)?
   let k = skip_ws(input, j)
   if cursor.done(input, k) {
     Ok(v)
@@ -357,4 +389,148 @@ fn nest(n: Int) -> String = {
     i = i + 1
   }
   s ++ "1"
+}
+
+fn wide_object(n: Int, tail_dup: Bool) -> String = {
+  var parts: List[String] = []
+  var i = 0
+  while i < n {
+    parts = parts ++ ["\"k${i}\":${i}"]
+    i = i + 1
+  }
+  if tail_dup {
+    parts = parts ++ ["\"k0\":0"]
+  }
+  "{" ++ join(parts, ",") ++ "}"
+}
+
+test "duplicate keys default to LastWins and Reject reports exact Duplicate kind and offset" {
+  let doc = "{\"published\":true,\"published\":false}"
+  let want: Result[Json, JsonError] = Ok(JObj(map.from([("published", JBool(false))])))
+  assert parse(doc) == want
+  assert parse(doc, duplicates = LastWins) == want
+
+  match parse(doc, duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate("published")
+      assert e.offset == 18
+      assert e.message == "duplicate object key: published"
+    }
+    Ok(_) -> { assert false }
+  }
+
+  # Non-adjacent duplicate key
+  match parse("{\"a\":1,\"b\":2,\"a\":3}", duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate("a")
+      assert e.offset == 13
+    }
+    Ok(_) -> { assert false }
+  }
+
+  # Empty key duplicate
+  match parse("{\"\":1,\"\":2}", duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate("")
+      assert e.offset == 6
+    }
+    Ok(_) -> { assert false }
+  }
+}
+
+test "Reject compares object keys after string unescaping and keeps code-point offsets" {
+  match parse("{\"a\":1,\"\\u0061\":2}", duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate("a")
+      assert e.offset == 7
+    }
+    Ok(_) -> { assert false }
+  }
+
+  match parse("{\"\\u0061\":1,\"a\":2}", duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate("a")
+      assert e.offset == 12
+    }
+    Ok(_) -> { assert false }
+  }
+
+  match parse("{\"\\n\":1,\"\\u000a\":2}", duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate("\n")
+      assert e.offset == 8
+    }
+    Ok(_) -> { assert false }
+  }
+
+  # Surrogate pair vs literal non-BMP emoji, plus code-point offset after emoji
+  match parse("{\"\\ud83d\\ude00\":1,\"😀\":2}", duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate("\u{1F600}")
+      assert e.offset == 18
+    }
+    Ok(_) -> { assert false }
+  }
+  match parse("{\"😀\":1,\"😀\":2}", duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate("\u{1F600}")
+      assert e.offset == 7
+    }
+    Ok(_) -> { assert false }
+  }
+}
+
+test "Reject isolates duplicate tracking per object scope and catches nested duplicates" {
+  # Distinct scopes may reuse the same key
+  match parse("{\"a\":{\"k\":1},\"b\":{\"k\":2}}", duplicates = Reject) {
+    Ok(_) -> ()
+    Err(_) -> { assert false }
+  }
+  match parse("{\"k\":{\"k\":1}}", duplicates = Reject) {
+    Ok(_) -> ()
+    Err(_) -> { assert false }
+  }
+  match parse("[{\"k\":1},{\"k\":2}]", duplicates = Reject) {
+    Ok(_) -> ()
+    Err(_) -> { assert false }
+  }
+
+  # Duplicates inside nested objects and objects inside arrays are rejected
+  assert kind_of(parse("{\"outer\":{\"k\":1,\"k\":2}}", duplicates = Reject)) == Duplicate("k")
+  assert kind_of(parse("[1, {\"x\":true, \"x\":false}]", duplicates = Reject)) == Duplicate("x")
+  assert kind_of(parse("{\"a\":[{\"b\":{\"c\":1,\"c\":2}}]}", duplicates = Reject)) == Duplicate("c")
+}
+
+test "Reject truncates overlong duplicate keys in error messages while preserving the full kind" {
+  let long_key = str.repeat("x", 200)
+  let doc = "{\"" ++ long_key ++ "\":1,\"" ++ long_key ++ "\":2}"
+  match parse(doc, duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate(long_key)
+      assert e.message == "duplicate object key: " ++ str.repeat("x", 64) ++ "..."
+      assert e.offset == 206
+    }
+    Ok(_) -> { assert false }
+  }
+
+  # Exactly 64 characters is quoted whole without ellipsis
+  let edge_key = str.repeat("y", 64)
+  let edge_doc = "{\"" ++ edge_key ++ "\":1,\"" ++ edge_key ++ "\":2}"
+  match parse(edge_doc, duplicates = Reject) {
+    Err(e) -> {
+      assert e.kind == Duplicate(edge_key)
+      assert e.message == "duplicate object key: " ++ edge_key
+    }
+    Ok(_) -> { assert false }
+  }
+}
+
+test "Reject scales linearly on wide objects without blowing the stack" {
+  let unique_doc = wide_object(2000, false)
+  match parse(unique_doc, duplicates = Reject) {
+    Ok(JObj(m)) -> { assert len(m) == 2000 }
+    _ -> { assert false }
+  }
+  let dup_doc = wide_object(2000, true)
+  assert kind_of(parse(dup_doc, duplicates = Reject)) == Duplicate("k0")
 }
