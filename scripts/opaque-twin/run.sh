@@ -94,11 +94,31 @@ set -uo pipefail
 # JVM CLI regression oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
 cd "$(dirname "$0")/../.." || exit 2
+ROOT=$(pwd)
 DAWN=${DAWN_BIN:-./bin/dawn}
 DIR=scripts/opaque-twin
 OUT=${TMPDIR:-/tmp}/opaque-twin.$$
 mkdir -p "$OUT"
 trap 'rm -rf "$OUT"' EXIT
+
+default_jobs() {
+  python3 - <<'PY'
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+PY
+}
+
+JOBS="${DAWN_OPAQUE_TWIN_JOBS:-$(default_jobs)}"
+case "$JOBS" in
+  ''|*[!0-9]*|0)
+    echo "FAIL: invalid DAWN_OPAQUE_TWIN_JOBS: $JOBS (must be a positive integer)" >&2
+    exit 1
+    ;;
+esac
 
 # ## --self-check: the broken toolchains this script must refuse
 #
@@ -165,6 +185,21 @@ if [ "$(cat "$OUT/canary.out")" != "twin-canary" ]; then
   exit 2
 fi
 
+# Reuse the warmed selfhost JAR and exact JDK resolved by the launcher when
+# running against the default toolchain; explicit DAWN_BIN overrides stay raw.
+RUNNER="$DAWN"
+if [ -z "${DAWN_BIN:-}" ] && [ -f "$ROOT/build/dawn-selfhost.jar" ]; then
+  JAVA_BIN=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$DAWN" --version 2>/dev/null || true)
+  if [ -n "$JAVA_BIN" ] && [ -x "$JAVA_BIN" ]; then
+    RUNNER="$OUT/dawn-runner"
+    cat > "$RUNNER" <<EOF
+#!/bin/sh
+exec "$JAVA_BIN" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$ROOT/build/dawn-selfhost.jar" "\$@"
+EOF
+    chmod +x "$RUNNER"
+  fi
+fi
+
 if [ $# -gt 0 ]; then
   cases=("$@")
 else
@@ -179,6 +214,38 @@ else
   fi
 fi
 
+# Execute all independent (case, opaque/alias) runs in a bounded worker pool,
+# then evaluate verdicts and print output in the exact original case order.
+running=0
+launch_run() { # src out-file rc-file
+  local src="$1" out="$2" rcfile="$3"
+  while [ "$running" -ge "$JOBS" ]; do
+    wait -n || true
+    running=$((running - 1))
+  done
+  (
+    "$RUNNER" run "$src" > "$out" 2>&1
+    printf '%d\n' "$?" > "$rcfile"
+  ) &
+  running=$((running + 1))
+}
+
+for c in "${cases[@]}"; do
+  src="$DIR/$c.dawn"
+  [ -f "$src" ] || continue
+  # the twin, by textual substitution so the two can never drift apart.
+  # `_twin`, not `.twin`: a source file's name is its module path, and a module
+  # path segment is [a-z_][a-z0-9_]* -- a dot in it is a compile error.
+  sed 's/^opaque type /alias /' "$src" > "$OUT/${c}_twin.dawn"
+  launch_run "$src" "$OUT/$c.opaque" "$OUT/$c.opaque.rc"
+  launch_run "$OUT/${c}_twin.dawn" "$OUT/$c.alias" "$OUT/$c.alias.rc"
+done
+
+while [ "$running" -gt 0 ]; do
+  wait -n || true
+  running=$((running - 1))
+done
+
 fail=0
 for c in "${cases[@]}"; do
   src="$DIR/$c.dawn"
@@ -188,15 +255,8 @@ for c in "${cases[@]}"; do
     continue
   fi
 
-  # the twin, by textual substitution so the two can never drift apart.
-  # `_twin`, not `.twin`: a source file's name is its module path, and a module
-  # path segment is [a-z_][a-z0-9_]* -- a dot in it is a compile error.
-  sed 's/^opaque type /alias /' "$src" > "$OUT/${c}_twin.dawn"
-
-  "$DAWN" run "$src" > "$OUT/$c.opaque" 2>&1
-  opaque_rc=$?
-  "$DAWN" run "$OUT/${c}_twin.dawn" > "$OUT/$c.alias" 2>&1
-  alias_rc=$?
+  opaque_rc=$(cat "$OUT/$c.opaque.rc" 2>/dev/null || echo 1)
+  alias_rc=$(cat "$OUT/$c.alias.rc" 2>/dev/null || echo 1)
 
   # The refusal verdict (see header): opaque refused, alias twin runs.
   if grep -q '^# twin-refused-alias-ok' "$src"; then

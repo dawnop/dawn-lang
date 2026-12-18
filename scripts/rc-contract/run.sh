@@ -95,6 +95,22 @@ fail() {
   exit 1
 }
 
+default_jobs() {
+  python3 - <<'PY'
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+PY
+}
+
+jobs="${DAWN_RC_CONTRACT_JOBS:-$(default_jobs)}"
+case "$jobs" in
+  ''|*[!0-9]*|0) fail "invalid DAWN_RC_CONTRACT_JOBS: $jobs (must be a positive integer)" ;;
+esac
+
 python3 "$here/matrix_check.py" --self-test
 python3 "$here/matrix_check.py" "$here/matrix.txt"
 
@@ -113,19 +129,74 @@ if [ -n "$stray" ]; then
   fail "a bare free() outside runtime/c/dawn_rt.c; call dawn_free instead"
 fi
 
-echo "== sanitized =="
-"$cc_bin" -std=c11 -O1 -g -fsanitize=address -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+# Precompile test harness object files once for reuse by mutants that leave
+# dawn_rt.h untouched; any mutant editing dawn_rt.h compiles both sources fresh.
+mkdir -p "$work/obj" "$work/base-logs"
+base_running=0
+launch_base() { # id cmd...
+  local id="$1"; shift
+  while [ "$base_running" -ge "$jobs" ]; do
+    wait -n || true
+    base_running=$((base_running - 1))
+  done
+  (
+    (
+      set -euo pipefail
+      "$@"
+    ) > "$work/base-logs/$id.out" 2>&1
+    printf '%d\n' "$?" > "$work/base-logs/$id.rc"
+  ) &
+  base_running=$((base_running + 1))
+}
+
+launch_base rc_asan "$cc_bin" -std=c11 -O1 -g -fsanitize=address -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   "${warn[@]}" -I "$root/runtime/c" \
   -o "$work/rc_asan" "$here/rc_test.c" "$root/runtime/c/dawn_rt.c"
+launch_base rc_test_plain_o "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/rc_test_plain.o" "$here/rc_test.c"
+launch_base rc_inline "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  -DDAWN_RT_INLINE_RC "${warn[@]}" -I "$root/runtime/c" \
+  -o "$work/rc_inline" "$here/rc_test.c" "$root/runtime/c/dawn_rt.c"
+launch_base tail_o "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  -DDAWN_SL_BATCH=1024 "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/slab_batch_tail.o" "$here/slab_batch_tail.c"
+launch_base rc_test_poisoned_o "$cc_bin" -std=c11 -O1 -g -fsanitize=address -DDAWN_SLAB_FORCE \
+  -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/rc_test_poisoned.o" "$here/rc_test.c"
+launch_base poison_probe_o "$cc_bin" -std=c11 -O1 -g -fsanitize=address -DDAWN_SLAB_FORCE \
+  -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/poison_probe.o" "$here/poison_probe.c"
+launch_base rt_plain_o "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/dawn_rt_plain.o" "$root/runtime/c/dawn_rt.c"
+launch_base rt_tail_o "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  -DDAWN_SL_BATCH=1024 "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/dawn_rt_tail.o" "$root/runtime/c/dawn_rt.c"
+launch_base rt_poisoned_o "$cc_bin" -std=c11 -O1 -g -fsanitize=address -DDAWN_SLAB_FORCE \
+  -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+  "${warn[@]}" -I "$root/runtime/c" -c -o "$work/obj/dawn_rt_poisoned.o" "$root/runtime/c/dawn_rt.c"
+
+while [ "$base_running" -gt 0 ]; do
+  wait -n || true
+  base_running=$((base_running - 1))
+done
+for id in rc_asan rc_test_plain_o rc_inline tail_o rc_test_poisoned_o poison_probe_o rt_plain_o rt_tail_o rt_poisoned_o; do
+  rc="$(cat "$work/base-logs/$id.rc" 2>/dev/null || echo 1)"
+  if [ "$rc" != "0" ]; then
+    cat "$work/base-logs/$id.out" >&2
+    fail "baseline build $id failed"
+  fi
+done
+
+"$cc_bin" -std=c11 -O1 -pthread -o "$work/rc_plain" "$work/obj/rc_test_plain.o" "$work/obj/dawn_rt_plain.o"
+"$cc_bin" -std=c11 -O1 -pthread -o "$work/tail" "$work/obj/slab_batch_tail.o" "$work/obj/dawn_rt_tail.o"
+"$cc_bin" -std=c11 -O1 -g -fsanitize=address -pthread -o "$work/rc_asan_slab" "$work/obj/rc_test_poisoned.o" "$work/obj/dawn_rt_poisoned.o"
+"$cc_bin" -std=c11 -O1 -g -fsanitize=address -pthread -o "$work/probe" "$work/obj/poison_probe.o" "$work/obj/dawn_rt_poisoned.o"
+
+echo "== sanitized =="
 "$work/rc_asan"
 ASAN_OPTIONS=detect_leaks=0 "$work/rc_asan" leak
 
 # ASan replaces the allocator and grows stack frames, so the stack-depth check
 # has to be a plain build.
 echo "== small stack =="
-"$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-  "${warn[@]}" -I "$root/runtime/c" \
-  -o "$work/rc_plain" "$here/rc_test.c" "$root/runtime/c/dawn_rt.c"
 ( ulimit -s 512 && "$work/rc_plain" )
 
 # The inline dup/drop fast paths (dawn_rt.h, -DDAWN_RT_INLINE_RC) are a second
@@ -133,9 +204,6 @@ echo "== small stack =="
 # them. This leg is what keeps that spelling from rotting: the same roster,
 # at -O2 so the inlined copies are the ones that run.
 echo "== inline rc fast paths =="
-"$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-  -DDAWN_RT_INLINE_RC "${warn[@]}" -I "$root/runtime/c" \
-  -o "$work/rc_inline" "$here/rc_test.c" "$root/runtime/c/dawn_rt.c"
 "$work/rc_inline"
 
 # Residency questions get a fresh process too. The full roster is still run
@@ -173,23 +241,38 @@ if grep -q ' FAIL$' "$work/baseline.out"; then
 fi
 
 build_plain() { # runtime-dir output
+  local harness="$here/rc_test.c"
+  if cmp -s "$root/runtime/c/dawn_rt.h" "$1/dawn_rt.h"; then
+    harness="$work/obj/rc_test_plain.o"
+  fi
   "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-    "${warn[@]}" -I "$1" -o "$2" "$here/rc_test.c" "$1/dawn_rt.c"
+    "${warn[@]}" -I "$1" -o "$2" "$harness" "$1/dawn_rt.c"
 }
 
 build_poisoned() { # runtime-dir source output
+  local harness="$2"
+  if cmp -s "$root/runtime/c/dawn_rt.h" "$1/dawn_rt.h"; then
+    case "$2" in
+      "$here/rc_test.c") harness="$work/obj/rc_test_poisoned.o" ;;
+      "$here/poison_probe.c") harness="$work/obj/poison_probe.o" ;;
+    esac
+  fi
   "$cc_bin" -std=c11 -O1 -g -fsanitize=address -DDAWN_SLAB_FORCE \
     -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-    "${warn[@]}" -I "$1" -o "$3" "$2" "$1/dawn_rt.c"
+    "${warn[@]}" -I "$1" -o "$3" "$harness" "$1/dawn_rt.c"
 }
 
 # The third configuration, and the only one in which a batch tail exists: a
 # 1024-byte batch under a 1152-byte class. The production 32KiB batch cannot
 # produce one, so this build is where the boundary is observable at all.
 build_tail() { # runtime-dir output
+  local harness="$here/slab_batch_tail.c"
+  if cmp -s "$root/runtime/c/dawn_rt.h" "$1/dawn_rt.h"; then
+    harness="$work/obj/slab_batch_tail.o"
+  fi
   "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -DDAWN_SL_BATCH=1024 "${warn[@]}" -I "$1" \
-    -o "$2" "$here/slab_batch_tail.c" "$1/dawn_rt.c"
+    -o "$2" "$harness" "$1/dawn_rt.c"
 }
 
 # A batch smaller than a size class can end with no further complete block in
@@ -202,7 +285,6 @@ build_tail() { # runtime-dir output
 # runtime is a leg whose green means nothing, and this one was green against
 # a runtime with no batching in it at all.
 echo "== slab batch tail =="
-build_tail "$root/runtime/c" "$work/tail"
 "$work/tail" > "$work/tail_baseline.out"
 cat "$work/tail_baseline.out"
 awk -F '\t' '$1 == "tail" { print $2 }' "$here/matrix.txt" > "$work/tail_roster.txt"
@@ -232,13 +314,13 @@ run_probes() { # binary output
   : > "$out"
   while IFS=$'\t' read -r name mode want; do
     set +e
-    ASAN_OPTIONS="$asan_opts" "$bin" "$mode" > "$work/probe.out" 2> "$work/probe.err"
+    ASAN_OPTIONS="$asan_opts" "$bin" "$mode" > "$out.probe.out" 2> "$out.probe.err"
     status=$?
     set -e
     [ "$status" -lt 128 ] ||
       fail "probe $name died on signal $((status - 128))"
     got=clean
-    if grep -q 'ERROR: AddressSanitizer: use-after-poison' "$work/probe.err"; then
+    if grep -q 'ERROR: AddressSanitizer: use-after-poison' "$out.probe.err"; then
       got=poisoned
     fi
     if [ "$got" = "$want" ]; then
@@ -254,7 +336,6 @@ run_probes() { # binary output
 # switch stopped working and the leg went vacuous -- and then the probes ask
 # the questions that need the sanitizer to answer.
 echo "== sanitized, with the allocator =="
-build_poisoned "$root/runtime/c" "$here/rc_test.c" "$work/rc_asan_slab"
 ASAN_OPTIONS="$asan_opts" "$work/rc_asan_slab" > "$work/forced.out"
 sed '/^ok$/d' "$work/forced.out" | awk '{ print $1 }' > "$work/forced_ran.txt"
 diff -u "$work/roster.txt" "$work/forced_ran.txt" ||
@@ -275,7 +356,6 @@ cut -f1 <<< "$probes" > "$work/probe_ran.txt"
 diff -u "$work/probe_roster.txt" "$work/probe_ran.txt" ||
   fail "matrix.txt names a different probe roster than run.sh runs"
 
-build_poisoned "$root/runtime/c" "$here/poison_probe.c" "$work/probe"
 run_probes "$work/probe" "$work/probe_baseline.txt"
 if grep -q ' FAIL$' "$work/probe_baseline.txt"; then
   cat "$work/probe_baseline.txt" >&2
@@ -284,10 +364,8 @@ fi
 
 echo "== mutants =="
 
-observed="$work/observed.txt"
-: > "$observed"
-while IFS=$'\t' read -r mutation role; do
-  dir="$work/$mutation"
+build_one_mutant() { # mutation role
+  local mutation="$1" role="$2" dir="$work/$1"
   mkdir -p "$dir"
   cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$dir/"
   python3 "$here/mutate.py" "$mutation" "$dir"
@@ -295,13 +373,26 @@ while IFS=$'\t' read -r mutation role; do
     cmp -s "$root/runtime/c/dawn_rt.c" "$dir/dawn_rt.c" &&
     fail "$mutation changed nothing"
   if [ "$role" = poisoned ]; then
-    # The poisoning is not behaviour, so a mutant of it must leave every
-    # answer the program prints alone: the roster is the control here, and
-    # the red set comes from the probes.
     build_poisoned "$dir" "$here/rc_test.c" "$dir/rc_test" > "$dir/cc.out" 2>&1 ||
       { cat "$dir/cc.out" >&2; fail "$mutation did not compile"; }
     build_poisoned "$dir" "$here/poison_probe.c" "$dir/probe" >> "$dir/cc.out" 2>&1 ||
       { cat "$dir/cc.out" >&2; fail "$mutation did not compile"; }
+    return 0
+  fi
+  build_plain "$dir" "$dir/rc_test" > "$dir/cc.out" 2>&1 ||
+    { cat "$dir/cc.out" >&2; fail "$mutation did not compile"; }
+  if [ "$role" = tail ] || [ "$role" = benign ]; then
+    build_tail "$dir" "$dir/tail" >> "$dir/cc.out" 2>&1 ||
+      { cat "$dir/cc.out" >&2; fail "$mutation did not compile"; }
+  fi
+}
+
+run_one_mutant() { # mutation role
+  local mutation="$1" role="$2" dir="$work/$1" status
+  if [ "$role" = poisoned ]; then
+    # The poisoning is not behaviour, so a mutant of it must leave every
+    # answer the program prints alone: the roster is the control here, and
+    # the red set comes from the probes.
     ASAN_OPTIONS="$asan_opts" "$dir/rc_test" > "$dir/out.txt" 2> "$dir/err.txt" ||
       { cat "$dir/out.txt" "$dir/err.txt" >&2; fail "$mutation broke the allocator"; }
     if grep -qE ' (FAIL|SKIP)$' "$dir/out.txt"; then
@@ -313,10 +404,8 @@ while IFS=$'\t' read -r mutation role; do
     awk -v m="$mutation" '$2 == "FAIL" { printf "red\t%s\t%s\n", m, $1 }' \
       "$dir/probes.txt" >> "$observed"
     echo "OK   $mutation"
-    continue
+    return 0
   fi
-  build_plain "$dir" "$dir/rc_test" > "$dir/cc.out" 2>&1 ||
-    { cat "$dir/cc.out" >&2; fail "$mutation did not compile"; }
   if [ "$role" = tail ]; then
     # Two claims, and the harness reads both. The production configuration
     # must not notice: the code this mutant edits is unreachable at a 32KiB
@@ -329,8 +418,6 @@ while IFS=$'\t' read -r mutation role; do
         fail "$mutation did not leave the production roster alone"; }
     diff -u "$work/baseline.out" "$dir/out.txt" ||
       fail "$mutation changed an answer the production batch is entitled to keep"
-    build_tail "$dir" "$dir/tail" >> "$dir/cc.out" 2>&1 ||
-      { cat "$dir/cc.out" >&2; fail "$mutation did not compile"; }
     set +e
     "$dir/tail" > "$dir/tail.txt" 2> "$dir/tail.err"
     status=$?
@@ -340,7 +427,7 @@ while IFS=$'\t' read -r mutation role; do
     awk -v m="$mutation" '$2 == "FAIL" { printf "red\t%s\t%s\n", m, $1 }' \
       "$dir/tail.txt" >> "$observed"
     echo "OK   $mutation"
-    continue
+    return 0
   fi
   # A mutant is expected to exit nonzero; what must not happen is a crash or a
   # signal, which would mean the red set was never fully observed.
@@ -360,26 +447,91 @@ while IFS=$'\t' read -r mutation role; do
     # Both rosters, because one of the two benign mutants edits code that only
     # the 1024-byte-batch build reaches: held to the assertion roster alone,
     # its green would be the green of a build that never executed it.
-    build_tail "$dir" "$dir/tail" >> "$dir/cc.out" 2>&1 ||
-      { cat "$dir/cc.out" >&2; fail "$mutation did not compile"; }
     "$dir/tail" > "$dir/tail.txt" 2> "$dir/tail.err" ||
       { cat "$dir/tail.txt" "$dir/tail.err" >&2
         fail "$mutation reddened the tail check"; }
     diff -u "$work/tail_baseline.out" "$dir/tail.txt" ||
       fail "$mutation changed a tail verdict"
     echo "OK   $mutation (stays green, as recorded)"
-    continue
+    return 0
   fi
   [ "$status" -ne 0 ] || fail "$mutation passed every assertion"
   awk -v m="$mutation" '$2 == "FAIL" { printf "red\t%s\t%s\n", m, $1 }' \
     "$dir/out.txt" >> "$observed"
   echo "OK   $mutation"
+}
+
+mut_names=()
+mut_roles=()
+while IFS=$'\t' read -r mutation role; do
+  mut_names+=("$mutation")
+  mut_roles+=("$role")
 done < <(awk -F '\t' '$1 == "role" { printf "%s\t%s\n", $2, $3 }' "$here/matrix.txt")
+
+# Phase 1: mutate and compile all mutant binaries in parallel (LPT order:
+# two-build roles first). Phase 2 executes the compiled test binaries serially
+# so residency (mincore, /proc/*/statm, usleep) and decay-interval probes never
+# contend with concurrent compiler or 64MiB allocator runs.
+mkdir -p "$work/mut-logs"
+running=0
+launch_build() { # idx
+  local idx="$1" m="${mut_names[$1]}" r="${mut_roles[$1]}"
+  while [ "$running" -ge "$jobs" ]; do
+    wait -n || true
+    running=$((running - 1))
+  done
+  (
+    (
+      set -euo pipefail
+      build_one_mutant "$m" "$r"
+    ) > "$work/mut-logs/$idx.out" 2> "$work/mut-logs/$idx.err"
+    printf '%d\n' "$?" > "$work/mut-logs/$idx.rc"
+  ) &
+  running=$((running + 1))
+}
+
+for idx in "${!mut_names[@]}"; do
+  case "${mut_roles[$idx]}" in
+    poisoned|tail|benign) launch_build "$idx" ;;
+  esac
+done
+for idx in "${!mut_names[@]}"; do
+  case "${mut_roles[$idx]}" in
+    poisoned|tail|benign) ;;
+    *) launch_build "$idx" ;;
+  esac
+done
+while [ "$running" -gt 0 ]; do
+  wait -n || true
+  running=$((running - 1))
+done
+
+for idx in "${!mut_names[@]}"; do
+  rc="$(cat "$work/mut-logs/$idx.rc" 2>/dev/null || echo 1)"
+  if [ "$rc" != "0" ]; then
+    cat "$work/mut-logs/$idx.err" >&2
+    exit "$rc"
+  fi
+done
+
+observed="$work/observed.txt"
+: > "$observed"
+for idx in "${!mut_names[@]}"; do
+  run_one_mutant "${mut_names[$idx]}" "${mut_roles[$idx]}"
+done
 
 expected="$work/expected.txt"
 awk -F '\t' '$1 == "red" { print }' "$here/matrix.txt" | LC_ALL=C sort > "$expected"
 LC_ALL=C sort -o "$observed" "$observed"
-diff -u "$expected" "$observed" || fail "the observed red set differs from matrix.txt"
+if ! diff -u "$expected" "$observed"; then
+  while IFS=$'\t' read -r _ mut _; do
+    if [ -s "$work/$mut/err.txt" ]; then
+      echo "--- $mut stderr ---" >&2
+      cat "$work/$mut/err.txt" >&2
+    fi
+  done < <(comm -13 "$expected" "$observed" | awk -F '\t' '!seen[$2]++')
+  fail "the observed red set differs from matrix.txt"
+fi
 
 # The owner has to be red under the mutant that claims it, which is the half
 # of "owns" that can be checked here; matrix_check.py has already refused a
