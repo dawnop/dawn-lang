@@ -4798,8 +4798,8 @@ test "a bundled std buffer keeps its std identity through the document seam" {
     }
 
     # a buffer that is not one of the bundle's files stays `main`
-    let elsewhere = "/tmp/dawn-selfhost-lsp-std/cursor.dawn"
-    let _ = io.mkdirs("/tmp/dawn-selfhost-lsp-std")
+    with scratch <- bracket(lsp_scratch("std"), lsp_rm_tree)
+    let elsewhere = "${scratch}/cursor.dawn"
     match io.write_file(elsewhere, text) {
       Ok(_) -> ()
       Err(e) -> panic("test setup: ${e.message}")
@@ -4877,8 +4877,7 @@ fn def_probe_state(std: StdCtx) -> LspState = {
 
 test "library snapshots isolate identical module names and their UTF-16 text" {
   io.with_fs_real(() => no_host(() => {
-    let root = "/tmp/dawn-selfhost-lsp-def/source-snapshots"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("source-snapshots"), lsp_rm_tree)
     def_probe_put("${root}/modules.txt", "snapshot\n")
     let first = "## First.\npub fn echo(x: String) -> String = x\n"
     let second = "## 中文🎈\npub fn echo(x: String) -> String = \"🎈\" ++ x\n"
@@ -5274,20 +5273,53 @@ fn def_probe_text() -> String =
     ""
   ], "\n")
 
+## A fresh per-test scratch directory under host `TMPDIR` (falling back to the
+## system temporary directory when unset or non-absolute), so concurrent
+## `dawn test selfhost` runs never collide on shared paths.
+fn lsp_scratch(name: String) -> String !Fs !io = {
+  let parent = io.with_env_real(() => match io.getenv("TMPDIR") {
+    Some(d) -> if str.starts_with(d, "/") { d } else { "" }
+    None -> ""
+  })
+  if str.starts_with(parent, "/") {
+    let _ = io.mkdirs(parent)
+  }
+  match io.temp_dir(parent, "dawn-selfhost-lsp-${name}-") {
+    Ok(d) -> d
+    Err(e) -> panic("test scratch dir: ${e.message}")
+  }
+}
+
+## Recursively remove a scratch directory created by `lsp_scratch`.
+fn lsp_rm_tree(path: String) -> Unit !Fs = {
+  if io.is_dir(path) && not io.is_symlink(path) {
+    match io.list_dir(path) {
+      Ok(names) -> { for f in names { lsp_rm_tree("${path}/${f}") } }
+      Err(_) -> ()
+    }
+  }
+  let _ = io.delete(path)
+  ()
+}
+
 fn def_probe_put(path: String, text: String) -> Unit !Fs =
   match io.write_file(path, text) {
     Ok(_) -> ()
     Err(e) -> panic("test setup: ${e.message}")
   }
 
-fn def_probe_doc_named(st: LspState, name: String, text: String) -> Doc !Fs !Env !io = {
-  let dir = "/tmp/dawn-selfhost-lsp-def"
+fn def_probe_doc_in(st: LspState, dir: String, name: String, text: String) -> Doc !Fs !Env !io = {
   let path = dir ++ "/" ++ name
   let _ = io.mkdirs(dir)
   def_probe_put(path, text)
+  let canon = canon_identity(path)
   let no_modules: Option[Map[String, String]] = None
-  standalone_doc(st, path_to_uri(canon_identity(path)), Some(path), Some(canon_identity(path)), text,
-    0, no_modules)
+  standalone_doc(st, path_to_uri(canon), Some(path), Some(canon), text, 0, no_modules)
+}
+
+fn def_probe_doc_named(st: LspState, name: String, text: String) -> Doc !Fs !Env !io = {
+  with dir <- bracket(lsp_scratch("def"), lsp_rm_tree)
+  def_probe_doc_in(st, dir, name, text)
 }
 
 fn def_probe_doc(st: LspState, text: String) -> Doc !Fs !Env !io =
@@ -5322,8 +5354,7 @@ test "selective aliases resolve both spellings and keep type and value identitie
   io.with_fs_real(() => io.with_proc_real(() => io.with_env_real(() => {
     let std = std_for_probe()
     let st = def_probe_state(std)
-    let root = "/tmp/dawn-selfhost-lsp-def/selective-project"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("selective"), lsp_rm_tree)
     let helper = join([
       "pub opaque type Only = Float",
       "pub alias Label = String",
@@ -5404,7 +5435,8 @@ test "selective aliases resolve both spellings and keep type and value identitie
 test "selective narrow witnesses keep type identity in disk and embedded sources" {
   io.with_fs_real(() => no_host(() => {
     let disk = std_for_probe()
-    let embedded = match load_std("/tmp/dawn-selfhost-lsp-def/no-selective-std") {
+    with absent_root <- bracket(lsp_scratch("absent"), lsp_rm_tree)
+    let embedded = match load_std("${absent_root}/no-selective-std") {
       Ok(sc) -> sc
       Err(e) -> panic("embedded std: ${std_load_error_text(e)}")
     }
@@ -5514,7 +5546,8 @@ test "an embedded std keeps a source site and negotiates readable locations" {
     # answers, and there is no file on disk to jump into. The honest reply is no
     # definition at all. Emitting a None path here would be the original bug --
     # None is the entry document, and std is not it.
-    let emb = match load_std("/tmp/dawn-selfhost-lsp-def/no-std-here") {
+    with absent_root <- bracket(lsp_scratch("absent"), lsp_rm_tree)
+    let emb = match load_std("${absent_root}/no-std-here") {
       Ok(sc) -> sc
       Err(e) -> panic("embedded std: ${std_load_error_text(e)}")
     }
@@ -5555,8 +5588,7 @@ test "a definition of a std constant names std's file too" {
     # is what makes the branch reachable, and it is a one-module std for the
     # same reason the id-counter probe in driver/stdlib is -- the real bundle's
     # contents are not the thing under test.
-    let root = "/tmp/dawn-selfhost-lsp-def/conststd"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("conststd"), lsp_rm_tree)
     def_probe_put("${root}/modules.txt", "constprobe\n")
     def_probe_put("${root}/constprobe.dawn", "pub const PROBE_LIMIT: Int = 7\n")
     let cstd = match load_std(root) {
@@ -5595,8 +5627,7 @@ test "a type and a constant spelled alike are told apart by position" {
     # the type where a type is, and jump to the declaration of the one asked
     # about. A probe std stands in for the real bundle, as the constant probe
     # above does, so that what is under test is the pair and not i8.
-    let root = "/tmp/dawn-selfhost-lsp-def/pairstd"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("pairstd"), lsp_rm_tree)
     def_probe_put("${root}/modules.txt", "pairprobe\n")
     def_probe_put("${root}/pairprobe.dawn", join([
       "pub opaque type W8 = Int",
@@ -5833,8 +5864,7 @@ test "a handler arm's operation name answers as the operation it implements" {
 
 test "a handler arm answers for qualified and imported effects, with the operation's doc, and for no operation when the name matches none" {
   io.with_fs_real(() => no_host(() => {
-    let root = "/tmp/dawn-selfhost-lsp-def/armstd"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("armstd"), lsp_rm_tree)
     def_probe_put("${root}/modules.txt", "armprobe\n")
     def_probe_put("${root}/armprobe.dawn", join([
       "## Reads the next probe value.",
@@ -5982,8 +6012,7 @@ test "hover reads a std constant's value from std's own comptime results" {
   io.with_fs_real(() => no_host(() => {
     # the same one-module probe std as the definition test above, for the same
     # reason: the real bundle's constants are not the thing under test
-    let root = "/tmp/dawn-selfhost-lsp-def/valstd"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("valstd"), lsp_rm_tree)
     def_probe_put("${root}/modules.txt", "valprobe\n")
     def_probe_put("${root}/valprobe.dawn", "pub const PROBE_MASK: Int = 255\n")
     let cstd = match load_std(root) {
@@ -6717,8 +6746,7 @@ test "hover puts a declaration's ## doc under the fence, and nothing else change
 
 test "hover reads a std declaration's doc from std's text, file or embedded" {
   io.with_fs_real(() => no_host(() => {
-    let root = "/tmp/dawn-selfhost-lsp-def/docstd"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("docstd"), lsp_rm_tree)
     def_probe_put("${root}/modules.txt", "docprobe\n")
     def_probe_put("${root}/docprobe.dawn", join([
       "## Probes `n`.",
@@ -6752,7 +6780,7 @@ test "hover reads a std declaration's doc from std's text, file or embedded" {
 
     # Embedded declarations keep their real source site and doc; transport is
     # negotiated separately from resolution.
-    let emb = match load_std("/tmp/dawn-selfhost-lsp-def/no-std-here") {
+    let emb = match load_std("${root}/no-std-here") {
       Ok(sc) -> sc
       Err(e) -> panic("embedded std: ${std_load_error_text(e)}")
     }
@@ -6767,8 +6795,7 @@ test "hover reads a std declaration's doc from std's text, file or embedded" {
 
 test "hover turns a doc's [`name`] links into links to the declarations" {
   io.with_fs_real(() => no_host(() => {
-    let root = "/tmp/dawn-selfhost-lsp-def/doclinks"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("doclinks"), lsp_rm_tree)
     def_probe_put("${root}/modules.txt", "linkprobe\n")
     def_probe_put("${root}/linkprobe.dawn", join([
       "## Probes `n`; see [`REACH`].",
@@ -6813,7 +6840,8 @@ test "hover turns a doc's [`name`] links into links to the declarations" {
 
 test "the comment table is kept per text, and a changed text is lexed again" {
   io.with_fs_real(() => no_host(() => {
-    let st0 = def_probe_state(match load_std("/tmp/dawn-selfhost-lsp-def/no-std-here") {
+    with absent_root <- bracket(lsp_scratch("absent"), lsp_rm_tree)
+    let st0 = def_probe_state(match load_std("${absent_root}/no-std-here") {
       Ok(sc) -> sc
       Err(e) -> panic("embedded std: ${std_load_error_text(e)}")
     })
@@ -6844,8 +6872,7 @@ test "the comment table is kept per text, and a changed text is lexed again" {
 
 ## A std of one module, `std/docprobe`, with a module doc and declarations
 ## with and without docs of their own.
-fn d7_probe_std() -> StdCtx !Fs !Env !io = {
-  let root = "/tmp/dawn-selfhost-lsp-def/d7std"
+fn d7_probe_std_in(root: String) -> StdCtx !Fs !Env !io = {
   let _ = io.mkdirs(root)
   def_probe_put("${root}/modules.txt", "docprobe\n")
   def_probe_put("${root}/docprobe.dawn", join([
@@ -6939,7 +6966,8 @@ fn d7_resolved(st: LspState, item: Json) -> String !Fs !Proc !Env !io = {
 
 test "completion resolve adds the doc hover shows, and only where there is one" {
   io.with_fs_real(() => no_host(() => io.with_proc_real(() => {
-    let st0 = def_probe_state(d7_probe_std())
+    with std_root <- bracket(lsp_scratch("d7std"), lsp_rm_tree)
+    let st0 = def_probe_state(d7_probe_std_in(std_root))
     let d = def_probe_doc_named(st0, "d7user.dawn", d7_probe_text())
     let st = LspState { ..st0, docs = map.insert(st0.docs, d.uri, d) }
     let at = "probe(local"
@@ -6969,7 +6997,8 @@ test "completion resolve adds the doc hover shows, and only where there is one" 
 
 test "a client that applies itemDefaults.data is told the document once" {
   io.with_fs_real(() => no_host(() => io.with_proc_real(() => {
-    let st0 = def_probe_state(d7_probe_std())
+    with std_root <- bracket(lsp_scratch("d7std"), lsp_rm_tree)
+    let st0 = def_probe_state(d7_probe_std_in(std_root))
     let d = def_probe_doc_named(st0, "d7defaults.dawn", d7_probe_text())
     let caps = jobj([("capabilities", jobj([("textDocument", jobj([("completion", jobj([
       ("completionList", jobj([("itemDefaults", JArr([JStr("commitCharacters"), JStr("data")]))]))
@@ -7285,10 +7314,11 @@ test "a failing builtin shows its `at`, and its written argument still hovers" {
 
 test "completion resolve on a use line: the module's doc, and its members'" {
   io.with_fs_real(() => no_host(() => io.with_proc_real(() => {
-    let st0 = def_probe_state(d7_probe_std())
+    with std_root <- bracket(lsp_scratch("d7std"), lsp_rm_tree)
+    let st0 = def_probe_state(d7_probe_std_in(std_root))
     let d = def_probe_doc_named(st0, "d7use.dawn", d7_probe_text())
     let st = LspState { ..st0, docs = map.insert(st0.docs, d.uri, d) }
-    let file = path_to_uri(canon_identity("/tmp/dawn-selfhost-lsp-def/d7std/docprobe.dawn"))
+    let file = path_to_uri(canon_identity("${std_root}/docprobe.dawn"))
     # a module path, offered one segment at a time, carries the module it names
     let m = d7_item(st, d, "docprobe\n", 3, "docprobe")
     assert oint(m, "kind") == 9
@@ -7309,8 +7339,7 @@ test "completion resolve on a use line: the module's doc, and its members'" {
 
 test "completion resolve reads a module the use line has not loaded from its file" {
   io.with_fs_real(() => no_host(() => io.with_proc_real(() => {
-    let dir = "/tmp/dawn-selfhost-lsp-def/d7sib"
-    let _ = io.mkdirs(dir)
+    with dir <- bracket(lsp_scratch("d7sib"), lsp_rm_tree)
     def_probe_put("${dir}/sib.dawn", join([
       "## A sibling.",
       "",
@@ -7318,8 +7347,9 @@ test "completion resolve reads a module the use line has not loaded from its fil
       "pub fn help() -> Int = 1",
       ""
     ], "\n"))
-    let st0 = def_probe_state(d7_probe_std())
-    let d = def_probe_doc_named(st0, "d7sib/user.dawn", "fn main() -> Int = 0\n")
+    with std_root <- bracket(lsp_scratch("d7std"), lsp_rm_tree)
+    let st0 = def_probe_state(d7_probe_std_in(std_root))
+    let d = def_probe_doc_in(st0, dir, "user.dawn", "fn main() -> Int = 0\n")
     let st = LspState { ..st0, docs = map.insert(st0.docs, d.uri, d) }
     let item = (label: String, kind: Int) => jobj([("label", JStr(label)), ("kind", JInt(kind)),
       ("data", jobj([("uri", JStr(d.uri)), ("module", JStr("sib"))]))])
@@ -7331,7 +7361,8 @@ test "completion resolve reads a module the use line has not loaded from its fil
 
 test "signature help carries the function's doc, whole, and nothing without one" {
   io.with_fs_real(() => no_host(() => io.with_proc_real(() => {
-    let st0 = def_probe_state(d7_probe_std())
+    with std_root <- bracket(lsp_scratch("d7std"), lsp_rm_tree)
+    let st0 = def_probe_state(d7_probe_std_in(std_root))
     let d = def_probe_doc_named(st0, "d7sig.dawn", d7_probe_text())
     let st = LspState { ..st0, docs = map.insert(st0.docs, d.uri, d) }
     let sig_doc = (needle: String, skip: Int) => {
@@ -7375,10 +7406,11 @@ test "equals labels retain named signature help and argument completion" {
 
 test "hover on a use line: the module's doc on its path, a name's on the name" {
   io.with_fs_real(() => no_host(() => io.with_proc_real(() => {
-    let st = def_probe_state(d7_probe_std())
+    with std_root <- bracket(lsp_scratch("d7std"), lsp_rm_tree)
+    let st = def_probe_state(d7_probe_std_in(std_root))
     let text = d7_probe_text()
     let d = def_probe_doc_named(st, "d7hover.dawn", text)
-    let file = path_to_uri(canon_identity("/tmp/dawn-selfhost-lsp-def/d7std/docprobe.dawn"))
+    let file = path_to_uri(canon_identity("${std_root}/docprobe.dawn"))
     assert hover_probe_at(st, d, text, "docprobe\n", 0) ==
       "```dawn\nuse std/docprobe\n```\n\n---\n\nProbes things.\nSee [`probe`](${file}#L5,8)."
     assert hover_probe_at(st, d, text, "probe, REACH", 0) ==
@@ -7928,8 +7960,7 @@ test "inlay hints: a module-qualified call that leaves out its first parameter h
   io.with_fs_real(() => no_host(() => {
     # the default that fills `lo` is spanned over the whole call, so it starts
     # where the alias does, as a UFCS receiver would
-    let root = "/tmp/dawn-selfhost-lsp-def/dfltstd"
-    let _ = io.mkdirs(root)
+    with root <- bracket(lsp_scratch("dfltstd"), lsp_rm_tree)
     def_probe_put("${root}/modules.txt", "dfltprobe\n")
     def_probe_put("${root}/dfltprobe.dawn", "pub fn span(lo: Int = 0, hi: Int = 9) -> Int = hi - lo\n")
     let cstd = match load_std(root) {
