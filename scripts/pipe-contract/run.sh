@@ -18,6 +18,7 @@
 # "the mutant did not build" proves nothing about a rule.
 #
 #   ./scripts/pipe-contract/run.sh                        # everything
+#   ./scripts/pipe-contract/run.sh --dawnc <native dawnc> # zero-Java native mode
 #   ./scripts/pipe-contract/run.sh --shard 1/2            # CI's split
 #   ./scripts/pipe-contract/run.sh --only append-left-argument
 #   ./scripts/pipe-contract/run.sh --record               # re-record matrix.txt
@@ -44,6 +45,8 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 custom_dawn=0
 if [ -n "${DAWN_BIN:-}" ]; then
   custom_dawn=1
@@ -53,18 +56,42 @@ case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
 here="$root/scripts/pipe-contract"
 cases="$here/cases"
 record="$here/matrix.txt"
-work=$(mktemp -d "${TMPDIR:-/tmp}/pipe-contract.XXXXXX")
-trap 'rm -rf "$work"' EXIT
 
 shard_i=1
 shard_n=1
 only=
 recording=
-case "${1:-}" in
-  --shard) shard_i=${2%%/*}; shard_n=${2##*/} ;;
-  --only) only=$2 ;;
-  --record) recording=1 ;;
-esac
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --shard)
+      [ "$#" -ge 2 ] || { echo "usage: run.sh [--shard i/n] [--only name] [--record] [--dawnc <native dawnc>]" >&2; exit 2; }
+      shard_i=${2%%/*}; shard_n=${2##*/}; shift 2 ;;
+    --only)
+      [ "$#" -ge 2 ] || { echo "usage: run.sh [--shard i/n] [--only name] [--record] [--dawnc <native dawnc>]" >&2; exit 2; }
+      only=$2; shift 2 ;;
+    --record)
+      recording=1; shift ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--shard i/n] [--only name] [--record] [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"; shift 2 ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--shard i/n] [--only name] [--record] [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift ;;
+    *)
+      echo "usage: run.sh [--shard i/n] [--only name] [--record] [--dawnc <native dawnc>]" >&2
+      exit 2 ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/pipe-contract.XXXXXX")
+trap 'rm -rf "$work"' EXIT
 
 fail() {
   echo "FAIL: $*" >&2
@@ -79,18 +106,20 @@ if [ -n "${DAWN_PIPE_CONTRACT_JOBS:-}" ]; then
   esac
 fi
 
-# Warm the launcher once so build/dawn-selfhost.jar is current before workers start.
-"$dawn" --version > /dev/null
-
-# Resolve the launcher's exact JDK when using the default bin/dawn wrapper so
-# every worker uses the same JDK without repeating the full-tree stamp walk.
 dawn_java=
 dawn_jar=
-if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
-  dawn_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")
-  dawn_jar="$root/build/dawn-selfhost.jar"
-else
-  dawn_java=$(command -v java)
+if [ -z "$dawnc" ]; then
+  # Warm the launcher once so build/dawn-selfhost.jar is current before workers start.
+  "$dawn" --version > /dev/null
+
+  # Resolve the launcher's exact JDK when using the default bin/dawn wrapper so
+  # every worker uses the same JDK without repeating the full-tree stamp walk.
+  if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+    dawn_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")
+    dawn_jar="$root/build/dawn-selfhost.jar"
+  else
+    dawn_java=$(command -v java)
+  fi
 fi
 
 python3 "$here/matrix.py" --selftest > "$work/selftest.out" || {
@@ -110,15 +139,18 @@ pipe_probe_main="$here/probe/src/main.dawn"
 pipe_selfhost_dir="$root/selfhost"
 pipe_packages_dir="$root/packages"
 pipe_plan_dir="$root/compiler-plan"
+pipe_native_source_tree="$root/scripts/native-source-tree.py"
+pipe_cc_units="$root/scripts/cc-units.sh"
 observed="$work/observed.txt"
 
 python3 -B - \
   "$root" "$cases" "$record" "$work" "$observed" \
-  "$dawn" "$dawn_java" "$dawn_jar" "$custom_dawn" \
+  "$dawn" "$dawn_java" "$dawn_jar" "$custom_dawn" "$dawnc" \
   "$shard_i" "$shard_n" "$only" "$recording" \
   "$pipe_fmt_fixture" "$pipe_hover_script" "$pipe_mutate_script" \
   "$pipe_matrix_script" "$pipe_probe_dir" "$pipe_probe_main" \
-  "$pipe_selfhost_dir" "$pipe_packages_dir" "$pipe_plan_dir" <<'PY'
+  "$pipe_selfhost_dir" "$pipe_packages_dir" "$pipe_plan_dir" \
+  "$pipe_native_source_tree" "$pipe_cc_units" <<'PY'
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
@@ -138,6 +170,7 @@ import sys
     dawn_java,
     dawn_jar,
     custom_dawn_str,
+    dawnc_bin,
     shard_i_str,
     shard_n_str,
     only,
@@ -151,7 +184,9 @@ import sys
     selfhost_dir,
     packages_dir,
     plan_dir,
-) = sys.argv[1:23]
+    native_source_tree,
+    cc_units,
+) = sys.argv[1:26]
 
 custom_dawn = custom_dawn_str == "1"
 shard_i = int(shard_i_str)
@@ -362,9 +397,75 @@ def assess_tasks(compiler: str, tag: str) -> list[tuple]:
     return tasks
 
 
-def build_mutant(mutation: str) -> str:
+def build_mutant(mutation: str, jobs: int) -> str:
     mdir = Path(work) / mutation
     mdir.mkdir(parents=True, exist_ok=True)
+    if dawnc_bin:
+        src_root = mdir / "src"
+        cap = subprocess.run(
+            [sys.executable, "-B", native_source_tree, str(src_root)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if cap.returncode != 0:
+            sys.stderr.write(cap.stdout)
+            fail(f"{mutation} native source capture failed")
+        native_entry = cap.stdout.strip()
+        mut = subprocess.run(
+            ["python3", "-B", mutate_script, mutation, str(src_root)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if mut.returncode != 0:
+            sys.stderr.write(mut.stdout)
+            fail(f"{mutation} mutation failed to apply")
+        cdir = mdir / "c"
+        cdir.mkdir(parents=True, exist_ok=True)
+        em = subprocess.run(
+            [dawnc_bin, "emitc", native_entry, "--split", str(cdir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if em.returncode != 0:
+            sys.stderr.write(em.stdout)
+            fail(f"{mutation} mutant did not emit C")
+        try:
+            avail = len(os.sched_getaffinity(0))
+        except AttributeError:
+            avail = os.cpu_count() or 1
+        cc_per_worker = max(1, min(8, avail // max(1, jobs)))
+        out_bin = str(mdir / "dawn")
+        bld = subprocess.run(
+            [cc_units, "-o", out_bin, str(cdir)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            env={**os.environ, "CC_JOBS": str(cc_per_worker)},
+        )
+        if bld.returncode != 0:
+            sys.stderr.write(bld.stdout)
+            fail(f"{mutation} mutant did not compile")
+        ver = subprocess.run(
+            [out_bin, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if ver.returncode != 0:
+            sys.stderr.write(ver.stdout)
+            fail(f"{mutation} mutant compiled but could not run")
+        shutil.rmtree(src_root, ignore_errors=True)
+        shutil.rmtree(cdir, ignore_errors=True)
+        return out_bin
+
     shutil.copytree(selfhost_dir, mdir / "selfhost")
     os.symlink(packages_dir, mdir / "packages")
     os.symlink(plan_dir, mdir / "compiler-plan")
@@ -425,7 +526,9 @@ def check_negative_control(compiler: str, mutation: str) -> None:
 
 def main() -> None:
     jobs = resolve_jobs()
-    if not custom_dawn and dawn_jar:
+    if dawnc_bin:
+        baseline_compiler = dawnc_bin
+    elif not custom_dawn and dawn_jar:
         baseline_compiler = write_driver(Path(work) / "baseline-dawn", dawn_jar)
     else:
         baseline_compiler = dawn_bin
@@ -473,7 +576,7 @@ def main() -> None:
             while len(in_flight) < jobs:
                 if pending_builds:
                     m = pending_builds.pop(0)
-                    in_flight[pool.submit(build_mutant, m)] = ("build", m)
+                    in_flight[pool.submit(build_mutant, m, jobs)] = ("build", m)
                 elif pending_probes:
                     kind, m, fn, args = pending_probes.pop(0)
                     in_flight[pool.submit(fn, *args)] = (kind, m)
