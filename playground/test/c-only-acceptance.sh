@@ -11,6 +11,11 @@ cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 MODE=${1:-matrix}
 case "$MODE" in matrix|all|0|1|2|3|4) ;; *) echo 'usage: c-only-acceptance.sh matrix|0|1|2|3|4|all' >&2; exit 2;; esac
+DAWNC=${PLAY_TEST_DAWNC:-${DAWNC_BIN:-}}
+if [ -n "$DAWNC" ]; then
+  case "$DAWNC" in /*) ;; *) DAWNC="$ROOT/$DAWNC";; esac
+  DAWNC=$(python3 -I -B "$ROOT/scripts/native_driver_contract.py" "$DAWNC") || exit 2
+fi
 W=$(mktemp -d)
 trap 'rm -rf "${W:?}"' EXIT
 mkdir -p "$W/work" "$W/slots"
@@ -24,7 +29,6 @@ export PLAY_TOOLCHAIN_ID
 # This tree's dawnc, built with the JVM toolchain (the C text, then the shared
 # compile and link) unless one is named. The site's prepared native tool is the
 # site's own product and needs site/prepare.sh, which this job does not run.
-DAWNC=${PLAY_TEST_DAWNC:-${DAWNC_BIN:-}}
 if [ -z "$DAWNC" ]; then
   mkdir -p "$W/dawnc-c"
   { "$DAWN_BIN" __emitc "$ROOT/selfhost/src/nmain.dawn" --split "$W/dawnc-c" &&
@@ -32,7 +36,9 @@ if [ -z "$DAWNC" ]; then
     { echo "FAIL: cannot build dawnc" >&2; tail -n 20 "$W/dawnc-build.log" >&2; exit 1; }
   DAWNC=$W/dawnc
 fi
-case "$DAWNC" in /*) ;; *) DAWNC="$ROOT/$DAWNC";; esac
 export DAWNC_BIN="$DAWNC"
-"$DAWNC" build playground -o "$W/dawn-play"
+(
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  JAVA_HOME=/nonexistent "$DAWNC" build playground -o "$W/dawn-play"
+)
 python3 -I -B playground/test/c-only-matrix.py "$W/dawn-play" "$DAWNC" "$MODE"

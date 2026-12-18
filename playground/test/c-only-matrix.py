@@ -130,8 +130,9 @@ with workspace() as work:
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         archive.extractall(baseline, filter='data')
     old = w / 'old-play'
-    run([ROOT / 'bin/dawn', '__emitc', baseline / 'playground', '--split', w / 'old-c'])
-    run([ROOT / 'scripts/cc-units.sh', '-o', old, w / 'old-c'])
+    native_build_env = {k: v for k, v in os.environ.items() if k not in ('DAWN_SEED_CHAIN', 'DAWN_SEED')}
+    native_build_env['JAVA_HOME'] = '/nonexistent'
+    run([dawnc, 'build', baseline / 'playground', '-o', old], env=native_build_env)
     empty = w / 'empty'
     empty.mkdir()
     env = dict(os.environ, DAWNC_BIN=dawnc, PLAY_ANSWERS=str(empty), PLAY_TIMEOUT='10')

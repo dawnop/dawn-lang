@@ -4,12 +4,27 @@
 # no JVM, which is the one that builds the binary
 # (docs/playground-native-runner-design.md, K3).
 #
-# Until K5 the runner's modules were a dependency of a separate native entry
-# project, and `dawnc test` only tests a project's own modules, so this script
-# copied them into a scratch project and left the JVM server's two modules
-# out. With the JVM server gone the project is the native entry, and the
-# script is the one call. Needs a `dawnc` (DAWNC, default `dawnc` on PATH) and
-# `timeout`, `flock`, `head` and `sh`.
-set -e
-cd "$(dirname "$0")/.."
-exec "${DAWNC:-dawnc}" test .
+# Accepts `--dawnc <path>` or `DAWNC` / `PLAY_TEST_DAWNC` / `DAWNC_BIN` (all
+# verified as real native ELF `dawnc` binaries via native_driver_contract.py),
+# or falls back to the repository's native chain launcher (`bin/dawn`) with no
+# JVM fallback. Needs `timeout`, `flock`, `head` and `sh`.
+set -eu
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+dawnc=""
+if [ "${1:-}" = "--dawnc" ]; then
+  [ "$#" -eq 2 ] || { echo "usage: native-tests.sh [--dawnc <path>]" >&2; exit 2; }
+  dawnc=$2
+elif [ "$#" -ne 0 ]; then
+  echo "usage: native-tests.sh [--dawnc <path>]" >&2
+  exit 2
+else
+  dawnc=${DAWNC:-${PLAY_TEST_DAWNC:-${DAWNC_BIN:-}}}
+fi
+unset DAWN_SEED_CHAIN DAWN_SEED
+cd "$ROOT/playground"
+if [ -n "$dawnc" ]; then
+  case "$dawnc" in /*) ;; *) dawnc="$ROOT/$dawnc" ;; esac
+  dawnc=$(python3 -I -B "$ROOT/scripts/native_driver_contract.py" "$dawnc") || exit 2
+  exec "$dawnc" test .
+fi
+exec env DAWN_SEED_CHAIN=native "$ROOT/bin/dawn" test .
