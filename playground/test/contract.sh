@@ -33,6 +33,18 @@ shift
 [ "$#" = 0 ] || exit 2
 : "${PLAY_CONTRACT_GROUPS:?validated groups are required}"
 : "${PLAY_CONTRACT_GROUP_LOG:?a private completion log is required}"
+if [ -n "${DAWN_PLAY_CONTRACT_JOBS:-}" ]; then
+  case "$DAWN_PLAY_CONTRACT_JOBS" in
+    ''|*[!0-9]*|0)
+      echo "FAIL: DAWN_PLAY_CONTRACT_JOBS must be a positive integer: $DAWN_PLAY_CONTRACT_JOBS" >&2
+      exit 2 ;;
+  esac
+  PLAY_JOBS=$DAWN_PLAY_CONTRACT_JOBS
+else
+  PLAY_JOBS=$(python3 -c 'import os
+c = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+print(max(1, min(c, 4)))')
+fi
 selected() { case " $PLAY_CONTRACT_GROUPS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 completed() { printf '%s\n' "$1" >>"$PLAY_CONTRACT_GROUP_LOG"; }
 cd "$(dirname "$0")/.."
@@ -131,6 +143,8 @@ else
 fi
 NATIVE_DIR=""
 want_ver=$("$DAWN_BIN" --version 2>/dev/null | sed -n 's/^dawn \([0-9][0-9.]*\) .*/\1/p' | tail -n 1)
+HEAD_JAVA=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$ROOT/bin/dawn" 2>/dev/null | tail -n 1)
+HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
 have_ver=""
 [ -x "$DAWNC_REAL" ] && have_ver=$("$DAWNC_REAL" --version 2>/dev/null | sed -n 's/^dawnc \([0-9][0-9.]*\) .*/\1/p' | tail -n 1)
 if [ -n "$want_ver" ] && [ "$want_ver" = "$have_ver" ]; then
@@ -142,7 +156,21 @@ if [ -n "$want_ver" ] && [ "$want_ver" = "$have_ver" ]; then
   export DAWNC_BIN="$NATIVE_DIR/dawnc"
   JVMLOG="$NATIVE_DIR/jvm-calls"
   : >"$JVMLOG"
-  printf '#!/bin/sh\nprintf "%%s\\n" "$1" >>"%s"\nexec "%s" "$@"\n' "$JVMLOG" "$ROOT/bin/dawn" >"$NATIVE_DIR/dawn"
+  if [ -n "$HEAD_JAVA" ] && [ -f "$HEAD_JAR" ]; then
+    # Invoke the warmed selfhost JAR directly with SerialGC + C1 for short-lived
+    # compiler calls (check/build/parse), avoiding per-request launcher hashing
+    # and C2 JIT warmup while keeping user runtime PLAY_JAVA untouched.
+    cat >"$NATIVE_DIR/dawn" <<DAWNWRAP
+#!/bin/sh
+printf '%s\n' "\$1" >>"${JVMLOG}"
+if [ -z "\${DAWN_STD:-}" ] && [ -d "${ROOT}/std" ]; then
+  export DAWN_STD="${ROOT}/std"
+fi
+exec "${HEAD_JAVA}" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "${HEAD_JAR}" "\$@"
+DAWNWRAP
+  else
+    printf '#!/bin/sh\nprintf "%%s\\n" "$1" >>"%s"\nexec "%s" "$@"\n' "$JVMLOG" "$ROOT/bin/dawn" >"$NATIVE_DIR/dawn"
+  fi
   chmod 755 "$NATIVE_DIR/dawn"
   export DAWN_BIN="$NATIVE_DIR/dawn"
 else
@@ -168,10 +196,20 @@ LOG=$(mktemp "${TMPDIR:-/tmp}/dawn-play-test.XXXXXX")
 # Guards keep a failed kill from turning into the script's exit status (dash:
 # set -e applies inside an EXIT trap). The log is kept on failure only.
 # `kill -TERM -PGID`, not `kill -- -PGID`: dash's builtin rejects the latter.
-trap 'kill -TERM "-$SRV" 2>/dev/null || true; { [ -z "$DAWNC_DIR" ] || rm -rf "${DAWNC_DIR:?}"; }; rm -rf "${WORK:?}" "${WORK:?}.cases" "${WORK:?}.bin" "${WORK:?}.answers" "${WORK:?}.samples" "${WORK:?}.badsamples"; rm -f "${WORK:?}.canary"; { [ -z "$NATIVE_DIR" ] || rm -rf "$NATIVE_DIR"; }; { [ -z "${SRV2:-}" ] || kill -TERM "-$SRV2" 2>/dev/null || true; }; [ "${fail:-1}" = "0" ] && rm -f "$LOG" || echo "runner log: $LOG"; true' EXIT
+trap '{ [ -z "${RUNNER_BUILD_PID:-}" ] || kill -TERM "-$RUNNER_BUILD_PID" 2>/dev/null || kill -TERM "$RUNNER_BUILD_PID" 2>/dev/null || true; }; { [ -z "${SRV:-}" ] || kill -TERM "-$SRV" 2>/dev/null || true; }; { [ -z "$DAWNC_DIR" ] || rm -rf "${DAWNC_DIR:?}"; }; rm -rf "${WORK:?}" "${WORK:?}.ref" "${WORK:?}.cases" "${WORK:?}.bin" "${WORK:?}.answers" "${WORK:?}.samples" "${WORK:?}.badsamples"; rm -f "${WORK:?}.canary"; { [ -z "$NATIVE_DIR" ] || rm -rf "$NATIVE_DIR"; }; { [ -z "${SRV2:-}" ] || kill -TERM "-$SRV2" 2>/dev/null || true; }; [ "${fail:-1}" = "0" ] && rm -f "$LOG" || echo "runner log: $LOG"; true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+# Overlap building the native runner (`dawnc build playground`) with the
+# independent WebSocket/LSP bridge contract when both run in this selector.
+RUNNER_BUILD_PID=""
+if [ -z "${PLAY_TEST_NATIVE_BIN:-}" ] && selected lsp-session && [ "$PLAY_JOBS" -gt 1 ]; then
+  mkdir -p "$WORK.bin"
+  python3 -c 'import os, sys; os.setsid(); os.environ.pop("DAWN_SEED_CHAIN", None); os.environ.pop("DAWN_SEED", None); os.environ["JAVA_HOME"] = "/nonexistent"; os.execvp(sys.argv[1], sys.argv[1:])' \
+    "$DAWNC_REAL" build "$ROOT/playground" -o "$WORK.bin/dawn-play" >"$WORK.bin/build.log" 2>&1 &
+  RUNNER_BUILD_PID=$!
+fi
 
 # The WebSocket/LSP bridge drives the current tree's real native `dawnc lsp`
 # (matching production playground/sandbox/run-lsp-sandboxed.sh), reusing
@@ -184,6 +222,15 @@ fi
 if [ -n "${PLAY_TEST_NATIVE_BIN:-}" ]; then
   NATIVE_BIN=$PLAY_TEST_NATIVE_BIN
   [ -x "$NATIVE_BIN" ] || { echo "FAIL: PLAY_TEST_NATIVE_BIN=$NATIVE_BIN is not an executable"; exit 1; }
+elif [ -n "$RUNNER_BUILD_PID" ]; then
+  if ! wait "$RUNNER_BUILD_PID"; then
+    RUNNER_BUILD_PID=""
+    echo "FAIL: cannot build the runner"
+    tail -n 20 "$WORK.bin/build.log"
+    exit 1
+  fi
+  RUNNER_BUILD_PID=""
+  NATIVE_BIN="$WORK.bin/dawn-play"
 else
   # Build the runner natively with this tree's `dawnc`, matching production
   # (`dawnc build playground`) with no JVM compiler invocation.
@@ -648,9 +695,26 @@ if [ -n "$NATIVE_DIR" ]; then
   ok_case "dawnc refuses use java with status 1 and the sentence play/exec.dawn keys on" "$st"
 
   # The reference: the same runner with no dawnc, so every answer is the JVM's.
+  # Give it its own work root and non-JVMLOG wrapper so paired requests against
+  # SOCK and SOCK2 can run concurrently without contending on permits or logs.
   SOCK2="$SOCK-2"
   LOG2=$(mktemp "${TMPDIR:-/tmp}/dawn-play-test2.XXXXXX")
-  DAWNC_BIN=/nonexistent/dawnc start_runner "$SOCK2" "$LOG2"
+  WORK_REF="$WORK.ref"
+  mkdir -p "$WORK_REF"
+  if [ -n "$HEAD_JAVA" ] && [ -f "$HEAD_JAR" ]; then
+    cat >"$NATIVE_DIR/dawn-ref" <<DAWNREF
+#!/bin/sh
+if [ -z "\${DAWN_STD:-}" ] && [ -d "${ROOT}/std" ]; then
+  export DAWN_STD="${ROOT}/std"
+fi
+exec "${HEAD_JAVA}" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "${HEAD_JAR}" "\$@"
+DAWNREF
+    chmod 755 "$NATIVE_DIR/dawn-ref"
+    DAWN_REF="$NATIVE_DIR/dawn-ref"
+  else
+    DAWN_REF="$ROOT/bin/dawn"
+  fi
+  PLAY_WORK_ROOT="$WORK_REF" DAWN_BIN="$DAWN_REF" DAWNC_BIN=/nonexistent/dawnc start_runner "$SOCK2" "$LOG2"
   SRV2=$!
   deadline2=$(($(date +%s) + HEALTH_WAIT))
   until command curl --abstract-unix-socket "$SOCK2" -s --noproxy '*' --max-time 5 -o /dev/null "$URL/health"; do
@@ -660,7 +724,17 @@ if [ -n "$NATIVE_DIR" ]; then
 
   bad='{"code":"type T = A | B\nfn f(t: T) -> Int = match t { A -> 1 }\npub fn main() -> Unit !io = println(nope + f(A))"}'
   n0=$(calls)
-  a=$(post "$SOCK" check "$bad"); b=$(post "$SOCK2" check "$bad")
+  if [ "$PLAY_JOBS" -gt 1 ]; then
+    post "$SOCK" check "$bad" >"$CASES/bad.native" &
+    p_a=$!
+    post "$SOCK2" check "$bad" >"$CASES/bad.jvm" &
+    p_b=$!
+    wait "$p_a" "$p_b"
+    a=$(cat "$CASES/bad.native")
+    b=$(cat "$CASES/bad.jvm")
+  else
+    a=$(post "$SOCK" check "$bad"); b=$(post "$SOCK2" check "$bad")
+  fi
   st=0
   [ "$(calls)" -gt "$n0" ] || st=1
   [ "$a" = "$b" ] || st=1
@@ -688,8 +762,16 @@ assert a["ok"] is True and b["ok"] is False and "dawnc unavailable" in b["output
   for name in tile tile_broken; do
     n0=$(grep -c '^check$' "$NATLOG" || true)
     data=$(run_data "$CASES/$name.dawn" '{}')
-    post "$SOCK" check "$data" >"$CASES/$name.native-check"
-    post "$SOCK2" check "$data" >"$CASES/$name.jvm-check"
+    if [ "$PLAY_JOBS" -gt 1 ]; then
+      post "$SOCK" check "$data" >"$CASES/$name.native-check" &
+      p_a=$!
+      post "$SOCK2" check "$data" >"$CASES/$name.jvm-check" &
+      p_b=$!
+      wait "$p_a" "$p_b"
+    else
+      post "$SOCK" check "$data" >"$CASES/$name.native-check"
+      post "$SOCK2" check "$data" >"$CASES/$name.jvm-check"
+    fi
     n1=$(grep -c '^check$' "$NATLOG" || true)
     [ "$n1" -eq "$((n0 + 1))" ] || st=1
     python3 - "$CASES/$name.native-check" "$CASES/$name.jvm-check" "$name" <<'PY' || st=1
@@ -736,12 +818,20 @@ PY
     j0=$(grep -c '^parse$' "$JVMLOG" || true)
     b0=$(grep -c '^build$' "$JVMLOG" || true)
     data=$(compile_body "$CASES/$name.dawn" tile)
-    post "$SOCK" compile "$data" >"$CASES/$name.native-tile"
+    if [ "$PLAY_JOBS" -gt 1 ]; then
+      post "$SOCK" compile "$data" >"$CASES/$name.native-tile" &
+      p_a=$!
+      post "$SOCK2" compile "$data" >"$CASES/$name.jvm-tile" &
+      p_b=$!
+      wait "$p_a" "$p_b"
+    else
+      post "$SOCK" compile "$data" >"$CASES/$name.native-tile"
+      post "$SOCK2" compile "$data" >"$CASES/$name.jvm-tile"
+    fi
     n1=$(grep -c '^parse$' "$NATLOG" || true)
     j1=$(grep -c '^parse$' "$JVMLOG" || true)
     b1=$(grep -c '^build$' "$JVMLOG" || true)
     [ "$n1" -eq "$((n0 + 1))" ] && [ "$j1" -eq "$j0" ] && [ "$b1" -gt "$b0" ] || st=1
-    post "$SOCK2" compile "$data" >"$CASES/$name.jvm-tile"
     python3 - "$CASES/$name.native-tile" "$CASES/$name.jvm-tile" "$name" <<'PYTILE' || st=1
 import json, re, sys
 a, b = [open(p, "rb").read() for p in sys.argv[1:3]]
@@ -805,48 +895,121 @@ FAULT
   chmod 755 "$NATIVE_DIR/parse-fault"
   st=0
   data=$(compile_body "$CASES/tile.dawn" tile)
-  for fault in missing wrong timeout empty refusal diagnostic; do
-    tool="$NATIVE_DIR/parse-fault"
-    [ "$fault" != missing ] || tool=/nonexistent/dawnc
-    budget=$PLAY_COMPILE_TIMEOUT
-    compiler=$DAWN_BIN
-    if [ "$fault" = timeout ]; then
-      budget=3
-      compiler="$NATIVE_DIR/recovery-dawn"
-    fi
-    : >"$NATIVE_DIR/fault-calls"
-    : >"$RECOVERY_PROJ/calls"
-    j0=$(grep -c '^parse$' "$JVMLOG" || true)
-    printf 'POST /compile HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: %s\r\n\r\n%s' "${#data}" "$data" |
-      PLAY_TEST_DAWNC_REAL="$DAWNC_REAL" PLAY_TEST_PARSE_LOG="$NATIVE_DIR/fault-calls" \
-      PLAY_TEST_PARSE_FAULT="$fault" DAWNC_BIN="$tool" PLAY_COMPILE_TIMEOUT="$budget" \
-      PLAY_TEST_RECOVERY_PROJ="$RECOVERY_PROJ" PLAY_TEST_RECOVERY_DAWN="$DAWN_BIN" DAWN_BIN="$compiler" \
-      "$NATIVE_BIN" serve >"$CASES/$fault.http" 2>"$CASES/$fault.log"
-    n1=$(grep -c '^parse$' "$NATIVE_DIR/fault-calls" || true)
-    j1=$(grep -c '^parse$' "$JVMLOG" || true)
-    case "$fault" in
-      missing|wrong) [ "$n1" -eq 0 ] && [ "$j1" -eq "$((j0 + 1))" ] || st=1 ;;
-      empty|refusal) [ "$n1" -eq 1 ] && [ "$j1" -eq "$((j0 + 1))" ] || st=1 ;;
-      *) [ "$n1" -eq 1 ] && [ "$j1" -eq "$j0" ] || st=1 ;;
-    esac
-    if [ "$fault" = timeout ]; then
-      [ "$(wc -l <"$RECOVERY_PROJ/calls")" -eq 1 ] || st=1
-    fi
-    python3 - "$CASES/$fault.http" "$CASES/tile.jvm-tile" "$fault" <<'PYFAULT' || st=1
-import json, re, sys
-a = open(sys.argv[1], "rb").read().split(b"\r\n\r\n", 1)[1]
-b = open(sys.argv[2], "rb").read()
-d = json.loads(a)
-assert d["ok"] is True and d["cached"] is False, d
-if sys.argv[3] in ("timeout", "diagnostic"):
-    assert d["unmapped"] == ("the parse timed out" if sys.argv[3] == "timeout" else "the program does not parse"), d
-    assert "calls" not in d and d["pane"]["kind"] == "tile", d
-    assert d["pane"]["text"] == json.loads(b)["pane"]["text"], d
+  if ! PLAY_JOBS="$PLAY_JOBS" \
+       PLAY_FAULT_DATA="$data" \
+       PLAY_FAULT_CASES="$CASES" \
+       PLAY_FAULT_NATIVE_DIR="$NATIVE_DIR" \
+       PLAY_FAULT_DAWNC_REAL="$DAWNC_REAL" \
+       PLAY_FAULT_DAWN_BIN="$DAWN_BIN" \
+       PLAY_FAULT_NATIVE_BIN="$NATIVE_BIN" \
+       PLAY_FAULT_RECOVERY_PROJ="$RECOVERY_PROJ" \
+       PLAY_FAULT_HEAD_JAVA="$HEAD_JAVA" \
+       PLAY_FAULT_HEAD_JAR="$HEAD_JAR" \
+       PLAY_FAULT_ROOT="$ROOT" \
+       PLAY_FAULT_TIMEOUT="$PLAY_COMPILE_TIMEOUT" \
+       python3 - <<'PYFAULTS'; then
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+jobs = max(1, min(int(os.environ["PLAY_JOBS"]), 4))
+data = os.environ["PLAY_FAULT_DATA"]
+cases = os.environ["PLAY_FAULT_CASES"]
+native_dir = os.environ["PLAY_FAULT_NATIVE_DIR"]
+dawnc_real = os.environ["PLAY_FAULT_DAWNC_REAL"]
+dawn_bin = os.environ["PLAY_FAULT_DAWN_BIN"]
+native_bin = os.environ["PLAY_FAULT_NATIVE_BIN"]
+recovery_src = os.environ["PLAY_FAULT_RECOVERY_PROJ"]
+head_java = os.environ["PLAY_FAULT_HEAD_JAVA"]
+head_jar = os.environ["PLAY_FAULT_HEAD_JAR"]
+root = os.environ["PLAY_FAULT_ROOT"]
+default_budget = os.environ["PLAY_FAULT_TIMEOUT"]
+ref_bytes = open(os.path.join(cases, "tile.jvm-tile"), "rb").read()
+ref_json = json.loads(ref_bytes)
+req = (
+    f"POST /compile HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+    f"Content-Length: {len(data.encode('utf-8'))}\r\n\r\n{data}"
+).encode("utf-8")
+
+def run_fault(fault):
+    with tempfile.TemporaryDirectory(prefix=f"play-fault-{fault}.") as tmp:
+        work_root = os.path.join(tmp, "work")
+        os.makedirs(work_root)
+        fault_log = os.path.join(tmp, "fault-calls")
+        jvm_log = os.path.join(tmp, "jvm-calls")
+        open(fault_log, "w").close()
+        open(jvm_log, "w").close()
+        jvm_wrap = os.path.join(tmp, "dawn")
+        if head_java and os.path.isfile(head_jar):
+            with open(jvm_wrap, "w") as f:
+                f.write(
+                    "#!/bin/sh\n"
+                    f'printf \'%s\\n\' "$1" >>"{jvm_log}"\n'
+                    f'if [ -z "${{DAWN_STD:-}}" ] && [ -d "{root}/std" ]; then export DAWN_STD="{root}/std"; fi\n'
+                    f'exec "{head_java}" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "{head_jar}" "$@"\n'
+                )
+        else:
+            with open(jvm_wrap, "w") as f:
+                f.write(f'#!/bin/sh\nprintf \'%s\\n\' "$1" >>"{jvm_log}"\nexec "{dawn_bin}" "$@"\n')
+        os.chmod(jvm_wrap, 0o755)
+        rec_dir = os.path.join(tmp, "recovery")
+        shutil.copytree(recovery_src, rec_dir)
+        rec_calls = os.path.join(rec_dir, "calls")
+        open(rec_calls, "w").close()
+        tool = "/nonexistent/dawnc" if fault == "missing" else os.path.join(native_dir, "parse-fault")
+        budget = "3" if fault == "timeout" else default_budget
+        compiler = os.path.join(native_dir, "recovery-dawn") if fault == "timeout" else jvm_wrap
+        env = dict(
+            os.environ,
+            PLAY_WORK_ROOT=work_root,
+            PLAY_TEST_DAWNC_REAL=dawnc_real,
+            PLAY_TEST_PARSE_LOG=fault_log,
+            PLAY_TEST_PARSE_FAULT=fault,
+            DAWNC_BIN=tool,
+            PLAY_COMPILE_TIMEOUT=budget,
+            PLAY_TEST_RECOVERY_PROJ=rec_dir,
+            PLAY_TEST_RECOVERY_DAWN=jvm_wrap,
+            DAWN_BIN=compiler,
+        )
+        proc = subprocess.run([native_bin, "serve"], input=req, capture_output=True, env=env)
+        n1 = sum(1 for line in open(fault_log) if line.strip() == "parse")
+        j1 = sum(1 for line in open(jvm_log) if line.strip() == "parse")
+        if fault in ("missing", "wrong"):
+            assert n1 == 0 and j1 == 1, (fault, n1, j1)
+        elif fault in ("empty", "refusal"):
+            assert n1 == 1 and j1 == 1, (fault, n1, j1)
+        else:
+            assert n1 == 1 and j1 == 0, (fault, n1, j1)
+        if fault == "timeout":
+            assert sum(1 for _ in open(rec_calls)) == 1, (fault, open(rec_calls).read())
+        a = proc.stdout.split(b"\r\n\r\n", 1)[1]
+        d = json.loads(a)
+        assert d["ok"] is True and d["cached"] is False, (fault, d)
+        if fault in ("timeout", "diagnostic"):
+            want_unmapped = "the parse timed out" if fault == "timeout" else "the program does not parse"
+            assert d["unmapped"] == want_unmapped, (fault, d)
+            assert "calls" not in d and d["pane"]["kind"] == "tile", (fault, d)
+            assert d["pane"]["text"] == ref_json["pane"]["text"], (fault, d)
+        else:
+            norm = lambda t: re.sub(rb'"ms":[0-9]+', b'"ms":0', t)
+            assert norm(a) == norm(ref_bytes), (fault, a, ref_bytes)
+
+faults = ["timeout", "missing", "wrong", "empty", "refusal", "diagnostic"]
+if jobs <= 1:
+    for fault in faults:
+        run_fault(fault)
 else:
-    norm = lambda t: re.sub(rb'"ms":[0-9]+', b'"ms":0', t)
-    assert norm(a) == norm(b), (a, b)
-PYFAULT
-  done
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = [pool.submit(run_fault, fault) for fault in faults]
+        for fut in futs:
+            fut.result()
+PYFAULTS
+    st=1
+  fi
   ok_case "native parse: missing or wrong tools fall back, refusals retry, and timeouts or diagnostics keep the plain pane" "$st"
 
   # The answer key names the toolchain and staging form, not which compiler

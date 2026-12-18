@@ -4,6 +4,7 @@ The JVM is the same checkout's byte oracle. Only preparation and that oracle
 may use the JDK; the native subprocesses get a closed tool environment.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -26,6 +27,32 @@ PACKAGES = ('fspath', 'inflate', 'json', 'sha2', 'sqlite', 'tea-core',
             'web', 'web-jvm', 'xmap')
 
 
+def detect_jobs():
+    raw = os.environ.get('DAWN_DOC_METADATA_JOBS', '')
+    if raw:
+        if not raw.isdigit() or int(raw) < 1:
+            print(f'error: DAWN_DOC_METADATA_JOBS must be a positive integer: {raw}',
+                  file=sys.stderr)
+            raise SystemExit(2)
+        return int(raw)
+    cpus = (len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity')
+            else (os.cpu_count() or 1))
+    return max(1, min(cpus, 4))
+
+
+def resolve_warmed_jvm():
+    env = dict(os.environ, DAWN_LAUNCHER_PRINT_JAVA='1', DAWN_SEED_CHAIN='jar')
+    probe = subprocess.run([str(ROOT / 'bin/dawn')], cwd=ROOT, env=env,
+                           capture_output=True, text=True, check=True)
+    lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError('could not resolve launcher java')
+    jar = ROOT / 'build/dawn-selfhost.jar'
+    if not jar.is_file():
+        raise RuntimeError(f'missing warmed compiler jar: {jar}')
+    return lines[-1], str(jar)
+
+
 def cpu_command(command):
     return [sys.executable, str(ROOT / 'scripts/cpu-limit.py'), '30', '--', *command]
 
@@ -34,18 +61,32 @@ def jvm_oracle(command):
     # The allowance counts every thread. Host-sized JIT pools can spend it
     # compiling in parallel before this short oracle produces any bytes.
     env = dict(os.environ, DAWN_JVM_OPTS=(
-        '-Xss512m -Xmx2g -XX:+UseSerialGC -XX:ActiveProcessorCount=2'))
+        '-Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 '
+        '-XX:ActiveProcessorCount=2'))
     return subprocess.run(cpu_command(command), cwd=ROOT, env=env,
                           capture_output=True)
 
 
 def check(binary, work):
+    jobs = detect_jobs()
     verify_oracle(jvm_oracle, ROOT)
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     # Keep launcher rebuild messages outside the oracle's diagnostic channel.
     subprocess.run([str(ROOT / 'bin/dawn'), '--version'], cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
+    head_java, head_jar = resolve_warmed_jvm()
+    warm_jvm_env = dict(os.environ, DAWN_STD=str(ROOT / 'std'))
+
+    def run_jvm_doc(target):
+        return subprocess.run(
+            cpu_command([
+                head_java, '-XX:-UsePerfData', '-Xss512m', '-Xmx2g',
+                '-XX:+UseSerialGC', '-XX:TieredStopAtLevel=1',
+                '-XX:ActiveProcessorCount=2', '-jar', head_jar,
+                'doc', '--std', str(ROOT / 'std'), str(target),
+            ]),
+            cwd=ROOT, env=warm_jvm_env, capture_output=True)
     metadata = work / 'metadata'
     prepare(os.environ['JAVA_HOME'], metadata)
     manifest = metadata / 'manifest.json'
@@ -65,8 +106,7 @@ def check(binary, work):
     count = 0
     comparisons = []
 
-    def native(label, args, code=0, fragment=None):
-        nonlocal count
+    def run_native(label, args, code=0, fragment=None):
         result = subprocess.run(cpu_command([
             str(binary), 'doc', '--std', str(ROOT / 'std'), *map(str, args)]),
             cwd=work, env=env, capture_output=True)
@@ -81,30 +121,52 @@ def check(binary, work):
         else:
             assert not result.stderr, (label, result)
         assert not log.exists(), label
+        return result
+
+    def native(label, args, code=0, fragment=None):
+        nonlocal count
+        result = run_native(label, args, code, fragment)
         count += 1
         return result
 
-    def compare(label, target, args, code=0, fragment=None):
-        result = native(label, args, code, fragment)
-        oracle = jvm_oracle([
-            str(ROOT / 'bin/dawn'), 'doc', '--std', str(ROOT / 'std'), str(target)])
+    def compare_one(label, target, args, code=0, fragment=None):
+        result = run_native(label, args, code, fragment)
+        oracle = run_jvm_doc(target)
         (work / (label + '.jvm.stdout')).write_bytes(oracle.stdout)
         (work / (label + '.jvm.stderr')).write_bytes(oracle.stderr)
         (work / (label + '.jvm.rc')).write_text(str(oracle.returncode) + '\n')
         assert (result.returncode, result.stdout, result.stderr) == (
             oracle.returncode, oracle.stdout, oracle.stderr), (label, result, oracle)
-        comparisons.append(dict(label=label, code=code, size=len(result.stdout),
-                                sha256=hashlib.sha256(result.stdout).hexdigest()))
+        return dict(label=label, code=code, size=len(result.stdout),
+                    sha256=hashlib.sha256(result.stdout).hexdigest())
+
+    def compare(label, target, args, code=0, fragment=None):
+        nonlocal count
+        item = compare_one(label, target, args, code, fragment)
+        count += 1
+        comparisons.append(item)
 
     inventory = sorted(path.parent.name for path in (ROOT / 'packages').glob('*/dawn.toml'))
     assert inventory == list(PACKAGES), inventory
+    compare_tasks = []
     for name in inventory:
         target = ROOT / 'packages' / name
         # Only the Java package needs a signature context. Pure packages keep
         # exercising normal doc; the relative-path case below also grants one
         # to a pure package and compares its already captured byte oracle.
         args = [target, '--java-signatures', manifest] if name == 'web-jvm' else [target]
-        compare(name, target, args)
+        compare_tasks.append((name, target, args))
+    compare_tasks.append(('stdlib', '--stdlib', ['--stdlib']))
+    if jobs <= 1 or len(compare_tasks) <= 1:
+        for label, target, args in compare_tasks:
+            compare(label, target, args)
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = [pool.submit(compare_one, label, target, args)
+                    for label, target, args in compare_tasks]
+            for fut in futs:
+                comparisons.append(fut.result())
+                count += 1
     web = json.loads((work / 'web-jvm.native.stdout').read_bytes())['modules']
     assert len(web) == 1 and web[0]['path'] == 'server', web
     functions = {item['name']: item for item in web[0]['fns']}
@@ -117,7 +179,6 @@ def check(binary, work):
     assert [field['name'] for field in types['ServerConfig']['ctors'][0]['fields']] == [
         'host', 'port', 'max_body', 'errors']
     assert types['ServerHandle']['ctors'] == [], types['ServerHandle']
-    compare('stdlib', '--stdlib', ['--stdlib'])
     # Caller-relative manifest; its class paths still resolve from its directory.
     relative = native('relative', ['--java-signatures', 'metadata/manifest.json',
                                    ROOT / 'packages/sha2'])
