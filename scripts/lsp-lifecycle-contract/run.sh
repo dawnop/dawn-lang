@@ -1,13 +1,45 @@
 #!/usr/bin/env bash
 # Compile and execute lifecycle regressions against private selfhost copies.
 # Every mutant reaches a normal LSP session and must fail only its target case.
+#
+#   ./scripts/lsp-lifecycle-contract/run.sh
+#   ./scripts/lsp-lifecycle-contract/run.sh --dawnc <native dawnc>
 set -euo pipefail
 
 # JAR build or JVM artifact oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 harness="$root/scripts/lsp-lifecycle.py"
+cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/lsp-lifecycle-contract.XXXXXX")"
 head_java=java
 jobs=1
@@ -55,6 +87,66 @@ q_name=()
 q_case=()
 q_expected=()
 
+build_native_mutant() { # source-dir output-bin build-log
+  local source_dir=$1 output_bin=$2 build_log=$3
+  local c_dir="$output_bin.units"
+  rm -rf "$c_dir"
+  python3 - "$source_dir/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+  if ! "$dawnc" emitc "$source_dir/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
+      > "$build_log" 2>&1; then
+    return 1
+  fi
+  python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$output_bin" \
+      >> "$build_log" 2>&1 <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+units_dir = Path(sys.argv[1])
+rt_dir = Path(sys.argv[2])
+rt_obj = sys.argv[3]
+out_bin = sys.argv[4]
+cc = os.environ.get("CC") or "cc"
+
+srcs = sorted(units_dir.glob("tu*.c"))
+if not srcs:
+    srcs = [units_dir / "main.c"]
+
+flags = [
+    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+    "-I", str(units_dir), "-I", str(rt_dir),
+]
+
+with tempfile.TemporaryDirectory(prefix="dawn-lsp-life-cc-") as objdir:
+    objs = []
+    for idx, src in enumerate(srcs):
+        obj = os.path.join(objdir, f"{idx:03d}.o")
+        rc = subprocess.run([cc] + flags + ["-c", str(src), "-o", obj]).returncode
+        if rc != 0:
+            sys.exit(rc)
+        objs.append(obj)
+    objs.append(rt_obj)
+    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
+    sys.exit(link.returncode)
+PY
+}
+
 run_one_mutant() {
   local name=$1 case_name=$2 expected=$3
   local mutant="$work/mutant-$name"
@@ -65,21 +157,32 @@ run_one_mutant() {
   rm -rf "$mutant/compiler-plan/build" "$mutant/compiler-plan/.dawn"
   ln -s "$root/packages" "$mutant/packages"
   mutate "$name" "$mutant"
-  # Use SerialGC + C1-only strictly for the short-lived mutant build step;
-  # the tested LSP server below keeps its unmodified JVM flags.
-  if ! JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:--XX:TieredStopAtLevel=1}" \
-      "$head_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC \
-      -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" build \
-      "$mutant/selfhost" -o "$mutant/compiler.jar" --std "$root/std" \
-      --vendor org/objectweb/asm --vendor coursierapi \
-      > "$mutant/build.out" 2>&1; then
-    cat "$mutant/build.out" >&2
-    fail "$name mutant did not compile"
-  fi
-  if "$harness" --case "$case_name" \
-      java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$mutant/compiler.jar" lsp \
-      > "$mutant/run.out" 2>&1; then
-    fail "$name mutant stayed green"
+  if [ -n "$dawnc" ]; then
+    if ! build_native_mutant "$mutant/selfhost" "$mutant/dawnc" "$mutant/build.out"; then
+      cat "$mutant/build.out" >&2
+      fail "$name mutant did not compile"
+    fi
+    if "$harness" --case "$case_name" "$mutant/dawnc" lsp \
+        > "$mutant/run.out" 2>&1; then
+      fail "$name mutant stayed green"
+    fi
+  else
+    # Use SerialGC + C1-only strictly for the short-lived mutant build step;
+    # the tested LSP server below keeps its unmodified JVM flags.
+    if ! JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:--XX:TieredStopAtLevel=1}" \
+        "$head_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC \
+        -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" build \
+        "$mutant/selfhost" -o "$mutant/compiler.jar" --std "$root/std" \
+        --vendor org/objectweb/asm --vendor coursierapi \
+        > "$mutant/build.out" 2>&1; then
+      cat "$mutant/build.out" >&2
+      fail "$name mutant did not compile"
+    fi
+    if "$harness" --case "$case_name" \
+        java -XX:-UsePerfData -Xss512m -Xmx2g -jar "$mutant/compiler.jar" lsp \
+        > "$mutant/run.out" 2>&1; then
+      fail "$name mutant stayed green"
+    fi
   fi
   if ! grep -Fq "$expected" "$mutant/run.out"; then
     cat "$mutant/run.out" >&2
@@ -166,10 +269,18 @@ run_queued_mutants() {
 }
 
 detect_jobs
-"$root/bin/dawn" --version > /dev/null
-head_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" | tail -n 1)
-[ -n "$head_java" ] || fail "could not resolve launcher java"
-"$harness"
+if [ -n "$dawnc" ]; then
+  rt_dir="$root/runtime/c"
+  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
+    -fno-strict-aliasing -ffp-contract=off -pthread -I "$rt_dir" \
+    -c -o "$work/dawn_rt_o0.o" "$rt_dir/dawn_rt.c"
+  "$harness" --dawnc "$dawnc"
+else
+  "$root/bin/dawn" --version > /dev/null
+  head_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" | tail -n 1)
+  [ -n "$head_java" ] || fail "could not resolve launcher java"
+  "$harness"
+fi
 
 expect_mutant_red gate-after-update preinit-notification \
   'FAIL preinit-notification: unexpected server notification'
