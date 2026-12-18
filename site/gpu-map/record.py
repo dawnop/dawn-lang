@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Which call of flash_attn wrote which line of its Tile IR, and where that call is in the source.
 
-    python3 site/gpu-map/record.py            # check flash_attn.map against a fresh recording
-    python3 site/gpu-map/record.py --record   # rewrite flash_attn.map
-    python3 site/gpu-map/record.py --check-call-origin  # real deletion control
+    python3 site/gpu-map/record.py [--dawnc PATH]            # check flash_attn.map against a fresh recording
+    python3 site/gpu-map/record.py --record [--dawnc PATH]   # rewrite flash_attn.map
+    python3 site/gpu-map/record.py --check-call-origin [--dawnc PATH]  # real deletion control
 
 The cuTile page (site/src/gen/gpu.dawn) shows one kernel, scripts/tile-golden's
 `flash_attn`, with every call in its source beside the Tile IR lines that call
@@ -57,6 +57,7 @@ from pathlib import Path
 import copy
 import contextlib
 import hashlib
+import importlib.util
 import io
 import os
 import re
@@ -66,6 +67,22 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+_NATIVE_DRIVER_CONTRACT_PATH = ROOT / "scripts" / "native_driver_contract.py"
+
+
+def _load_verify_native_dawnc():
+    spec = importlib.util.spec_from_file_location(
+        "native_driver_contract", _NATIVE_DRIVER_CONTRACT_PATH
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {_NATIVE_DRIVER_CONTRACT_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.verify_native_dawnc
+
+
+verify_native_dawnc = _load_verify_native_dawnc()
+
 KERNELS = ROOT / "scripts" / "tile-golden" / "kernels.dawn"
 GOLDEN = ROOT / "scripts" / "tile-golden"
 BODY = "flash_attn"
@@ -132,29 +149,46 @@ def fail(msg: str) -> None:
 _DAWNC = None
 
 
-def dawnc() -> str:
+def resolve_explicit_dawnc(candidate: str, where: str) -> str:
+    path = Path(candidate)
+    if not path.is_absolute():
+        cwd_path = Path.cwd() / path
+        path = cwd_path if cwd_path.exists() else ROOT / path
+    try:
+        resolved, _banner = verify_native_dawnc(str(path))
+    except ValueError as e:
+        fail(f"{where} is invalid: {e}")
+    return resolved
+
+
+def dawnc(explicit: str | None = None) -> str:
     """The native driver this script runs the harness and the parser with.
 
-    One resolution for every site script (site/dawnc.sh): DAWNC_BIN if set,
-    otherwise the binary built from this tree and cached under site/build/.
-    Either way the binary is probed once, because a wrong one (the JVM
-    launcher, a stale file, something that is not a compiler at all) must stop
-    the build here with a name on it, not surface as a parse tree that is
-    quietly empty or shaped differently.
+    One resolution for every site script (site/dawnc.sh): explicit --dawnc,
+    DAWNC_BIN if set, otherwise the binary built from this tree and cached
+    under site/build/. Either way the binary is probed once, because a wrong
+    one (the JVM launcher, a stale file, something that is not a compiler at
+    all) must stop the build here with a name on it, not surface as a parse
+    tree that is quietly empty or shaped differently.
     """
     global _DAWNC
-    if _DAWNC is not None:
+    if _DAWNC is not None and explicit is None:
         return _DAWNC
-    exe = os.environ.get("DAWNC_BIN", "")
-    if exe:
-        where = "DAWNC_BIN"
+    if explicit is not None:
+        where = "--dawnc"
+        exe = resolve_explicit_dawnc(explicit, where)
     else:
-        where = "site/dawnc.sh"
-        r = subprocess.run(["bash", "-c", ". site/dawnc.sh && site_dawnc"],
-                           capture_output=True, text=True, cwd=ROOT)
-        if r.returncode != 0 or not r.stdout.strip():
-            fail("could not get a dawnc from site/dawnc.sh:\n" + (r.stderr or r.stdout)[-2000:])
-        exe = r.stdout.strip().splitlines()[-1]
+        exe = os.environ.get("DAWNC_BIN", "")
+        if exe:
+            where = "DAWNC_BIN"
+            exe = resolve_explicit_dawnc(exe, where)
+        else:
+            where = "site/dawnc.sh"
+            r = subprocess.run(["bash", "-c", ". site/dawnc.sh && site_dawnc"],
+                               capture_output=True, text=True, cwd=ROOT)
+            if r.returncode != 0 or not r.stdout.strip():
+                fail("could not get a dawnc from site/dawnc.sh:\n" + (r.stderr or r.stdout)[-2000:])
+            exe = r.stdout.strip().splitlines()[-1]
     path = Path(exe)
     if not path.is_absolute():
         path = ROOT / path
@@ -292,6 +326,7 @@ def run_harness(src: str) -> str:
     # hashes it while it is there, and harness/inputs.txt names what it is
     # generated from, since it is absent when CI computes its cache key.
     (HARNESS_DIR / "src").mkdir(parents=True, exist_ok=True)
+    (ROOT / "site" / "build" / "native").mkdir(parents=True, exist_ok=True)
     main = HARNESS_DIR / "src" / "main.dawn"
     main.write_text(harness_source(src), encoding="utf-8")
     try:
@@ -744,23 +779,33 @@ def without_helper_records(src: str) -> str:
     return src
 
 
-def call_origin_control() -> None:
+def call_origin_control(explicit_dawnc: str | None = None) -> None:
     """Device equivalence must not conceal loss of the helper call edges.
 
     Both programs really compile and run. The parser and strict pairing stay
     unchanged; only their source path and already-executed recording differ.
-    JVM projects avoid a second cold native site build in this docs control.
-    This is the one Java execution left in this file, and no build reaches it:
-    only `--check-call-origin` does, which is why the chain is selected for the
-    two runs rather than for the whole process (D12-3 K4).
+    When `--dawnc` or `DAWNC_BIN` supplies a verified native ELF `dawnc`, both
+    variant runs and both parses execute natively with zero Java. Otherwise,
+    default JVM projects avoid a second cold native site build in the docs job
+    (D12-3 K4), selecting `jar` only for these two runs rather than the whole
+    process.
     """
     started = time.monotonic()
-    compiler = str(ROOT / "bin" / "dawn")
-    # Every launch below is this one, and all of them are JVM: the harness runs
-    # of both variants and the parse of each variant's copied source. The
-    # selection is here rather than in the process environment so that a build,
-    # which never reaches this control, starts no JVM at all.
-    jvm = dict(os.environ, DAWN_SEED_CHAIN="jar")
+    native_candidate = explicit_dawnc if explicit_dawnc is not None else os.environ.get("DAWNC_BIN", "")
+    if native_candidate:
+        compiler = dawnc(explicit=explicit_dawnc)
+        run_env = dict(os.environ)
+        run_env.pop("DAWN_SEED_CHAIN", None)
+        run_env.pop("DAWN_SEED", None)
+        if not run_env.get("DAWN_STD") and (ROOT / "std").is_dir():
+            run_env["DAWN_STD"] = str(ROOT / "std")
+    else:
+        compiler = str(ROOT / "bin" / "dawn")
+        # Every launch below is this one, and all of them are JVM: the harness runs
+        # of both variants and the parse of each variant's copied source. The
+        # selection is here rather than in the process environment so that a build,
+        # which never reaches this control, starts no JVM at all.
+        run_env = dict(os.environ, DAWN_SEED_CHAIN="jar")
     source = KERNELS.read_text(encoding="utf-8")
     products = []
     counts = []
@@ -777,7 +822,7 @@ def call_origin_control() -> None:
             (project / "src/main.dawn").write_text(
                 harness_source(text, with_bytecode=True), encoding="utf-8")
             ran = subprocess.run([compiler, "run", str(project)], cwd=ROOT,
-                                 capture_output=True, text=True, env=jvm)
+                                 capture_output=True, text=True, env=run_env)
             if ran.returncode != 0:
                 fail(f"{variant} must compile and record successfully:\n" + ran.stderr[-4000:])
             mlir = ran.stdout.split("@@ir\n", 1)[1].split("@@end\n", 1)[0]
@@ -795,7 +840,7 @@ def call_origin_control() -> None:
             try:
                 with contextlib.redirect_stderr(errors):
                     mapped = record(source_path=copied, recording=ran.stdout,
-                                    compiler=compiler, compiler_env=jvm)
+                                    compiler=compiler, compiler_env=run_env)
             except SystemExit as error:
                 diagnostic = errors.getvalue()
                 if (variant != "deleted" or error.code != 1
@@ -816,18 +861,48 @@ def call_origin_control() -> None:
     print(f"call-origin control wall time: {time.monotonic() - started:.2f}s")
 
 
+def parse_cli(argv: list[str]) -> tuple[str, str | None]:
+    mode = "check"
+    explicit_dawnc = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--record", "--check-call-origin"):
+            if mode != "check":
+                fail("usage: record.py [--record | --check-call-origin] [--dawnc PATH]")
+            mode = arg
+            i += 1
+            continue
+        if arg == "--dawnc":
+            if i + 1 >= len(argv):
+                fail("--dawnc requires a path")
+            if explicit_dawnc is not None:
+                fail("--dawnc may be given only once")
+            explicit_dawnc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--dawnc="):
+            if explicit_dawnc is not None:
+                fail("--dawnc may be given only once")
+            explicit_dawnc = arg.split("=", 1)[1]
+            i += 1
+            continue
+        fail("usage: record.py [--record | --check-call-origin] [--dawnc PATH]")
+    return mode, explicit_dawnc
+
+
 def main() -> None:
-    if sys.argv[1:] == ["--check-call-origin"]:
+    mode, explicit_dawnc = parse_cli(sys.argv[1:])
+    if mode == "--check-call-origin":
         selftest()
-        call_origin_control()
+        call_origin_control(explicit_dawnc=explicit_dawnc)
         return
-    write = sys.argv[1:] == ["--record"]
-    if sys.argv[1:] not in ([], ["--record"]):
-        fail("usage: record.py [--record | --check-call-origin]")
+    if explicit_dawnc is not None:
+        dawnc(explicit=explicit_dawnc)
     selftest()
     fresh = record()
     calls = fresh.count("\ncall ")
-    if write:
+    if mode == "--record":
         OUT.write_text(fresh, encoding="utf-8")
         print(f"recorded {calls} calls of {NAME} into {OUT.relative_to(ROOT)}")
         return
