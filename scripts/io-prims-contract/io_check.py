@@ -31,6 +31,7 @@ range    The driver writes an N MiB file; the program streams it to stdout in
 import argparse
 import hashlib
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -172,13 +173,134 @@ def run_range(cmd, mb, max_rss):
     print(f"OK   range: {mb} MiB streamed byte for byte, peak resident set {rss_mb:.1f} MiB, {time.monotonic() - t0:.1f} s")
 
 
+def run_halfclose(cmd):
+    d = tempfile.mkdtemp(prefix="io-halfclose-")
+    report = os.path.join(d, "drained.txt")
+    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p = None
+    try:
+        p = subprocess.Popen(
+            cmd + ["halfclose", report],
+            stdin=child_sock.fileno(),
+            stdout=child_sock.fileno(),
+            pass_fds=(),
+        )
+        child_sock.close()
+        child_sock = None
+        parent_sock.settimeout(5.0)
+        # Peer keeps its write side open while reading the full response + EOF.
+        resp = bytearray()
+        try:
+            while True:
+                chunk = parent_sock.recv(4096)
+                if not chunk:
+                    break
+                resp.extend(chunk)
+        except socket.timeout:
+            p.kill()
+            reap(p)
+            p = None
+            fail("halfclose: peer did not receive EOF within 5 s (close_stdout_write did not half-close)")
+        want = b"HTTP/1.1 413 Payload Too Large\r\n\r\n"
+        if bytes(resp) != want:
+            p.kill()
+            reap(p)
+            p = None
+            fail(f"halfclose: peer received {bytes(resp)!r}, want {want!r}")
+        # After receiving EOF on stdout, peer still sends late upload bytes and closes.
+        late = b"L" * 131072
+        parent_sock.sendall(late)
+        parent_sock.shutdown(socket.SHUT_WR)
+        code, _ = reap(p)
+        p = None
+        if code != 0:
+            fail(f"halfclose: exit status {code}")
+        if not os.path.exists(report):
+            fail("halfclose: child did not write drained byte report")
+        got_text = open(report, "r").read().strip()
+        if got_text != str(len(late)):
+            fail(f"halfclose: child drained {got_text!r} bytes, want {len(late)}")
+        print("OK   halfclose: Accept=yes socketpair delivers response + EOF while stdin drains 128 KiB")
+    finally:
+        if child_sock is not None:
+            child_sock.close()
+        parent_sock.close()
+        if p is not None:
+            p.kill()
+            reap(p)
+        if os.path.exists(report):
+            os.remove(report)
+        if os.path.isdir(d):
+            os.rmdir(d)
+
+
+def run_pipeclose(cmd):
+    p = subprocess.Popen(cmd + ["pipeclose"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    got = bytearray()
+    eof = threading.Event()
+
+    def pump():
+        while True:
+            b = os.read(p.stdout.fileno(), 4096)
+            if not b:
+                eof.set()
+                break
+            got.extend(b)
+
+    t = threading.Thread(target=pump, daemon=True)
+    t.start()
+    try:
+        if not eof.wait(5.0):
+            p.kill()
+            reap(p)
+            fail("pipeclose: pipe reader did not observe EOF within 5 s while child stayed blocked on stdin")
+        if bytes(got) != b"pipe-payload\n":
+            p.kill()
+            reap(p)
+            fail(f"pipeclose: pipe received {bytes(got)!r}, want b'pipe-payload\\n'")
+        # Verify fd 1 stays occupied by /dev/null rather than being left closed for reuse.
+        fd1_path = f"/proc/{p.pid}/fd/1"
+        if os.path.isdir(f"/proc/{p.pid}/fd"):
+            try:
+                target = os.readlink(fd1_path)
+            except FileNotFoundError:
+                p.kill()
+                reap(p)
+                fail("pipeclose: fd 1 was closed instead of redirected to /dev/null (fd reuse hazard)")
+            if target != "/dev/null":
+                p.kill()
+                reap(p)
+                fail(f"pipeclose: fd 1 points to {target!r}, want '/dev/null'")
+        p.stdin.write(b"x")
+        p.stdin.close()
+        t.join(5.0)
+        code, _ = reap(p)
+        if code != 0:
+            fail(f"pipeclose: exit status {code}")
+        print("OK   pipeclose: pipe delivers EOF while alive and redirects fd 1 to /dev/null")
+    except Exception:
+        if p.poll() is None:
+            p.kill()
+            reap(p)
+        raise
+
+
+def run_jvmclose(cmd):
+    r = subprocess.run(cmd + ["jvmclose"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        fail(f"jvmclose: exit status {r.returncode}: {r.stderr.strip()}")
+    if r.stdout.strip() != "ok: io.unsupported_backend":
+        fail(f"jvmclose: stdout was {r.stdout!r}, want 'ok: io.unsupported_backend'")
+    print("OK   jvmclose: JVM returns Err(io.unsupported_backend)")
+
+
 def main():
     argv = sys.argv[1:]
     if "--" not in argv:
         raise SystemExit(__doc__)
     i = argv.index("--")
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["ready", "append", "range", "slurp"])
+    ap.add_argument("mode", choices=["ready", "append", "range", "slurp", "halfclose", "pipeclose", "jvmclose"])
     ap.add_argument("--mb", type=int, default=256)
     ap.add_argument("--max-rss-mb", type=float)
     ap.add_argument("--min-rss-mb", type=float)
@@ -190,6 +312,12 @@ def main():
     elif a.mode in ("append", "slurp"):
         # slurp is the control: the program holds the whole body before it writes
         run_append(cmd, a.mode, a.mb, a.max_rss_mb, a.min_rss_mb, a.expect_fail)
+    elif a.mode == "halfclose":
+        run_halfclose(cmd)
+    elif a.mode == "pipeclose":
+        run_pipeclose(cmd)
+    elif a.mode == "jvmclose":
+        run_jvmclose(cmd)
     else:
         run_range(cmd, a.mb, a.max_rss_mb)
 

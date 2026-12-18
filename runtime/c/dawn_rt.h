@@ -947,6 +947,7 @@ dawn_str *dawn_io_real_path(dawn_str *path); /* realpath(3); faults when absent 
 dawn_bytes *dawn_io_read_stdin(int64_t n); /* short only at end of input */
 dawn_unit dawn_io_write_stdout(const dawn_bytes *b); /* stdio-buffered, like print; no flush */
 dawn_unit dawn_io_flush_stdout(void);
+dawn_adt *dawn_io_close_stdout_write(void); /* Result[Unit, ForeignError]; shutdown(1, SHUT_WR) or pipe dup2(/dev/null) */
 dawn_unit dawn_io_append_bytes(dawn_str *path, const dawn_bytes *content); /* O_APPEND, creates, faults */
 /* up to n bytes from off; short or empty at end of file; negative off/n panics */
 dawn_bytes *dawn_io_read_range(dawn_str *path, int64_t off, int64_t n);

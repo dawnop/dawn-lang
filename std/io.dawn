@@ -420,6 +420,26 @@ pub fn write_stdout(b: Bytes) -> Unit !io = io_write_stdout(b)
 ## without it on the native backend, where stdout is block-buffered.
 pub fn flush_stdout() -> Unit !io = io_flush_stdout()
 
+## Flush standard output and half-close its write direction so a peer sees end
+## of response while standard input remains open for reading (for example a
+## socket-activated `Accept=yes` process sharing one socket on fd 0 and fd 1
+## that needs to drain a refused request body after replying).
+##
+## On the native backend: flushes `stdout`, then calls `shutdown(1, SHUT_WR)`
+## on a socket; treats an already-closed or disconnected peer (`ENOTCONN`,
+## `EPIPE`, `ECONNRESET`, `EBADF`) as `Ok(())`; on a pipe (`S_ISFIFO`) replaces
+## fd 1 with `/dev/null` via `dup2` so the reader sees EOF immediately while
+## fd 1 cannot be reused by a later `open`; on a regular file or character
+## device returns `Ok(())` after flushing. Calling it more than once is
+## idempotent.
+##
+## On the JVM and `wasm32-wasi` backends, half-closing inherited standard
+## output is not available; both return `Err` with `kind` equal to
+## `"io.unsupported_backend"`.
+##
+## Like [`write_stdout`] and [`flush_stdout`], this is not part of [`Console`].
+pub fn close_stdout_write() -> Result[Unit, ForeignError] !io = io_close_stdout_write()
+
 ## Whether at least one byte of standard input can be read right now, waiting
 ## up to `timeout_ms` for one to arrive.
 ##

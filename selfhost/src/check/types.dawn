@@ -5203,6 +5203,12 @@ pub fn builtins() -> Map[String, Sig] = {
     # backend's buffering (64 KiB on native, `PrintStream` on the JVM).
     eff1(bsig("io_write_stdout", [TyBytes], ["b"], TyUnit), EIo),
     eff1(bsig("io_flush_stdout", [], [], TyUnit), EIo),
+    # Flush stdout and half-close its write direction (shutdown(1, SHUT_WR) on
+    # a socket, dup2(/dev/null, 1) on a pipe) so a peer sees EOF while stdin
+    # remains readable. Returns Result[Unit, ForeignError] directly so backends
+    # that cannot half-close inherited stdout (JVM, wasm32-wasi) report a
+    # structured `io.unsupported_backend` kind instead of a flattened fault.
+    eff1(bsig("io_close_stdout_write", [], [], result_ty(TyUnit, foreign_error_ty())), EIo),
     # Append to a file, creating it and its parent directories like
     # `io_write_bytes`; failure faults for std/io to turn into an `Err`. The
     # append is atomic per call on POSIX (`O_APPEND`), which is what lets a
@@ -5415,7 +5421,7 @@ pub fn intrinsics() -> Map[String, Intr] = {
     "write_file", "exit", "exists", "mkdirs", "cwd", "getenv", "read_bytes", "write_bytes",
     "delete", "rename", "temp_dir", "temp_file", "copy_permissions", "is_symlink", "real_path",
     "read_stdin", "stdin_ready", "clock_wall_ns", "clock_mono_ns",
-    "random_bytes", "write_stdout", "flush_stdout", "append_bytes", "read_range", "file_size",
+    "random_bytes", "write_stdout", "flush_stdout", "close_stdout_write", "append_bytes", "read_range", "file_size",
     "disk_total", "disk_free", "sleep_ns"]
   for op in io_in_rt {
     rt_of = map.insert(rt_of, "io_${op}", RtIo)
@@ -6339,7 +6345,7 @@ test "builtin table renders signatures" {
     }
     None -> { assert false }
   }
-  assert map_size2(bs) == 152
+  assert map_size2(bs) == 153
 }
 
 test "the reclaim's failure is a value, under the one name left" {

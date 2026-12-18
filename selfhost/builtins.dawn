@@ -554,6 +554,9 @@ fn io_write_stdout(b: Bytes) -> Unit !io # comptime: rejected
 ## push everything buffered for stdout to the descriptor
 fn io_flush_stdout() -> Unit !io # comptime: rejected
 
+## flush stdout and half-close its write direction (shutdown on a socket, dup2 /dev/null on a pipe)
+fn io_close_stdout_write() -> Result[Unit, ForeignError] !io # comptime: rejected
+
 ## append bytes to a file, creating it and its parents; atomic per call
 fn io_append_bytes(path: String, content: Bytes) -> Unit !io # comptime: rejected
 
