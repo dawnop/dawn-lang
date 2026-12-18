@@ -1,6 +1,47 @@
-# Migrate to web 9
+# Migrate to web 10
 
-The manifest identity is `web9` 9.0.0. Keep the `web` dependency alias and
+The manifest identity is `web10` 10.0.0. Keep the `web` dependency alias and
+imports. Upgrade the web URL/subdir dependency, version, content hash and
+lockfile together. The JVM adapter remains `web_jvm2` 2.0.1; use it from the
+same release tag so its path dependency resolves to the same web package.
+
+`Transport.write(b)` becomes `write(pos, b)` (`fn(Int, Bytes) -> Unit !io`),
+matching `Transport.read(pos, n)` and `BodySource.read(pos, n)`. The server
+writes the response head once at `pos == 0` (always non-empty), and every body,
+chunk frame, and chunked terminator (`0\r\n\r\n`) write follows with `pos > 0`
+advancing by the cumulative wire bytes written by the server before that call.
+`stdio_transport()` ignores `pos`. Every custom `Transport` literal and direct
+`t.write(...)` call must accept/pass both arguments; there is no compatibility
+wrapper.
+
+A pure Dawn response-head wrapper no longer needs external mutable state or C
+FFI to tell the head from body writes:
+
+```dawn
+let wire = stdio_transport()
+Transport {
+  read = wire.read,
+  write = (pos, raw) => wire.write(pos, if pos == 0 { rewrite_head(raw) } else { raw }),
+}
+```
+
+Note that `pos` is the cumulative wire offset produced by `serve_exchange`
+before any wrapper rewrites the bytes: if an outer wrapper changes the head
+length, every downstream wrapper still sees `pos == 0` solely for the head and
+strictly increasing `pos > 0` for all following writes.
+
+## dawnop-site
+
+In a separate upgrade after the formal toolchain release, bump the web identity
+to `web10`, the version to 10.0.0, the URL tag/hash and the lockfile entry,
+keeping the `web` alias and pairing `web_jvm2` from the same tag. Remove the
+`extern c "site_wire_first_write"` declaration and its C implementation in
+`finish.c`, and rewrite `application_transport` to branch directly on
+`pos == 0`. This change does not edit or release dawnop-site.
+
+## Previous migration: web 9
+
+The manifest identity was `web9` 9.0.0. Keep the `web` dependency alias and
 imports. Upgrade the web URL/subdir dependency, version, content hash and
 lockfile together, using a release whose seed supports `Loc` and `caller()`.
 The JVM adapter remains `web_jvm2` 2.0.0; use it from the same release tag

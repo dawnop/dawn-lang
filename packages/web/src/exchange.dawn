@@ -27,11 +27,12 @@
 #     CRLFCRLF so that nothing past it has been taken from the stream. A bigger
 #     read would block on a stream that gives exactly what was asked for
 #     (std/io.read_stdin), and one request per process does not pay for it.
-#   * The transport takes a position. `read(pos, n)` is "up to n bytes of the
-#     request from offset pos"; a real stream ignores pos and gives its next
-#     bytes, a test indexes a Bytes with it. A closure cannot mutate what it
-#     captures, so a fake transport has no other way to be stateful, and
-#     the position is what lets every parser below be a function of its input.
+#   * The transport takes a position on both sides. `read(pos, n)` is "up to n
+#     bytes of the request from offset pos"; `write(pos, b)` is "append b to the
+#     response after pos wire bytes have been written". A real stream ignores
+#     pos; a test indexes a Bytes with it, and a pure Dawn wrapper distinguishes
+#     the single response-head write (`pos == 0`) from body writes (`pos > 0`)
+#     without external mutable state.
 #   * stdout is the wire. Anything this module reports goes to stderr (a guard
 #     that panicked, a stream that ended short), and so should the application:
 #     `middleware.with_logging` prints to stdout, which on this transport is the
@@ -46,9 +47,9 @@ use std/io
 use std/list
 use std/map
 use std/io.{eprintln, with_fs_real, with_env_real, getenv, temp_file, append_bytes, delete, Deleted, NotFound, read_stdin, write_stdout, flush_stdout}
-use types.{Request, Response, response_status, response_content_type, response_headers, response_body, ResponseBody, BodySource, Empty, Text, Binary, Stream, HttpError, ErrorFormat, Handler, Guard, Middleware, RouteMeta, http_error, error_response, default_errors, log_request, escape_field, DEFAULT_MAX_BODY}
+use types.{Request, Response, response_status, response_content_type, response_headers, response_body, ResponseBody, BodySource, Empty, Text, Binary, Stream, HttpError, ErrorFormat, Handler, Guard, Middleware, RouteMeta, http_error, error_response, default_errors, log_request, escape_field, DEFAULT_MAX_BODY, text, binary, streaming}
 use wire.{raw_segs, decode_path_seg, has_dot_segment, parse_query, multimap}
-use router.{Route, Dispatch, Found, NoPath, WrongMethod, dispatch_segs, route_meta, validate_routes}
+use router.{Route, Dispatch, Found, NoPath, WrongMethod, dispatch_segs, route_meta, validate_routes, route_get}
 
 # The head (request line and header lines) may not exceed this many bytes, and
 # may carry this many header lines. They bound memory, not policy: the process
@@ -253,25 +254,30 @@ pub fn pump_report(outcome: PumpOutcome) -> Option[String] =
 ## What an exchange talks through. `read(pos, n)` returns up to `n` bytes of the
 ## request starting at offset `pos` and an empty `Bytes` once the request has
 ## ended: a stream gives its next bytes and ignores `pos`, a test indexes a
-## `Bytes` with it. `write(b)` appends to the response. The process owning the
-## stream does whatever must follow (flush, drain the unread rest of a refused
-## body so the close does not turn into a reset).
+## `Bytes` with it. `write(pos, b)` appends `b` to the response, where `pos` is
+## the cumulative wire byte offset written by the server before this call: the
+## response head is written in one non-empty call at `pos == 0`, and every body
+## or chunk write follows with `pos > 0` advancing by `len(b)`. A stream ignores
+## `pos`; a head-rewriting wrapper branches on `pos == 0` with no mutable state.
+## The process owning the stream does whatever must follow (flush, drain the
+## unread rest of a refused body so the close does not turn into a reset).
 pub type Transport = {
   read: fn(Int, Int) -> Bytes !io,
-  write: fn(Bytes) -> Unit !io,
+  write: fn(Int, Bytes) -> Unit !io,
 }
 
 ## The transport of a process that is handed one accepted connection as stdin
 ## and stdout (systemd `Accept=yes`, inetd): `read` takes the next `n` bytes of
 ## stdin and ignores the position, `write` puts the bytes on stdout and flushes
-## them, so a streamed body reaches the peer piece by piece and the head does
-## not sit in a buffer while the handler works. Stdout is the wire, so nothing
-## else may print there: log to stderr (`with_logging_to_stderr`). The unread
-## rest of stdin after a refused body is the caller's to drain.
+## them (ignoring the position), so a streamed body reaches the peer piece by
+## piece and the head does not sit in a buffer while the handler works. Stdout
+## is the wire, so nothing else may print there: log to stderr
+## (`with_logging_to_stderr`). The unread rest of stdin after a refused body is
+## the caller's to drain.
 pub fn stdio_transport() -> Transport =
   Transport {
     read = (_pos, n) => read_stdin(n),
-    write = b => {
+    write = (_pos, b) => {
       write_stdout(b)
       flush_stdout()
     },
@@ -939,12 +945,16 @@ fn chunk_frame(piece: Bytes) -> Bytes =
   bytes.freeze(bytes.put_bytes(bytes.put_bytes(bytes.put_bytes(bytes.buf(), bytes.utf8(hex_of(len(piece)) ++ "\r\n")), piece), bytes.utf8("\r\n")))
 
 # Move a source to the wire a piece at a time and say how many bytes moved,
-# stopping at the first empty read. `limit` is a stated length: a piece that
-# would carry the total past it is not written, and the pump panics, which
-# `pump_with` classifies (the JDK's fixed-length stream refuses the write the
-# same way). `framed` wraps each piece as a chunk.
-fn copy_to_wire(t: Transport, src: BodySource, limit: Option[Int], framed: Bool) -> Int !io = {
+# stopping at the first empty read. `pos0` is the cumulative wire offset after
+# the response head; `wire_pos` advances by each wire write (`len(out)`) and
+# passes the exact offset to the terminating `"0\r\n\r\n"` chunk on a clean
+# framed EOF (omitted if the read or a write panics). `limit` is a stated
+# length: a piece that would carry the total past it is not written, and the
+# pump panics, which `pump_with` classifies (the JDK's fixed-length stream
+# refuses the write the same way). `framed` wraps each piece as a chunk.
+fn copy_to_wire(t: Transport, pos0: Int, src: BodySource, limit: Option[Int], framed: Bool) -> Int !io = {
   var total = 0
+  var wire_pos = pos0
   var more = true
   while more {
     let piece = src.read(total, READ_CHUNK)
@@ -955,9 +965,14 @@ fn copy_to_wire(t: Transport, src: BodySource, limit: Option[Int], framed: Bool)
         Some(n) -> if total + len(piece) > n { panic("stream is longer than its stated length ${n}") }
         None -> ()
       }
-      t.write(if framed { chunk_frame(piece) } else { piece })
+      let out = if framed { chunk_frame(piece) } else { piece }
+      t.write(wire_pos, out)
+      wire_pos = wire_pos + len(out)
       total = total + len(piece)
     }
+  }
+  if framed {
+    t.write(wire_pos, bytes.utf8("0\r\n\r\n"))
   }
   total
 }
@@ -972,7 +987,9 @@ fn write_response(t: Transport, method: String, http10: Bool, response: Response
   let body = response_body(response)
   let fr = framing(status, body)
   let head_only = method == "HEAD"
-  t.write(head_bytes(status, response_content_type(response), response_headers(response), fr, head_only, http10))
+  let head = head_bytes(status, response_content_type(response), response_headers(response), fr, head_only, http10)
+  let head_len = len(head)
+  t.write(0, head)
   if head_only {
     drop_body(body)
   } else {
@@ -981,21 +998,14 @@ fn write_response(t: Transport, method: String, http10: Bool, response: Response
       Sized(n) ->
         match body {
           Empty -> ()
-          Text(s) -> if n > 0 { t.write(bytes.utf8(s)) }
-          Binary(b) -> if n > 0 { t.write(b) }
-          Stream(s, _) -> report_pump(pump_with(s, Some(n), up => copy_to_wire(t, up, Some(n), false)), log)
+          Text(s) -> if n > 0 { t.write(head_len, bytes.utf8(s)) }
+          Binary(b) -> if n > 0 { t.write(head_len, b) }
+          Stream(s, _) -> report_pump(pump_with(s, Some(n), up => copy_to_wire(t, head_len, up, Some(n), false)), log)
         }
       Chunked ->
         match body {
-          Stream(s, _) -> {
-            let framed = not http10
-            let outcome = pump_with(s, None, up => copy_to_wire(t, up, None, framed))
-            match outcome {
-              Pumped -> if framed { t.write(bytes.utf8("0\r\n\r\n")) }
-              _ -> ()
-            }
-            report_pump(outcome, log)
-          }
+          Stream(s, _) ->
+            report_pump(pump_with(s, None, up => copy_to_wire(t, head_len, up, None, not http10)), log)
           _ -> ()
         }
     }
@@ -1112,7 +1122,7 @@ fn from_bytes(data: Bytes) -> fn(Int, Int) -> Bytes !io =
   (pos, n) => bytes.slice(data, pos, pos + n)
 
 fn fake(s: String) -> Transport =
-  Transport { read = from_bytes(bytes.utf8(s)), write = _b => () }
+  Transport { read = from_bytes(bytes.utf8(s)), write = (_pos, _b) => () }
 
 fn head_of(s: String) -> Result[Head, HttpError] = parse_head(bytes.utf8(s))
 
@@ -1267,7 +1277,7 @@ test "a counted body is read to its length, in pieces if the stream gives them" 
     Err(e) -> { assert e.status == 400 }
   }
   # a stream that hands out one byte at a time is the same body
-  let slow = Transport { read = (pos, _n) => bytes.slice(bytes.utf8("hello world"), pos, pos + 1), write = _b => () }
+  let slow = Transport { read = (pos, _n) => bytes.slice(bytes.utf8("hello world"), pos, pos + 1), write = (_pos, _b) => () }
   assert read_exact(slow, 0, 11) == Ok(bytes.utf8("hello world"))
 }
 
@@ -1416,4 +1426,213 @@ test "a spilled body that ends early, is malformed or crosses the ceiling is ref
   assert spill_outcome("6\r\n world\r\n0\r\n\r\n", ChunkedBody, Some(5)) == Err(413)
   assert spill_outcome("5\r\nhelloXX0\r\n\r\n", ChunkedBody, None) == Err(400)
   assert spill_outcome("5\r\nhel", ChunkedBody, None) == Err(400)
+}
+
+# ---- response write position and pure-Dawn head wrapper tests ----
+
+fn make_scratch(prefix: String) -> String !io = {
+  let dir = with_env_real(() => unwrap_or(getenv("TMPDIR"), "/tmp"))
+  match with_fs_real(() => temp_file(dir, prefix)) {
+    Ok(p) -> p
+    Err(m) -> panic("scratch file failed: ${m.message}")
+  }
+}
+
+fn read_scratch(path: String) -> String !io =
+  with_fs_real(() => match io.read_file(path) {
+    Ok(t) -> t
+    Err(m) -> panic("read scratch failed: ${m.message}")
+  })
+
+fn record_exchange(request: String, run_fn: fn(Transport) -> Unit !io) -> (String, List[String]) !io = {
+  let wire_path = make_scratch("dawn-web-wire-")
+  let log_path = make_scratch("dawn-web-wlog-")
+  let t = Transport {
+    read = from_bytes(bytes.utf8(request)),
+    write = (pos, b) => {
+      let _ = with_fs_real(() => append_bytes(wire_path, b))
+      let _ = with_fs_real(() => append_bytes(log_path, bytes.utf8("${pos}:${len(b)}\n")))
+      ()
+    },
+  }
+  run_fn(t)
+  let wire_out = read_scratch(wire_path)
+  let log_raw = read_scratch(log_path)
+  delete_quietly(wire_path, _l => ())
+  delete_quietly(log_path, _l => ())
+  let entries = list.filter(str.split(log_raw, "\n"), ln => len(ln) > 0)
+  (wire_out, entries)
+}
+
+fn multi_piece_source(pieces: List[String], close_fn: fn() -> Unit !io) -> BodySource =
+  BodySource {
+    read = (pos, _n) => {
+      var off = 0
+      for p in pieces {
+        let b = bytes.utf8(p)
+        if pos == off { return b }
+        off = off + len(b)
+      }
+      bytes.utf8("")
+    },
+    close = close_fn,
+  }
+
+fn inject_header(raw: Bytes, header_line: String) -> Bytes = {
+  let s = bytes.decode_latin1(raw)
+  match str.split_once(s, "\r\n\r\n") {
+    Some((before, after)) -> bytes.utf8(before ++ "\r\n" ++ header_line ++ "\r\n\r\n" ++ after)
+    None -> raw
+  }
+}
+
+fn with_extra_header(inner: Transport, header_line: String) -> Transport =
+  Transport {
+    read = inner.read,
+    write = (pos, raw) => inner.write(pos, if pos == 0 { inject_header(raw, header_line) } else { raw }),
+  }
+
+test "write_response passes exact cumulative wire offsets for text, binary, empty, HEAD, 204 and sized streams" {
+  # Text response: head at 0, body at len(head)
+  let (w_txt, log_txt) = record_exchange("", t => write_response(t, "GET", false, text(200, "hello"), _l => ()))
+  let head_txt = len(w_txt) - 5
+  assert head_txt > 0
+  assert log_txt == ["0:${head_txt}", "${head_txt}:5"]
+  assert str.ends_with(w_txt, "\r\n\r\nhello")
+
+  # Empty text response: only the single head write at 0
+  let (w_empty, log_empty) = record_exchange("", t => write_response(t, "GET", false, text(200, ""), _l => ()))
+  assert log_empty == ["0:${len(w_empty)}"]
+
+  # Binary response: head at 0, body at len(head)
+  let (w_bin, log_bin) = record_exchange("", t => write_response(t, "GET", false, binary(200, "application/octet-stream", bytes.utf8("abcdef")), _l => ()))
+  let head_bin = len(w_bin) - 6
+  assert log_bin == ["0:${head_bin}", "${head_bin}:6"]
+
+  # HEAD and 204 withheld: single head write at 0, no body write
+  let (w_head, log_head) = record_exchange("", t => write_response(t, "HEAD", false, text(200, "hello"), _l => ()))
+  assert log_head == ["0:${len(w_head)}"]
+  let (w_204, log_204) = record_exchange("", t => write_response(t, "GET", false, text(204, "ignored"), _l => ()))
+  assert log_204 == ["0:${len(w_204)}"]
+
+  # Multi-piece sized stream: each piece starts at the exact cumulative wire offset
+  let s = multi_piece_source(["ab", "cde", "fghi"], () => ())
+  let resp = streaming(200, "text/plain", s, length = Some(9))
+  let (w_st, log_st) = record_exchange("", t => write_response(t, "GET", false, resp, _l => ()))
+  let head_st = len(w_st) - 9
+  assert log_st == [
+    "0:${head_st}",
+    "${head_st}:2",
+    "${head_st + 2}:3",
+    "${head_st + 5}:4",
+  ]
+  assert str.ends_with(w_st, "\r\n\r\nabcdefghi")
+}
+
+test "write_response advances wire offset across chunk frames, terminating chunk and HTTP/1.0 unframed streams" {
+  # Multi-piece HTTP/1.1 chunked stream:
+  # "ab" -> "2\r\nab\r\n" (7 bytes)
+  # "hello" -> "5\r\nhello\r\n" (10 bytes)
+  # terminator -> "0\r\n\r\n" (5 bytes)
+  let s1 = multi_piece_source(["ab", "hello"], () => ())
+  let (w_ch, log_ch) = record_exchange("", t => write_response(t, "GET", false, streaming(200, "text/plain", s1), _l => ()))
+  let body_wire = "2\r\nab\r\n5\r\nhello\r\n0\r\n\r\n"
+  let head_ch = len(w_ch) - len(body_wire)
+  assert head_ch > 0
+  assert log_ch == [
+    "0:${head_ch}",
+    "${head_ch}:7",
+    "${head_ch + 7}:10",
+    "${head_ch + 17}:5",
+  ]
+  assert str.ends_with(w_ch, "\r\n\r\n" ++ body_wire)
+
+  # Empty HTTP/1.1 chunked stream: head at 0, terminator at head_len
+  let s_empty = multi_piece_source([], () => ())
+  let (w_ce, log_ce) = record_exchange("", t => write_response(t, "GET", false, streaming(200, "text/plain", s_empty), _l => ()))
+  let head_ce = len(w_ce) - 5
+  assert log_ce == ["0:${head_ce}", "${head_ce}:5"]
+  assert str.ends_with(w_ce, "\r\n\r\n0\r\n\r\n")
+
+  # HTTP/1.0 unframed stream: no Transfer-Encoding, no chunk framing, no terminator
+  let s10 = multi_piece_source(["ab", "hello"], () => ())
+  let (w_10, log_10) = record_exchange("", t => write_response(t, "GET", true, streaming(200, "text/plain", s10), _l => ()))
+  let head_10 = len(w_10) - 7
+  assert not str.contains(w_10, "Transfer-Encoding")
+  assert log_10 == ["0:${head_10}", "${head_10}:2", "${head_10 + 2}:5"]
+  assert str.ends_with(w_10, "\r\n\r\nabhello")
+}
+
+test "a panicking chunked stream omits the terminating chunk and closes the source once" {
+  let close_mark = make_scratch("dawn-web-close-")
+  let err_log = make_scratch("dawn-web-elog-")
+  let failing = BodySource {
+    read = (pos, _n) => if pos == 0 { bytes.utf8("ok") } else { panic("upstream cut") },
+    close = () => {
+      let _ = with_fs_real(() => append_bytes(close_mark, bytes.utf8("C")))
+      ()
+    },
+  }
+  let (wire_out, wlog) = record_exchange("", t =>
+      write_response(t, "GET", false, streaming(200, "text/plain", failing), m => {
+        let _ = with_fs_real(() => append_bytes(err_log, bytes.utf8(m ++ "\n")))
+        ()
+      }))
+  let closed = read_scratch(close_mark)
+  let logged = read_scratch(err_log)
+  delete_quietly(close_mark, _l => ())
+  delete_quietly(err_log, _l => ())
+  # Only head + first chunk "2\r\nok\r\n" (7 bytes); no "0\r\n\r\n"
+  let head_len = len(wire_out) - 7
+  assert wlog == ["0:${head_len}", "${head_len}:7"]
+  assert str.ends_with(wire_out, "\r\n\r\n2\r\nok\r\n")
+  assert not str.contains(wire_out, "0\r\n\r\n")
+  assert closed == "C"
+  assert str.contains(logged, "upstream cut")
+}
+
+test "a pure Dawn head-rewriting Transport wrapper branches on pos == 0 with no mutable state" {
+  let routes = [
+    route_get("/text", _req => Ok(text(200, "body-text"))),
+    route_get("/bin", _req => Ok(binary(200, "application/octet-stream", bytes.utf8("bin-body")))),
+    route_get("/sized", _req => Ok(streaming(200, "text/plain", multi_piece_source(["one-", "two"], () => ()), length = Some(7)))),
+    route_get("/chunked", _req => Ok(streaming(200, "text/plain", multi_piece_source(["hi", " there"], () => ())))),
+    route_get("/empty", _req => Ok(text(204, "ignored"))),
+  ]
+  let cfg = exchange_config()
+  let run_wrapped = (raw_req: String) => record_exchange(raw_req, inner => {
+    let wrapped = with_extra_header(with_extra_header(inner, "X-Inner: yes"), "X-Outer: yes")
+    serve_exchange(cfg, routes, [], wrapped)
+  })
+
+  # Composed wrappers: both inject exactly once into the head, leaving body/chunks untouched
+  let (w_t, _) = run_wrapped("GET /text HTTP/1.1\r\nHost: h\r\n\r\n")
+  assert str.contains(w_t, "\r\nX-Outer: yes\r\nX-Inner: yes\r\n\r\nbody-text")
+  assert len(str.split(w_t, "X-Outer: yes")) == 2
+  assert len(str.split(w_t, "X-Inner: yes")) == 2
+
+  let (w_b, _) = run_wrapped("GET /bin HTTP/1.1\r\nHost: h\r\n\r\n")
+  assert str.contains(w_b, "\r\nX-Outer: yes\r\nX-Inner: yes\r\n\r\nbin-body")
+
+  let (w_s, _) = run_wrapped("GET /sized HTTP/1.1\r\nHost: h\r\n\r\n")
+  assert str.contains(w_s, "\r\nX-Outer: yes\r\nX-Inner: yes\r\n\r\none-two")
+
+  let (w_c, _) = run_wrapped("GET /chunked HTTP/1.1\r\nHost: h\r\n\r\n")
+  assert str.contains(w_c, "\r\nX-Outer: yes\r\nX-Inner: yes\r\n\r\n2\r\nhi\r\n6\r\n there\r\n0\r\n\r\n")
+  assert len(str.split(w_c, "X-Outer: yes")) == 2
+  assert len(str.split(w_c, "X-Inner: yes")) == 2
+
+  let (w_h, log_h) = run_wrapped("HEAD /text HTTP/1.1\r\nHost: h\r\n\r\n")
+  assert len(log_h) == 1
+  assert str.contains(w_h, "\r\nX-Outer: yes\r\nX-Inner: yes\r\n\r\n")
+  assert not str.contains(w_h, "body-text")
+
+  let (w_e, log_e) = run_wrapped("GET /empty HTTP/1.1\r\nHost: h\r\n\r\n")
+  assert len(log_e) == 1
+  assert str.contains(w_e, "HTTP/1.1 204 No Content")
+  assert str.contains(w_e, "\r\nX-Outer: yes\r\nX-Inner: yes\r\n\r\n")
+
+  let (w_404, _) = run_wrapped("GET /missing HTTP/1.1\r\nHost: h\r\n\r\n")
+  assert str.contains(w_404, "HTTP/1.1 404 Not Found")
+  assert str.contains(w_404, "\r\nX-Outer: yes\r\nX-Inner: yes\r\n\r\n")
 }

@@ -1,5 +1,25 @@
 # web changelog
 
+## 10.0.0
+
+- **Breaking:** the package identity is `web10`. `Transport.write(b)` becomes
+  `write(pos, b)` (`fn(Int, Bytes) -> Unit !io`), mirroring `Transport.read(pos, n)`
+  and `BodySource.read(pos, n)`.
+- `write_response` writes the response head in one non-empty call at `pos == 0`,
+  and every subsequent body write, chunk frame write, and chunked terminator
+  (`0\r\n\r\n`) advances `pos` monotonically by the exact cumulative wire bytes
+  written so far. A truncated or panicking chunked stream still omits the
+  terminating chunk.
+- `stdio_transport()` ignores `pos` and keeps byte-identical stdout behavior.
+- Pure Dawn `Transport` wrappers that rewrite or inspect the response head can
+  now branch on `pos == 0` with no external mutable state or C FFI. Note that
+  `pos` is the server's pre-wrapper cumulative wire offset, so even when an
+  outer wrapper changes the head length, downstream wrappers still observe
+  `pos == 0` only on the head and `pos > 0` on all subsequent writes.
+- The JVM adapter remains `web_jvm2` 2.0.1 (no `Transport` dependency); upgrade
+  both from the same release tag and keep dependency aliases `web` and `web_jvm`.
+- See [the migration guide](MIGRATION.md) for the downstream dependency bump.
+
 ## 9.1.0
 
 Added, nothing removed or changed for a caller of 9.0:
@@ -45,7 +65,7 @@ Added, nothing removed or changed for a caller of 9.0:
 - See [the migration guide](MIGRATION.md), including the dawnop-site S7 impact.
 
 Newest first. From 2.0.0 the manifest name carries the major (`web2` ...
-`web9`, the v2-in-name rule); consumers keep `use web/...` through a
+`web10`, the v2-in-name rule); consumers keep `use web/...` through a
 `web = ...` alias. Design background: `docs/web5-design.md`,
 `docs/std-defaults-design.md`, `docs/audit/web-api-v2-design.md` and
 `docs/web-core-split-design.md` (in Chinese).
