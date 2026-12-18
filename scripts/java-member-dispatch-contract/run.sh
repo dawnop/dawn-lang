@@ -35,11 +35,55 @@ fail() {
   exit 1
 }
 
+default_jobs() {
+  python3 - <<'PY'
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+PY
+}
+
+jobs="${DAWN_JAVA_MEMBER_DISPATCH_JOBS:-$(default_jobs)}"
+case "$jobs" in
+  ''|*[!0-9]*|0) fail "invalid DAWN_JAVA_MEMBER_DISPATCH_JOBS: $jobs (must be a positive integer)" ;;
+esac
+
 for command in javac python3; do
   command -v "$command" > /dev/null || fail "missing required command: $command"
 done
 
 "$dawn" --version > /dev/null
+
+# Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
+# with C1/SerialGC for short-lived compiler invocations so concurrent workers
+# do not contend on C2 JIT/G1 threads (emitted bytecode is identical).
+java_bin=""
+use_direct_jar=0
+if [ -z "${DAWN_BIN:-}" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+  java_bin=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn" --version 2>/dev/null || true)
+  if [ -n "$java_bin" ] && [ -x "$java_bin" ]; then
+    use_direct_jar=1
+  fi
+fi
+if [ -z "$java_bin" ]; then
+  java_bin="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+  command -v "$java_bin" > /dev/null || java_bin=java
+fi
+
+builder_cli="$dawn"
+subject_cli="$dawn"
+if [ "$use_direct_jar" -eq 1 ]; then
+  builder_cli="$work/builder-cli"
+  cat > "$builder_cli" <<EOF
+#!/bin/sh
+exec "$java_bin" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" "\$@"
+EOF
+  chmod +x "$builder_cli"
+  subject_cli="$builder_cli"
+fi
 
 classes="$work/classes"
 mkdir -p "$classes"
@@ -127,45 +171,99 @@ assert_lsp_children() {
   return 0
 }
 
+# Run a single named assertion against one toolchain CLI and write any
+# `ASSERT: <sentence>` line(s) to `$out`.
+run_one_assertion() {
+  local cli=$1 label=$2 kind=$3 out=$4
+  : > "$out"
+  case "$kind" in
+    static)
+      assert_runs "$cli" accept/static_call.dawn "$ASSERT_STATIC" "$label-static" --cp "$classes" > "$out" || true
+      ;;
+    instance)
+      assert_runs "$cli" accept/instance_call.dawn "$ASSERT_INSTANCE" "$label-instance" --cp "$classes" > "$out" || true
+      ;;
+    same)
+      assert_runs "$cli" accept/same_name.dawn "$ASSERT_SAME_NAME" "$label-same" --cp "$classes" > "$out" || true
+      ;;
+    read)
+      assert_runs "$cli" accept/member_read.dawn "$ASSERT_READ" "$label-read" --cp "$classes" > "$out" || true
+      ;;
+    qualified)
+      assert_runs "$cli" qualified "$ASSERT_CTOR" "$label-qualified" > "$out" || true
+      ;;
+    reject)
+      reject_diagnostics "$cli" "$label-reject" > "$work/$label-reject.all"
+      {
+        assert_messages "$work/$label-reject.all" "$ASSERT_EXACT" \
+          '`fixture.Syn09` has no static method `upperstatic`' \
+          '`fixture.Syn09` has no static method `LOWERSTATIC`' || true
+        assert_messages "$work/$label-reject.all" "$ASSERT_STATICNESS" \
+          '`fixture.Syn09` has no static method `UpperInstance`' \
+          '`fixture.Syn09` has no method `UpperStatic`' || true
+        assert_messages "$work/$label-reject.all" "$ASSERT_INSTANCE_FIELD" \
+          '`fixture.Syn09` has no static field `inst`' || true
+        assert_messages "$work/$label-reject.all" "$ASSERT_MODULE" \
+          'cannot call a value of type Int' \
+          'module `lib` has no exported value `NOPE`' || true
+      } > "$out"
+      ;;
+    parse)
+      assert_parser_shape "$cli" "$label" > "$out" || true
+      ;;
+    lsp)
+      assert_lsp_children "$cli" "$label" > "$out" || true
+      ;;
+    *)
+      fail "unknown assertion kind: $kind"
+      ;;
+  esac
+}
+
 # The whole public surface, run against one toolchain. Returns the assertion
 # sentences that failed, one per line, so both the real gate and every mutant
 # are judged by the same code.
 run_all_assertions() {
   local cli=$1 label=$2
-  assert_runs "$cli" accept/static_call.dawn "$ASSERT_STATIC" "$label-static" \
-    --cp "$classes" || true
-  assert_runs "$cli" accept/instance_call.dawn "$ASSERT_INSTANCE" "$label-instance" \
-    --cp "$classes" || true
-  assert_runs "$cli" accept/same_name.dawn "$ASSERT_SAME_NAME" "$label-same" \
-    --cp "$classes" || true
-  assert_runs "$cli" accept/member_read.dawn "$ASSERT_READ" "$label-read" \
-    --cp "$classes" || true
-  assert_runs "$cli" qualified "$ASSERT_CTOR" "$label-qualified" || true
-
-  reject_diagnostics "$cli" "$label-reject" > "$work/$label-reject.all"
-  assert_messages "$work/$label-reject.all" "$ASSERT_EXACT" \
-    '`fixture.Syn09` has no static method `upperstatic`' \
-    '`fixture.Syn09` has no static method `LOWERSTATIC`' || true
-  assert_messages "$work/$label-reject.all" "$ASSERT_STATICNESS" \
-    '`fixture.Syn09` has no static method `UpperInstance`' \
-    '`fixture.Syn09` has no method `UpperStatic`' || true
-  assert_messages "$work/$label-reject.all" "$ASSERT_INSTANCE_FIELD" \
-    '`fixture.Syn09` has no static field `inst`' || true
-  assert_messages "$work/$label-reject.all" "$ASSERT_MODULE" \
-    'cannot call a value of type Int' \
-    'module `lib` has no exported value `NOPE`' || true
-
-  assert_parser_shape "$cli" "$label" || true
-  assert_lsp_children "$cli" "$label" || true
+  local adir="$work/assert-$label"
+  mkdir -p "$adir"
+  local k
+  for k in static instance same read qualified reject parse lsp; do
+    run_one_assertion "$cli" "$label" "$k" "$adir/$k.out"
+    cat "$adir/$k.out"
+  done
 }
 
-run_all_assertions "$dawn" subject > "$work/subject.assert"
-if [ -s "$work/subject.assert" ]; then
-  cat "$work/subject.assert" >&2
-  cat "$work"/subject-*.err 2>/dev/null >&2 || true
-  fail "the Java member dispatch does not hold"
+# Build one private mutant compiler JAR and its CLI wrapper.
+build_mutant_cli() {
+  local name=$1
+  local dir="$work/mutant-$name"
+  mkdir -p "$dir"
+  cp -R "$root/selfhost" "$dir/selfhost"
+  cp -R "$root/compiler-plan" "$dir/compiler-plan"
+  ln -s "$root/packages" "$dir/packages"
+  mutate "$name" "$dir/selfhost"
+
+  if ! "$builder_cli" build "$dir/selfhost" -o "$dir/compiler.jar" \
+      > "$dir/build.out" 2>&1; then
+    cat "$dir/build.out" >&2
+    fail "$name mutant did not compile"
+  fi
+
+  printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "%s" "$@"\n' "$java_bin" "$dir/compiler.jar" \
+    > "$dir/cli"
+  chmod +x "$dir/cli"
+}
+
+if [ "$jobs" -le 1 ]; then
+  run_all_assertions "$subject_cli" subject > "$work/subject.assert"
+  if [ -s "$work/subject.assert" ]; then
+    cat "$work/subject.assert" >&2
+    cat "$work"/subject-*.err 2>/dev/null >&2 || true
+    fail "the Java member dispatch does not hold"
+  fi
+  echo "PASS  Java member dispatch: name, call suffix and receiver decide; case does not"
 fi
-echo "PASS  Java member dispatch: name, call suffix and receiver decide; case does not"
 
 # ---- mutants ----------------------------------------------------------------
 
@@ -317,22 +415,7 @@ PY
 check_mutant() {
   local name=$1 owns=$2 keeps=$3
   local dir="$work/mutant-$name"
-  mkdir -p "$dir"
-  cp -R "$root/selfhost" "$dir/selfhost"
-  cp -R "$root/compiler-plan" "$dir/compiler-plan"
-  ln -s "$root/packages" "$dir/packages"
-  mutate "$name" "$dir/selfhost"
-
-  if ! "$dawn" build "$dir/selfhost" -o "$dir/compiler.jar" \
-      > "$dir/build.out" 2>&1; then
-    cat "$dir/build.out" >&2
-    fail "$name mutant did not compile"
-  fi
-
-  printf '#!/bin/sh\nexec java -XX:-UsePerfData -Xss512m -Xmx2g -jar "%s" "$@"\n' "$dir/compiler.jar" \
-    > "$dir/cli"
-  chmod +x "$dir/cli"
-
+  build_mutant_cli "$name"
   run_all_assertions "$dir/cli" "$name" > "$dir/assert"
   if ! grep -Fxq "ASSERT: $owns" "$dir/assert"; then
     cat "$dir/assert" >&2
@@ -345,15 +428,152 @@ check_mutant() {
   echo "PASS  $name compiles, then reds: $owns"
 }
 
-check_mutant drop-dispatch "$ASSERT_STATIC" "$ASSERT_READ"
-check_mutant static-only "$ASSERT_INSTANCE" "$ASSERT_STATIC"
-check_mutant java-first "$ASSERT_CTOR" "$ASSERT_STATIC"
-check_mutant drop-module-guard "$ASSERT_MODULE" "$ASSERT_CTOR"
-check_mutant field-wins "$ASSERT_SAME_NAME" "$ASSERT_STATIC"
-check_mutant case-fold "$ASSERT_EXACT" "$ASSERT_STATIC"
-check_mutant drop-staticness "$ASSERT_STATICNESS" "$ASSERT_STATIC"
-check_mutant bare-member-calls "$ASSERT_READ" "$ASSERT_STATIC"
-check_mutant parser-uppercase-method "$ASSERT_PARSER" "$ASSERT_STATIC"
-check_mutant drop-lsp-children "$ASSERT_LSP" "$ASSERT_STATIC"
+mutant_specs=(
+  "drop-dispatch|$ASSERT_STATIC|$ASSERT_READ"
+  "static-only|$ASSERT_INSTANCE|$ASSERT_STATIC"
+  "java-first|$ASSERT_CTOR|$ASSERT_STATIC"
+  "drop-module-guard|$ASSERT_MODULE|$ASSERT_CTOR"
+  "field-wins|$ASSERT_SAME_NAME|$ASSERT_STATIC"
+  "case-fold|$ASSERT_EXACT|$ASSERT_STATIC"
+  "drop-staticness|$ASSERT_STATICNESS|$ASSERT_STATIC"
+  "bare-member-calls|$ASSERT_READ|$ASSERT_STATIC"
+  "parser-uppercase-method|$ASSERT_PARSER|$ASSERT_STATIC"
+  "drop-lsp-children|$ASSERT_LSP|$ASSERT_STATIC"
+)
+
+if [ "$jobs" -le 1 ]; then
+  for spec in "${mutant_specs[@]}"; do
+    IFS='|' read -r m_name m_owns m_keeps <<< "$spec"
+    check_mutant "$m_name" "$m_owns" "$m_keeps"
+  done
+else
+  # Unified LPT work-stealing pool across all 10 mutant builds plus all 88
+  # independent assertion checks (subject + 10 mutants): heavy mutant builds
+  # launch first, and as builds finish their 8 assertions backfill free slots
+  # immediately via `wait -n` so all workers stay busy with zero wave stalls.
+  declare -A pid_kind=()
+  declare -A pid_name=()
+  pending_builds=()
+  for spec in "${mutant_specs[@]}"; do
+    IFS='|' read -r m_name _ _ <<< "$spec"
+    pending_builds+=("$m_name")
+  done
+  pending_asserts=()
+  mkdir -p "$work/assert-subject"
+  for k in static instance same read qualified reject parse lsp; do
+    pending_asserts+=("subject|$subject_cli|$k")
+  done
+
+  running=0
+  launch_next() {
+    if [ "${#pending_builds[@]}" -gt 0 ]; then
+      local bn="${pending_builds[0]}"
+      pending_builds=("${pending_builds[@]:1}")
+      (
+        set +e
+        build_mutant_cli "$bn" > "$work/build-$bn.out" 2> "$work/build-$bn.err"
+        echo "$?" > "$work/build-$bn.rc"
+      ) &
+      local pid=$!
+      pid_kind[$pid]="build"
+      pid_name[$pid]="$bn"
+      running=$((running + 1))
+      return 0
+    fi
+    if [ "${#pending_asserts[@]}" -gt 0 ]; then
+      local item="${pending_asserts[0]}"
+      pending_asserts=("${pending_asserts[@]:1}")
+      local alabel acli akind
+      IFS='|' read -r alabel acli akind <<< "$item"
+      mkdir -p "$work/assert-$alabel"
+      (
+        set +e
+        run_one_assertion "$acli" "$alabel" "$akind" "$work/assert-$alabel/$akind.out" \
+          2> "$work/assert-$alabel/$akind.err"
+        echo "$?" > "$work/assert-$alabel/$akind.rc"
+      ) &
+      local pid=$!
+      pid_kind[$pid]="assert"
+      pid_name[$pid]="$alabel:$akind"
+      running=$((running + 1))
+      return 0
+    fi
+    return 1
+  }
+
+  reap_one() {
+    local done_pid=""
+    wait -n -p done_pid || true
+    running=$((running - 1))
+    if [ -n "$done_pid" ] && [ "${pid_kind[$done_pid]:-}" = "build" ]; then
+      local bn="${pid_name[$done_pid]}"
+      local brc
+      brc=$(cat "$work/build-$bn.rc" 2>/dev/null || echo 1)
+      if [ "$brc" -eq 0 ]; then
+        local k
+        for k in static instance same read qualified reject parse lsp; do
+          pending_asserts+=("$bn|$work/mutant-$bn/cli|$k")
+        done
+      fi
+    fi
+    if [ -n "$done_pid" ]; then
+      unset 'pid_kind[$done_pid]'
+      unset 'pid_name[$done_pid]'
+    fi
+  }
+
+  while [ "${#pending_builds[@]}" -gt 0 ] || [ "${#pending_asserts[@]}" -gt 0 ] || [ "$running" -gt 0 ]; do
+    while [ "$running" -lt "$jobs" ] && launch_next; do :; done
+    if [ "$running" -gt 0 ]; then
+      reap_one
+    fi
+  done
+
+  # Verify subject first in exact original order.
+  : > "$work/subject.assert"
+  for k in static instance same read qualified reject parse lsp; do
+    rc=$(cat "$work/assert-subject/$k.rc" 2>/dev/null || echo 1)
+    if [ "$rc" -ne 0 ]; then
+      cat "$work/assert-subject/$k.err" >&2 || true
+      exit "$rc"
+    fi
+    cat "$work/assert-subject/$k.out" >> "$work/subject.assert"
+  done
+  if [ -s "$work/subject.assert" ]; then
+    cat "$work/subject.assert" >&2
+    cat "$work"/subject-*.err 2>/dev/null >&2 || true
+    fail "the Java member dispatch does not hold"
+  fi
+  echo "PASS  Java member dispatch: name, call suffix and receiver decide; case does not"
+
+  # Verify each mutant in exact original declaration order.
+  for spec in "${mutant_specs[@]}"; do
+    IFS='|' read -r m_name m_owns m_keeps <<< "$spec"
+    brc=$(cat "$work/build-$m_name.rc" 2>/dev/null || echo 1)
+    if [ "$brc" -ne 0 ]; then
+      cat "$work/build-$m_name.err" >&2 || true
+      exit "$brc"
+    fi
+    dir="$work/mutant-$m_name"
+    : > "$dir/assert"
+    for k in static instance same read qualified reject parse lsp; do
+      rc=$(cat "$work/assert-$m_name/$k.rc" 2>/dev/null || echo 1)
+      if [ "$rc" -ne 0 ]; then
+        cat "$work/assert-$m_name/$k.err" >&2 || true
+        exit "$rc"
+      fi
+      cat "$work/assert-$m_name/$k.out" >> "$dir/assert"
+    done
+    if ! grep -Fxq "ASSERT: $m_owns" "$dir/assert"; then
+      cat "$dir/assert" >&2
+      fail "$m_name mutant did not turn its owning assertion red: $m_owns"
+    fi
+    if grep -Fxq "ASSERT: $m_keeps" "$dir/assert"; then
+      cat "$dir/assert" >&2
+      fail "$m_name mutant also broke the control assertion: $m_keeps"
+    fi
+    echo "PASS  $m_name compiles, then reds: $m_owns"
+  done
+fi
 
 echo "java-member-dispatch-contract: OK"
