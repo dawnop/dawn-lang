@@ -2460,24 +2460,28 @@ pub fn emit_stmt(st: CSt, s: CStmt) -> CSt =
 
 # ---- functions and program ----
 
+## Forward-declaration prototype written into `dawn_prog.h`. C ignores
+## parameter names in prototypes, and omitting the global SSA ids (`vN`) keeps
+## `dawn_prog.h` byte-identical when an unrelated function body shifts later
+## symbol numbers, so split-TU `.o` caches hit unchanged translation units.
 fn fn_signature(f: CFun) -> String = {
   var ps: List[String] = []
   # captures are ordinary leading parameters of the lifted function; only
   # the adapter knows they came from an environment
   for p in f.captures {
-    ps = ps ++ [c_type(p.ty) ++ " " ++ local_name(p.sym)]
+    ps = ps ++ [c_type(p.ty)]
   }
   for p in f.params {
-    ps = ps ++ [c_type(p.ty) ++ " " ++ local_name(p.sym)]
+    ps = ps ++ [c_type(p.ty)]
   }
   # dictionaries are hidden trailing parameters, in bound order
-  for d in f.dicts {
-    ps = ps ++ ["dawn_dict* ${local_name(d.sym)}"]
+  for _d in f.dicts {
+    ps = ps ++ ["dawn_dict*"]
   }
   # effect evidence follows them: an ordinary counted record, so an ordinary
   # parameter of its own C type
   for e in f.evs {
-    ps = ps ++ [c_type(e.ty) ++ " " ++ local_name(e.sym)]
+    ps = ps ++ [c_type(e.ty)]
   }
   let plist = if len(ps) == 0 { "void" } else { join(ps, ", ") }
   c_type(f.ret) ++ " " ++ fn_symbol(f) ++ "(" ++ plist ++ ")"
@@ -2538,6 +2542,19 @@ fn is_lifted(f: CFun) -> Bool = str.starts_with(f.name, "lambda$")
 ## Giving the adapter the lambda's concrete types instead compiles -- C casts
 ## the pointer without complaint -- and then `map` over a `List[Unit]` reads an
 ## `int64_t` return as a pointer. That is the crash show_containers had.
+## Prototype form of `adapter_signature` for `dawn_prog.h`: parameter names are
+## omitted for the same SSA-stability reason as `fn_signature`.
+fn adapter_proto(f: CFun) -> String = {
+  var ps: List[String] = ["dawn_clo*"]
+  for _p in f.params {
+    ps = ps ++ ["void*"]
+  }
+  for _e in f.evs {
+    ps = ps ++ ["void*"]
+  }
+  "void* " ++ adapter_name(f.owner, f.name) ++ "(" ++ join(ps, ", ") ++ ")"
+}
+
 fn adapter_signature(f: CFun) -> String = {
   var ps: List[String] = ["dawn_clo* env"]
   for p in f.params {
@@ -2942,7 +2959,7 @@ fn emit_units(
       if not f.is_test && fn_kept(live, f) {
         st = line(st, fn_signature(f) ++ ";")
         if is_lifted(f) {
-          st = line(st, adapter_signature(f) ++ ";")
+          st = line(st, adapter_proto(f) ++ ";")
         }
       }
     }
@@ -3582,4 +3599,39 @@ test "emitting with --map writes the same C, and without it records nothing" {
   assert map_test_claims(mapped) == [(2, 17, 38), (0, 7, 39)]
   assert mapped.rows[0].first == 0
   assert mapped.rows[0].last == 0
+}
+
+fn proto_test_fun(base_sym: Int) -> CFun =
+  CFun {
+    definition = synthetic_definition("test"),
+    name = "lambda$0",
+    owner = "t",
+    captures = [CParam { sym = base_sym, ty = TyInt, mode = COwned }],
+    params = [CParam { sym = base_sym + 1, ty = TyString, mode = COwned }],
+    dicts = [CParam { sym = base_sym + 2, ty = TyInt, mode = COwned }],
+    evs = [CParam { sym = base_sym + 3, ty = TyUnit, mode = COwned }],
+    ret = TyInt,
+    body = CInt(0),
+    is_test = false,
+    impl_of = None,
+    default_of = None,
+    origin = ""
+  }
+
+test "C prototypes omit SSA parameter names so header bytes stay stable" {
+  let f1 = proto_test_fun(10)
+  let f2 = proto_test_fun(1740)
+  # Forward declarations stay identical even when unrelated body edits shift SSA ids.
+  assert fn_signature(f1) == "int64_t dawn_t__lambda_30(int64_t, dawn_str*, dawn_dict*, dawn_unit)"
+  assert fn_signature(f1) == fn_signature(f2)
+  assert adapter_proto(f1) == "void* dawn_t__lambda_30__clo(dawn_clo*, void*, void*)"
+  assert adapter_proto(f1) == adapter_proto(f2)
+  # Definitions keep their named parameters (and pN shadows when owned).
+  assert fn_signature_def(f1, set.insert(set.empty(), 11)) ==
+    "int64_t dawn_t__lambda_30(int64_t v10, dawn_str* p11, dawn_dict* v12, dawn_unit v13)"
+  assert adapter_signature(f1) ==
+    "void* dawn_t__lambda_30__clo(dawn_clo* env, void* v11, void* v13)"
+  # Zero-parameter prototypes keep C's explicit `(void)`.
+  let empty_f = CFun { ..f1, captures = [], params = [], dicts = [], evs = [] }
+  assert fn_signature(empty_f) == "int64_t dawn_t__lambda_30(void)"
 }
