@@ -4,6 +4,9 @@
 
 - Remove contextual keyword highlighting for handler-arm `origin` clauses,
   which Dawn v0.107.0 removes. `origin` is an ordinary identifier again.
+- Cover qualified record literals (`m.T { f = 1 }`, `m.T { ..base, f = 1 }`)
+  in the TextMate scope corpus, aligning with companion `*.test.dawn` files
+  and server-side qualified member completion.
 - Update source-checkout setup for the native default chain. Document an
   explicit `DAWN_SEED_CHAIN=jar` wrapper for JVM features and Java-aware
   language-server sessions, alongside direct release JAR configuration.
