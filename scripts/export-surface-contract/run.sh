@@ -30,7 +30,6 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/export-surface-contract.XXXXXX")
 task_tmp="$work"
 java_cmd=java
 head_jar=
-selfhost_cp=
 jobs=1
 head_jvm_opts=(-XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Dsun.zip.disableMemoryMapping=true)
 mutant_jvm_opts=(-XX:-UsePerfData -Xss512m -Xmx1536m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Dsun.zip.disableMemoryMapping=true)
@@ -97,18 +96,6 @@ warm_compiler() {
     [ -n "$resolved" ] || fail "could not resolve launcher java"
     java_cmd=$resolved
     head_jar="$root/build/dawn-selfhost.jar"
-    selfhost_cp=""
-    if [ -d "$root/build/lib" ]; then
-      local j
-      for j in "$root/build/lib"/*.jar; do
-        [ -f "$j" ] || continue
-        if [ -z "$selfhost_cp" ]; then
-          selfhost_cp="$j"
-        else
-          selfhost_cp="${selfhost_cp}:$j"
-        fi
-      done
-    fi
     if [ -z "${DAWN_STD:-}" ] && [ -d "$root/std" ]; then
       export DAWN_STD="$root/std"
     fi
@@ -251,7 +238,12 @@ refuse_std_break() {
 # only caller that must run before the fixture contract does.
 
 build_mutant() {
-  local mutation=$1 dir="$work/$mutation"
+  # Bind `mutation` in its own `local` statement before expanding `$work/$mutation`:
+  # Bash expands all arguments of a single `local` command before assigning any of
+  # them, so `local mutation=$1 dir="$work/$mutation"` reads any outer `mutation`
+  # value instead of `$1` and collapses every parallel worker into one directory.
+  local mutation=$1
+  local dir="$work/$mutation"
   mkdir -p "$dir"
   cp -R "$root/selfhost" "$dir/selfhost"
   rm -rf "$dir/selfhost/build" "$dir/selfhost/.dawn"
@@ -271,23 +263,17 @@ build_mutant() {
   local tmp_jar="$dir/compiler.tmp.jar"
   local jtmp="$task_tmp/jtmp"
   mkdir -p "$jtmp"
-  if [ -n "$selfhost_cp" ] && [ -n "$head_jar" ] && [ "$dawn" = "$default_dawn" ]; then
-    # Reuse the warmed build/lib java-deps directly so `dawn build` does not
-    # re-exec a second JVM per worker or contend on the Coursier cache.
-    if ! DAWN_SELFHOST_CP="$selfhost_cp" \
-         run_dawn "$dawn" build "$dir/selfhost" -o "$tmp_jar" > "$dir/build.out" 2>&1; then
-      cat "$dir/build.out" >&2
-      fail "$mutation mutant did not compile"
-    fi
-  else
-    # Scope C1-only JDK_JAVA_OPTIONS to `dawn build` (which re-execs a child JVM
-    # for selfhost's ASM deps) so short-lived parallel compiler builds avoid 4x C2
-    # JIT contention without emitting JVM stderr notes into `dawn doc` JSON output.
-    if ! JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:--XX:TieredStopAtLevel=1}" \
-         run_dawn "$dawn" build "$dir/selfhost" -o "$tmp_jar" > "$dir/build.out" 2>&1; then
-      cat "$dir/build.out" >&2
-      fail "$mutation mutant did not compile"
-    fi
+  rm -f "$tmp_jar"
+  # `build/dawn-selfhost.jar` already vendors ASM and the Coursier interface
+  # (bin/dawn builds with --vendor and emits no build/lib directory). Setting
+  # DAWN_SELFHOST_CP="" skips `maybe_with_deps` so parallel mutant builds never
+  # contend on Coursier or re-exec a second JVM per worker, and vendoring both
+  # packages directly keeps every mutant JAR self-contained with zero lib/ copy.
+  if ! DAWN_SELFHOST_CP="" \
+       run_dawn "$dawn" build "$dir/selfhost" -o "$tmp_jar" --std "$root/std" \
+       --vendor org/objectweb/asm --vendor coursierapi > "$dir/build.out" 2>&1; then
+    cat "$dir/build.out" >&2
+    fail "$mutation mutant did not compile"
   fi
   if ! python3 -c 'import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as zf:
@@ -296,6 +282,8 @@ for req in ("META-INF/MANIFEST.MF", "main.class", "driver/analyze.class"):
     if req not in names:
         raise SystemExit(f"missing {req} in {sys.argv[1]}")
 ' "$tmp_jar" > "$dir/zipcheck.out" 2>&1; then
+    ls -la "$tmp_jar" >&2 2>/dev/null || true
+    cat "$dir/build.out" >&2
     cat "$dir/zipcheck.out" >&2
     fail "$mutation mutant jar is incomplete"
   fi
@@ -406,11 +394,30 @@ EOF
     fail "self-test: orphan grandchild pid $gc_pid survived parallel worker failure"
   fi
   echo "PASS  parallel worker failure reaps sibling process groups with zero orphans"
+  # Negative control 3: a stale global `mutation` variable must never hijack
+  # `build_mutant`'s work directory (Bash expands all arguments of a single
+  # `local` statement before binding any of them).
+  rm -rf "$work/$mutation" "$work/stale-global-dir"
+  if (
+    mutation=stale-global-dir
+    build_mutant "surface-after-bodies"
+  ) > "$out" 2>&1; then
+    cat "$out" >&2
+    fail "self-test: drifted mutant built under stale global mutation guard"
+  fi
+  if [ -e "$work/stale-global-dir" ]; then
+    fail "self-test: build_mutant wrote into stale global directory instead of its argument"
+  fi
+  if [ ! -d "$work/surface-after-bodies" ]; then
+    fail "self-test: build_mutant did not create its own per-mutant directory"
+  fi
+  rm -rf "$work/surface-after-bodies"
+  echo "PASS  build_mutant isolates per-mutant directories despite a stale global mutation variable"
 }
 
 if [ -n "$self_test_only" ]; then
   self_test
-  echo "OK: 2 negative controls over the harness itself"
+  echo "OK: 3 negative controls over the harness itself"
   exit 0
 fi
 
@@ -1013,16 +1020,16 @@ run_mutant_task() {
 
 n=0
 selected_mutants=()
-for mutation in "${mutants[@]}"; do
+for sched_mutation in "${mutants[@]}"; do
   if [ -n "$only" ]; then
-    if [ "$mutation" = "$only" ]; then
-      selected_mutants+=("$mutation")
+    if [ "$sched_mutation" = "$only" ]; then
+      selected_mutants+=("$sched_mutation")
     fi
     n=$((n + 1))
     continue
   fi
   if [ $(( n % shard_n )) -eq $(( shard_i - 1 )) ]; then
-    selected_mutants+=("$mutation")
+    selected_mutants+=("$sched_mutation")
   fi
   n=$((n + 1))
 done
