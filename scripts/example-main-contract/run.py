@@ -287,14 +287,43 @@ def resolve_dawn_runner() -> tuple[list[str] | None, dict[str, str] | None]:
     ], run_env
 
 
+def is_jvm_only_target(target: str) -> bool:
+    path = ROOT / target
+    if path.is_file():
+        return "use java" in path.read_text(encoding="utf-8", errors="ignore")
+    if path.is_dir():
+        manifest = path / "dawn.toml"
+        if manifest.is_file() and "[java-deps]" in manifest.read_text(encoding="utf-8", errors="ignore"):
+            return True
+        for src in path.rglob("*.dawn"):
+            if "use java" in src.read_text(encoding="utf-8", errors="ignore"):
+                return True
+    return False
+
+
+def verify_native_refusal(dawnc: str, target: str) -> list[str]:
+    proc = subprocess.run(
+        [dawnc, "check", "--std", str(ROOT / "std"), target],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=TIMEOUT_SECONDS,
+    )
+    if proc.returncode == 0:
+        return [f"expected native dawnc check to refuse jvm-only target {target}, got exit 0"]
+    return []
+
+
 def run_case(
     target: str,
     case: dict[str, Any],
     cmd_prefix: list[str] | None = None,
     run_env: dict[str, str] | None = None,
+    native_flags: list[str] | None = None,
 ) -> list[str]:
     if cmd_prefix:
-        command = [*cmd_prefix, "run", target]
+        command = [*cmd_prefix, "run", *(native_flags or []), target]
     else:
         command = [str(ROOT / "bin" / "dawn"), "run", target]
     if case["argv"]:
@@ -355,11 +384,43 @@ def main() -> int:
     # it, and the stale pin in registry.json still red CI a day later).
     argv = sys.argv[1:]
     only: str | None = None
-    if argv:
-        if len(argv) == 2 and argv[0] == "--target":
-            only = argv[1]
+    dawnc_arg: str | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--target":
+            if i + 1 >= len(argv) or only is not None:
+                print("usage: run.py [--target examples/<group>/<unit>] [--dawnc <path>]", file=sys.stderr)
+                return 2
+            only = argv[i + 1]
+            i += 2
+        elif arg == "--dawnc":
+            if i + 1 >= len(argv) or dawnc_arg is not None:
+                print("usage: run.py [--target examples/<group>/<unit>] [--dawnc <path>]", file=sys.stderr)
+                return 2
+            dawnc_arg = argv[i + 1]
+            i += 2
+        elif arg.startswith("--dawnc="):
+            if dawnc_arg is not None:
+                print("usage: run.py [--target examples/<group>/<unit>] [--dawnc <path>]", file=sys.stderr)
+                return 2
+            dawnc_arg = arg.split("=", 1)[1]
+            i += 1
         else:
-            print("usage: run.py [--target examples/<group>/<unit>]", file=sys.stderr)
+            print("usage: run.py [--target examples/<group>/<unit>] [--dawnc <path>]", file=sys.stderr)
+            return 2
+
+    dawnc: str | None = None
+    dawnc_raw = dawnc_arg if dawnc_arg is not None else os.environ.get("DAWNC_BIN")
+    if dawnc_raw is not None:
+        scripts_dir = str(Path(__file__).resolve().parents[1])
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from native_driver_contract import verify_native_dawnc
+        try:
+            dawnc, _ = verify_native_dawnc(dawnc_raw)
+        except ValueError as err:
+            print(f"example-main-contract: {err}", file=sys.stderr)
             return 2
 
     try:
@@ -385,12 +446,35 @@ def main() -> int:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
 
-    cmd_prefix, run_env = resolve_dawn_runner()
+    native_flags: list[str] | None = None
+    if dawnc is not None:
+        cmd_prefix = [dawnc]
+        run_env = os.environ.copy()
+        run_env.pop("DAWN_SEED_CHAIN", None)
+        if not run_env.get("DAWN_STD") and (ROOT / "std").is_dir():
+            run_env["DAWN_STD"] = str(ROOT / "std")
+        native_flags = ["-O0", "--std", str(ROOT / "std")]
+    else:
+        cmd_prefix, run_env = resolve_dawn_runner()
+
+    jvm_only_targets: set[str] = set()
+    if dawnc is not None:
+        for target in registered:
+            if is_jvm_only_target(target):
+                jvm_only_targets.add(target)
 
     def execute(item: tuple[str, dict[str, Any]]) -> list[str]:
         target, case = item
         try:
-            return run_case(target, case, cmd_prefix=cmd_prefix, run_env=run_env)
+            if dawnc is not None and target in jvm_only_targets:
+                return verify_native_refusal(dawnc, target)
+            return run_case(
+                target,
+                case,
+                cmd_prefix=cmd_prefix,
+                run_env=run_env,
+                native_flags=native_flags,
+            )
         except OSError as error:
             return [f"could not start dawn: {error}"]
 
@@ -401,9 +485,14 @@ def main() -> int:
             results = list(pool.map(execute, all_items))
 
     failures = 0
+    skipped = 0
     cases = len(all_items)
     for (target, case), problems in zip(all_items, results):
         label = f"{target} :: {case['name']}"
+        if dawnc is not None and target in jvm_only_targets and not problems:
+            skipped += 1
+            print(f"SKIP {label} (jvm-only use-java; native check refusal verified)")
+            continue
         print(f"== {label}")
         if problems:
             failures += 1
@@ -413,7 +502,13 @@ def main() -> int:
     if failures:
         print(f"FAIL: {failures}/{cases} example main contract(s) failed", file=sys.stderr)
         return 1
-    if only is None:
+    if dawnc is not None:
+        ran = cases - skipped
+        print(
+            f"OK: {ran} native case(s) matched stdout, stderr, and exit exactly "
+            f"({skipped} jvm-only use-java case(s) refusal-verified under --dawnc)"
+        )
+    elif only is None:
         print(
             f"OK: {cases} case(s) cover {len(discovered)} gallery unit(s); "
             "stdout, stderr, and exit matched exactly"

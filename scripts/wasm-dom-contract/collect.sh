@@ -34,13 +34,51 @@ export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/wasm-dom-contract"
+# shellcheck source=scripts/native_driver_contract.sh
+. "$root/scripts/native_driver_contract.sh"
+
+dawnc=""
+dawnc_requested=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] || { echo "error: --dawnc requires a path" >&2; exit 2; }
+      dawnc="$2"
+      dawnc_requested=1
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      dawnc_requested=1
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--dawnc <path>]" >&2
+      exit 2
+      ;;
+  esac
+done
+if [ "$dawnc_requested" -eq 0 ] && [ "${DAWNC_BIN+x}" = x ]; then
+  dawnc="$DAWNC_BIN"
+  dawnc_requested=1
+fi
+if [ "$dawnc_requested" -eq 1 ]; then
+  if [ -z "$dawnc" ]; then
+    echo "error: --dawnc/DAWNC_BIN requires a non-empty path" >&2
+    exit 2
+  fi
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")" || exit $?
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-dawn="${DAWN_BIN:-$root/bin/dawn}"
-if [ ! -x "$dawn" ]; then
-  echo "MISSING: $dawn is not executable (this leg compiles Dawn, not wasm)." >&2
-  exit 1
+if [ -z "$dawnc" ]; then
+  dawn="${DAWN_BIN:-$root/bin/dawn}"
+  if [ ! -x "$dawn" ]; then
+    echo "MISSING: $dawn is not executable (this leg compiles Dawn, not wasm)." >&2
+    exit 1
+  fi
 fi
 
 detect_jobs() {
@@ -68,19 +106,26 @@ jobs="$(detect_jobs)"
 
 # Warm bin/dawn once and reuse its exact java + built JAR directly across
 # parallel test workers to skip repeated SHA-256 stamps and C2 warmup.
-dawn_cmd=("$dawn")
-if [ "$dawn" = "$root/bin/dawn" ]; then
-  if [ -n "${DAWN_WASM_DOM_JAVA:-}" ] && [ -n "${DAWN_WASM_DOM_SJAR:-}" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
-    java_bin="$DAWN_WASM_DOM_JAVA"
-    sjar="$DAWN_WASM_DOM_SJAR"
-  else
-    "$dawn" --version >/dev/null || exit 1
-    java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")" || exit 1
-    sjar="$root/build/dawn-selfhost.jar"
-  fi
-  if [ -n "$java_bin" ] && [ -f "$sjar" ]; then
-    export DAWN_STD="${DAWN_STD:-$root/std}"
-    dawn_cmd=("$java_bin" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$sjar")
+if [ -n "$dawnc" ]; then
+  export DAWN_STD="${DAWN_STD:-$root/std}"
+  dawn_cmd=("$dawnc")
+  dawn_test_flags=(-O0 --std "$root/std")
+else
+  dawn_cmd=("$dawn")
+  dawn_test_flags=()
+  if [ "$dawn" = "$root/bin/dawn" ]; then
+    if [ -n "${DAWN_WASM_DOM_JAVA:-}" ] && [ -n "${DAWN_WASM_DOM_SJAR:-}" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
+      java_bin="$DAWN_WASM_DOM_JAVA"
+      sjar="$DAWN_WASM_DOM_SJAR"
+    else
+      "$dawn" --version >/dev/null || exit 1
+      java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")" || exit 1
+      sjar="$root/build/dawn-selfhost.jar"
+    fi
+    if [ -n "$java_bin" ] && [ -f "$sjar" ]; then
+      export DAWN_STD="${DAWN_STD:-$root/std}"
+      dawn_cmd=("$java_bin" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$sjar")
+    fi
   fi
 fi
 
@@ -167,7 +212,7 @@ prod=(
 run_base() {
   local fixture="$work/base"
   plant "$fixture"
-  if "${dawn_cmd[@]}" test "$fixture" >"$work/base.txt" 2>&1; then
+  if "${dawn_cmd[@]}" test "${dawn_test_flags[@]}" "$fixture" >"$work/base.txt" 2>&1; then
     printf '0\n' >"$work/base.status"
   else
     printf '1\n' >"$work/base.status"
@@ -184,7 +229,7 @@ run_fixture_mutant() { # <name> <sed-prog>
     printf 'not-applied\n' >"$work/$name.status"
     return
   fi
-  if "${dawn_cmd[@]}" test "$tree" >"$work/$name.txt" 2>&1; then
+  if "${dawn_cmd[@]}" test "${dawn_test_flags[@]}" "$tree" >"$work/$name.txt" 2>&1; then
     printf 'survived\n' >"$work/$name.status"
   else
     printf 'killed\n' >"$work/$name.status"
@@ -194,7 +239,7 @@ run_fixture_mutant() { # <name> <sed-prog>
 run_search_base() {
   local search_base="$work/search-base"
   plant_search "$search_base"
-  if "${dawn_cmd[@]}" test "$search_base/examples/projects/tea_dom_search" >"$work/search.txt" 2>&1; then
+  if "${dawn_cmd[@]}" test "${dawn_test_flags[@]}" "$search_base/examples/projects/tea_dom_search" >"$work/search.txt" 2>&1; then
     printf '0\n' >"$work/search.status"
   else
     printf '1\n' >"$work/search.status"
@@ -211,7 +256,7 @@ run_prod_mutant() { # <name> <sed-prog>
     printf 'not-applied\n' >"$work/$name.status"
     return
   fi
-  if "${dawn_cmd[@]}" test "$tree/examples/projects/tea_dom_search" >"$work/$name.txt" 2>&1; then
+  if "${dawn_cmd[@]}" test "${dawn_test_flags[@]}" "$tree/examples/projects/tea_dom_search" >"$work/$name.txt" 2>&1; then
     printf 'survived\n' >"$work/$name.status"
   else
     printf 'killed\n' >"$work/$name.status"

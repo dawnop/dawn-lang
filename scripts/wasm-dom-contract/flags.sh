@@ -35,6 +35,42 @@ export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/wasm-dom-contract"
+# shellcheck source=scripts/native_driver_contract.sh
+. "$root/scripts/native_driver_contract.sh"
+
+dawnc=""
+dawnc_requested=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] || { echo "error: --dawnc requires a path" >&2; exit 2; }
+      dawnc="$2"
+      dawnc_requested=1
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      dawnc_requested=1
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--dawnc <path>]" >&2
+      exit 2
+      ;;
+  esac
+done
+if [ "$dawnc_requested" -eq 0 ] && [ "${DAWNC_BIN+x}" = x ]; then
+  dawnc="$DAWNC_BIN"
+  dawnc_requested=1
+fi
+if [ "$dawnc_requested" -eq 1 ]; then
+  if [ -z "$dawnc" ]; then
+    echo "error: --dawnc/DAWNC_BIN requires a non-empty path" >&2
+    exit 2
+  fi
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")" || exit $?
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
@@ -42,10 +78,12 @@ if ! command -v node >/dev/null; then
   echo "MISSING: node is not on PATH (it is the bridge's runtime)." >&2
   exit 1
 fi
-dawn="${DAWN_BIN:-$root/bin/dawn}"
-if [ ! -x "$dawn" ]; then
-  echo "MISSING: $dawn is not executable (the guest leg compiles Dawn)." >&2
-  exit 1
+if [ -z "$dawnc" ]; then
+  dawn="${DAWN_BIN:-$root/bin/dawn}"
+  if [ ! -x "$dawn" ]; then
+    echo "MISSING: $dawn is not executable (the guest leg compiles Dawn)." >&2
+    exit 1
+  fi
 fi
 
 detect_jobs() {
@@ -71,19 +109,26 @@ detect_jobs() {
 
 jobs="$(detect_jobs)"
 
-dawn_cmd=("$dawn")
-if [ "$dawn" = "$root/bin/dawn" ]; then
-  if [ -n "${DAWN_WASM_DOM_JAVA:-}" ] && [ -n "${DAWN_WASM_DOM_SJAR:-}" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
-    java_bin="$DAWN_WASM_DOM_JAVA"
-    sjar="$DAWN_WASM_DOM_SJAR"
-  else
-    "$dawn" --version >/dev/null || exit 1
-    java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")" || exit 1
-    sjar="$root/build/dawn-selfhost.jar"
-  fi
-  if [ -n "$java_bin" ] && [ -f "$sjar" ]; then
-    export DAWN_STD="${DAWN_STD:-$root/std}"
-    dawn_cmd=("$java_bin" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$sjar")
+if [ -n "$dawnc" ]; then
+  export DAWN_STD="${DAWN_STD:-$root/std}"
+  dawn_cmd=("$dawnc")
+  dawn_run_flags=(-O0 --std "$root/std")
+else
+  dawn_cmd=("$dawn")
+  dawn_run_flags=()
+  if [ "$dawn" = "$root/bin/dawn" ]; then
+    if [ -n "${DAWN_WASM_DOM_JAVA:-}" ] && [ -n "${DAWN_WASM_DOM_SJAR:-}" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
+      java_bin="$DAWN_WASM_DOM_JAVA"
+      sjar="$DAWN_WASM_DOM_SJAR"
+    else
+      "$dawn" --version >/dev/null || exit 1
+      java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")" || exit 1
+      sjar="$root/build/dawn-selfhost.jar"
+    fi
+    if [ -n "$java_bin" ] && [ -f "$sjar" ]; then
+      export DAWN_STD="${DAWN_STD:-$root/std}"
+      dawn_cmd=("$java_bin" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$sjar")
+    fi
   fi
 fi
 
@@ -187,7 +232,7 @@ run_host_mutant() { # <name>
 run_guest_base() {
   local tree="$work/base"
   plant_guest "$tree"
-  if "${dawn_cmd[@]}" run "$tree/examples/projects/tea_dom_flags" \
+  if "${dawn_cmd[@]}" run "${dawn_run_flags[@]}" "$tree/examples/projects/tea_dom_flags" \
     <"$work/stdin.txt" >"$work/guest-actual.txt" 2>/dev/null &&
     cmp -s "$work/guest-actual.txt" "$work/expected.txt"; then
     printf '0\n' >"$work/guest-base.status"
@@ -204,7 +249,7 @@ run_guest_mutant() { # <name>
     printf '%s\n' "$reason" >"$work/$name.reason"
     return
   fi
-  if "${dawn_cmd[@]}" run "$tree/examples/projects/tea_dom_flags" \
+  if "${dawn_cmd[@]}" run "${dawn_run_flags[@]}" "$tree/examples/projects/tea_dom_flags" \
     <"$work/stdin.txt" >"$work/$name-actual.txt" 2>/dev/null &&
     cmp -s "$work/$name-actual.txt" "$work/expected.txt"; then
     printf 'survived\n' >"$work/$name.status"

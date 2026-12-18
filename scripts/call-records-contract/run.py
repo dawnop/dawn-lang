@@ -46,6 +46,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+_SCRIPTS_DIR = str(HERE.parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from native_driver_contract import verify_native_dawnc
 
 # Author helpers whose hand-written marks put the calls in their bodies among
 # the kernel's rows (see the module doc). Only `--baseline` folds them.
@@ -203,12 +208,15 @@ def build_variant(work, variant, main_src, tree, prog_patch=True, dev_source=Non
     return proj
 
 
-def run_project(proj, label, native=None, tree=None):
+def run_project(proj, label, native=None, tree=None, opt_zero=False):
     """Run a recording project with the tree's own toolchain: a pre-deletion
     baseline needs the compiler of its day (its `staged_for` has no `at`)."""
     env = dict(os.environ)
     home = tree.root if tree else ROOT
-    exe = [native, "run"] if native else [str(home / "bin" / "dawn"), "run"]
+    if native:
+        exe = [native, "run"] + (["-O0"] if opt_zero else []) + ["--std", str(home / "std")]
+    else:
+        exe = [str(home / "bin" / "dawn"), "run"]
     r = subprocess.run(exe + [str(proj)], capture_output=True, text=True, cwd=home, env=env)
     if r.returncode != 0:
         fail("%s did not run:\n%s" % (label, (r.stderr or r.stdout)[-3000:]))
@@ -351,11 +359,15 @@ CASES = HERE / "cases"
 REJECT = HERE / "reject"
 
 
-def run_cases(native=None):
+def run_cases(native=None, native_only=False):
     """The transcript cases and the refusals; on the JVM, and again natively
-    when a native driver is given. Returns the problem list."""
+    when a native driver is given (or natively only under --dawnc). Returns the
+    problem list."""
     problems = []
-    exe = [native, "run"] if native else [str(ROOT / "bin" / "dawn"), "run"]
+    if native:
+        exe = [native, "run", "-O0", "--std", str(ROOT / "std")] if native_only else [native, "run"]
+    else:
+        exe = [str(ROOT / "bin" / "dawn"), "run"]
     r = subprocess.run(exe + [str(CASES / "records.dawn")], capture_output=True, text=True, cwd=ROOT)
     want = (CASES / "records.expected").read_text()
     if r.returncode != 0:
@@ -365,9 +377,10 @@ def run_cases(native=None):
         first = next((i for i, (a, b) in enumerate(zip(got, exp)) if a != b), min(len(got), len(exp)))
         problems.append(("cases/records.dawn", "transcript differs at line %d: got %r, want %r" % (
             first + 1, got[first] if first < len(got) else None, exp[first] if first < len(exp) else None)))
+    check_cmd = [native, "check", "--std", str(ROOT / "std")] if (native and native_only) else [str(ROOT / "bin" / "dawn"), "check"]
     for f in sorted(REJECT.glob("*.dawn")):
         expect = f.read_text().splitlines()[0].split("# expect: ", 1)[1]
-        r = subprocess.run([str(ROOT / "bin" / "dawn"), "check", str(f)], capture_output=True, text=True, cwd=ROOT)
+        r = subprocess.run(check_cmd + [str(f)], capture_output=True, text=True, cwd=ROOT)
         if r.returncode == 0 or expect not in (r.stdout + r.stderr):
             problems.append(("reject/" + f.name, "expected a refusal containing %r, got exit %d: %s" % (
                 expect, r.returncode, (r.stdout + r.stderr)[:300])))
@@ -377,6 +390,7 @@ def run_cases(native=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--samples", action="store_true", help="the Playground vadd and flash_attn samples instead of the golden kernels")
+    ap.add_argument("--dawnc", help="run purely on a verified native dawnc binary with zero JVM calls (or set DAWNC_BIN)")
     ap.add_argument("--native", help="a native driver (dawnc): run the tree on it too and require the same tables")
     ap.add_argument("--no-cases", action="store_true", help="skip the transcript cases and refusals")
     ap.add_argument("--native-build", action="store_true", help="build this tree's native driver first and use it as --native")
@@ -389,14 +403,29 @@ def main():
     ap.add_argument("--kernel-edit", nargs=2, metavar=("OLD", "NEW"), help="replace one occurrence of OLD by NEW in the kernels' source (negative controls)")
     ap.add_argument("--dump", help="write the parsed table here as text")
     args = ap.parse_args()
+    dawnc = None
+    explicit_mode = bool(args.native or args.native_build or args.baseline)
+    if args.dawnc is not None and explicit_mode:
+        print("call-records-contract: --dawnc cannot be combined with --native, --native-build, or --baseline", file=sys.stderr)
+        return 2
+    dawnc_raw = args.dawnc if args.dawnc is not None else (None if explicit_mode else os.environ.get("DAWNC_BIN"))
+    if dawnc_raw is not None:
+        try:
+            dawnc, _ = verify_native_dawnc(dawnc_raw)
+        except ValueError as err:
+            print(f"call-records-contract: {err}", file=sys.stderr)
+            return 2
     work = Path(args.keep) if args.keep else Path(tempfile.mkdtemp(prefix="call-records."))
     work.mkdir(parents=True, exist_ok=True)
     if args.native_build:
         args.native = build_native(work)
     if args.cases:
-        probs = run_cases(None)
-        if args.native:
-            probs += run_cases(args.native)
+        if dawnc:
+            probs = run_cases(dawnc, native_only=True)
+        else:
+            probs = run_cases(None)
+            if args.native:
+                probs += run_cases(args.native)
         for k, m in probs:
             print("DIFF %s: %s" % (k, m))
         print("%d problems" % len(probs))
@@ -413,7 +442,10 @@ def main():
     got_out, native_problems = "", []
     for label, main_src in programs:
         proj = build_variant(work, "run-" + label, main_src, tree, dev_source=dev)
-        out = run_project(proj, label)
+        if dawnc:
+            out = run_project(proj, label + " (native)", native=dawnc, opt_zero=True)
+        else:
+            out = run_project(proj, label)
         got_out += out
         if args.native:
             nat = parse(run_project(proj, label + " (native)", native=args.native))
@@ -472,7 +504,12 @@ def main():
     problems += native_problems
     if args.native:
         print("native run compared with the JVM run: %d kernels, %d disagree" % (len(got), len(native_problems)))
-    cases = [] if (args.samples or args.no_cases) else run_cases(None) + (run_cases(args.native) if args.native else [])
+    if args.samples or args.no_cases:
+        cases = []
+    elif dawnc:
+        cases = run_cases(dawnc, native_only=True)
+    else:
+        cases = run_cases(None) + (run_cases(args.native) if args.native else [])
     for k, m in cases:
         print("DIFF %s: %s" % (k, m))
     problems += cases
