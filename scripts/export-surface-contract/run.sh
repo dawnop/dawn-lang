@@ -7,6 +7,7 @@
 # build" proves nothing about the rule (design §十二).
 #
 #   ./scripts/export-surface-contract/run.sh              # everything
+#   ./scripts/export-surface-contract/run.sh --dawnc <native dawnc>
 #   ./scripts/export-surface-contract/run.sh --shard 1/2  # fixtures + half
 #   ./scripts/export-surface-contract/run.sh --self-test  # the harness itself
 #
@@ -22,8 +23,10 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+cc_bin="${CC:-cc}"
 default_dawn="$root/bin/dawn"
-dawn=${DAWN_BIN:-"$default_dawn"}
 here="$root/scripts/export-surface-contract"
 cases="$here/cases"
 work=$(mktemp -d "${TMPDIR:-/tmp}/export-surface-contract.XXXXXX")
@@ -64,11 +67,47 @@ shard_i=1
 shard_n=1
 only=
 self_test_only=
-case "${1:-}" in
-  --shard) shard_i=${2%%/*}; shard_n=${2##*/} ;;
-  --only) only=$2 ;;
-  --self-test) self_test_only=yes ;;
-esac
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --shard)
+      [ "$#" -ge 2 ] || { echo "usage: run.sh [--shard I/N] [--only M] [--self-test] [--dawnc PATH]" >&2; exit 2; }
+      shard_i=${2%%/*}; shard_n=${2##*/}
+      shift 2
+      ;;
+    --only)
+      [ "$#" -ge 2 ] || { echo "usage: run.sh [--shard I/N] [--only M] [--self-test] [--dawnc PATH]" >&2; exit 2; }
+      only=$2
+      shift 2
+      ;;
+    --self-test)
+      self_test_only=yes
+      shift
+      ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--shard I/N] [--only M] [--self-test] [--dawnc PATH]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--shard I/N] [--only M] [--self-test] [--dawnc PATH]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--shard I/N] [--only M] [--self-test] [--dawnc PATH]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  dawn="$dawnc"
+else
+  dawn=${DAWN_BIN:-"$default_dawn"}
+fi
 
 fail() {
   echo "FAIL: $*" >&2
@@ -89,7 +128,15 @@ print(max(1, min(c, 4)))')
 }
 
 warm_compiler() {
-  if [ -z "${DAWN_BIN:-}" ]; then
+  if [ -n "$dawnc" ]; then
+    "$dawnc" --version > /dev/null
+    if [ -z "${DAWN_STD:-}" ] && [ -d "$root/std" ]; then
+      export DAWN_STD="$root/std"
+    fi
+    "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
+      -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" \
+      -c -o "$work/dawn_rt_o0.o" "$root/runtime/c/dawn_rt.c"
+  elif [ -z "${DAWN_BIN:-}" ]; then
     "$dawn" --version > /dev/null
     local resolved
     resolved=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn" | tail -n 1)
@@ -259,6 +306,76 @@ build_mutant() {
   if ! python3 "$here/mutate.py" "$mutation" "$dir" > "$dir/mutate.out" 2>&1; then
     cat "$dir/mutate.out" >&2
     fail "$mutation: mutate.py did not apply the mutation, so no mutant was built"
+  fi
+  if [ -n "$dawnc" ]; then
+    local c_dir="$dir/units"
+    rm -rf "$c_dir"
+    python3 - "$dir/selfhost/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+    if ! "$dawnc" emitc "$dir/selfhost/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
+        > "$dir/build.out" 2>&1; then
+      cat "$dir/build.out" >&2
+      fail "$mutation mutant did not emit C"
+    fi
+    if ! python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$dir/dawnc" \
+        >> "$dir/build.out" 2>&1 <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+units_dir = Path(sys.argv[1])
+rt_dir = Path(sys.argv[2])
+rt_obj = sys.argv[3]
+out_bin = sys.argv[4]
+cc = os.environ.get("CC") or "cc"
+
+srcs = sorted(units_dir.glob("tu*.c"))
+if not srcs:
+    srcs = [units_dir / "main.c"]
+
+flags = [
+    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+    "-I", str(units_dir), "-I", str(rt_dir),
+]
+
+with tempfile.TemporaryDirectory(prefix="dawn-export-cc-") as objdir:
+    objs = []
+    for idx, src in enumerate(srcs):
+        obj = os.path.join(objdir, f"{idx:03d}.o")
+        rc = subprocess.run([cc] + flags + ["-c", str(src), "-o", obj]).returncode
+        if rc != 0:
+            sys.exit(rc)
+        objs.append(obj)
+    objs.append(rt_obj)
+    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
+    sys.exit(link.returncode)
+PY
+    then
+      cat "$dir/build.out" >&2
+      fail "$mutation mutant did not compile"
+    fi
+    rm -rf "$c_dir"
+    if ! "$dir/dawnc" --version > "$dir/version.out" 2>&1; then
+      cat "$dir/version.out" >&2
+      fail "$mutation mutant compiled but could not run"
+    fi
+    printf '%s\n' "$dir/dawnc"
+    return
   fi
   local tmp_jar="$dir/compiler.tmp.jar"
   local jtmp="$task_tmp/jtmp"
@@ -762,7 +879,12 @@ mutant_breaks_std() {
   out=$(mktemp "$task_tmp/breaks.XXXXXX")
   local jtmp="$task_tmp/jtmp"
   mkdir -p "$jtmp"
-  if "$java_cmd" "${mutant_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" __check "$cases/accepted.dawn" > "$out" 2>&1; then
+  if [ -n "$dawnc" ]; then
+    if "$mutant" __check "$cases/accepted.dawn" > "$out" 2>&1; then
+      cat "$out" >&2
+      fail "$mutation: the bundled std still loads"
+    fi
+  elif "$java_cmd" "${mutant_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" __check "$cases/accepted.dawn" > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the bundled std still loads"
   fi
@@ -780,7 +902,12 @@ mutant_diverges() {
   out=$(mktemp "$task_tmp/diverge.XXXXXX")
   local jtmp="$task_tmp/jtmp"
   mkdir -p "$jtmp"
-  if timeout 120 "$java_cmd" "${mutant_diverge_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" __check "$cases/$name.dawn" > "$out" 2>&1; then
+  if [ -n "$dawnc" ]; then
+    if ( ulimit -s 8192 2>/dev/null || true; exec timeout 120 "$mutant" __check "$cases/$name.dawn" ) > "$out" 2>&1; then
+      cat "$out" >&2
+      fail "$mutation: the recursive type still checks once"
+    fi
+  elif timeout 120 "$java_cmd" "${mutant_diverge_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" __check "$cases/$name.dawn" > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the recursive type still checks once"
   fi
@@ -809,7 +936,96 @@ mutant_lsp_offers_internal_std() {
   out=$(mktemp "$task_tmp/lsp-use.XXXXXX")
   local jtmp="$task_tmp/jtmp"
   mkdir -p "$jtmp"
-  if python3 "$root/scripts/lsp-use-completion.py" "$java_cmd" "${mutant_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" lsp > "$out" 2>&1; then
+  if [ -n "$dawnc" ]; then
+    # Native `dawnc lsp` refuses selfhost/dawn.toml because it declares
+    # [java-deps]; probe the exact same `use std/` completion surface against a
+    # minimal pure-Dawn project with no [java-deps]. First verify the unmutated
+    # native server offers normal std modules and hides internal-std modules
+    # (`hamt`, `pvec`), then verify the mutant leaks them.
+    if ! python3 - "$dawnc" "$mutant" "$task_tmp" > "$out" 2>&1 <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+base_bin, mut_bin, tmp_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+proj = os.path.join(tmp_dir, "lsp-audience-proj")
+src_dir = os.path.join(proj, "src")
+os.makedirs(src_dir, exist_ok=True)
+with open(os.path.join(proj, "dawn.toml"), "w", encoding="utf-8") as fh:
+    fh.write('name = "lsp_audience_probe"\nversion = "0.1.0"\n')
+
+def complete_use_std(server_bin):
+    uri = "file://" + os.path.join(src_dir, "probe.dawn")
+    def frame(obj):
+        body = json.dumps(obj).encode("utf-8")
+        return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+    payload = b"".join([
+        frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"rootUri": "file://" + proj}}),
+        frame({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        frame({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+            "textDocument": {"uri": uri, "languageId": "dawn", "version": 1, "text": "use std/"}
+        }}),
+        frame({"jsonrpc": "2.0", "id": 2, "method": "textDocument/completion", "params": {
+            "textDocument": {"uri": uri}, "position": {"line": 0, "character": len("use std/")}
+        }}),
+        frame({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": None}),
+        frame({"jsonrpc": "2.0", "method": "exit", "params": None}),
+    ])
+    proc = subprocess.run(
+        [server_bin, "lsp"],
+        input=payload,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=proj,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(f"{server_bin} lsp exited {proc.returncode}: {proc.stderr.decode(errors='replace')}")
+    data = proc.stdout
+    i = 0
+    while i < len(data):
+        j = data.find(b"\r\n\r\n", i)
+        if j < 0:
+            break
+        clen = None
+        for line in data[i:j].decode("ascii", errors="replace").split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                clen = int(line.split(":", 1)[1].strip())
+        if clen is None:
+            break
+        msg = json.loads(data[j + 4:j + 4 + clen].decode("utf-8"))
+        if msg.get("id") == 2:
+            res = msg.get("result")
+            if not isinstance(res, list):
+                raise SystemExit(f"unexpected completion result: {res!r}")
+            return sorted(item["label"] for item in res)
+        i = j + 4 + clen
+    raise SystemExit(f"no completion response from {server_bin} lsp")
+
+base_labels = complete_use_std(base_bin)
+if "io" not in base_labels or "str" not in base_labels:
+    raise SystemExit(f"baseline native lsp completion missing normal std modules: {base_labels}")
+base_leaked = [name for name in ("hamt", "pvec") if name in base_labels]
+if base_leaked:
+    raise SystemExit(f"baseline native lsp completion leaked internal std modules: {base_leaked}")
+
+mut_labels = complete_use_std(mut_bin)
+if "io" not in mut_labels or "str" not in mut_labels:
+    raise SystemExit(f"mutant native lsp completion broke normal std modules: {mut_labels}")
+mut_leaked = [name for name in ("hamt", "pvec") if name in mut_labels]
+if not mut_leaked:
+    raise SystemExit(f"mutant still hid internal std modules: {mut_labels}")
+print(f"leaked internal std modules: {mut_leaked}")
+PY
+    then
+      cat "$out" >&2
+      fail "$mutation: native completion audience probe failed"
+    fi
+    rm -f "$out"
+    echo "PASS  $mutation compiles, then turns the completion audience red"
+    return
+  elif python3 "$root/scripts/lsp-use-completion.py" "$java_cmd" "${mutant_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" lsp > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the completion list still answers to the audience"
   fi
@@ -947,7 +1163,11 @@ run_mutant() {
       # predicate, stays green. That is the retarget being checked rather than
       # asserted: aimed at `impl_is_observable` itself this mutant would redden
       # mutant 15 as well, and then neither assertion would own its rule.
-      expect_doc_impls doc_impls 'Rank[Card]' "$work/$1/compiler.jar" ;;
+      if [ -n "$dawnc" ]; then
+        expect_doc_impls doc_impls 'Rank[Card]' "$work/$1/dawnc"
+      else
+        expect_doc_impls doc_impls 'Rank[Card]' "$work/$1/compiler.jar"
+      fi ;;
     doc-keeps-private-impls)
       mutant_doc_publishes "$1" 'Rank[Card]
 Rank[Draft]

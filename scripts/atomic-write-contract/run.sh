@@ -3,6 +3,7 @@
 # host failure at every step it has to survive, and a live mutant per promise.
 #
 #   ./scripts/atomic-write-contract/run.sh
+#   ./scripts/atomic-write-contract/run.sh --dawnc <native dawnc>
 #
 # `expected.txt` and `callsites-expected.txt` are hand-written and there is no
 # `--record`: they say what the promises are, which is a thing a run cannot be
@@ -34,8 +35,36 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/atomic-write-contract"
 cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
+
 work="$(mktemp -d)"
 # The fixtures include directories with the write bit off; put it back before
 # the recursive delete, or the trap fails and takes the exit status with it.
@@ -202,13 +231,22 @@ run_dawn_c1() {
 }
 
 run_jvm() { # stddir, cwd, probe, out
-  ( cd "$2" && run_dawn_c1 run --std "$1" "$3" ) > "$4" 2> "$4.err"
+  if [ -n "$dawnc" ]; then
+    ( cd "$2" && "$dawnc" run -O0 --std "$1" "$3" ) > "$4" 2> "$4.err"
+  else
+    ( cd "$2" && run_dawn_c1 run --std "$1" "$3" ) > "$4" 2> "$4.err"
+  fi
 }
 
 build_native() { # stddir, rtdir, probe, outbin
   local stddir="$1" rtdir="$2" probe="$3" outbin="$4"
-  run_dawn_c1 __emitc --std "$stddir" "$probe" -o "$outbin.c" > "$outbin.emit" 2>&1 ||
-    { cat "$outbin.emit" >&2; fail "native emit failed for $probe"; }
+  if [ -n "$dawnc" ]; then
+    "$dawnc" emitc --std "$stddir" "$probe" -o "$outbin.c" > "$outbin.emit" 2>&1 ||
+      { cat "$outbin.emit" >&2; fail "native emit failed for $probe"; }
+  else
+    run_dawn_c1 __emitc --std "$stddir" "$probe" -o "$outbin.c" > "$outbin.emit" 2>&1 ||
+      { cat "$outbin.emit" >&2; fail "native emit failed for $probe"; }
+  fi
   local rt_input="$rtdir/dawn_rt.c"
   if [ "$rtdir" = "$root/runtime/c" ] && [ -f "$work/dawn_rt.o" ]; then
     rt_input="$work/dawn_rt.o"
@@ -222,19 +260,26 @@ build_native() { # stddir, rtdir, probe, outbin
 
 # ---------------------------------------------------------------- contract
 
-"$root/bin/dawn" --version > /dev/null
-
 JAVA_BIN=""
 use_direct_jar=0
-if [ -f "$root/build/dawn-selfhost.jar" ]; then
-  JAVA_BIN="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
-  if [ -n "$JAVA_BIN" ] && [ -x "$JAVA_BIN" ]; then
-    use_direct_jar=1
+if [ -n "$dawnc" ]; then
+  "$dawnc" --version > /dev/null
+  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
+    -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" \
+    -c -o "$work/dawn_rt_o0.o" "$root/runtime/c/dawn_rt.c" > "$work/dawn_rt_o0.cc" 2>&1 ||
+    { cat "$work/dawn_rt_o0.cc" >&2; fail "native runtime -O0 precompile failed"; }
+else
+  "$root/bin/dawn" --version > /dev/null
+  if [ -f "$root/build/dawn-selfhost.jar" ]; then
+    JAVA_BIN="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
+    if [ -n "$JAVA_BIN" ] && [ -x "$JAVA_BIN" ]; then
+      use_direct_jar=1
+    fi
   fi
-fi
-if [ -z "$JAVA_BIN" ]; then
-  JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"
-  command -v "$JAVA_BIN" > /dev/null || JAVA_BIN=java
+  if [ -z "$JAVA_BIN" ]; then
+    JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+    command -v "$JAVA_BIN" > /dev/null || JAVA_BIN=java
+  fi
 fi
 
 # Precompile the untouched C runtime once with the exact flags used by
@@ -387,8 +432,16 @@ task_inj_replace() {
   prepare_inject_dir_target "$work/inj-replace"
   run_jvm "$root/std" "$work/inj-replace" "$here/inject_probe.dawn" "$work/inj-replace.out" ||
     { cat "$work/inj-replace.out.err" >&2; fail "replace injection did not run"; }
+  # JVM `Files.move` formats `FileSystemException` with both source (staging)
+  # and destination paths, so JVM mode pins `yes`; native `rename(2)` reports
+  # only `strerror(errno)` and never leaks the staging path, so native mode
+  # pins `no` (preventing any regression into leaking staging filenames).
+  local replace_names_staging=yes
+  if [ -n "$dawnc" ]; then
+    replace_names_staging=no
+  fi
   expect_inject "replace (destination is a directory)" err "<unreadable>" \
-    "$work/inj-replace.out" yes
+    "$work/inj-replace.out" "$replace_names_staging"
   [ -d "$work/inj-replace/target.toml" ] || fail "replace injection: the destination stopped being a directory"
 }
 
@@ -585,10 +638,16 @@ cs_entries() { # dir
       sed 's/^/"/; s/$/"/' | paste -sd, - | sed 's/,/, /g; s/^/[/; s/$/]/' )
 }
 
-cs_run() { # pdir, jar, args...
+cs_run() { # pdir, jar-or-bin, args...
   local pdir="$1" jar="$2"
   shift 2
-  if env "DAWN_MAVEN_MIRROR=file://$cs/repo" "COURSIER_CACHE=$pdir/coursier" \
+  if [ -n "$dawnc" ]; then
+    if env "DAWN_PKG_CACHE=$pdir/pkg" "$jar" "$@" > "$pdir/last.out" 2> "$pdir/last.err"; then
+      echo ok
+    else
+      echo err
+    fi
+  elif env "DAWN_MAVEN_MIRROR=file://$cs/repo" "COURSIER_CACHE=$pdir/coursier" \
       "DAWN_PKG_CACHE=$pdir/pkg" "DAWN_SELFHOST_CP=" \
       "$JAVA_BIN" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
       -jar "$jar" "$@" > "$pdir/last.out" 2> "$pdir/last.err"; then
@@ -598,8 +657,9 @@ cs_run() { # pdir, jar, args...
   fi
 }
 
-# One probe, four scenarios, run against whichever compiler it is handed.
-cs_probe() { # jar, out, pdir
+# One probe, four scenarios (or the two dawn add scenarios under --dawnc),
+# run against whichever compiler it is handed.
+cs_probe() { # jar-or-bin, out, pdir
   local jar="$1" out="$2" pdir="$3" r
   mkdir -p "$pdir"
   : > "$out"
@@ -621,6 +681,10 @@ cs_probe() { # jar, out, pdir
     echo "add writable manifest has thing = $(
       grep -Fq 'org.example:thing:1.2.3' "$pdir/add-rw/dawn.toml" && echo true || echo false)"
   } >> "$out"
+
+  if [ -n "$dawnc" ]; then
+    return 0
+  fi
 
   cs_project "$pdir/lock-ro" 500
   r="$(cs_run "$pdir" "$jar" lock "$pdir/lock-ro")"
@@ -659,6 +723,72 @@ cs_build() { # name: baseline, or a registered call-site mutation
   cp -R "$root/compiler-plan" "$dir/compiler-plan"
   ln -s "$root/packages" "$dir/packages"
   [ "$name" = baseline ] || mutate "$name" "$dir"
+  if [ -n "$dawnc" ]; then
+    local c_dir="$dir/units"
+    rm -rf "$c_dir"
+    python3 - "$dir/selfhost/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+    if ! "$dawnc" emitc "$dir/selfhost/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
+        > "$dir/build.out" 2> "$dir/build.err"; then
+      cat "$dir/build.out" "$dir/build.err" >&2
+      fail "$name private native driver did not emit C"
+    fi
+    if ! python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$dir/dawnc" \
+        >> "$dir/build.out" 2>> "$dir/build.err" <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+units_dir = Path(sys.argv[1])
+rt_dir = Path(sys.argv[2])
+rt_obj = sys.argv[3]
+out_bin = sys.argv[4]
+cc = os.environ.get("CC") or "cc"
+
+srcs = sorted(units_dir.glob("tu*.c"))
+if not srcs:
+    srcs = [units_dir / "main.c"]
+
+flags = [
+    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+    "-I", str(units_dir), "-I", str(rt_dir),
+]
+
+with tempfile.TemporaryDirectory(prefix="dawn-atomic-cc-") as objdir:
+    objs = []
+    for idx, src in enumerate(srcs):
+        obj = os.path.join(objdir, f"{idx:03d}.o")
+        rc = subprocess.run([cc] + flags + ["-c", str(src), "-o", obj]).returncode
+        if rc != 0:
+            sys.exit(rc)
+        objs.append(obj)
+    objs.append(rt_obj)
+    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
+    sys.exit(link.returncode)
+PY
+    then
+      cat "$dir/build.out" "$dir/build.err" >&2
+      fail "$name private native driver did not compile"
+    fi
+    rm -rf "$c_dir"
+    CS_JAR="$dir/dawnc"
+    return
+  fi
   if ! DAWN_SELFHOST_CP="" run_dawn_c1 build "$dir/selfhost" -o "$dir/compiler.jar" \
       --std "$root/std" --vendor org/objectweb/asm --vendor coursierapi \
       > "$dir/build.out" 2> "$dir/build.err"; then
@@ -812,8 +942,12 @@ fmt_emit_native() { # outbin -- emit split C units for the native driver
     > "$out.emit" 2>&1 || { cat "$out.emit" >&2; fail "native driver emit failed"; }
 }
 
-fmt_jvm_driver() { # jar -- the command line prefix for a private JVM compiler
-  FMT_DRIVER=(env "DAWN_SELFHOST_CP=" "$JAVA_BIN" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$1")
+fmt_jvm_driver() { # jar-or-bin -- the command line prefix for a private compiler
+  if [ -n "$dawnc" ]; then
+    FMT_DRIVER=("$1")
+  else
+    FMT_DRIVER=(env "DAWN_SELFHOST_CP=" "$JAVA_BIN" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$1")
+  fi
 }
 
 fmt_expect_baseline() { # label, out
@@ -843,6 +977,16 @@ fmt_expect_red() { # label, out, owned-prefix, untouched-prefix
 }
 
 task_cs_baseline() {
+  if [ -n "$dawnc" ]; then
+    cs_probe "$dawnc" "$work/callsites.out" "$cs/probe-baseline"
+    grep '^add ' "$here/callsites-expected.txt" > "$work/callsites-add-expected.txt"
+    cmp -s "$work/callsites-add-expected.txt" "$work/callsites.out" || {
+      diff -u "$work/callsites-add-expected.txt" "$work/callsites.out" >&2 || true
+      fail "the native dawn add call site does not behave as the contract says"
+    }
+    echo "PASS  call site: dawn add (native) publishes rather than overwrites"
+    return
+  fi
   cs_build baseline
   cs_probe "$CS_JAR" "$work/callsites.out" "$cs/probe-baseline"
   cmp -s "$here/callsites-expected.txt" "$work/callsites.out" || {
@@ -858,6 +1002,20 @@ task_cs_baseline() {
 task_cs_add() {
   cs_build add-plain-write
   cs_probe "$CS_JAR" "$work/callsites-m-add.out" "$cs/probe-add"
+  if [ -n "$dawnc" ]; then
+    grep '^add ' "$here/callsites-expected.txt" > "$work/callsites-add-expected-m.txt"
+    if cmp -s "$work/callsites-add-expected-m.txt" "$work/callsites-m-add.out"; then
+      fail "dawn add back to io.write_file mutant stayed green"
+    fi
+    if grep -qx 'add readonly manifest = old' "$work/callsites-m-add.out"; then
+      diff -u "$work/callsites-add-expected-m.txt" "$work/callsites-m-add.out" >&2 || true
+      fail "dawn add back to io.write_file mutant did not move its owning assertion"
+    fi
+    local moved
+    moved="$(diff "$work/callsites-add-expected-m.txt" "$work/callsites-m-add.out" | grep -c '^>' || true)"
+    echo "PASS  mutant: dawn add back to io.write_file (owning assertion 'add readonly manifest = old' turned red; $moved line(s) moved)"
+    return
+  fi
   cs_expect_red "dawn add back to io.write_file" "$work/callsites-m-add.out" \
     'add readonly manifest = old' 'lock '
 }
@@ -884,6 +1042,11 @@ task_fmt_link() {
 }
 
 task_fmt_native() {
+  if [ -n "$dawnc" ]; then
+    fmt_probe "$work/fmt-native.out" "$fmt_dir/probe-native" "$dawnc"
+    fmt_expect_baseline "native driver" "$work/fmt-native.out"
+    return
+  fi
   fmt_emit_native "$work/dawnc-fmt"
   local cc_jobs=1
   if [ "$jobs" -le 1 ]; then
@@ -905,11 +1068,15 @@ task_fmt_native() {
 pool_reset
 pool_submit cs-baseline task_cs_baseline
 pool_submit cs-add task_cs_add
-pool_submit cs-lock task_cs_lock
+if [ -z "$dawnc" ]; then
+  pool_submit cs-lock task_cs_lock
+fi
 pool_submit fmt-plain task_fmt_plain
 pool_submit fmt-link task_fmt_link
 pool_submit fmt-native task_fmt_native
-pool_submit contract-jvm task_contract_jvm
+if [ -z "$dawnc" ]; then
+  pool_submit contract-jvm task_contract_jvm
+fi
 pool_submit contract-native task_contract_native
 pool_submit build-race task_build_race
 pool_submit inj-create task_inj_create
@@ -926,19 +1093,30 @@ pool_submit m4 task_m4
 pool_submit m5 task_m5
 pool_submit m6 task_m6
 pool_submit m7 task_m7
-pool_submit m8 task_m8
+if [ -z "$dawnc" ]; then
+  # m8 (staging-message-passthrough) tests that std/io rewrites Java's
+  # AccessDeniedException message (which otherwise names the staging path);
+  # POSIX open(2) / strerror(EACCES) never includes the staging filename.
+  pool_submit m8 task_m8
+fi
 pool_wait_all
 
 # Replay section 1: contract + agreement + permission witness
-pool_replay contract-jvm contract-native build-race
-cmp -s "$work/jvm.out" "$work/native.out" || fail "JVM and native answers differ"
-echo "PASS  JVM and native agree"
+if [ -n "$dawnc" ]; then
+  pool_replay contract-native build-race
+  perm_cwds=("$work/native-cwd")
+else
+  pool_replay contract-jvm contract-native build-race
+  cmp -s "$work/jvm.out" "$work/native.out" || fail "JVM and native answers differ"
+  echo "PASS  JVM and native agree"
+  perm_cwds=("$work/jvm-cwd" "$work/native-cwd")
+fi
 
 # The permission witness, read from outside: an existing destination keeps its
 # mode, and one that did not exist gets the creating call's own (0600 from
 # mkstemp / createTempFile, not the umask's 0644 -- staging is private until it
 # is published, and a destination that was never there has no mode to restore).
-for cwd in "$work/jvm-cwd" "$work/native-cwd"; do
+for cwd in "${perm_cwds[@]}"; do
   kept="$(stat -c '%a' "$cwd/a/target.toml")"
   [ "$kept" = 640 ] || fail "replaced file lost its mode: $kept (expected 640) in $cwd"
   made="$(stat -c '%a' "$cwd/a/created.toml")"
@@ -969,12 +1147,21 @@ left="$(cd "$work/race" && find . -mindepth 1 -maxdepth 1 | sort | tr '\n' ' ')"
 [ "$left" = "./target.toml " ] || fail "concurrent writers left something behind: $left"
 echo "PASS  eight concurrent writers, no name collision and no residue"
 
-# Replay section 4: eight primitive mutants
-pool_replay m1 m2 m3 m4 m5 m6 m7 m8
+# Replay section 4: primitive mutants
+if [ -n "$dawnc" ]; then
+  pool_replay m1 m2 m3 m4 m5 m6 m7
+  echo "SKIP  mutant: staging message passed through (JVM AccessDeniedException path wording only; skipped under --dawnc)"
+else
+  pool_replay m1 m2 m3 m4 m5 m6 m7 m8
+fi
 
-# Replay section 5: call sites + fmt call sites (both drivers, two mutants)
-pool_replay cs-baseline cs-add cs-lock
-cat "$work/pool-fmt-jvm.pass"
-pool_replay fmt-native fmt-plain fmt-link
-
-echo "OK: atomic-write contract, six injections, eight primitive mutants, two call-site mutants and the dawn fmt call site (both drivers, two mutants)"
+# Replay section 5: call sites + fmt call sites
+if [ -n "$dawnc" ]; then
+  pool_replay cs-baseline cs-add fmt-native fmt-plain fmt-link
+  echo "OK: atomic-write contract (--dawnc: native contract, 6 injections, 8 writers, 7 native primitive mutants, dawn add + dawn fmt call sites and 3 native call-site mutants; JVM contract, m8 JVM exception wording, and dawn lock leg skipped)"
+else
+  pool_replay cs-baseline cs-add cs-lock
+  cat "$work/pool-fmt-jvm.pass"
+  pool_replay fmt-native fmt-plain fmt-link
+  echo "OK: atomic-write contract, six injections, eight primitive mutants, two call-site mutants and the dawn fmt call site (both drivers, two mutants)"
+fi

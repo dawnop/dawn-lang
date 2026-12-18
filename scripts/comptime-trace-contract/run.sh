@@ -6,6 +6,7 @@
 # fail the unit test that owns the rule, rather than merely stop compiling.
 #
 #   ./scripts/comptime-trace-contract/run.sh                    # everything
+#   ./scripts/comptime-trace-contract/run.sh --dawnc <native dawnc>
 #   ./scripts/comptime-trace-contract/run.sh --only remove-frame-cap
 #
 # Performance notes (zero test pruning or semantic weakening):
@@ -25,12 +26,8 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-custom_dawn=0
-if [ -n "${DAWN_BIN:-}" ]; then
-  custom_dawn=1
-fi
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
-case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/comptime-trace-contract"
 work=$(mktemp -d "${TMPDIR:-/tmp}/comptime-trace-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -41,19 +38,44 @@ fail() {
 }
 
 only=""
+dawnc="${DAWNC_BIN:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --only)
       shift
       [ $# -gt 0 ] || fail "--only needs a mutant name"
       only=$1
+      shift
+      ;;
+    --dawnc)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--only <mutant>] [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--only <mutant>] [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
       ;;
     *)
       fail "unknown argument: $1"
       ;;
   esac
-  shift
 done
+
+custom_dawn=0
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  custom_dawn=1
+  dawn="$dawnc"
+else
+  if [ -n "${DAWN_BIN:-}" ]; then
+    custom_dawn=1
+  fi
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+  case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
+fi
 
 if [ -n "${DAWN_COMPTIME_TRACE_JOBS:-}" ]; then
   case "$DAWN_COMPTIME_TRACE_JOBS" in
@@ -73,7 +95,7 @@ require() {
 
 dawn_java=
 dawn_jar=
-if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+if [ -z "$dawnc" ] && [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
   dawn_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")
   dawn_jar="$root/build/dawn-selfhost.jar"
 fi
@@ -99,7 +121,11 @@ fi
 # Measured, not reasoned: the window that satisfies every needle below is
 # 203-205, and this is its middle.
 cp "$here/trace.dawn" "$work/trace.dawn"
-if [ "$custom_dawn" -eq 0 ] && [ -n "$dawn_jar" ]; then
+if [ -n "$dawnc" ]; then
+  if "$dawnc" run -O0 --std "$root/std" --comptime-fuel=204 "$work/trace.dawn" > "$work/trace.out" 2>&1; then
+    fail "the diagnostic fixture unexpectedly compiled"
+  fi
+elif [ "$custom_dawn" -eq 0 ] && [ -n "$dawn_jar" ]; then
   if "$dawn_java" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
       -jar "$dawn_jar" run --comptime-fuel=204 "$work/trace.dawn" > "$work/trace.out" 2>&1; then
     fail "the diagnostic fixture unexpectedly compiled"
@@ -146,9 +172,10 @@ cp -R "$root/compiler-plan" "$work/compiler-plan"
 ln -s "$root/packages" "$work/packages"
 
 selfhost_dir="$root/selfhost"
+std_dir="$root/std"
 
 python3 -B - \
-  "$selfhost_dir" "$work" "$dawn" "$dawn_java" "$dawn_jar" "$custom_dawn" "$only" <<'PY'
+  "$selfhost_dir" "$work" "$dawn" "$dawn_java" "$dawn_jar" "$custom_dawn" "$only" "$dawnc" "$std_dir" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -164,9 +191,12 @@ import sys
     dawn_jar,
     custom_dawn_str,
     only,
-) = sys.argv[1:8]
+    dawnc_bin,
+    std_dir,
+) = sys.argv[1:10]
 
 custom_dawn = custom_dawn_str == "1"
+native_mode = bool(dawnc_bin)
 
 MUTANTS = [
     (
@@ -274,6 +304,18 @@ def isolate_scratch_paths(mutant_dir: Path, scratch_root: Path) -> None:
             p.write_text(text.replace('"/tmp/dawn-selfhost-', prefix), encoding="utf-8")
 
 
+def strip_java_deps(manifest: Path) -> None:
+    out: list[str] = []
+    skipping = False
+    for line in manifest.read_text(encoding="utf-8").splitlines(True):
+        s = line.strip()
+        if s.startswith("["):
+            skipping = (s == "[java-deps]")
+        if not skipping:
+            out.append(line)
+    manifest.write_text("".join(out), encoding="utf-8")
+
+
 def run_mutant(name: str, expected: str) -> tuple[str, int, str]:
     mdir = Path(work) / f"mutant-{name}"
     scratch = Path(work) / f"tmp-{name}"
@@ -285,7 +327,10 @@ def run_mutant(name: str, expected: str) -> tuple[str, int, str]:
     env = os.environ.copy()
     env["TMPDIR"] = str(scratch)
 
-    if not custom_dawn and dawn_jar:
+    if native_mode:
+        strip_java_deps(mdir / "dawn.toml")
+        cmd = [dawnc_bin, "test", "-O0", "--std", std_dir, str(mdir / "src/ir/interp_test.dawn")]
+    elif not custom_dawn and dawn_jar:
         cmd = [
             dawn_java,
             "-XX:-UsePerfData",
