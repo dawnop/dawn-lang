@@ -6,6 +6,7 @@ and our public-header-only stub together, then compare all three targets to
 an independent transcript. Mutants must fail for their owning assertion or
 ASan use-after-free; an unrelated build or runtime failure never counts.
 """
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
@@ -22,6 +23,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "scripts/ffi-extern-contract"
+NATIVE_DRIVER_CONTRACT = ROOT / "scripts/native_driver_contract.py"
+NATIVE_SOURCE_TREE = ROOT / "scripts/native-source-tree.py"
+CC_UNITS = ROOT / "scripts/cc-units.sh"
 DAWN = str(ROOT / "bin/dawn")
 SJAR = ROOT / "build/dawn-selfhost.jar"
 CC = os.environ.get("CC", "cc")
@@ -129,21 +133,63 @@ def lsp_contract(dawn_cmd, env, work):
     return "LSP hover, fallback semantic names and malformed fallback remain responsive"
 
 
-def run_one_mutant(name, owners, java_bin, dawn_fast, dawn_full, d_env, work, san_objs_future):
+def resolve_native_driver(raw_dawnc):
+    candidate = Path(raw_dawnc)
+    if not candidate.is_absolute():
+        candidate = candidate if candidate.exists() else (ROOT / candidate)
+    probe = subprocess.run(
+        [sys.executable, "-B", str(NATIVE_DRIVER_CONTRACT), str(candidate)],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        sys.stderr.write(probe.stderr or probe.stdout)
+        raise SystemExit(2)
+    return probe.stdout.strip()
+
+
+def stage_native_pkg(work, name, dawn_name, dawn_source, c_sources):
+    pkg = work / (name + "_pkg")
+    src = pkg / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    listed = []
+    for c_name, c_text in c_sources:
+        (src / c_name).write_text(c_text)
+        listed.append(f'"src/{c_name}"')
+    (pkg / "dawn.toml").write_text(
+        f'schema = 1\nname = "{name}"\n\n[native]\nsources = [{", ".join(listed)}]\n'
+    )
+    entry = src / dawn_name
+    entry.write_text(dawn_source)
+    return entry
+
+
+def run_one_mutant(name, owners, java_bin, dawn_fast, dawn_full, d_env, work, san_objs_future, dawnc=None, roundtrip_target=None):
     tree = work / name
-    shutil.copytree(ROOT / "selfhost", tree / "selfhost")
-    for dep in ["compiler-plan", "packages"]:
-        (tree / dep).symlink_to(ROOT / dep, target_is_directory=True)
+    if dawnc:
+        native_entry = run([sys.executable, "-B", NATIVE_SOURCE_TREE, tree]).stdout.strip()
+    else:
+        shutil.copytree(ROOT / "selfhost", tree / "selfhost")
+        for dep in ["compiler-plan", "packages"]:
+            (tree / dep).symlink_to(ROOT / dep, target_is_directory=True)
     run([sys.executable, HERE / "mutate.py", name, tree])
     if name in owners:
         r = run([*dawn_fast, "test", tree / "selfhost/src/check/checker.dawn"], good=False, env=d_env)
         assert r.returncode and ("FAIL  check/checker :: " + owners[name]) in r.stdout, r.stdout + r.stderr
         return "mutant: " + name + " turns its owning checker test red"
-    jar = tree / "compiler.jar"
-    run([*dawn_full, "build", tree / "selfhost", "-o", jar], env=d_env)
     source = tree / "broken.c"
-    run([java_bin, "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC",
-         "-jar", jar, "__emitc", HERE / "roundtrip.dawn", "-o", source], env=d_env)
+    if dawnc:
+        cdir = tree / "c"
+        cdir.mkdir(parents=True, exist_ok=True)
+        mutant_bin = tree / "dawnc-mutant"
+        run([dawnc, "emitc", native_entry, "--split", cdir], env=d_env)
+        run([CC_UNITS, "-o", mutant_bin, cdir], env=dict(d_env, CC_JOBS="1"))
+        run([mutant_bin, "emitc", roundtrip_target, "-o", source], env=d_env)
+    else:
+        jar = tree / "compiler.jar"
+        run([*dawn_full, "build", tree / "selfhost", "-o", jar], env=d_env)
+        run([java_bin, "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC",
+             "-jar", jar, "__emitc", HERE / "roundtrip.dawn", "-o", source], env=d_env)
     binary = tree / "broken"
     rt_san, stub_san = san_objs_future.result()
     link_c(source, binary, SAN, rt_san, stub_san)
@@ -153,9 +199,31 @@ def run_one_mutant(name, owners, java_bin, dawn_fast, dawn_full, d_env, work, sa
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--no-mutants", action="store_true")
+    parser.add_argument("--dawnc", default=None)
+    args = parser.parse_args()
+
+    dawnc = None
+    if args.dawnc == "":
+        print("error: --dawnc requires a non-empty path", file=sys.stderr)
+        raise SystemExit(2)
+    raw_dawnc = args.dawnc if args.dawnc is not None else os.environ.get("DAWNC_BIN", "")
+    if raw_dawnc:
+        dawnc = resolve_native_driver(raw_dawnc)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+
     start = time.monotonic()
     jobs = detect_jobs()
-    java_bin, dawn_fast, dawn_full = resolve_jvm_commands()
+    if dawnc:
+        java_bin = None
+        dawn_fast = [dawnc]
+        dawn_full = [dawnc]
+        emitc_subcmd = "emitc"
+    else:
+        java_bin, dawn_fast, dawn_full = resolve_jvm_commands()
+        emitc_subcmd = "__emitc"
     d_env = dawn_env()
     with tempfile.TemporaryDirectory(prefix="ffi-extern.", dir=os.environ.get("TMPDIR")) as directory:
         work = Path(directory)
@@ -176,7 +244,8 @@ def main():
             ("nested", 'fn f() -> Int !io = { fn g() -> Int !io = extern c "g" else 1\ng() }\n', "whole body of a top-level function"),
             ("impl", 'trait T[A] { fn f(a: A) -> Int !io }\nimpl T[Int] { fn f(a: Int) -> Int !io = extern c "f" else a }\n', "whole body of a top-level function"),
             ("trait", 'trait T[A] { fn f(a: A) -> Int !io = extern c "f" else 1 }\n', "whole body of a top-level function"),
-            ("java", 'use java "java.lang.Math"\nfn f(x: Int) -> Int !io = extern c "f" else Math.abs(x)\n', "fallback must be portable Dawn"),
+            ("java", 'use java "java.lang.Math"\nfn f(x: Int) -> Int !io = extern c "f" else Math.abs(x)\n',
+             "`use java` is not available in this compiler" if dawnc else "fallback must be portable Dawn"),
             ("fallback-type", 'fn f() -> Int !io = extern c "f" else "bad"\n', "extern fallback has type String"),
         ]
         owners = {
@@ -185,9 +254,18 @@ def main():
             "symbol-open": "C extern symbols cannot enter the compiler namespace",
         }
 
+        roundtrip_target = (
+            stage_native_pkg(
+                work, "roundtrip", "roundtrip.dawn",
+                (HERE / "roundtrip.dawn").read_text(),
+                [("stub.c", (HERE / "stub.c").read_text())],
+            )
+            if dawnc else (HERE / "roundtrip.dawn")
+        )
+
         def emit_roundtrip():
             source = work / "roundtrip.c"
-            run([*dawn_fast, "__emitc", HERE / "roundtrip.dawn", "-o", source], env=d_env)
+            run([*dawn_fast, emitc_subcmd, roundtrip_target, "-o", source], env=d_env)
             generated = source.read_text()
             assert "fallback_int" not in generated, "native retained a fallback-only function"
             for name in ["add", "text", "blob", "result", "option", "float", "bool", "unit"]:
@@ -208,10 +286,20 @@ def main():
             return source, leaky
 
         def check_libc(plain_objs_future):
-            libc = work / "libc.dawn"
-            libc.write_text('# Prefix isolation is checked by a real link, not a string search.\nfn f(x: Int) -> Int !io = extern c "system" else x\npub fn main() -> Unit !io = println(show(f(0)))\n')
+            libc_src = '# Prefix isolation is checked by a real link, not a string search.\nfn f(x: Int) -> Int !io = extern c "system" else x\npub fn main() -> Unit !io = println(show(f(0)))\n'
+            if dawnc:
+                # Native emitc requires a [native] declaration matching the extern
+                # symbol; stage a stub for emitc, then link without it so the
+                # linker proves the emitted symbol stays in the dawn_x_ namespace.
+                libc = stage_native_pkg(
+                    work, "libc_probe", "libc.dawn", libc_src,
+                    [("decl.c", '#include "dawn_rt.h"\nint64_t DAWN_EXTERN(system)(int64_t x) { return x; }\n')],
+                )
+            else:
+                libc = work / "libc.dawn"
+                libc.write_text(libc_src)
             source = work / "libc.c"
-            run([*dawn_fast, "__emitc", libc, "-o", source], env=d_env)
+            run([*dawn_fast, emitc_subcmd, libc, "-o", source], env=d_env)
             rt_plain, _ = plain_objs_future.result()
             r = run([CC, *FLAGS, source, rt_plain, "-lm", "-o", work / "libc"], good=False)
             assert r.returncode and "dawn_x_system" in r.stderr, r.stderr
@@ -267,21 +355,22 @@ def main():
 
             # Start the longest mutant builds early (LPT scheduling) alongside shorter checks.
             mutant_fs = []
-            if "--no-mutants" not in sys.argv:
+            if not args.no_mutants:
                 for name in ["borrow-drop", "pub-open", "io-open", "symbol-open"]:
-                    mutant_fs.append((name, pool.submit(run_one_mutant, name, owners, java_bin, dawn_fast, dawn_full, d_env, work, san_objs_f)))
+                    mutant_fs.append((name, pool.submit(run_one_mutant, name, owners, java_bin, dawn_fast, dawn_full, d_env, work, san_objs_f, dawnc, roundtrip_target)))
 
             red_fs = [pool.submit(red, dawn_fast, d_env, work, *case) for case in cases]
-            red_fs.append(pool.submit(
-                red, dawn_fast, d_env, work, "jvm-no-fallback",
-                'fn f() -> Int !io = extern c "f"\npub fn main() -> Unit = ()\n',
-                "extern function `f` has no fallback body and the JVM backend has no C", "run"))
+            if not dawnc:
+                red_fs.append(pool.submit(
+                    red, dawn_fast, d_env, work, "jvm-no-fallback",
+                    'fn f() -> Int !io = extern c "f"\npub fn main() -> Unit = ()\n',
+                    "extern function `f` has no fallback body and the JVM backend has no C", "run"))
             libc_f = pool.submit(check_libc, plain_objs_f)
             leaky_f = pool.submit(check_leaky, rt_f, san_objs_f)
             plain_f = pool.submit(check_native, "plain", [], rt_f, plain_objs_f)
             inline_f = pool.submit(check_native, "inline", ["-O2", "-DDAWN_RT_INLINE_RC"], rt_f, inline_objs_f)
             san_f = pool.submit(check_native, "san", SAN, rt_f, san_objs_f)
-            jvm_f = pool.submit(check_jvm_fallback)
+            jvm_f = None if dawnc else pool.submit(check_jvm_fallback)
             core_f = pool.submit(check_core_dump)
             wasm_f = pool.submit(check_wasm, rt_f)
             lsp_f = pool.submit(lsp_contract, dawn_fast, d_env, work)
@@ -294,7 +383,8 @@ def main():
             ok(plain_f.result())
             ok(inline_f.result())
             ok(san_f.result())
-            ok(jvm_f.result())
+            if jvm_f is not None:
+                ok(jvm_f.result())
             ok(core_f.result())
             ok(wasm_f.result())
             ok(lsp_f.result())
@@ -302,7 +392,10 @@ def main():
                 by_name = {name: fut for name, fut in mutant_fs}
                 for name in [*owners, "borrow-drop"]:
                     ok(by_name[name].result())
-    print(f"ffi extern contract: OK ({time.monotonic() - start:.1f}s)", flush=True)
+    if dawnc:
+        print(f"ffi extern contract: OK ({time.monotonic() - start:.1f}s; --dawnc: jvm-no-fallback and JVM fallback legs skipped under --dawnc)", flush=True)
+    else:
+        print(f"ffi extern contract: OK ({time.monotonic() - start:.1f}s)", flush=True)
 
 
 if __name__ == "__main__":

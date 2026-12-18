@@ -2,6 +2,7 @@
 # The ADT reset/reuse contract (docs/perceus-reuse-design.md 4.2, 6.3).
 #
 #   ./scripts/adt-reuse-contract/run.sh
+#   ./scripts/adt-reuse-contract/run.sh --dawnc <native dawnc>
 #
 # Reuse is invisible from the program: it prints the same bytes with or
 # without it, and a stale read of a reused block is not an AddressSanitizer
@@ -36,9 +37,36 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/adt-reuse-contract"
 cc_bin="${CC:-cc}"
 rate_budget=95
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -83,21 +111,27 @@ stat() {
   esac
 }
 
-# Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
-# with C1/SerialGC for short-lived compiler driver invocations (build / __emitc);
-# emitted C and native ASan probe flags are unchanged.
-"$root/bin/dawn" --version > /dev/null
-java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
-compiler_cli="$root/bin/dawn"
-if [ -n "$java_bin" ] && [ -x "$java_bin" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
-  compiler_cli="$work/compiler-cli"
-  cat > "$compiler_cli" <<EOF
+if [ -n "$dawnc" ]; then
+  emitc_subcmd="emitc"
+  compiler_cli="$dawnc"
+else
+  emitc_subcmd="__emitc"
+  # Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
+  # with C1/SerialGC for short-lived compiler driver invocations (build / __emitc);
+  # emitted C and native ASan probe flags are unchanged.
+  "$root/bin/dawn" --version > /dev/null
+  java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
+  compiler_cli="$root/bin/dawn"
+  if [ -n "$java_bin" ] && [ -x "$java_bin" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+    compiler_cli="$work/compiler-cli"
+    cat > "$compiler_cli" <<EOF
 #!/bin/sh
 exec "$java_bin" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" "\$@"
 EOF
-  chmod +x "$compiler_cli"
-else
-  java_bin="java"
+    chmod +x "$compiler_cli"
+  else
+    java_bin="java"
+  fi
 fi
 
 # Precompile untouched dawn_rt.c once for the clean leg and the compiler-only
@@ -126,7 +160,7 @@ judge() {
     printf 'red\t%s\t%s\n' "$label" "$assertion" >> "$obs"
   }
 
-  if ! "$compiler" __emitc "$here/probe.dawn" -o "$dir/probe.c" > "$dir/emit.out" 2>&1; then
+  if ! "$compiler" "$emitc_subcmd" "$here/probe.dawn" -o "$dir/probe.c" > "$dir/emit.out" 2>&1; then
     red_or_fail emits "$(tail -5 "$dir/emit.out")"
     return 0
   fi
@@ -215,18 +249,36 @@ diff -u "$work/mutants.txt" "$work/mutants.ran.txt" ||
 run_compiler_mutant_task() { # mutation
   local m="$1" mdir="$work/$1/compiler"
   mkdir -p "$mdir" "$work/$m/task"
-  cp -R "$root/selfhost" "$mdir/selfhost"
-  cp -R "$root/compiler-plan" "$mdir/compiler-plan"
-  ln -s "$root/packages" "$mdir/packages"
-  python3 "$here/mutate.py" "$m" "$mdir"
-  if ! "$compiler_cli" build "$mdir/selfhost" -o "$mdir/compiler.jar" > "$mdir/build.out" 2>&1; then
-    cat "$mdir/build.out" >&2
-    echo "FAIL: $m did not compile" >&2
-    return 1
+  if [ -n "$dawnc" ]; then
+    local native_entry avail_cpus cc_per_worker
+    native_entry="$(python3 -B "$root/scripts/native-source-tree.py" "$mdir/src")"
+    python3 "$here/mutate.py" "$m" "$mdir/src"
+    mkdir -p "$mdir/c"
+    avail_cpus="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 1)"
+    cc_per_worker=$((avail_cpus / jobs))
+    [ "$cc_per_worker" -lt 1 ] && cc_per_worker=1
+    [ "$cc_per_worker" -gt 8 ] && cc_per_worker=8
+    if ! "$dawnc" emitc "$native_entry" --split "$mdir/c" > "$mdir/build.out" 2>&1 ||
+        ! CC="$cc_bin" CC_JOBS="$cc_per_worker" "$root/scripts/cc-units.sh" -o "$mdir/dawn" "$mdir/c" \
+        >> "$mdir/build.out" 2>&1; then
+      cat "$mdir/build.out" >&2
+      echo "FAIL: $m did not compile" >&2
+      return 1
+    fi
+  else
+    cp -R "$root/selfhost" "$mdir/selfhost"
+    cp -R "$root/compiler-plan" "$mdir/compiler-plan"
+    ln -s "$root/packages" "$mdir/packages"
+    python3 "$here/mutate.py" "$m" "$mdir"
+    if ! "$compiler_cli" build "$mdir/selfhost" -o "$mdir/compiler.jar" > "$mdir/build.out" 2>&1; then
+      cat "$mdir/build.out" >&2
+      echo "FAIL: $m did not compile" >&2
+      return 1
+    fi
+    printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "%s" "$@"\n' \
+      "$java_bin" "$mdir/compiler.jar" > "$mdir/dawn"
+    chmod +x "$mdir/dawn"
   fi
-  printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "%s" "$@"\n' \
-    "$java_bin" "$mdir/compiler.jar" > "$mdir/dawn"
-  chmod +x "$mdir/dawn"
   judge "$m" "$mdir/dawn" "$root/runtime/c" "$work/$m/out" "$work/$m/task/obs.txt"
 }
 

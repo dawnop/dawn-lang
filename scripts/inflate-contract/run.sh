@@ -2,6 +2,7 @@
 # Differential test for packages/inflate against java.util.zip.
 #
 #   ./scripts/inflate-contract/run.sh
+#   ./scripts/inflate-contract/run.sh --dawnc <native dawnc>
 #
 # Java compresses, Dawn decompresses. That direction is the point: a round
 # trip through one implementation proves only that it agrees with itself, and
@@ -12,14 +13,43 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/inflate-contract"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/src"
-cp "$here/probe.dawn" "$work/src/main.dawn"
-cp "$here/gzip_cases.dawn" "$work/src/gzip_cases.dawn"
-cat > "$work/dawn.toml" <<TOML
+
+if [ -z "$dawnc" ]; then
+  mkdir -p "$work/src"
+  cp "$here/probe.dawn" "$work/src/main.dawn"
+  cp "$here/gzip_cases.dawn" "$work/src/gzip_cases.dawn"
+  cat > "$work/dawn.toml" <<TOML
 schema = 1
 name = "inflate_contract"
 
@@ -27,17 +57,18 @@ name = "inflate_contract"
 inflate = "$root/packages/inflate"
 TOML
 
-# a real source file: hundreds of KB of text, which is what makes the level
-# 6/9 cases dynamic-Huffman rather than a toy
-out="$("$root/bin/dawn" run "$work" -- "$root/selfhost/src/check/types.dawn")"
+  # a real source file: hundreds of KB of text, which is what makes the level
+  # 6/9 cases dynamic-Huffman rather than a toy
+  out="$("$root/bin/dawn" run "$work" -- "$root/selfhost/src/check/types.dawn")"
 
-if [ "$(printf '%s\n' "$out" | tail -n 1)" != "mismatches 0" ]; then
-  printf '%s\n' "$out" >&2
-  echo "FAIL: packages/inflate disagrees with java.util.zip" >&2
-  exit 1
+  if [ "$(printf '%s\n' "$out" | tail -n 1)" != "mismatches 0" ]; then
+    printf '%s\n' "$out" >&2
+    echo "FAIL: packages/inflate disagrees with java.util.zip" >&2
+    exit 1
+  fi
+
+  echo "PASS  packages/inflate reads what java.util.zip writes"
 fi
-
-echo "PASS  packages/inflate reads what java.util.zip writes"
 
 # The member-framing corpus is pure Dawn, so run the exact same source through
 # both backends. The Java differential above cannot do this because its oracle
@@ -54,24 +85,35 @@ inflate = "$root/packages/inflate"
 TOML
 
 pure_jvm="$work/pure.jvm"
-"$root/bin/dawn" run "$work/pure" > "$pure_jvm"
-if [ "$(tail -n 1 "$pure_jvm")" != "mismatches 0" ]; then
-  cat "$pure_jvm" >&2
-  echo "FAIL: gzip member boundaries failed on the JVM backend" >&2
-  exit 1
+if [ -z "$dawnc" ]; then
+  "$root/bin/dawn" run "$work/pure" > "$pure_jvm"
+  if [ "$(tail -n 1 "$pure_jvm")" != "mismatches 0" ]; then
+    cat "$pure_jvm" >&2
+    echo "FAIL: gzip member boundaries failed on the JVM backend" >&2
+    exit 1
+  fi
 fi
 
-"$root/bin/dawn" __emitc "$work/pure" -o "$work/pure.c" > /dev/null
+dawn_emitc "$root" "$dawnc" "$work/pure" -o "$work/pure.c" > /dev/null
 "${CC:-cc}" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-but-set-variable \
   -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
   -I "$root/runtime/c" -o "$work/pure.bin" "$work/pure.c" "$root/runtime/c/dawn_rt.c" -lm
 "$work/pure.bin" > "$work/pure.native"
-if ! diff -u "$pure_jvm" "$work/pure.native"; then
-  echo "FAIL: gzip member boundaries differ between JVM and native" >&2
-  exit 1
+if [ -z "$dawnc" ]; then
+  if ! diff -u "$pure_jvm" "$work/pure.native"; then
+    echo "FAIL: gzip member boundaries differ between JVM and native" >&2
+    exit 1
+  fi
+  echo "PASS  gzip member boundaries agree on JVM and native"
+else
+  if [ "$(tail -n 1 "$work/pure.native")" != "mismatches 0" ]; then
+    cat "$work/pure.native" >&2
+    echo "FAIL: gzip member boundaries failed on the native backend" >&2
+    exit 1
+  fi
+  echo "PASS  gzip member boundaries pass natively (--dawnc: JVM leg skipped)"
 fi
-echo "PASS  gzip member boundaries agree on JVM and native"
 
 # The fetcher's checksums at byte speed, natively (perf-native-zip).
 #
@@ -91,7 +133,7 @@ name = "inflate_checksum_speed"
 inflate = "$root/packages/inflate"
 sha2 = "$root/packages/sha2"
 TOML
-"$root/bin/dawn" __emitc "$work/sums" -o "$work/sums.c" > /dev/null
+dawn_emitc "$root" "$dawnc" "$work/sums" -o "$work/sums.c" > /dev/null
 "${CC:-cc}" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   -I "$root/runtime/c" -o "$work/sums.bin" "$work/sums.c" "$root/runtime/c/dawn_rt.c" -lm
 sums_want="$(python3 -c '
@@ -136,7 +178,11 @@ TOML
   # mutation-anchor-preflight.py proves each one matches exactly once before
   # any build, not only when this contract runs.
   python3 "$here/mutate.py" "$name" "$mutant"
-  if ! "$root/bin/dawn" run "$mutant/project" > "$mutant/out" 2> "$mutant/err"; then
+  local runner="$root/bin/dawn"
+  if [ -n "$dawnc" ]; then
+    runner="$dawnc"
+  fi
+  if ! "$runner" run "$mutant/project" > "$mutant/out" 2> "$mutant/err"; then
     cat "$mutant/err" >&2
     echo "FAIL: $name mutant did not compile and run" >&2
     exit 1
@@ -176,54 +222,56 @@ expect_mutant_red fhcrc-origin 'valid FHCRC in second member'
 # for the program and DAWN_JVM_OPTS reaches only the compiler's. Pointing the
 # heap flag at the wrong process is how this leg first "passed" against a
 # deliberately broken ceiling.
-bomb_out="$work/bomb.txt"
-java=java
-if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
-  java="$JAVA_HOME/bin/java"
-fi
-"$root/bin/dawn" build "$work" -o "$work/probe.jar" > /dev/null
-if "$java" -XX:-UsePerfData -Xss512m -Xmx256m -jar "$work/probe.jar" --bomb 512 \
-    > "$bomb_out" 2>&1 && [ "$(tail -n 1 "$bomb_out")" = "mismatches 0" ]; then
-  echo "PASS  a 512MB compression bomb is refused inside a 256MB heap"
-else
-  sed 's/^/  | /' "$bomb_out" >&2
-  echo "FAIL: the output ceiling did not bind before the memory was spent" >&2
-  exit 1
-fi
+if [ -z "$dawnc" ]; then
+  bomb_out="$work/bomb.txt"
+  java=java
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    java="$JAVA_HOME/bin/java"
+  fi
+  "$root/bin/dawn" build "$work" -o "$work/probe.jar" > /dev/null
+  if "$java" -XX:-UsePerfData -Xss512m -Xmx256m -jar "$work/probe.jar" --bomb 512 \
+      > "$bomb_out" 2>&1 && [ "$(tail -n 1 "$bomb_out")" = "mismatches 0" ]; then
+    echo "PASS  a 512MB compression bomb is refused inside a 256MB heap"
+  else
+    sed 's/^/  | /' "$bomb_out" >&2
+    echo "FAIL: the output ceiling did not bind before the memory was spent" >&2
+    exit 1
+  fi
 
-# The same bomb with no `cap` at all, through deflate, gzip (alone and after a
-# small member) and zip, in the same heap. Version 2 of the package defaulted
-# to no ceiling, and under that default every one of these is an
-# OutOfMemoryError; the default ceiling has to refuse each of them and say so.
-# This is the leg that goes red if the default is ever put back to `None`.
-default_out="$work/bomb-default.txt"
-if "$java" -XX:-UsePerfData -Xss512m -Xmx256m -jar "$work/probe.jar" --bomb-default 512 \
-    > "$default_out" 2>&1 && [ "$(tail -n 1 "$default_out")" = "mismatches 0" ]; then
-  echo "PASS  the default ceiling refuses a 512MB bomb inside a 256MB heap, at every entry point"
-else
-  sed 's/^/  | /' "$default_out" >&2
-  echo "FAIL: the default ceiling did not refuse the bomb at every entry point" >&2
-  exit 1
-fi
+  # The same bomb with no `cap` at all, through deflate, gzip (alone and after a
+  # small member) and zip, in the same heap. Version 2 of the package defaulted
+  # to no ceiling, and under that default every one of these is an
+  # OutOfMemoryError; the default ceiling has to refuse each of them and say so.
+  # This is the leg that goes red if the default is ever put back to `None`.
+  default_out="$work/bomb-default.txt"
+  if "$java" -XX:-UsePerfData -Xss512m -Xmx256m -jar "$work/probe.jar" --bomb-default 512 \
+      > "$default_out" 2>&1 && [ "$(tail -n 1 "$default_out")" = "mismatches 0" ]; then
+    echo "PASS  the default ceiling refuses a 512MB bomb inside a 256MB heap, at every entry point"
+  else
+    sed 's/^/  | /' "$default_out" >&2
+    echo "FAIL: the default ceiling did not refuse the bomb at every entry point" >&2
+    exit 1
+  fi
 
-# Empty blocks, against a wall clock (security audit item 6).
-#
-# An empty block writes nothing, so the output ceiling never sees it; the only
-# bound on such a stream is how much work the decoder does per block. The
-# decoder used to rebuild both fixed tables for every fixed block, with a table
-# build quadratic in the table size, and 40 000 empty fixed blocks (50 KB) took
-# 90 to 110 s in the toolchain's JVM flags, which is where pkgfetch meets such
-# a stream. Hoisted and linear, they take well under a second, so a 30 s limit
-# is far from both and does not care how loaded the machine is.
-empty_out="$work/empty-fixed.txt"
-if timeout 30 "$java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$work/probe.jar" \
-    --empty-blocks fixed 40000 > "$empty_out" 2>&1 &&
-    [ "$(tail -n 1 "$empty_out")" = "mismatches 0" ]; then
-  echo "PASS  40000 empty fixed blocks decode in linear time"
-else
-  sed 's/^/  | /' "$empty_out" >&2
-  echo "FAIL: 40000 empty fixed blocks did not decode within 30 s" >&2
-  exit 1
+  # Empty blocks, against a wall clock (security audit item 6).
+  #
+  # An empty block writes nothing, so the output ceiling never sees it; the only
+  # bound on such a stream is how much work the decoder does per block. The
+  # decoder used to rebuild both fixed tables for every fixed block, with a table
+  # build quadratic in the table size, and 40 000 empty fixed blocks (50 KB) took
+  # 90 to 110 s in the toolchain's JVM flags, which is where pkgfetch meets such
+  # a stream. Hoisted and linear, they take well under a second, so a 30 s limit
+  # is far from both and does not care how loaded the machine is.
+  empty_out="$work/empty-fixed.txt"
+  if timeout 30 "$java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$work/probe.jar" \
+      --empty-blocks fixed 40000 > "$empty_out" 2>&1 &&
+      [ "$(tail -n 1 "$empty_out")" = "mismatches 0" ]; then
+    echo "PASS  40000 empty fixed blocks decode in linear time"
+  else
+    sed 's/^/  | /' "$empty_out" >&2
+    echo "FAIL: 40000 empty fixed blocks did not decode within 30 s" >&2
+    exit 1
+  fi
 fi
 
 # The package fetcher, end to end, in the toolchain's own heap (#405).
@@ -262,14 +310,17 @@ if [ -z "$default_cap" ] || [ "$default_cap" = "$expanded_limit" ]; then
   exit 1
 fi
 pkg_case() { # kind
-  local kind=$1 dir="$work/pkg-$1" out
+  local kind=$1 dir="$work/pkg-$1" out add_bin="$root/bin/dawn"
+  if [ -n "$dawnc" ]; then
+    add_bin="$dawnc"
+  fi
   mkdir -p "$dir/proj/src" "$dir/cache"
   printf 'schema = 1\nname = "victim"\nversion = "0.1.0"\n' > "$dir/proj/dawn.toml"
   printf 'pub fn main() -> Unit = ()\n' > "$dir/proj/src/main.dawn"
   python3 "$here/pkgbomb.py" "$kind" "$dir/bomb.$kind" 1024
   out="$dir/out.txt"
   if env -u DAWN_JVM_OPTS DAWN_PKG_CACHE="$dir/cache" \
-      "$root/bin/dawn" add "file://$dir/bomb.$kind" --dir "$dir/proj" > "$out" 2>&1; then
+      "$add_bin" add "file://$dir/bomb.$kind" --dir "$dir/proj" > "$out" 2>&1; then
     sed 's/^/  | /' "$out" >&2
     echo "FAIL: dawn add accepted a 1 GiB $kind bomb" >&2
     exit 1
@@ -285,3 +336,6 @@ pkg_case() { # kind
 
 pkg_case targz
 pkg_case zip
+if [ -n "$dawnc" ]; then
+  echo "PASS  inflate contract native suite (--dawnc: gzip framing, 64 MiB checksums, 6 mutants, targz/zip bomb ceilings; java.util.zip differential and Deflater JVM heap legs skipped under --dawnc)"
+fi
