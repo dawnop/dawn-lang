@@ -1,0 +1,19 @@
+# Production entry for companion_ignored (#1127): binds a local `bytes`
+# variable and declares private items while a sibling `main.test.dawn` exists
+# with `use std/bytes`. Both `dawn run` and `dawn __emitc` must ignore the
+# companion file completely and agree on JVM, native, and ASan output.
+type RawSecret = { n: Int }
+
+opaque type Secret = RawSecret
+
+fn make_secret(n: Int) -> Secret = RawSecret { n }
+
+fn unwrap_add(s: Secret) -> Int = {
+  let r: RawSecret = s
+  r.n + 7
+}
+
+pub fn main() -> Unit !io = {
+  let bytes = 41
+  println(to_string(unwrap_add(make_secret(bytes))))
+}

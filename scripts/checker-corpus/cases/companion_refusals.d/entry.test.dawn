@@ -1,0 +1,28 @@
+# Sibling companion test file for companion_refusals (#1127): pins refusal
+# diagnostics for pub, pub(pkg), impl, trait, effect, test decl, duplicate
+# symbol colliding with main, and non-inherited main-module import aliases.
+pub fn bad_pub() -> Int = 1
+
+pub(pkg) fn bad_pkg() -> Int = 2
+
+impl Show[Thing] {
+  fn show(x: Thing) -> String = to_string(x.v)
+}
+
+trait BadTrait[T] {
+  fn ping(x: T) -> Int
+}
+
+effect BadEff {
+  fn ask() -> Int
+}
+
+test base_fn {
+  assert base_fn() == 1
+}
+
+fn base_fn() -> Int = 2
+
+test "main module import alias does not leak into companion" {
+  assert len(str.trim("a")) == 1
+}

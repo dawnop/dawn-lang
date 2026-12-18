@@ -1,7 +1,8 @@
 # 伴生测试文件设计
 
-> 状态：**proposed**。2026-12-18 对应 issue #1127 起草，动码前的调研与方案，尚未评审通过；
-> 伴生测试文件尚未实现。本文不修改语言规范，也不构成实施排期或已交付声明。
+> 状态：**current**。2026-12-18 对应 issue #1127 按四刀完成落地与规范同步（刀 1 加载与只读子 `Cx` 检查，
+> 刀 2 `<mod_path>$test` 降级与 JVM/native 双端 `dawn test`，刀 3 LSP 跨文件导航、重命名与 `comp_memo` M9 缓存失效，
+> 刀 4 `spec.md`/`spec.en.md` 规范同步与常驻回归语料接入）；权威语言规则已合入 [docs/spec.md](spec.md) §3.4、§10.1 与 §10.5。
 
 ## 一、问题与现状基线
 
@@ -14,7 +15,7 @@
 1. **导入表污染生产代码**：规范 §10.3 规定整模块导入别名与局部变量共享同一命名空间。测试片段引入 `use std/bytes` 后，会与生产函数里原本无关的局部变量 `let bytes = ...` 冲突（`shadows the imported module`），且错误落在从未改过的生产代码行上。
 2. **源码位置失真与构建耦合**：反算行号对编辑、诊断与 LSP 全部不可见；若改把测试辅助函数与 `use` 直接留在生产文件中，测试专用辅助函数会作为用户模块函数进入 `reach.dawn` 的根集合并被编进产物。
 
-下表固定到基线提交 `7ba8dfa41`，记录本文关于**当前语言与实现**的依据；后文「拟」均为新增合同。
+下表固定到设计起草时的基线提交 `7ba8dfa41`，记录改造前的**历史起点**与演进依据；四刀实现已将后文合同全部落地。
 
 | 依据 | 当前规范与 selfhost 实现 |
 |---|---|
@@ -143,14 +144,14 @@
 2. **增量重检**：在 `LspState`（755 行）的工作区分析步骤缓存中，伴生文件以 `(主模块后置 Cx 摘要, 伴生文本, 导入表摘要)` 为键独立记忆；修改伴生文件仅重检伴生单文件，修改主模块则使对应伴生缓存项失效。
 3. **跨文件解析表**：`lspq` / `lspc` 在分析伴生文件时，为来自主模块的符号定义记录主模块真实路径与偏移，使 `definition`、`hover`、`references` 与 `rename` 在 `foo.dawn` 与 `foo.test.dawn` 之间双向贯通。
 
-## 五、分刀实施计划与规范同步
+## 五、分刀实施记录与规范同步
 
-实现按四把可独立验证的小刀推进，每刀均须保持现有测试与双自举固定点零回归：
+实现按四把可独立验证的小刀全部落地，每刀均保持现有测试、零 `Emit-Change` 与双自举固定点零回归：
 
-1. **刀 1（前端加载与检查核心）**：落地 `analyze.dawn` 的 `include_companions` 分类、孤儿/非法后缀诊断、伴生依赖拓扑，以及 `checker.dawn` 的 `check_companion_module` 与声明白名单；覆盖 `dawn check` 单文件/目录正反用例。
-2. **刀 2（Lowering 与双后端 `dawn test`）**：落地 `<mod_path>$test` 降级与 JVM/native 测试运行器接线，补齐 §3.4 全部 CLI 矩阵（含 `build`/`run`/`doc`/`emitc` 完全忽略与 `buildinfo` 摘要零变化证明）。
-3. **刀 3（LSP 全套能力）**：落地伴生路径映射、主文件改动失效联动与 `definition`/`hover`/`completion`/`references`/`rename` 跨文件回归测试。
-4. **刀 4（规范同步与独立契约门禁）**：同步更新 `docs/spec.md`（§3.4、§10.1、§10.5）与 `docs/spec.en.md`（含译本摘要校验），落地 `scripts/companion-test-contract/` 独立变异契约门禁并登记至 `gatemap`。
+1. **刀 1（前端加载与检查核心，已落地）**：落地 `analyze.dawn` 的 `include_companions` 分类、孤儿/非法后缀诊断、伴生依赖拓扑，以及 `check/companion.dawn` 与 `checker.dawn` 的 `check_companion_module` 和声明白名单；覆盖 `dawn check` 单文件/目录双驱动正反用例，并完成 M1 至 M8 真编译变异负控实证。
+2. **刀 2（Lowering 与双后端 `dawn test`，已落地）**：落地 `<mod_path>$test` 降级与 `jvm/testrun.dawn`、`c/ctestrun.dawn` 双后端测试运行器接线，补齐 §3.4 全部 CLI 矩阵（含 `build`/`run`/`doc`/`emitc` 完全忽略、`buildinfo` 摘要零变化及 ASan/UBSan 清洁实证）。
+3. **刀 3（LSP 全套能力，已落地）**：落地 `companion_main_path` / `main_companion_path` 纯路径映射、`driver/incremental.dawn` 的 `comp_memo` 伴生增量复用与 M9 主文件改动失效联动，以及 `definition`/`hover`/`completion`/`references`/`rename` 跨文件 `memfs` 回归测试，并完成 M9 真编译变异负控实证。
+4. **刀 4（规范同步与常驻回归接入，已落地）**：同步更新 `docs/spec.md`（§3.4、§10.1、§10.5）与 `docs/spec.en.md`（含译本摘要校验），将本设计文档转正为 `current`，并把伴生测试常驻回归接入既有门禁 `scripts/checker-corpus/` 与 `scripts/spike-native/`（同时打通 `dawn __check` 伴生加载）。由于当前 `push-total` 预算窗口（至 `2026-12-24T09:00Z`，#274）零余量，不在本刀新增 CI workflow 作业或独立脚本目录；独立自动化 M1 至 M9 变异巡检脚本 `scripts/companion-test-contract/` 留待 `2026-12-24T09:00Z` 预算重述窗口统一排入。
 
 ## 六、验收标准与变异负控清单
 
@@ -163,7 +164,9 @@
 5. **LSP 端到端闭环**：从 `foo.test.dawn` 发起 `definition` / `hover` / `completion` 正确解析 `foo.dawn` 的私有函数与私有类型字段；在 `foo.dawn` 中发起 `references` / `rename` 正确包含并更新 `foo.test.dawn`；编辑 `foo.dawn` 修改私有签名后，`foo.test.dawn` 自动收到更新诊断。
 6. **替换现实绕法**：生产工程（如 issue #1127 提及的 `dawnop-site`）可将外置测试迁为同级 `*.test.dawn` 并删除测试拼接脚本，且无需把模块私有辅助函数放宽为 `pub(pkg)`。
 
-### 6.2 变异负控清单（拟入 `scripts/companion-test-contract/`）
+### 6.2 变异负控清单（M1 至 M9 均已完成真编译负控实证）
+
+M1 至 M8 已在刀 1 与刀 2 验收中逐项完成真编译变异负控打红与恢复验证，M9 已在刀 3 验收中完成真编译变异负控打红与恢复验证（`incremental.dawn` 旁路 `set.has(rechecked, mf.mod_path)` 时精准击红 LSP M9 测试）。常驻回归现由 `scripts/checker-corpus/`（正例导入隔离、`opaque type` 透视、白名单拒绝与孤儿拒绝）、`scripts/spike-native/`（`companion_ignored` 双端构建运行忽略 `*.test.dawn` + ASan）及 `selfhost` 内联双端测试共同守护；独立自动化变异作业 `scripts/companion-test-contract/` 排入 `2026-12-24T09:00Z` 的 #274 预算重述窗口。
 
 | 编号 | 变异体（破坏的保护点） | 必须打红的断言 |
 |---|---|---|

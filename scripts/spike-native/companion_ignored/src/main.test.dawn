@@ -1,0 +1,13 @@
+# Sibling companion test file for companion_ignored (#1127): uses `std/bytes`
+# and exercises private items and `opaque type` transparency. Production
+# `dawn run`, `dawn build`, and `dawn __emitc` must ignore this file entirely.
+use std/bytes
+
+fn sample_len() -> Int = len(bytes.utf8("dawn"))
+
+test "companion white-box test coexists with production run and emitc" {
+  let s = make_secret(sample_len())
+  let r: RawSecret = s
+  assert r.n == 4
+  assert unwrap_add(s) == 11
+}

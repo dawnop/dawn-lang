@@ -1,0 +1,17 @@
+# Main module for companion_valid (#1127): declares a private function, an
+# opaque type, a private constant, and a local binding named `bytes` that must
+# remain isolated from the sibling companion file's `use std/bytes`.
+type RawBox = { n: Int }
+
+opaque type SecretBox = RawBox
+
+const OFFSET: Int = 7
+
+fn secret(x: Int) -> Int = x + OFFSET
+
+fn make_box(n: Int) -> SecretBox = RawBox { n }
+
+pub fn run_main() -> Int = {
+  let bytes = 1
+  secret(bytes)
+}

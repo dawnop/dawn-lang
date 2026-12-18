@@ -789,6 +789,30 @@ decltest，而不是 Rust 那样在 `///` 里写代码块再由工具抽出来�
 地方；导入的名字若也算，同一个示例会随 `use` 的增删换主人。构造器取 `T.Ctor` 而不是裸 `Ctor`，
 是为了让「裸写的名字就是顶层声明」这条规则没有例外。
 
+**伴生测试文件。** 若希望把白盒测试代码移出生产源文件而又不必把模块私有声明放宽为 `pub(pkg)`，
+可以在同目录放置一对一配对的 `<module>.test.dawn`（完整设计与实施边界见
+[`companion-test-file-design.md`](companion-test-file-design.md)）：
+
+- **配对与命名**：`<dir>/<name>.test.dawn` 是同目录 `<dir>/<name>.dawn` 的伴生测试文件，
+  `<name>` 须匹配 `[a-z_][a-z0-9_]*`。它不是独立模块，不可被 `use` 导入；与主模块内的行内
+  `test` 块并存。同目录缺少 `<name>.dawn` 的孤儿文件，以及非法多段名（如 `foo.a.test.dawn`），
+  在 `dawn check`、`dawn test` 与 LSP 中直接报错，绝不静默忽略。
+- **单向只读子作用域**：伴生文件按自身路径与偏移独立词法解析，并在主模块检查完成后基于其后置上下文检查。
+  伴生文件可见主模块声明的全部顶层项（含模块私有与 `pub(pkg)`）及本模块 `opaque type` 的底层表示
+  （`sees_through` 透视权不变），但伴生文件里的声明与导入绝不回写主模块或导出面。
+- **双向导入隔离**：伴生文件不继承主模块的 `use` / `use java` 别名表，仅按自身导入声明解析并独立做
+  `unused import` 检查。因此伴生文件中的 `use std/bytes` 与主模块中的局部变量 `let bytes = ...` 互不冲突；
+  若伴生导入或伴生声明与主模块顶层声明重名，诊断只报在伴生文件的冲突行。
+- **声明白名单**：伴生文件仅允许 `use` / `use java`、私有顶层 `fn`/`type`/`opaque type`/`alias`/`const`
+  与 `test "..." { ... }`；禁止 `pub`、`pub(pkg)`、`impl`、`trait`、`effect` 与 `test decl`
+  （文档示例归属声明所在的主模块，须写在 `<module>.dawn` 内），并关闭 `main` 入口特殊检查。
+- **生产零产物与 CLI / LSP**：`dawn build`、`dawn run`、`dawn emitc` 与 `dawn doc` 完全忽略 `*.test.dawn`
+  （不读盘、不进可达根、不改变 `buildinfo` 源码摘要）。`dawn check` 与 `dawn test` 同步加载并检查/执行
+  根包下的伴生测试文件（单文件传入 `foo.dawn` 或 `foo.test.dawn` 均自动配对，直接对 `foo.test.dawn`
+  运行 `dawn test` 时只执行伴生文件中的测试块；`[deps]` 依赖包的 `*.test.dawn` 默认不加载）。
+  LSP 在 `foo.dawn` 与 `foo.test.dawn` 之间提供跨文件定义跳转、悬停、隔离补全、引用查找与重命名，
+  并在编辑 `foo.dawn` 时自动失效伴生检查缓存。
+
 ### 3.5 trait 与 impl
 
 单参数、名义式的 typeclass，字典传递实现（完整设计与判定规则见
@@ -3473,7 +3497,10 @@ with f <- bracket(open(path), close)
 
 一个 `.dawn` 文件 = 一个模块。模块路径 = 相对**模块根**的路径去掉扩展名：
 `<root>/json/lexer.dawn` → 模块 `json/lexer`。路径每段须匹配 `[a-z_][a-z0-9_]*`
-（与文件名一致），否则编译错误。
+（与文件名一致），否则编译错误。唯一的后缀例外是同级伴生测试文件 `<name>.test.dawn`
+（`<name>` 仍须匹配 `[a-z_][a-z0-9_]*`）：它不是独立模块、不可被 `use` 导入，必须与同目录的
+`<name>.dawn` 一对一配对；缺少主模块的孤儿文件或非法多段名（如 `foo.a.test.dawn`）在 `dawn check`、
+`dawn test` 与 LSP 中报错（详见 §3.4）。
 
 **模块根的确定**：
 
@@ -3615,8 +3642,12 @@ use java "java.lang.Math"      # Java 互操作（§9），形式不变
 ### 10.5 编译单元与求值顺序
 
 - **目录模式加载 `src/` 下全部 `.dawn` 文件**（不止 `use` 闭包）：未被引用的模块也要通过
-  类型检查（防 bit-rot），其 test 块也被 `dawn test` 执行。
-- `use` 依赖图**禁止成环**，报错打印环路（`json/a → json/b → json/a`）。
+  类型检查（防 bit-rot），其 test 块也被 `dawn test` 执行。对于根包 `src/` 下的伴生测试文件
+  `*.test.dawn`，`dawn check` 与 `dawn test` 同步加载并报孤儿错误，`dawn build`、`dawn run`、
+  `dawn emitc` 与 `dawn doc` 则完全忽略它们；`[deps]` 依赖包的 `*.test.dawn` 默认不加载。
+- `use` 依赖图**禁止成环**，报错打印环路（`json/a → json/b → json/a`）。伴生测试文件的 `use`
+  边不计入主模块依赖图，所有伴生测试文件在全部普通模块完成拓扑检查之后再独立检查，避免测试辅助模块
+  引用主模块时形成伪依赖环。
 - 类型检查与 comptime 求值按依赖**拓扑序**进行；跨模块引用的 `const` 值在使用方求值前已就绪。
 - 类型同一性：同一 `type` 声明在整个程序中是同一个类型（每个文件只解析/检查一次）。
 - 入口：**入口模块**的 `pub fn main() -> Unit !io`。入口模块是命令点名的那个文件，或项目的

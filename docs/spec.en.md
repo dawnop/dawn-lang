@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 9428e7f2163d9ba1 -->
+<!-- doc-check: translation-of docs/spec.md @ 31d41d4cb6b75396 -->
 
 # Dawn Language Specification
 
@@ -997,6 +997,41 @@ belongs to its module, so naming a declaration elsewhere means the example is in
 if imported names counted, the same example would change owners as `use` lines come and go. A
 constructor is `T.Ctor` rather than a bare `Ctor` so that "a bare name is a top-level declaration" has
 no exceptions.
+
+**Companion test files.** To keep white-box tests out of production source files without widening
+module-private declarations to `pub(pkg)`, a module may pair one-to-one with a sibling file named
+`<module>.test.dawn` (full design and implementation boundaries in
+[`companion-test-file-design.md`](companion-test-file-design.md)):
+
+- **Pairing and naming**: `<dir>/<name>.test.dawn` is the companion test file of `<dir>/<name>.dawn`,
+  where `<name>` must match `[a-z_][a-z0-9_]*`. It is not an independent module, cannot be imported
+  with `use`, and coexists with inline `test` blocks in the main module. An orphan `*.test.dawn` with
+  no sibling `<name>.dawn`, or an invalid multi-segment name such as `foo.a.test.dawn`, is a direct
+  error in `dawn check`, `dawn test`, and the LSP rather than being silently ignored.
+- **One-way read-only child scope**: a companion file is lexed and parsed independently with its own
+  file path and offsets, and checked after its main module using a read-only child context derived from
+  the main module's post-check state. It sees every top-level declaration of the main module (including
+  module-private and `pub(pkg)` items) and retains `sees_through` transparency for the main module's
+  own `opaque type` declarations, while nothing declared or imported in the companion flows back into
+  the main module or its export surface.
+- **Bidirectional import isolation**: a companion file does not inherit the main module's `use` or
+  `use java` alias table; it resolves only its own imports and runs its own `unused import` check. As a
+  result, `use std/bytes` in `foo.test.dawn` never conflicts with a local `let bytes = ...` in
+  `foo.dawn`. If a companion import or top-level declaration collides with a top-level declaration of
+  the main module, the diagnostic is reported only at the conflicting line in the companion file.
+- **Declaration whitelist**: a companion file permits only `use` / `use java`, private top-level
+  `fn`/`type`/`opaque type`/`alias`/`const`, and `test "..." { ... }`. It refuses `pub`, `pub(pkg)`,
+  `impl`, `trait`, `effect`, and `test decl` (documentation examples belong in `<module>.dawn` beside
+  the declaration they document), and disables the special entry-module `main` check.
+- **Zero production artifacts and CLI / LSP behavior**: `dawn build`, `dawn run`, `dawn emitc`, and
+  `dawn doc` completely ignore `*.test.dawn` (never reading them from disk, never adding them to
+  reachability roots, and never changing the `buildinfo` source digest). `dawn check` and `dawn test`
+  load and check or execute companion files of the root package (naming either `foo.dawn` or
+  `foo.test.dawn` in file mode pairs them automatically, and `dawn test foo.test.dawn` executes only
+  the companion's test blocks; `*.test.dawn` files inside `[deps]` packages are not loaded by default).
+  The LSP supports cross-file definition, hover, isolated completion, references, and rename between
+  `foo.dawn` and `foo.test.dawn`, and invalidates cached companion analysis whenever `foo.dawn` is
+  rechecked.
 
 ### 3.5 trait and impl
 
@@ -4387,7 +4422,11 @@ Three guarantees:
 One `.dawn` file = one module. The module path = the path relative to the **module root**
 with the extension dropped: `<root>/json/lexer.dawn` → module `json/lexer`. Every segment
 of the path must match `[a-z_][a-z0-9_]*` (the same as the file name), otherwise it is a
-compile error.
+compile error. The sole suffix exception is a sibling companion test file `<name>.test.dawn`
+(where `<name>` still matches `[a-z_][a-z0-9_]*`): it is not an independent module, cannot
+be imported via `use`, and must pair one-to-one with `<name>.dawn` in the same directory;
+an orphan `*.test.dawn` or an invalid multi-segment name such as `foo.a.test.dawn` is
+reported as an error by `dawn check`, `dawn test`, and the LSP (see §3.4).
 
 **How the module root is determined**:
 
@@ -4574,9 +4613,15 @@ package → error (`` `seam` is package-private to package `web` ``).
 
 - **Directory mode loads every `.dawn` file under `src/`** (not just the `use` closure):
   modules that are never referenced must type-check too (bit-rot protection), and their
-  test blocks are run by `dawn test` as well.
+  test blocks are run by `dawn test` as well. For companion test files `*.test.dawn` under
+  the root package's `src/`, `dawn check` and `dawn test` load them and diagnose orphans,
+  whereas `dawn build`, `dawn run`, `dawn emitc`, and `dawn doc` ignore them completely;
+  `*.test.dawn` files inside `[deps]` packages are not loaded by default.
 - The `use` dependency graph **must not contain a cycle**; the error prints the cycle
-  (`json/a → json/b → json/a`).
+  (`json/a → json/b → json/a`). A companion test file's `use` edges are never added to its
+  main module's dependency graph; all companion files are checked after every ordinary
+  module finishes topological checking, preventing false dependency cycles when a test
+  helper module imports the main module.
 - Type checking and comptime evaluation proceed in **topological order** of dependencies; a
   `const` referenced across modules is already evaluated before the using side is.
 - Type identity: one `type` declaration is one type across the whole program (each file is
