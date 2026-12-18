@@ -44,6 +44,12 @@ MUTATIONS = {
         "run_guard(guard_of(d), base, errors, log)?",
         "run_guard(None, base, errors, log)?",
     ),),
+    # finish_stdio_exchange skips half-closing stdout before draining stdin
+    "no-finish-halfclose": ((
+        EXCHANGE,
+        "  let _ = io.close_stdout_write()\n",
+        "  ()\n",
+    ),),
 }
 
 # The same faults must be visible in each backend, including the JVM pump
