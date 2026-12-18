@@ -53,7 +53,7 @@ pub trait SplitKvElem[D] {
   - `lse_part`: `cells([bhkv_s, g, 1], [1, bm, 1], along = [Free, Axis(0), Axis(1)], squeeze = [0])`；
   - `o`: `cells([bhkv, g, d], [1, bm, d], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])`（线性等价 `[B, H_q, 1, D]`）。
 - **录制期合法域拒绝**：静态经 `SplitKvElem` 拒绝 `F32`/`I32` 输入；录制期拒绝非正维、`hq % hkv != 0`、`d != 64 && d != 128`、`num_splits <= 0`、`bm` 非 `[16, 64]` 内 2 的幂、`bk` 非 `[16, 256]` 内 2 的幂、非正或非有限自定义 `scale` 及 `I32` 元素偏移溢出。
-- **默认三卡 Plan 表**：`bm = 16`；`Sm100` (`d=64 -> bk=128, occ=2`, `d=128 -> bk=64, occ=2`)、`Sm90` (`d=64 -> bk=128, occ=2`, `d=128 -> bk=64, occ=2`)、`Sm86`/`Generic` (`bk=64`, 无 hints)；Stage 2 全部 `combine_hints = []`，三架构零局部内存溢出（`LOCAL_SIZE_BYTES = 0`）。
+- **默认三卡 Plan 表**：`bm = 16`；`Sm100` (`d=64 -> bk=128`, `d=128 -> bk=64`，无 `occupancy` hint，因 `tileiras 13.5.37` 在 Blackwell `sm_100` 下对 `bm=16` 强制 `occ=2` 触发 CTA 级屏障死锁，去除 hint 后三卡均 `local=0, regs=168` 稳定运行)、`Sm90` (`d=64 -> bk=128, occ=2`, `d=128 -> bk=64, occ=2`)、`Sm86`/`Generic` (`bk=64`, 无 hints)；Stage 2 全部 `combine_hints = []`，三架构零局部内存溢出（`LOCAL_SIZE_BYTES = 0`）。
 
 ## 3. 分片区间、空分片 `has_work` 防护与 Base-2 LSE 归约
 
@@ -61,7 +61,7 @@ pub trait SplitKvElem[D] {
    - `blk_start = min_i(mul_i(split_id, B_split), N_blk)`；
    - `blk_end = min_i(add_i(blk_start, B_split), N_blk)`；
    - `d_range(blk_start, blk_end)` 对 `N_blk >= 1` 保证分片 0 必非空且含 `k = 0`，所有分片并集精确等于 `[0, N_blk)`。
-2. **空分片防护（杜绝 `0/0 = NaN`）**：当动态 `kv_len` 较小导致 `N_blk < S` 时，尾分片循环执行 0 次（`l == 0.0`, `m == -INFINITY`）。通过无分支 `has_work = gt(l, 0.0)`：
+2. **空分片防护（杜绝 `0/0 = NaN`）**：当动态 `kv_len` 较小导致 `N_blk < S` 时，尾分片循环执行 0 次（`l == 0.0`, `m == -INFINITY`）。通过纯整数无分支 `has_work = broadcast(lt_i(blk_start, blk_end), [bm, 1])`（避免浮点有序比较在毒化 `l = NaN` 时静默掩盖错误）：
    - `safe_l = select(has_work, l, 1.0)`；
    - `o_out = select(broadcast(has_work, [bm, d]), div(acc, safe_l, approx = true, ftz = true), 0.0)`；
    - `lse_out = select(has_work, m + log2(safe_l), -INFINITY)`。
