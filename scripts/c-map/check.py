@@ -4,6 +4,7 @@
     python3 scripts/c-map/check.py                  # every case below
     python3 scripts/c-map/check.py corpus kernels   # some of them
     python3 scripts/c-map/check.py --self-test      # the rules on hand-made maps
+    python3 scripts/c-map/check.py --dawnc <path>   # pure-native zero-Java run
 
 `dawn __emitc --map` writes a `.dawnmap` beside the C: for each written call,
 the lines its C occupies and the columns of the call expression
@@ -58,6 +59,7 @@ import os
 
 # JVM __emitc source-map oracle; preserve the independent JVM consumer.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
+import importlib.util
 from pathlib import Path
 import re
 import shutil
@@ -72,7 +74,23 @@ from dawnmap import load, unit_line  # noqa: E402
 
 DAWN_BIN = os.environ.get("DAWN_BIN", str(ROOT / "bin" / "dawn"))
 DAWN = (["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx4g", "-jar", DAWN_BIN] if DAWN_BIN.endswith(".jar") else [DAWN_BIN])
+NATIVE_MODE = False
 KERNELS = ROOT / "scripts" / "tile-golden" / "kernels.dawn"
+
+
+def configure_native_driver(candidate: str) -> None:
+    global DAWN, NATIVE_MODE
+    contract_path = ROOT / "scripts" / "native_driver_contract.py"
+    spec = importlib.util.spec_from_file_location("native_driver_contract", contract_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"cannot load {contract_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    resolved, _banner = mod.verify_native_dawnc(candidate)
+    os.environ.pop("DAWN_SEED_CHAIN", None)
+    os.environ.pop("DAWN_SEED", None)
+    DAWN = [resolved]
+    NATIVE_MODE = True
 
 CASES = ["corpus", "kernels", "nmain"]
 
@@ -117,6 +135,14 @@ def target(name, work):
     if name == "corpus":
         return HERE / "corpus.dawn"
     if name == "nmain":
+        if NATIVE_MODE:
+            staged = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "scripts" / "native-source-tree.py"), str(work / "nmain-source")],
+                capture_output=True, text=True, cwd=ROOT,
+            )
+            if staged.returncode != 0:
+                fail("native-source-tree.py failed:\n" + (staged.stderr + staged.stdout)[-2000:])
+            return Path(staged.stdout.strip())
         return ROOT / "selfhost" / "src" / "nmain.dawn"
     proj = work / "kernels"
     (proj / "src").mkdir(parents=True)
@@ -293,8 +319,9 @@ def check_case(name, work):
     t = target(name, work)
     d = work / ("out-" + name)
     d.mkdir()
-    run(["__emitc", str(t), "-o", str(d / "plain.c")])
-    run(["__emitc", str(t), "-o", str(d / "mapped.c"), "--map", str(d / "c.dawnmap"), "--split", str(d / "units")])
+    emit_cmd = "emitc" if NATIVE_MODE else "__emitc"
+    run([emit_cmd, str(t), "-o", str(d / "plain.c")])
+    run([emit_cmd, str(t), "-o", str(d / "mapped.c"), "--map", str(d / "c.dawnmap"), "--split", str(d / "units")])
     (d / "sites").mkdir()
     lowered = run(["__lower", "--sites", str(d / "sites"), str(t)])
     if "GAP " in lowered.stdout:
@@ -387,10 +414,29 @@ def self_test():
 
 
 def main():
-    args = sys.argv[1:]
-    if args == ["--self-test"]:
+    argv = sys.argv[1:]
+    dawnc_arg = os.environ.get("DAWNC_BIN", "").strip()
+    rest = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--dawnc":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                print("usage: check.py [--dawnc <path>] [--self-test | <case>...]", file=sys.stderr)
+                sys.exit(2)
+            dawnc_arg = argv[i + 1]
+            i += 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    if dawnc_arg:
+        try:
+            configure_native_driver(dawnc_arg)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(2)
+    if rest == ["--self-test"]:
         return self_test()
-    names = args or CASES
+    names = rest or CASES
     unknown = [n for n in names if n not in CASES]
     if unknown:
         fail(f"no case {unknown}; the cases are {CASES}")

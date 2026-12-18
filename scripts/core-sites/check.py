@@ -3,6 +3,7 @@
 
     python3 scripts/core-sites/check.py                    # every case below
     python3 scripts/core-sites/check.py corpus flash_attn  # some of them
+    python3 scripts/core-sites/check.py --dawnc <path>     # pure-native zero-Java run
 
 Core call nodes carry a site (docs/source-span-map-design.md): where the call
 was written, as offsets from its declaration, plus where the callee's name
@@ -41,6 +42,7 @@ import os
 
 # JVM __lower and parse oracle; preserve the independent JVM consumer.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
+import importlib.util
 from pathlib import Path
 import re
 import shutil
@@ -53,7 +55,46 @@ HERE = ROOT / "scripts" / "core-sites"
 # a launcher, or a compiler jar (run.py's mutants), run the way bin/dawn runs one
 DAWN_BIN = os.environ.get("DAWN_BIN", str(ROOT / "bin" / "dawn"))
 DAWN = ["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", DAWN_BIN] if DAWN_BIN.endswith(".jar") else [DAWN_BIN]
+NATIVE_MODE = False
+USE_JAVA_RE = re.compile(r"^\s*use\s+java\b", re.M)
+NATIVE_NO_JAVA_ERR = "`use java` is not available in this compiler"
 KERNELS = ROOT / "scripts" / "tile-golden" / "kernels.dawn"
+
+
+def configure_native_driver(candidate: str) -> None:
+    global DAWN, NATIVE_MODE
+    contract_path = ROOT / "scripts" / "native_driver_contract.py"
+    spec = importlib.util.spec_from_file_location("native_driver_contract", contract_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"cannot load {contract_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    resolved, _banner = mod.verify_native_dawnc(candidate)
+    os.environ.pop("DAWN_SEED_CHAIN", None)
+    os.environ.pop("DAWN_SEED", None)
+    DAWN = [resolved]
+    NATIVE_MODE = True
+
+
+def verify_native_use_java_refusal(name: str, source: Path) -> list:
+    problems = []
+    p = subprocess.run(DAWN + ["parse", str(source)], capture_output=True, text=True, cwd=ROOT)
+    if p.returncode != 0 or any(ln.startswith("!") for ln in p.stdout.splitlines()):
+        problems.append(f"{name}: `dawnc parse {source}` failed under --dawnc")
+        return problems
+    with tempfile.TemporaryDirectory(prefix="core-sites.") as work:
+        out = Path(work) / "sites"
+        out.mkdir()
+        r = subprocess.run(DAWN + ["__lower", "--sites", str(out), str(source)],
+                           capture_output=True, text=True, cwd=ROOT)
+        combined = (r.stderr or "") + (r.stdout or "")
+        if r.returncode == 0:
+            problems.append(f"{name}: use-java case unexpectedly succeeded under --dawnc")
+        elif NATIVE_NO_JAVA_ERR not in combined:
+            problems.append(f"{name}: use-java case failed before native Java refusal:\n{combined[-1000:]}")
+    if not problems:
+        print(f"{name}: skipped under --dawnc (jvm-only use-java; native parse and refusal verified)")
+    return problems
 
 
 # (source, module listing, functions to check or None for all)
@@ -279,16 +320,46 @@ def check(name: str, source: Path, fns, rows: list, tops: list) -> list:
 
 
 def main() -> None:
-    names = sys.argv[1:] or list(CASES)
+    argv = sys.argv[1:]
+    dawnc_arg = os.environ.get("DAWNC_BIN", "").strip()
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--dawnc":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                print("usage: check.py [--dawnc <path>] [<case>...]", file=sys.stderr)
+                sys.exit(2)
+            dawnc_arg = argv[i + 1]
+            i += 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    if dawnc_arg:
+        try:
+            configure_native_driver(dawnc_arg)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(2)
+    explicit_names = bool(rest)
+    names = rest or list(CASES)
     unknown = [n for n in names if n not in CASES]
     if unknown:
         fail(f"no case {unknown}; the cases are {list(CASES)}")
     problems = []
+    checked_count = 0
+    jvm_only_count = 0
     with tempfile.TemporaryDirectory(prefix="core-sites.") as work:
         work = Path(work)
         lowered, parsed = {}, {}
         for name in names:
             source, fns = CASES[name]
+            if NATIVE_MODE and USE_JAVA_RE.search(source.read_text(encoding="utf-8")):
+                if explicit_names:
+                    print(f"error: case `{name}` uses `use java` and requires the JVM driver", file=sys.stderr)
+                    sys.exit(2)
+                problems += verify_native_use_java_refusal(name, source)
+                jvm_only_count += 1
+                continue
             if source not in lowered:
                 if source == KERNELS:
                     lowered[source] = lower_sites(kernels_project(work), "main")
@@ -299,13 +370,18 @@ def main() -> None:
                     fail(f"`dawn parse {source}` failed:\n" + (p.stderr or p.stdout)[-2000:])
                 parsed[source] = parse_forest(p.stdout)
             problems += check(name, source, fns, lowered[source], parsed[source])
+            checked_count += 1
     if problems:
         for p in problems[:60]:
             print("FAIL: " + p)
         if len(problems) > 60:
             print(f"... and {len(problems) - 60} more")
         sys.exit(1)
-    print(f"OK: every site pairs with one parser call and every call is sited or excused ({len(names)} case(s))")
+    jvm_note = (
+        f"; {jvm_only_count} jvm-only use-java case(s) parse/refusal-verified under --dawnc"
+        if jvm_only_count else ""
+    )
+    print(f"OK: every site pairs with one parser call and every call is sited or excused ({checked_count} case(s)){jvm_note}")
 
 
 if __name__ == "__main__":

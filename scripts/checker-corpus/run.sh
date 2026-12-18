@@ -2,8 +2,9 @@
 # Checker diagnostic golden corpus. See README.md in this directory for what it
 # does and does not claim.
 #
-#   ./scripts/checker-corpus/run.sh            # compare against the goldens
-#   ./scripts/checker-corpus/run.sh --record   # regenerate them
+#   ./scripts/checker-corpus/run.sh                  # compare against the goldens
+#   ./scripts/checker-corpus/run.sh --record         # regenerate them
+#   ./scripts/checker-corpus/run.sh --dawnc <path>   # pure-native zero-Java run
 #
 # Each cases/<name>.dawn (or cases/<name>.d/entry.dawn, for the few that need a
 # second module) is checked with `dawn __check`, whose `D` lines carry span,
@@ -22,7 +23,35 @@ export DAWN_SEED_CHAIN=jar
 # C2 JIT thread contention across concurrent workers; output is byte-identical.
 export DAWN_JVM_OPTS="${DAWN_JVM_OPTS:--Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1}"
 cd "$(dirname "$0")/../.."
+# shellcheck source=scripts/native_driver_contract.sh
+source "$PWD/scripts/native_driver_contract.sh"
 here=scripts/checker-corpus
+
+dawnc="${DAWNC_BIN:-}"
+rest_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    *)
+      rest_args+=("$1")
+      shift
+      ;;
+  esac
+done
+set -- "${rest_args[@]+"${rest_args[@]}"}"
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$PWD" "$dawnc")"
+  if [ "$#" -gt 0 ]; then
+    echo "error: --dawnc / DAWNC_BIN cannot be combined with $1" >&2
+    exit 2
+  fi
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
 
 mode=check
 selector=
@@ -47,7 +76,9 @@ if [ "$selector" != 1 ]; then
 fi
 
 # Warm the toolchain jar once serially so concurrent batches read a current jar.
-./bin/dawn --version > /dev/null
+if [ -z "$dawnc" ]; then
+  ./bin/dawn --version > /dev/null
+fi
 
 TMP=${TMPDIR:-/tmp}/checker-corpus.$$
 mkdir -p "$TMP"
@@ -77,6 +108,7 @@ CHECKER_CORPUS_MODE="$mode" \
 CHECKER_CORPUS_CASES_DIR="$here/cases" \
 CHECKER_CORPUS_SELECTOR="$selector" \
 CHECKER_CORPUS_STATS="$TMP/stats" \
+CHECKER_CORPUS_DAWNC="$dawnc" \
 python3 -I -B - "$TMP/targets" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import difflib
@@ -87,6 +119,19 @@ import subprocess
 import sys
 
 NORM_RE = re.compile(r"\t[^\t]*/([^\t/]*)\t")
+USE_JAVA_RE = re.compile(r"^\s*use\s+java\b", re.M)
+NATIVE_NO_JAVA_ERR = "`use java` is not available in this compiler"
+DAWNC = os.environ.get("CHECKER_CORPUS_DAWNC", "").strip()
+COMPILER = DAWNC if DAWNC else "./bin/dawn"
+
+
+def is_use_java_case(path_str: str) -> bool:
+    p = Path(path_str)
+    files = sorted(p.parent.glob("*.dawn")) if p.parent.suffix == ".d" else [p]
+    for src in files:
+        if USE_JAVA_RE.search(src.read_text(encoding="utf-8")):
+            return True
+    return False
 
 
 def detect_jobs(n_targets: int) -> int:
@@ -128,7 +173,7 @@ def run_batch(mode: str, files: list[str], merge_stderr: bool) -> dict[str, list
         return {}
     stderr_opt = subprocess.STDOUT if merge_stderr else subprocess.PIPE
     proc = subprocess.run(
-        ["./bin/dawn", mode, *files],
+        [COMPILER, mode, *files],
         stdout=subprocess.PIPE,
         stderr=stderr_opt,
         text=True,
@@ -141,7 +186,7 @@ def run_batch(mode: str, files: list[str], merge_stderr: bool) -> dict[str, list
     if len(files) == 1:
         err = (proc.stderr or "") if not merge_stderr else proc.stdout
         raise RuntimeError(
-            f"./bin/dawn {mode} {files[0]} failed (exit {proc.returncode}): {err.strip()}"
+            f"{COMPILER} {mode} {files[0]} failed (exit {proc.returncode}): {err.strip()}"
         )
     mid = len(files) // 2
     out = run_batch(mode, files[:mid], merge_stderr)
@@ -204,6 +249,7 @@ def main() -> None:
     fail = 0
     n = 0
     n_diags = 0
+    n_jvm_only = 0
     completed: list[str] = []
 
     for f in targets:
@@ -223,6 +269,18 @@ def main() -> None:
             for ln in parse_errs[:3]:
                 print(ln, file=sys.stderr)
             fail = 1
+            continue
+
+        if DAWNC and is_use_java_case(f):
+            if not any(NATIVE_NO_JAVA_ERR in ln for ln in d_lines):
+                print(
+                    f"FAIL: {name} uses `use java` but --dawnc did not report native Java refusal",
+                    file=sys.stderr,
+                )
+                fail = 1
+            else:
+                n_jvm_only += 1
+                print(f"SKIP checker case {name} (jvm-only use-java; native parse and refusal verified)")
             continue
 
         # `D <path> <lo> <hi> <msg> <hint>`; drop the directory so the golden does not
@@ -265,13 +323,13 @@ def main() -> None:
         with open(completed_path, "a", encoding="utf-8") as stream:
             stream.write("\n".join(completed) + "\n")
 
-    stats_path.write_text(f"{fail} {n} {n_diags}\n", encoding="utf-8")
+    stats_path.write_text(f"{fail} {n} {n_diags} {n_jvm_only}\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
     main()
 PY
-read -r fail n n_diags < "$TMP/stats"
+read -r fail n n_diags n_jvm_only < "$TMP/stats"
 
 # Coverage against the `cerr` call sites themselves: a message that no case
 # reaches is invisible to every golden above, so the set of unreached sites is
@@ -285,6 +343,12 @@ if [ "$mode" = record ]; then
 fi
 
 [ "$fail" = 0 ] || { echo "FAIL: checker corpus" >&2; exit 1; }
+
+if [ -n "$dawnc" ]; then
+  ./scripts/checker-corpus/coverage.py
+  echo "OK: checker corpus (--dawnc) -- $n pure-Dawn cases, $n_diags diagnostics in the recorded order ($n_jvm_only jvm-only use-java cases parse/refusal-verified; bitwise JVM mutant closeout skipped under --dawnc)"
+  exit 0
+fi
 
 if [ -z "$selector" ]; then
   ./scripts/checker-corpus/coverage.py
