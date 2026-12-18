@@ -43,6 +43,7 @@
 # exactly-once before any build.
 #
 #   scripts/io-prims-contract/run.sh
+#   scripts/io-prims-contract/run.sh --dawnc <native dawnc>
 #   IO_CONTRACT_MB=32 scripts/io-prims-contract/run.sh   # smaller body
 #
 # It needs a JVM toolchain (./bin/dawn, which also emits the C of the native
@@ -52,8 +53,36 @@ set -euo pipefail
 
 # JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
-cd "$(dirname "$0")/../.."
-ROOT=$(pwd)
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$ROOT/scripts/native_driver_contract.sh"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$ROOT" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
+
+cd "$ROOT"
 HERE=scripts/io-prims-contract
 
 MB=${IO_CONTRACT_MB:-256}
@@ -62,7 +91,9 @@ CC_BIN=${CC:-cc}
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/io-prims-contract.XXXXXX")
 trap 'rm -rf "$OUT"' EXIT
 
-JAVA=$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)
+if [ -z "$dawnc" ]; then
+  JAVA=$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)
+fi
 CHECK="python3 -I $HERE/io_check.py"
 
 CFLAGS=(-std=c11 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread
@@ -93,13 +124,15 @@ fi
 
 # ---- the probe, three ways --------------------------------------------------
 echo "== probe: expected.txt on the JVM, on native, on native under sanitizers =="
-./bin/dawn run "$HERE/probe.dawn" > "$OUT/probe-jvm.txt"
-if ! diff -u "$HERE/expected.txt" "$OUT/probe-jvm.txt"; then
-  echo "FAIL: the JVM run of the probe disagrees with expected.txt"
-  exit 1
+if [ -z "$dawnc" ]; then
+  ./bin/dawn run "$HERE/probe.dawn" > "$OUT/probe-jvm.txt"
+  if ! diff -u "$HERE/expected.txt" "$OUT/probe-jvm.txt"; then
+    echo "FAIL: the JVM run of the probe disagrees with expected.txt"
+    exit 1
+  fi
+  echo "OK   probe on the JVM"
 fi
-echo "OK   probe on the JVM"
-./bin/dawn __emitc "$HERE/probe.dawn" -o "$OUT/probe.c"
+dawn_emitc "$ROOT" "$dawnc" "$HERE/probe.dawn" -o "$OUT/probe.c"
 native "$OUT/probe.c" "$ROOT/runtime/c" "$OUT/probe-native"
 "$OUT/probe-native" > "$OUT/probe-native.txt"
 if ! diff -u "$HERE/expected.txt" "$OUT/probe-native.txt"; then
@@ -121,19 +154,23 @@ echo "OK   probe on native under ASan, LSan and UBSan"
 
 # ---- the streams ------------------------------------------------------------
 echo "== streams: ${MB} MiB bodies, in 64 KiB blocks =="
-./bin/dawn build "$HERE/streams" -o "$OUT/streams.jar" > "$OUT/streams-jvm-build.txt" 2>&1 || { cat "$OUT/streams-jvm-build.txt"; echo "FAIL: the JVM streams program did not build"; exit 1; }
-./bin/dawn __emitc "$HERE/streams" -o "$OUT/streams.c"
+if [ -z "$dawnc" ]; then
+  ./bin/dawn build "$HERE/streams" -o "$OUT/streams.jar" > "$OUT/streams-jvm-build.txt" 2>&1 || { cat "$OUT/streams-jvm-build.txt"; echo "FAIL: the JVM streams program did not build"; exit 1; }
+fi
+dawn_emitc "$ROOT" "$dawnc" "$HERE/streams" -o "$OUT/streams.c"
 native "$OUT/streams.c" "$ROOT/runtime/c" "$OUT/streams-native"
 native "$OUT/streams.c" "$ROOT/runtime/c" "$OUT/streams-asan" san
-# The JVM runs under a 64 MiB heap: a body held whole would not fit, so a pass
-# is the claim. Its resident set is the JVM's own (78 MiB on one JDK, 274 MiB on
-# the GraalVM one CI uses, with the heap capped the same) and is reported, not
-# bounded.
-JVM_PROG=("$JAVA" -XX:-UsePerfData -Xmx64m -jar "$OUT/streams.jar")
-$CHECK ready -- "${JVM_PROG[@]}"
-$CHECK jvmclose -- "${JVM_PROG[@]}"
-$CHECK append --mb "$MB" -- "${JVM_PROG[@]}"
-$CHECK range --mb "$MB" -- "${JVM_PROG[@]}"
+if [ -z "$dawnc" ]; then
+  # The JVM runs under a 64 MiB heap: a body held whole would not fit, so a pass
+  # is the claim. Its resident set is the JVM's own (78 MiB on one JDK, 274 MiB on
+  # the GraalVM one CI uses, with the heap capped the same) and is reported, not
+  # bounded.
+  JVM_PROG=("$JAVA" -XX:-UsePerfData -Xmx64m -jar "$OUT/streams.jar")
+  $CHECK ready -- "${JVM_PROG[@]}"
+  $CHECK jvmclose -- "${JVM_PROG[@]}"
+  $CHECK append --mb "$MB" -- "${JVM_PROG[@]}"
+  $CHECK range --mb "$MB" -- "${JVM_PROG[@]}"
+fi
 $CHECK ready -- "$OUT/streams-native"
 $CHECK halfclose -- "$OUT/streams-native"
 $CHECK pipeclose -- "$OUT/streams-native"
@@ -150,8 +187,12 @@ ASAN_OPTIONS=detect_leaks=1 $CHECK range --mb 32 -- "$OUT/streams-asan"
 echo "== negative controls =="
 # the program that holds the whole body: it has to be seen to
 $CHECK slurp --mb "$MB" --min-rss-mb 200 -- "$OUT/streams-native"
-$CHECK slurp --mb "$MB" --expect-fail -- "${JVM_PROG[@]}"
-echo "OK   control: slurp holds the body (native peak over 200 MiB, JVM dies under 64 MiB)"
+if [ -z "$dawnc" ]; then
+  $CHECK slurp --mb "$MB" --expect-fail -- "${JVM_PROG[@]}"
+  echo "OK   control: slurp holds the body (native peak over 200 MiB, JVM dies under 64 MiB)"
+else
+  echo "OK   control: slurp holds the body (native peak over 200 MiB; JVM leg skipped under --dawnc)"
+fi
 
 # A private copy of what a mutation touches. $1 is the mutation.
 mutant() {
@@ -231,18 +272,28 @@ echo "OK   control: close-stdout-fifo-raw-close turns pipeclose red"
 # one layer up, on the JVM backend (and native, through --std)
 for m in std-append-truncates std-range-off-by-one; do
   t=$(mutant "$m")
-  ./bin/dawn run --std "$t/std" "$HERE/probe.dawn" > "$t/probe-jvm.txt" 2>"$t/probe-jvm.err" || true
-  if diff -q "$HERE/expected.txt" "$t/probe-jvm.txt" > /dev/null; then
-    echo "FAIL: control $m: the JVM probe stayed green"
-    exit 1
+  if [ -z "$dawnc" ]; then
+    ./bin/dawn run --std "$t/std" "$HERE/probe.dawn" > "$t/probe-jvm.txt" 2>"$t/probe-jvm.err" || true
+    if diff -q "$HERE/expected.txt" "$t/probe-jvm.txt" > /dev/null; then
+      echo "FAIL: control $m: the JVM probe stayed green"
+      exit 1
+    fi
   fi
-  ./bin/dawn __emitc --std "$t/std" "$HERE/probe.dawn" -o "$t/probe.c"
+  dawn_emitc "$ROOT" "$dawnc" --std "$t/std" "$HERE/probe.dawn" -o "$t/probe.c"
   native "$t/probe.c" "$ROOT/runtime/c" "$t/probe-native"
   "$t/probe-native" > "$t/probe-native.txt" 2>/dev/null || true
   if diff -q "$HERE/expected.txt" "$t/probe-native.txt" > /dev/null; then
     echo "FAIL: control $m: the native probe stayed green"
     exit 1
   fi
-  echo "OK   control: $m turns the probe red on both backends"
+  if [ -z "$dawnc" ]; then
+    echo "OK   control: $m turns the probe red on both backends"
+  else
+    echo "OK   control: $m turns the probe red on native (--dawnc: JVM leg skipped)"
+  fi
 done
-echo "io primitives contract: OK"
+if [ -n "$dawnc" ]; then
+  echo "io primitives contract: OK (--dawnc: native, ASan/LSan/UBSan, 8 native controls; JVM legs skipped under --dawnc)"
+else
+  echo "io primitives contract: OK"
+fi

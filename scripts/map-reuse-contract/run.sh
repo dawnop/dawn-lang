@@ -3,6 +3,7 @@
 # update that owns it (perceus-design.md 6.4 and 6.6).
 #
 #   ./scripts/map-reuse-contract/run.sh
+#   ./scripts/map-reuse-contract/run.sh --dawnc <native dawnc>
 #
 # `scripts/array-contract` already budgets an `array_with` in-place rate, and
 # it cannot see this one. Its workload accumulates with `++`, so every
@@ -43,8 +44,35 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/map-reuse-contract"
 cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
 
 # Each rate keeps its own measured band. child_steal_taken's direct-leg
 # baselines are clean 682,352/682,352 stolen, get-hamt-child-again 0/0, and
@@ -78,21 +106,27 @@ case "$jobs" in
   ''|*[!0-9]*|0) fail "invalid DAWN_MAP_REUSE_JOBS: $jobs (must be a positive integer)" ;;
 esac
 
-# Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
-# with C1/SerialGC for short-lived compiler driver invocations (build / __emitc);
-# emitted C and native -O2 probe compilation flags are unchanged.
-"$root/bin/dawn" --version > /dev/null
-java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
-compiler_cli="$root/bin/dawn"
-if [ -n "$java_bin" ] && [ -x "$java_bin" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
-  compiler_cli="$work/compiler-cli"
-  cat > "$compiler_cli" <<EOF
+if [ -n "$dawnc" ]; then
+  emitc_subcmd="emitc"
+  compiler_cli="$dawnc"
+else
+  emitc_subcmd="__emitc"
+  # Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
+  # with C1/SerialGC for short-lived compiler driver invocations (build / __emitc);
+  # emitted C and native -O2 probe compilation flags are unchanged.
+  "$root/bin/dawn" --version > /dev/null
+  java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
+  compiler_cli="$root/bin/dawn"
+  if [ -n "$java_bin" ] && [ -x "$java_bin" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+    compiler_cli="$work/compiler-cli"
+    cat > "$compiler_cli" <<EOF
 #!/bin/sh
 exec "$java_bin" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" "\$@"
 EOF
-  chmod +x "$compiler_cli"
-else
-  java_bin="java"
+    chmod +x "$compiler_cli"
+  else
+    java_bin="java"
+  fi
 fi
 
 # Precompile untouched runtime/c/dawn_rt.c once with exact -O2 probe flags;
@@ -116,7 +150,7 @@ run_leg() { # label flips compiler obs-file [std-dir]
   [ -z "$std_dir" ] || std_args=(--std "$std_dir")
   local dir="$work/${label:-clean}/direct"
   mkdir -p "$dir"
-  DAWN_RC_MODE_FLIPS="$flips" "$compiler" __emitc "${std_args[@]}" "$here/insert_native.dawn" \
+  DAWN_RC_MODE_FLIPS="$flips" "$compiler" "$emitc_subcmd" "${std_args[@]}" "$here/insert_native.dawn" \
     -o "$dir/insert.c"
   "$cc_bin" "${cc_o2_flags[@]}" \
     -I "$root/runtime/c" \
@@ -181,7 +215,7 @@ run_record_leg() { # label flips compiler obs-file [std-dir]
   [ -z "$std_dir" ] || std_args=(--std "$std_dir")
   local dir="$work/${label:-clean}/record"
   mkdir -p "$dir"
-  DAWN_RC_MODE_FLIPS="$flips" "$compiler" __emitc "${std_args[@]}" "$here/record_update_native.dawn" \
+  DAWN_RC_MODE_FLIPS="$flips" "$compiler" "$emitc_subcmd" "${std_args[@]}" "$here/record_update_native.dawn" \
     -o "$dir/record.c"
   "$cc_bin" "${cc_o2_flags[@]}" \
     -I "$root/runtime/c" \
@@ -249,20 +283,36 @@ run_spread_group() {
   local mdir="$work/$mutation/compiler"
   mkdir -p "$mdir"
   : > "$work/$mutation/obs.txt"
-  cp -R "$root/selfhost" "$mdir/selfhost"
-  cp -R "$root/compiler-plan" "$mdir/compiler-plan"
-  ln -s "$root/packages" "$mdir/packages"
-  # The anchor lives in mutate.py, so mutation-anchor-preflight.py proves it
-  # matches exactly once before any build, not only when this contract runs.
-  python3 "$here/mutate.py" "$mutation" "$mdir"
-  if ! "$compiler_cli" build "$mdir/selfhost" -o "$mdir/compiler.jar" \
-      > "$mdir/build.out" 2>&1; then
-    cat "$mdir/build.out" >&2
-    fail "$mutation did not compile"
+  if [ -n "$dawnc" ]; then
+    local native_entry
+    native_entry="$(python3 -B "$root/scripts/native-source-tree.py" "$mdir/src")"
+    # The anchor lives in mutate.py, so mutation-anchor-preflight.py proves it
+    # matches exactly once before any build, not only when this contract runs.
+    python3 "$here/mutate.py" "$mutation" "$mdir/src"
+    mkdir -p "$mdir/c"
+    if ! "$dawnc" emitc "$native_entry" --split "$mdir/c" \
+        > "$mdir/build.out" 2>&1 ||
+        ! CC="$cc_bin" CC_JOBS="$jobs" "$root/scripts/cc-units.sh" -o "$mdir/dawn" "$mdir/c" \
+        >> "$mdir/build.out" 2>&1; then
+      cat "$mdir/build.out" >&2
+      fail "$mutation did not compile"
+    fi
+  else
+    cp -R "$root/selfhost" "$mdir/selfhost"
+    cp -R "$root/compiler-plan" "$mdir/compiler-plan"
+    ln -s "$root/packages" "$mdir/packages"
+    # The anchor lives in mutate.py, so mutation-anchor-preflight.py proves it
+    # matches exactly once before any build, not only when this contract runs.
+    python3 "$here/mutate.py" "$mutation" "$mdir"
+    if ! "$compiler_cli" build "$mdir/selfhost" -o "$mdir/compiler.jar" \
+        > "$mdir/build.out" 2>&1; then
+      cat "$mdir/build.out" >&2
+      fail "$mutation did not compile"
+    fi
+    printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "%s" "$@"\n' \
+      "$java_bin" "$mdir/compiler.jar" > "$mdir/dawn"
+    chmod +x "$mdir/dawn"
   fi
-  printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "%s" "$@"\n' \
-    "$java_bin" "$mdir/compiler.jar" > "$mdir/dawn"
-  chmod +x "$mdir/dawn"
   run_leg "$mutation" "" "$mdir/dawn" "$work/$mutation/obs.txt"
   run_record_leg "$mutation" "" "$mdir/dawn" "$work/$mutation/obs.txt"
 }

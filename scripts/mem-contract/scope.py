@@ -24,11 +24,25 @@ from mutate import MUTATIONS, apply
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-JAVA = subprocess.check_output([str(ROOT / "bin/dawn")], env={**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"}, text=True).strip()
-JAR = ROOT / "build/dawn-selfhost.jar"
+NATIVE_DRIVER_CONTRACT = ROOT / "scripts/native_driver_contract.py"
 
-BUILD_JVM = [JAVA, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:TieredStopAtLevel=1", "-jar"]
-PROBE_JVM = [JAVA, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar"]
+JAVA = None
+JAR = ROOT / "build/dawn-selfhost.jar"
+BUILD_JVM = None
+PROBE_JVM = None
+
+
+def init_jvm_driver():
+    global JAVA, BUILD_JVM, PROBE_JVM
+    if JAVA is not None:
+        return
+    JAVA = subprocess.check_output(
+        [str(ROOT / "bin/dawn")],
+        env={**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"},
+        text=True,
+    ).strip()
+    BUILD_JVM = [JAVA, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:TieredStopAtLevel=1", "-jar"]
+    PROBE_JVM = [JAVA, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar"]
 
 ESCAPE_CASES = [
     "m1_box", "m1_option", "m1_result_ok", "m1_result_err",
@@ -94,12 +108,25 @@ def build_mutant_compiler(work, tree):
     return mutant_jar
 
 
-def check(jar, sources, output, expected):
+def build_mutant_compiler_native(work, native_entry, dawnc, jobs):
+    cdir = work / "c"
+    cdir.mkdir(parents=True, exist_ok=True)
+    mutant_bin = work / "dawnc-mutant"
+    run([dawnc, "emitc", native_entry, "--split", cdir],
+        output=work / "emit.log")
+    run([ROOT / "scripts/cc-units.sh", "-o", mutant_bin, cdir],
+        output=work / "build.log", env={**os.environ, "CC_JOBS": str(jobs)})
+    run([mutant_bin, "--version"], output=work / "version.log")
+    return mutant_bin
+
+
+def check(driver, sources, output, expected, *, native=False):
     if isinstance(sources, (str, Path)):
         paths = [HERE / sources]
     else:
         paths = [HERE / s for s in sources]
-    result = run([*PROBE_JVM, jar, "check", "--std", ROOT / "std", *paths], output=output, expect=expected)
+    cmd = [driver, "check", "--std", ROOT / "std", *paths] if native else [*PROBE_JVM, driver, "check", "--std", ROOT / "std", *paths]
+    result = run(cmd, output=output, expect=expected)
     return result.stdout
 
 
@@ -127,20 +154,47 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--dawnc", default=None)
     args = parser.parse_args()
+
+    dawnc = None
+    raw_dawnc = args.dawnc if args.dawnc is not None else os.environ.get("DAWNC_BIN", "")
+    if args.dawnc == "":
+        print("error: --dawnc requires a non-empty path", file=sys.stderr)
+        raise SystemExit(2)
+    if raw_dawnc:
+        candidate = Path(raw_dawnc)
+        if not candidate.is_absolute():
+            candidate = candidate if candidate.exists() else (ROOT / candidate)
+        probe = subprocess.run(
+            [sys.executable, "-B", str(NATIVE_DRIVER_CONTRACT), str(candidate)],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            sys.stderr.write(probe.stderr or probe.stdout)
+            raise SystemExit(2)
+        dawnc = probe.stdout.strip()
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+    else:
+        init_jvm_driver()
+        compiler()
+
     jobs = resolve_jobs()
-    compiler()
     with tempfile.TemporaryDirectory(prefix="mem-scope-contract-") as temporary:
         out = args.out or Path(temporary)
         out.mkdir(parents=True, exist_ok=True)
 
         def run_scope_case(source, expected):
-            result = run([*PROBE_JVM, JAR, "run", HERE / source], output=out / (source + ".log"))
+            cmd = [dawnc, "run", HERE / source] if dawnc else [*PROBE_JVM, JAR, "run", HERE / source]
+            result = run(cmd, output=out / (source + ".log"))
             if result.stdout != expected:
                 raise RuntimeError(f"{source}: unexpected stdout {result.stdout!r}")
 
         def check_refusal(source, log_name, needle):
-            diag_out = check(JAR, source, out / log_name, 1)
+            driver = dawnc if dawnc else JAR
+            diag_out = check(driver, source, out / log_name, 1, native=bool(dawnc))
             assert needle in diag_out, f"{source}: missing {needle!r} in:\n{diag_out}"
 
         runtime_jar = out / "runtime.jar"
@@ -158,25 +212,28 @@ def main():
             ]
             f_esc = pool.submit(check_refusal, "scope_escape.dawn", "escape.log", "escapes its scoped callback")
             f_rel = pool.submit(check_refusal, "scope_relabel.dawn", "relabel.log", "I64Buf@outer but the initializer is I64Buf@inner")
-            f_rt = pool.submit(run, [*PROBE_JVM, JAR, "build", HERE / "scope_ok.dawn", "-o", runtime_jar])
             f_cbase = pool.submit(c_probe, cbase, ROOT)
 
-            f_rt.result()
-            base = out / "jvm-base"
-            base.mkdir()
-            tree = base / "tree"
-            copy_selfhost_tree(tree)
-            f_jbase = pool.submit(emit_probe, base, tree, JAR, runtime_jar)
+            f_jbase = None
+            if not dawnc:
+                f_rt = pool.submit(run, [*PROBE_JVM, JAR, "build", HERE / "scope_ok.dawn", "-o", runtime_jar])
+                f_rt.result()
+                base = out / "jvm-base"
+                base.mkdir()
+                tree = base / "tree"
+                copy_selfhost_tree(tree)
+                f_jbase = pool.submit(emit_probe, base, tree, JAR, runtime_jar)
 
             for f in f_runs:
                 f.result()
             f_esc.result()
             f_rel.result()
 
-            jres = f_jbase.result()
-            if jres.returncode:
-                raise RuntimeError(f"JVM evidence baseline failed:\n{jres.stdout}")
-            print(jres.stdout.strip(), flush=True)
+            if f_jbase is not None:
+                jres = f_jbase.result()
+                if jres.returncode:
+                    raise RuntimeError(f"JVM evidence baseline failed:\n{jres.stdout}")
+                print(jres.stdout.strip(), flush=True)
             if f_cbase.result().returncode:
                 raise RuntimeError("C evidence baseline failed")
             print("PASS  native evidence domains, append and fresh instances", flush=True)
@@ -184,12 +241,17 @@ def main():
             if not args.selftest:
                 return
 
+            active_mutations = [m for m in MUTATIONS if not (dawnc and m.startswith("jvm-"))]
+
             def run_mutant(name):
                 work = out / name
                 work.mkdir()
                 mtree = work / "tree"
+                native_entry = None
                 if name.startswith("native-"):
                     copy_runtime_tree(mtree)
+                elif dawnc:
+                    native_entry = run([sys.executable, "-B", ROOT / "scripts/native-source-tree.py", mtree]).stdout.strip()
                 else:
                     copy_selfhost_tree(mtree)
                 apply(name, mtree)
@@ -198,25 +260,30 @@ def main():
                 elif name.startswith("native-"):
                     killed = c_probe(work, mtree).returncode != 0
                 else:
-                    mutant = build_mutant_compiler(work, mtree)
+                    if dawnc:
+                        mutant = build_mutant_compiler_native(work, native_entry, dawnc, jobs)
+                    else:
+                        mutant = build_mutant_compiler(work, mtree)
                     source = "scope_escape.dawn" if name == "allow-scope-escape" else "scope_relabel.dawn"
                     # The original refusal must be lost. A build error never reaches here.
                     if name == "allow-scope-escape":
                         # Batch scope_escape.dawn and all 30 retained capture fixtures in one check
                         # expecting exit 0; every fixture must still be admitted cleanly.
                         batch = [source] + ["../trait-capture-contract/cases/" + c + ".dawn" for c in ESCAPE_CASES]
-                        check(mutant, batch, work / "check.log", 0)
+                        check(mutant, batch, work / "check.log", 0, native=bool(dawnc))
                     else:
-                        check(mutant, source, work / "check.log", 0)
+                        check(mutant, source, work / "check.log", 0, native=bool(dawnc))
                     killed = True
                 shutil.rmtree(mtree, ignore_errors=True)
                 if not killed:
                     raise RuntimeError(f"survived: {name}")
                 return name
 
-            futs = [pool.submit(run_mutant, name) for name in MUTATIONS]
+            futs = [pool.submit(run_mutant, name) for name in active_mutations]
             for fut in futs:
                 print(f"PASS  built negative control {fut.result()}", flush=True)
+            if dawnc:
+                print("PASS  scope selftest (--dawnc: native + checker controls; jvm-* emitter controls skipped under --dawnc)", flush=True)
 
 
 if __name__ == "__main__":

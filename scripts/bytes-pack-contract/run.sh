@@ -4,6 +4,7 @@
 # (docs/bulk-array-bytes-design.md, section 3).
 #
 #   ./scripts/bytes-pack-contract/run.sh
+#   ./scripts/bytes-pack-contract/run.sh --dawnc <native dawnc>
 #
 # There is no `--record`. `expected.txt` is the answer the written semantics
 # give (byte order is the argument's, packing wraps to the low bits, unpacking
@@ -27,20 +28,47 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/bytes-pack-contract"
 cc_bin="${CC:-cc}"
 # the runtime the native leg links; overridable so a negative control can hand
 # it a deliberately broken copy without touching the tree
 rt_dir="${BYTES_PACK_RT_DIR:-$root/runtime/c}"
 
-# warm the toolchain first: bin/dawn announces a rebuild on stderr
-"$root/bin/dawn" --version > /dev/null
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
 
-java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
-compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
-run_dawn() {
-  "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
-}
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+else
+  # warm the toolchain first: bin/dawn announces a rebuild on stderr
+  "$root/bin/dawn" --version > /dev/null
+
+  java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+  compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
+  run_dawn() {
+    "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
+  }
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -50,27 +78,35 @@ for d in "$root"/std/*/; do if [ -d "$d" ]; then cp -r "$d" "$work/"; fi; done
 cp "$here/bytespack.dawn" "$work/"
 echo bytespack >> "$work/modules.txt"
 
-# Run the independent JVM leg, native leg, and comptime-bytes contract
-# concurrently, then replay outputs in exact original order (fail-closed).
-(
-  set +e
+# Run the independent JVM leg (default mode only), native leg, and
+# comptime-bytes contract concurrently, then replay outputs in exact original
+# order (fail-closed).
+jvm_pid=""
+if [ -z "$dawnc" ]; then
   (
-    set -euo pipefail
-    run_dawn run --std "$work" "$here/probe.dawn" > "$work/jvm.out"
-    if ! diff -u "$here/expected.txt" "$work/jvm.out"; then
-      echo "FAIL: the JVM backend disagrees with the written semantics" >&2
-      exit 1
-    fi
-  ) > "$work/jvm.task.out" 2> "$work/jvm.task.err"
-  printf '%s\n' "$?" > "$work/jvm.rc"
-) &
-jvm_pid=$!
+    set +e
+    (
+      set -euo pipefail
+      run_dawn run --std "$work" "$here/probe.dawn" > "$work/jvm.out"
+      if ! diff -u "$here/expected.txt" "$work/jvm.out"; then
+        echo "FAIL: the JVM backend disagrees with the written semantics" >&2
+        exit 1
+      fi
+    ) > "$work/jvm.task.out" 2> "$work/jvm.task.err"
+    printf '%s\n' "$?" > "$work/jvm.rc"
+  ) &
+  jvm_pid=$!
+fi
 
 (
   set +e
   (
     set -euo pipefail
-    run_dawn __emitc --std "$work" "$here/probe.dawn" -o "$work/probe.c"
+    if [ -n "$dawnc" ]; then
+      dawn_emitc "$root" "$dawnc" --std "$work" "$here/probe.dawn" -o "$work/probe.c"
+    else
+      run_dawn __emitc --std "$work" "$here/probe.dawn" -o "$work/probe.c"
+    fi
     "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
       -Wall -Wextra -Werror \
       -Wno-unused-variable -Wno-unused-but-set-variable \
@@ -89,16 +125,26 @@ native_pid=$!
 
 (
   set +e
-  "$root/scripts/comptime-bytes-contract/run.sh" > "$work/comptime.out" 2> "$work/comptime.err"
+  if [ -n "$dawnc" ]; then
+    DAWNC_BIN="$dawnc" "$root/scripts/comptime-bytes-contract/run.sh" --native-host > "$work/comptime.out" 2> "$work/comptime.err"
+  else
+    "$root/scripts/comptime-bytes-contract/run.sh" > "$work/comptime.out" 2> "$work/comptime.err"
+  fi
   printf '%s\n' "$?" > "$work/comptime.rc"
 ) &
 comptime_pid=$!
 
-wait "$jvm_pid" 2>/dev/null || true
+if [ -n "$jvm_pid" ]; then
+  wait "$jvm_pid" 2>/dev/null || true
+fi
 wait "$native_pid" 2>/dev/null || true
 
 bytes_pack_fail=0
-for leg in jvm native; do
+legs=(native)
+if [ -z "$dawnc" ]; then
+  legs=(jvm native)
+fi
+for leg in "${legs[@]}"; do
   if [ -s "$work/$leg.task.out" ]; then cat "$work/$leg.task.out"; fi
   if [ -s "$work/$leg.task.err" ]; then cat "$work/$leg.task.err" >&2; fi
   if [ ! -f "$work/$leg.rc" ] || [ "$(cat "$work/$leg.rc")" != 0 ]; then
@@ -112,7 +158,11 @@ if [ "$bytes_pack_fail" != 0 ]; then
   exit 1
 fi
 
-echo "PASS  bytes_pack/unpack int and float: $(wc -l < "$here/expected.txt") lines, JVM and native"
+if [ -n "$dawnc" ]; then
+  echo "PASS  bytes_pack/unpack int and float: $(wc -l < "$here/expected.txt") lines, native (--dawnc: JVM leg skipped; comptime-bytes --native-host)"
+else
+  echo "PASS  bytes_pack/unpack int and float: $(wc -l < "$here/expected.txt") lines, JVM and native"
+fi
 
 wait "$comptime_pid" 2>/dev/null || true
 if [ -s "$work/comptime.out" ]; then cat "$work/comptime.out"; fi
