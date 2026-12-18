@@ -17,6 +17,7 @@
 
 #include "dawn_rt.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -901,7 +902,17 @@ static void test_slab_materializes_on_demand(void) {
     size_t pages = slab_bytes / (size_t)page;
     unsigned char resident[slab_bytes];
     memset(resident, 0, pages);
-    int got = mincore(first_slab[0], slab_bytes, (void *)resident);
+    int got = -1;
+    for (int tries = 0; tries < 8; tries++) {
+      errno = 0;
+      got = mincore(first_slab[0], slab_bytes, (void *)resident);
+      if (got == 0 || errno != EAGAIN) {
+        break;
+      }
+    }
+    if (got != 0) {
+      fprintf(stderr, "mincore failed: errno=%d\n", errno);
+    }
     check(got == 0, "the logical slab's residency can be read");
     if (got == 0) {
       size_t present = 0;
@@ -912,6 +923,10 @@ static void test_slab_materializes_on_demand(void) {
        * from the runtime. On page sizes below one logical slab this is the
        * physical-RSS half of the observation port assertion above. */
       size_t first_touch = (32768u + (size_t)page - 1) / (size_t)page;
+      if (present > first_touch) {
+        fprintf(stderr, "mincore present=%zu first_touch=%zu page=%ld\n",
+                present, first_touch, page);
+      }
       check(present <= first_touch,
             "one small live set materializes only its first slab batch");
     }

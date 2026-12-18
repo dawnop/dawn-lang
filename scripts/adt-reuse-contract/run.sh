@@ -48,6 +48,22 @@ fail() {
   exit 1
 }
 
+default_jobs() {
+  python3 - <<'PY'
+import os
+try:
+    n = len(os.sched_getaffinity(0))
+except AttributeError:
+    n = os.cpu_count() or 1
+print(max(1, min(4, n)))
+PY
+}
+
+jobs="${DAWN_ADT_REUSE_JOBS:-$(default_jobs)}"
+case "$jobs" in
+  ''|*[!0-9]*|0) fail "invalid DAWN_ADT_REUSE_JOBS: $jobs (must be a positive integer)" ;;
+esac
+
 observed="$work/observed.txt"
 : > "$observed"
 
@@ -67,12 +83,38 @@ stat() {
   esac
 }
 
-# judge <label> <compiler> <runtime-dir> <outdir>: one leg. Appends
-# `red <label> <assertion>` lines for a mutant and fails the script on a red
+# Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
+# with C1/SerialGC for short-lived compiler driver invocations (build / __emitc);
+# emitted C and native ASan probe flags are unchanged.
+"$root/bin/dawn" --version > /dev/null
+java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn" --version 2>/dev/null || true)"
+compiler_cli="$root/bin/dawn"
+if [ -n "$java_bin" ] && [ -x "$java_bin" ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+  compiler_cli="$work/compiler-cli"
+  cat > "$compiler_cli" <<EOF
+#!/bin/sh
+exec "$java_bin" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$root/build/dawn-selfhost.jar" "\$@"
+EOF
+  chmod +x "$compiler_cli"
+else
+  java_bin="java"
+fi
+
+# Precompile untouched dawn_rt.c once for the clean leg and the compiler-only
+# mutants; runtime mutants still compile their own mutated dawn_rt.c.
+cc_asan_flags=(-std=c11 -g -O1 -fno-omit-frame-pointer -fwrapv -fexceptions
+  -fno-strict-aliasing -ffp-contract=off -fsanitize=address -pthread -w
+  -DDAWN_RC_CONTRACT -DDAWN_REUSE_POISON)
+"$cc_bin" "${cc_asan_flags[@]}" -I "$root/runtime/c" \
+  -c -o "$work/dawn_rt_asan.o" "$root/runtime/c/dawn_rt.c"
+
+# judge <label> <compiler> <runtime-dir> <outdir> <obs-file>: one leg. Appends
+# `red <label> <assertion>` lines to <obs-file> for a mutant and fails on a red
 # clean leg.
 judge() {
-  local label="$1" compiler="$2" rt="$3" dir="$4"
+  local label="$1" compiler="$2" rt="$3" dir="$4" obs="$5"
   mkdir -p "$dir"
+  : > "$obs"
   red_or_fail() {
     local assertion="$1" detail="$2"
     if [ -z "$label" ]; then
@@ -81,7 +123,7 @@ judge() {
       fail "$assertion is red on the production build"
     fi
     echo "     $assertion  red"
-    printf 'red\t%s\t%s\n' "$label" "$assertion" >> "$observed"
+    printf 'red\t%s\t%s\n' "$label" "$assertion" >> "$obs"
   }
 
   if ! "$compiler" __emitc "$here/probe.dawn" -o "$dir/probe.c" > "$dir/emit.out" 2>&1; then
@@ -89,10 +131,12 @@ judge() {
     return 0
   fi
   echo "     emits  ok"
-  if ! "$cc_bin" -std=c11 -g -O1 -fno-omit-frame-pointer -fwrapv -fexceptions \
-      -fno-strict-aliasing -ffp-contract=off -fsanitize=address -pthread -w \
-      -DDAWN_RC_CONTRACT -DDAWN_REUSE_POISON -I "$rt" \
-      -o "$dir/probe" "$dir/probe.c" "$rt/dawn_rt.c" -lm > "$dir/cc.out" 2>&1; then
+  local rt_input="$rt/dawn_rt.c"
+  if [ "$rt" = "$root/runtime/c" ]; then
+    rt_input="$work/dawn_rt_asan.o"
+  fi
+  if ! "$cc_bin" "${cc_asan_flags[@]}" -I "$rt" \
+      -o "$dir/probe" "$dir/probe.c" "$rt_input" -lm > "$dir/cc.out" 2>&1; then
     red_or_fail emits "$(tail -5 "$dir/cc.out")"
     return 0
   fi
@@ -118,7 +162,7 @@ run '$a': exit $rc: $(grep -m1 -E 'ERROR|SUMMARY' "$dir/err$i.txt" || true)"
   fi
 
   # rates, as differences of two sizes of one workload (runs 1..2, 3..4, 5..6)
-  local t1 t2 a1 a2 want got dalloc
+  local t1 t2 a1 a2 want
   t1=$(stat "$dir/err1.txt" taken); t2=$(stat "$dir/err2.txt" taken)
   a1=$(stat "$dir/err1.txt" allocs); a2=$(stat "$dir/err2.txt" allocs)
   if [ -n "$t1$t2$a1$a2" ] && [ "$a2" -eq "$a1" ] && [ "$((t2 - t1))" -eq 50000 ]; then
@@ -126,7 +170,7 @@ run '$a': exit $rc: $(grep -m1 -E 'ERROR|SUMMARY' "$dir/err$i.txt" || true)"
   else
     red_or_fail update_zero_alloc "reuses ${t1:-?}->${t2:-?}, allocations ${a1:-?}->${a2:-?}"
   fi
-  local pair name
+  local pair name i1 i2 n reps
   for pair in "3:4:tree_reuse_rate:2000:10" "5:6:list_reuse_rate:2000:10"; do
     IFS=: read -r i1 i2 name n reps <<< "$pair"
     t1=$(stat "$dir/err$i1.txt" taken); t2=$(stat "$dir/err$i2.txt" taken)
@@ -162,57 +206,121 @@ diff -u "$work/roster.txt" "$work/ran.txt" ||
   fail "matrix.txt names a different assertion roster than run.sh checks"
 mutations=(pairing-off reuse-leaks-the-token reset-keeps-the-slot reuse-across-loops
            steal-mask-dropped steal-mask-all)
+rt_mutations=(reset-ignores-sharing steal-releases-stolen steal-shared-forgets-the-count)
 awk -F '\t' '$1 == "role" && $3 == "counted" { print $2 }' "$here/matrix.txt" > "$work/mutants.txt"
 printf '%s\n' "${mutations[@]}" > "$work/mutants.ran.txt"
 diff -u "$work/mutants.txt" "$work/mutants.ran.txt" ||
   fail "matrix.txt names a different mutant roster than run.sh executes"
 
-# Every private compiler is built first, side by side: one copy of the
-# compiler's own sources with one anchor edited.
-for m in "${mutations[@]}"; do
-  mdir="$work/$m/compiler"
-  mkdir -p "$mdir"
+run_compiler_mutant_task() { # mutation
+  local m="$1" mdir="$work/$1/compiler"
+  mkdir -p "$mdir" "$work/$m/task"
   cp -R "$root/selfhost" "$mdir/selfhost"
   cp -R "$root/compiler-plan" "$mdir/compiler-plan"
   ln -s "$root/packages" "$mdir/packages"
   python3 "$here/mutate.py" "$m" "$mdir"
-done
-build_one() {
-  local m="$1" mdir="$2/$1/compiler"
-  if ! "$3/bin/dawn" build "$mdir/selfhost" -o "$mdir/compiler.jar" > "$mdir/build.out" 2>&1; then
+  if ! "$compiler_cli" build "$mdir/selfhost" -o "$mdir/compiler.jar" > "$mdir/build.out" 2>&1; then
     cat "$mdir/build.out" >&2
     echo "FAIL: $m did not compile" >&2
     return 1
   fi
-}
-export -f build_one
-printf '%s\n' "${mutations[@]}" | xargs -P 4 -I{} bash -c 'build_one "$1" "$2" "$3"' _ {} "$work" "$root" ||
-  fail "a mutant compiler did not build"
-for m in "${mutations[@]}"; do
-  mdir="$work/$m/compiler"
-  printf '#!/bin/sh\nexec java -XX:-UsePerfData -Xss512m -Xmx2g -jar "%s" "$@"\n' "$mdir/compiler.jar" > "$mdir/dawn"
+  printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "%s" "$@"\n' \
+    "$java_bin" "$mdir/compiler.jar" > "$mdir/dawn"
   chmod +x "$mdir/dawn"
+  judge "$m" "$mdir/dawn" "$root/runtime/c" "$work/$m/out" "$work/$m/task/obs.txt"
+}
+
+run_rt_mutant_task() { # mutation
+  local m="$1"
+  mkdir -p "$work/$m/rt" "$work/$m/task"
+  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$work/$m/rt/"
+  python3 "$root/scripts/rc-contract/mutate.py" "$m" "$work/$m/rt"
+  cmp -s "$root/runtime/c/dawn_rt.c" "$work/$m/rt/dawn_rt.c" && fail "$m changed nothing"
+  judge "$m" "$compiler_cli" "$work/$m/rt" "$work/$m/out" "$work/$m/task/obs.txt"
+}
+
+run_clean_task() {
+  mkdir -p "$work/clean-task"
+  judge "" "$compiler_cli" "$root/runtime/c" "$work/clean" "$work/clean-task/obs.txt"
+}
+
+# Schedule all 10 independent legs in LPT order (the 6 compiler build+judge
+# legs first, then clean and the 3 runtime mutant legs) across a bounded pool,
+# then replay stdout and fail-closed checks in exact original order.
+mkdir -p "$work/logs"
+running=0
+launch_task() { # id fn [arg]
+  local id="$1" fn="$2" arg="${3:-}"
+  while [ "$running" -ge "$jobs" ]; do
+    wait -n || true
+    running=$((running - 1))
+  done
+  (
+    (
+      set -euo pipefail
+      if [ -n "$arg" ]; then
+        "$fn" "$arg"
+      else
+        "$fn"
+      fi
+    ) > "$work/logs/$id.out" 2> "$work/logs/$id.err"
+    printf '%d\n' "$?" > "$work/logs/$id.rc"
+  ) &
+  running=$((running + 1))
+}
+
+for m in "${mutations[@]}"; do
+  launch_task "cm-$m" run_compiler_mutant_task "$m"
+done
+launch_task "clean" run_clean_task
+for m in "${rt_mutations[@]}"; do
+  launch_task "rt-$m" run_rt_mutant_task "$m"
+done
+while [ "$running" -gt 0 ]; do
+  wait -n || true
+  running=$((running - 1))
+done
+
+# Fail closed if any compiler mutant failed to build, matching original Phase 1.
+for m in "${mutations[@]}"; do
+  if [ ! -x "$work/$m/compiler/dawn" ]; then
+    cat "$work/logs/cm-$m.err" >&2
+    fail "a mutant compiler did not build"
+  fi
 done
 
 echo "== clean =="
-judge "" "$root/bin/dawn" "$root/runtime/c" "$work/clean"
+cat "$work/logs/clean.out"
+rc="$(cat "$work/logs/clean.rc" 2>/dev/null || echo 1)"
+if [ "$rc" != "0" ]; then
+  cat "$work/logs/clean.err" >&2
+  exit "$rc"
+fi
 
 echo "== mutants =="
 for m in "${mutations[@]}"; do
   echo "  $m"
-  judge "$m" "$work/$m/compiler/dawn" "$root/runtime/c" "$work/$m/out"
+  cat "$work/logs/cm-$m.out"
+  rc="$(cat "$work/logs/cm-$m.rc" 2>/dev/null || echo 1)"
+  if [ "$rc" != "0" ]; then
+    cat "$work/logs/cm-$m.err" >&2
+    exit "$rc"
+  fi
   if [ -f "$work/$m/out/probe.c" ] && cmp -s "$work/clean/probe.c" "$work/$m/out/probe.c"; then
     fail "$m changed no emitted C: the mutation never engaged"
   fi
+  cat "$work/$m/task/obs.txt" >> "$observed"
 done
 
-for m in reset-ignores-sharing steal-releases-stolen steal-shared-forgets-the-count; do
+for m in "${rt_mutations[@]}"; do
   echo "  $m"
-  mkdir -p "$work/$m/rt"
-  cp "$root/runtime/c/dawn_rt.c" "$root/runtime/c/dawn_rt.h" "$work/$m/rt/"
-  python3 "$root/scripts/rc-contract/mutate.py" "$m" "$work/$m/rt"
-  cmp -s "$root/runtime/c/dawn_rt.c" "$work/$m/rt/dawn_rt.c" && fail "$m changed nothing"
-  judge "$m" "$root/bin/dawn" "$work/$m/rt" "$work/$m/out"
+  cat "$work/logs/rt-$m.out"
+  rc="$(cat "$work/logs/rt-$m.rc" 2>/dev/null || echo 1)"
+  if [ "$rc" != "0" ]; then
+    cat "$work/logs/rt-$m.err" >&2
+    exit "$rc"
+  fi
+  cat "$work/$m/task/obs.txt" >> "$observed"
 done
 
 awk -F '\t' '$1 == "red" { print }' "$here/matrix.txt" | LC_ALL=C sort > "$work/expected.txt"
