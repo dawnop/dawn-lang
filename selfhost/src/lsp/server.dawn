@@ -8318,3 +8318,153 @@ test "module-qualified record literals offer hover and definition on alias, type
         assert q_t.def != None
       })))
 }
+
+test "module completion offers visible records and sum constructors across same-package, cross-package, and std" {
+  let root = memfs.BASE ++ "/qual-comp-app"
+  let dep_root = root ++ "/dep"
+  let peer_path = root ++ "/src/peer.dawn"
+  let api_path = dep_root ++ "/src/api.dawn"
+  let main_path = root ++ "/src/main.dawn"
+  let uri = "file://" ++ main_path
+  let peer_text = join([
+    "## A 2D point.",
+    "pub type Point = { x: Int, y: Int }",
+    "pub type Shape =",
+    "  ## A circle.",
+    "  | Circle(radius: Float)",
+    "  | Dot",
+    "pub(pkg) type PkgRec = { v: Int }",
+    "pub(pkg) type PkgSum = | PkgOne | PkgTwo(n: Int)",
+    "type SecretRec = { code: Int }",
+    "type SecretSum = | Hidden",
+    "pub opaque type Token = SecretRec",
+    "pub fn make_token() -> Token = SecretRec { code = 1 }",
+    ""
+  ], "\n")
+  let api_text = join([
+    "pub type Entry = { id: Int }",
+    "pub type State = | Open(code: Int) | Closed",
+    "pub(pkg) type InternalRec = { secret: Int }",
+    "pub(pkg) type InternalSum = | InternalCtor",
+    "type PrivRec = { raw: Int }",
+    "type PrivSum = | PrivCtor",
+    "pub opaque type Handle = PrivRec",
+    "pub fn open_handle() -> Handle = PrivRec { raw = 7 }",
+    ""
+  ], "\n")
+  let text = join([
+    "use peer",
+    "use dep/api",
+    "",
+    "pub fn probe() -> Int = {",
+    "  let a = peer.make_token()",
+    "  let b = api.open_handle()",
+    "  let c = pe",
+    "  let d = ap",
+    "  let e = Utf",
+    "  let f = Big",
+    "  let g = Cur",
+    "  let _ = (a, b, c, d, e, f, g)",
+    "  0",
+    "}",
+    ""
+  ], "\n")
+  var files = fsmem.mem_std(memfs.BASE)
+  files = memfs.put(files, root ++ "/dawn.toml", "schema = 1\nname = \"qual_comp_app\"\n\n[deps]\ndep = \"dep\"\n")
+  files = memfs.put(files, dep_root ++ "/dawn.toml", "schema = 1\nname = \"dep\"\n")
+  files = memfs.put(files, peer_path, peer_text)
+  files = memfs.put(files, api_path, api_text)
+  files = memfs.put(files, main_path, text)
+  let _ = memfs.with_fs(files, () => io.with_proc_real(() =>
+      envmem.with_env_table(memfs.BASE, [], () => {
+        let std = match load_std(fsmem.mem_std_dir(memfs.BASE)) {
+          Ok(s) -> s
+          Err(e) -> panic(std_load_error_text(e))
+        }
+        let plan = project_plan(source.SourceFile(main_path))
+        let identity = workspace_identity(plan)
+        let doc = Doc {
+          uri = uri, version = 1, path = Some(main_path), canonical_path = Some(main_path),
+          text = text, view = view_of(text), ls = line_starts_of(text),
+          analysis = WorkspaceMember(identity)
+        }
+        let base = def_probe_state(std)
+        let st0 = LspState { ..base, docs = map.insert(base.docs, uri, doc) }
+        let lease = jsig_refused_lease()
+        let empty = Workspace {
+          plan = plan, path_by_uri = map.insert(map.empty(), uri, main_path),
+          prog = None, entry_by_uri = map.empty(), lease = lease,
+          cache = incremental.new(std, ct_default(), lease.jsig, 128),
+          analysis_stats = None, parses = no_parses(), diag_by_uri = map.empty(),
+          refresh_problem = None, world = None
+        }
+        let ws = rebuild_workspace(st0, empty)
+        let st = LspState { ..st0, workspaces = map.insert(st0.workspaces, identity.lookup_key, Ready(ws)) }
+
+        # 1. Same-package bare qualified completion (`pe`): public + pub(pkg) records and ctors.
+        let pe_rep = handle_completion(st, d7_params(doc, "let c = pe\n", 10))
+        let pe_ls = ai_labels(pe_rep)
+        assert list.contains(pe_ls, "peer.Point")
+        assert list.contains(pe_ls, "peer.Circle")
+        assert list.contains(pe_ls, "peer.Dot")
+        assert list.contains(pe_ls, "peer.PkgRec")
+        assert list.contains(pe_ls, "peer.PkgOne")
+        assert list.contains(pe_ls, "peer.PkgTwo")
+        assert not list.contains(pe_ls, "peer.SecretRec")
+        assert not list.contains(pe_ls, "peer.Hidden")
+        assert not list.contains(pe_ls, "peer.Token")
+        let pt_item = d7_item_in(pe_rep, "peer.Point")
+        assert oint(pt_item, "kind") == 7 && ostr(pt_item, "detail") == "type Point"
+        assert d7_resolved(st, pt_item) == "A 2D point."
+        let ci_item = d7_item_in(pe_rep, "peer.Circle")
+        assert oint(ci_item, "kind") == 20 && ostr(ci_item, "detail") == "Circle(radius: Float)"
+        assert d7_resolved(st, ci_item) == "A circle."
+
+        # 2. Cross-package bare qualified completion (`ap`): public only; pub(pkg), private, and opaque excluded.
+        let ap_rep = handle_completion(st, d7_params(doc, "let d = ap\n", 10))
+        let ap_ls = ai_labels(ap_rep)
+        assert list.contains(ap_ls, "api.Entry")
+        assert list.contains(ap_ls, "api.Open")
+        assert list.contains(ap_ls, "api.Closed")
+        assert not list.contains(ap_ls, "api.InternalRec")
+        assert not list.contains(ap_ls, "api.InternalSum")
+        assert not list.contains(ap_ls, "api.InternalCtor")
+        assert not list.contains(ap_ls, "api.PrivRec")
+        assert not list.contains(ap_ls, "api.PrivCtor")
+        assert not list.contains(ap_ls, "api.Handle")
+
+        # 3. After `peer.` and `api.` dot completion: same visibility boundaries hold.
+        let peer_dot = handle_completion(st, d7_params(doc, "peer.make_token", 5))
+        let peer_dot_ls = ai_labels(peer_dot)
+        assert list.contains(peer_dot_ls, "Point")
+        assert list.contains(peer_dot_ls, "Circle")
+        assert list.contains(peer_dot_ls, "PkgRec")
+        assert list.contains(peer_dot_ls, "PkgOne")
+        assert not list.contains(peer_dot_ls, "SecretRec")
+        assert not list.contains(peer_dot_ls, "Hidden")
+
+        let api_dot = handle_completion(st, d7_params(doc, "api.open_handle", 4))
+        let api_dot_ls = ai_labels(api_dot)
+        assert list.contains(api_dot_ls, "Entry")
+        assert list.contains(api_dot_ls, "Open")
+        assert list.contains(api_dot_ls, "Closed")
+        assert list.contains(api_dot_ls, "Handle")
+        let handle_item = d7_item_in(api_dot, "Handle")
+        assert oint(handle_item, "kind") == 7 && ostr(handle_item, "detail") == "alias Handle"
+        assert not list.contains(api_dot_ls, "InternalRec")
+        assert not list.contains(api_dot_ls, "InternalSum")
+        assert not list.contains(api_dot_ls, "InternalCtor")
+        assert not list.contains(api_dot_ls, "PrivRec")
+        assert not list.contains(api_dot_ls, "PrivCtor")
+
+        # 4. Unimported std records and sum ctors auto-import; opaque std types do not.
+        let utf_rep = handle_completion(st, d7_params(doc, "let e = Utf\n", 11))
+        let utf_item = d7_item_in(utf_rep, "bytes.Utf8Error")
+        assert oint(utf_item, "kind") == 7 && ai_edit(utf_item) == "0:0 use std/bytes\n"
+        let big_rep = handle_completion(st, d7_params(doc, "let f = Big\n", 11))
+        let big_item = d7_item_in(big_rep, "bytes.Big")
+        assert oint(big_item, "kind") == 20 && ostr(big_item, "detail") == "Big"
+        let cur_rep = handle_completion(st, d7_params(doc, "let g = Cur\n", 11))
+        assert not list.contains(ai_labels(cur_rep), "cursor.Cursor")
+      })))
+}

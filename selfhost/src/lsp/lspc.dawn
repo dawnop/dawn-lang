@@ -28,12 +28,13 @@ use std/map
 use std/set
 use std/list
 use check/types.{
-  Sig, ty_show, sig_render, adt_of, trait_of, prelude_traits, prelude_trait_ids,
+  Sig, AdtI, CtorI, PkgDep, ty_show, sig_render, adt_of, trait_of, prelude_traits, prelude_trait_ids,
   public_builtin_type_names, return_only_builtin_type_names,
   ty_named, builtin_type_at, builtin_type_name_reserved, hard_reserved_builtin_type_name,
   AModule, audience_covers, declared_audience
 }
-use check/cx.{ModExports, package_of}
+use check/cx.{ModExports, package_of, cx_new, exports_seen_by}
+use check/checker.{check_module, exports_of}
 use lsp/lspq.{QCx, locals_at, in_for_pattern, find_target, sig_of}
 use lsp/lspdot.{dot_candidates}
 use front/lexer.{SourceView, view_of, slice_cp, lex}
@@ -760,6 +761,13 @@ pub fn keywords() -> List[String] =
     "match", "if", "else", "for", "in", "while", "return", "break", "continue",
     "comptime", "test", "assert", "with", "true", "false", "not"]
 
+fn ctor_detail(adts: Map[Int, AdtI], c: CtorI) -> String =
+  if len(c.fields) == 0 {
+    c.name
+  } else {
+    c.name ++ "(" ++ join(map(c.fields, f => f.name ++ ": " ++ ty_show(adts, f.ty)), ", ") ++ ")"
+  }
+
 fn add_adt_completions(qc: QCx, it0: Items, include_types: Bool) -> Items = {
   var it = it0
   for pr in map.entries(qc.entry.cx.adts_by_name) {
@@ -767,15 +775,7 @@ fn add_adt_completions(qc: QCx, it0: Items, include_types: Bool) -> Items = {
     let a = adt_of(qc.entry.cx.adts, aid)
     if include_types { it = add(it, a.name, 7, Some("type ${a.name}"), "1") }
     for c in a.ctors {
-      let detail =
-        if len(c.fields) == 0 {
-          c.name
-        } else {
-          c.name ++ "(" ++
-            join(map(c.fields, f => f.name ++ ": " ++ ty_show(qc.entry.cx.adts, f.ty)), ", ") ++
-            ")"
-        }
-      it = add(it, c.name, 20, Some(detail), "1")
+      it = add(it, c.name, 20, Some(ctor_detail(qc.entry.cx.adts, c)), "1")
     }
   }
   it
@@ -1119,8 +1119,9 @@ fn qualified_items(qc: QCx, v: SourceView, it0: Items, word: String, locals: Set
         Some(ex) -> {
           # the edit is the same for every name of the module, and only a
           # module with a matching name needs one
-          if str.starts_with(alias_name, first) || list.any(map.keys(ex.fns) ++ map.keys(ex.consts),
-            nm => str.starts_with(nm, first)) {
+          if str.starts_with(alias_name, first) ||
+            list.any(map.keys(ex.fns) ++ map.keys(ex.consts) ++ map.keys(ex.ctors),
+              nm => str.starts_with(nm, first)) {
             it = add_members(it, ex, alias_name, first, "4", Some(use_edit(v.cps, uses, mp)))
           }
         }
@@ -1131,7 +1132,10 @@ fn qualified_items(qc: QCx, v: SourceView, it0: Items, word: String, locals: Set
   it
 }
 
-## `alias.name` for each function and constant of `ex` that `first` begins.
+## `alias.name` for each exported function, constant, record type, and sum
+## constructor of `ex` that `first` begins. `ex` is already filtered through
+## `exports_seen_by`, so cross-package `pub(pkg)` declarations, private items,
+## and `opaque` types (which carry no entry in `ex.ctors`) never appear here.
 fn add_members(it0: Items, ex: ModExports, alias_name: String, first: String, rank: String, edit: Option[UseEdit]) -> Items = {
   var it = it0
   let whole = str.starts_with(alias_name, first)
@@ -1146,6 +1150,20 @@ fn add_members(it0: Items, ex: ModExports, alias_name: String, first: String, ra
     let (name, ty) = pr
     if whole || str.starts_with(name, first) {
       it = add_edit(it, "${alias_name}.${name}", 21, Some("const " ++ name ++ ": " ++ ty_show(ex.adt_infos, ty)), rank, from, edit)
+    }
+  }
+  for pr in map.entries(ex.ctors) {
+    let (name, pair) = pr
+    if whole || str.starts_with(name, first) {
+      let (aid, slot) = pair
+      let a = adt_of(ex.adt_infos, aid)
+      if a.is_record {
+        it = add_edit(it, "${alias_name}.${name}", 7, Some("type ${name}"), rank, from, edit)
+      } else if 0 <= slot && slot < len(a.ctors) {
+        it = add_edit(it, "${alias_name}.${name}", 20, Some(ctor_detail(ex.adt_infos, a.ctors[slot])), rank, from, edit)
+      } else {
+        it = add_edit(it, "${alias_name}.${name}", 20, Some("constructor"), rank, from, edit)
+      }
     }
   }
   it
@@ -1813,4 +1831,76 @@ test "with no use line, the edit goes above the first declaration and its doc" {
     "# Why this file.\n\nuse std/str\n\n## Doc of f.\nfn f() = 1\n"
   assert with_use("", "std/str") == "use std/str\n"
   assert with_use("# only a comment", "std/str") == "# only a comment\nuse std/str\n"
+}
+
+test "add_members offers visible records and sum constructors without leaking private, opaque, or cross-package pub(pkg) items" {
+  let src = join([
+    "pub type Point = { x: Int, y: Int }",
+    "pub type Shape = | Circle(radius: Float) | Dot",
+    "pub(pkg) type PkgRec = { v: Int }",
+    "pub(pkg) type PkgSum = | PkgOne | PkgTwo(n: Int)",
+    "type SecretRec = { code: Int }",
+    "type SecretSum = | Hidden",
+    "pub opaque type Token = SecretRec",
+    "pub fn make() -> Token = SecretRec { code = 1 }",
+    ""
+  ], "\n")
+  let (m, perrs) = parser.parse_module(src)
+  assert len(perrs) == 0
+  let (cx, _) = check_module(cx_new(Some("a/geo"), None), m, map.empty())
+  assert len(cx.diags) == 0
+  let same_pkg = exports_of(cx, m, "a/geo", "a/geo")
+  let cross_pkg = exports_seen_by(same_pkg, PkgDep("other"))
+  let fresh = Items { out = [], seen = set.empty() }
+  let labels = (items: List[CItem]) => list.map(items, it => it.label)
+  let item_named = (items: List[CItem], name: String) =>
+    list.find(items, it => it.label == name).expect("expected item ${name}")
+
+  # Same package: alias prefix `g` lists public and pub(pkg) records and sum ctors.
+  let same_all = add_members(fresh, same_pkg, "geo", "g", "2", None).out
+  let same_ls = labels(same_all)
+  assert list.contains(same_ls, "geo.make")
+  assert list.contains(same_ls, "geo.Point")
+  assert list.contains(same_ls, "geo.Circle")
+  assert list.contains(same_ls, "geo.Dot")
+  assert list.contains(same_ls, "geo.PkgRec")
+  assert list.contains(same_ls, "geo.PkgOne")
+  assert list.contains(same_ls, "geo.PkgTwo")
+  # Sum type names, private types/ctors, and opaque types are not constructible members.
+  assert not list.contains(same_ls, "geo.Shape")
+  assert not list.contains(same_ls, "geo.PkgSum")
+  assert not list.contains(same_ls, "geo.SecretRec")
+  assert not list.contains(same_ls, "geo.SecretSum")
+  assert not list.contains(same_ls, "geo.Hidden")
+  assert not list.contains(same_ls, "geo.Token")
+  let pt = item_named(same_all, "geo.Point")
+  assert pt.kind == 7 && pt.detail == Some("type Point")
+  let ci = item_named(same_all, "geo.Circle")
+  assert ci.kind == 20 && ci.detail == Some("Circle(radius: Float)")
+  let dt = item_named(same_all, "geo.Dot")
+  assert dt.kind == 20 && dt.detail == Some("Dot")
+  let p2 = item_named(same_all, "geo.PkgTwo")
+  assert p2.kind == 20 && p2.detail == Some("PkgTwo(n: Int)")
+
+  # First-letter filtering matches member initials as well as the module alias.
+  let by_c = labels(add_members(fresh, same_pkg, "geo", "C", "2", None).out)
+  assert by_c == ["geo.Circle"]
+  let by_p = labels(add_members(fresh, same_pkg, "geo", "P", "2", None).out)
+  assert list.contains(by_p, "geo.Point")
+  assert list.contains(by_p, "geo.PkgRec")
+  assert not list.contains(by_p, "geo.Circle")
+
+  # Cross-package: pub(pkg) records and constructors stay hidden.
+  let cross_all = add_members(fresh, cross_pkg, "geo", "g", "2", None).out
+  let cross_ls = labels(cross_all)
+  assert list.contains(cross_ls, "geo.make")
+  assert list.contains(cross_ls, "geo.Point")
+  assert list.contains(cross_ls, "geo.Circle")
+  assert list.contains(cross_ls, "geo.Dot")
+  assert not list.contains(cross_ls, "geo.PkgRec")
+  assert not list.contains(cross_ls, "geo.PkgOne")
+  assert not list.contains(cross_ls, "geo.PkgTwo")
+  assert not list.contains(cross_ls, "geo.SecretRec")
+  assert not list.contains(cross_ls, "geo.Hidden")
+  assert not list.contains(cross_ls, "geo.Token")
 }
