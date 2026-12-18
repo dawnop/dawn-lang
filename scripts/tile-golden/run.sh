@@ -571,6 +571,7 @@ kernels=(
   rope_half_bf16 rope_half_bf16_narrow rope_half_f16_wide rope_half_f32_long rope_interleaved_bf16 rope_interleaved_bf16_narrow rope_interleaved_f16_wide rope_interleaved_f32_tail
   swiglu_bf16 swiglu_bf16_tail swiglu_f16_tail swiglu_f32_large swiglu_packed_bf16_odd swiglu_packed_bf16_tail swiglu_packed_f16_large swiglu_packed_f32_large
   gqa_fa_bf16_g4 gqa_fa_bf16_g3_tail gqa_fa_f16_mqa gqa_fa_bf16_decode causal_gqa_fa_bf16_g4 causal_gqa_fa_bf16_prefill causal_gqa_fa_f16_d128 causal_gqa_fa_bf16_mqa_dec
+  split_kv_bf16_g4_s4_part split_kv_bf16_g4_s4_combine split_kv_bf16_g7_tail_s8_part split_kv_bf16_g7_tail_s8_combine split_kv_f16_g8_s16_part split_kv_f16_g8_s16_combine split_kv_bf16_g1_s1_part split_kv_bf16_g1_s1_combine
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -748,6 +749,7 @@ mutants=(
   rope-type-rejections rope-sign-flip-y0 rope-sign-flip-y1 rope-swap-cos-sin rope-drop-pos-offset rope-offset-as-tile rope-half-as-interleaved rope-interleaved-as-half rope-narrow-rotate rope-out-roundup rope-trig-narrow-bf16 rope-drop-y1-store
   swiglu-type-rejections swiglu-drop-silu swiglu-swap-gate-up swiglu-exp-pos-sign swiglu-drop-one swiglu-drop-up swiglu-packed-pad-offset swiglu-packed-wrong-stride swiglu-narrow-silu swiglu-early-narrow-mul swiglu-narrow-trunc swiglu-out-roundup
   gqa-fa-type-rejections gqa-fa-drop-scale gqa-fa-drop-log2e gqa-fa-drop-prefix-mask gqa-fa-drop-causal-mask gqa-fa-causal-strict-lt gqa-fa-causal-drop-offset gqa-fa-causal-early-stop-short gqa-fa-drop-online-alpha gqa-fa-drop-v-rescale gqa-fa-ignore-kv-len gqa-fa-out-roundup
+  splitkv-type-rejections splitkv-bad-kv-start splitkv-short-kv-end splitkv-drop-scale splitkv-drop-log2e splitkv-drop-tail-mask splitkv-ignore-kv-len splitkv-drop-empty-guard splitkv-part-drop-online-alpha splitkv-part-wrong-lse splitkv-combine-drop-lse-max splitkv-combine-unweighted-avg
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -3949,6 +3951,67 @@ if run_item gqa-fa-ignore-kv-len; then
 fi
 if run_item gqa-fa-out-roundup; then
   gemm_mutant gqa-fa-out-roundup causal_gqa_fa_bf16_prefill
+fi
+
+if run_item splitkv-type-rejections; then
+  # Split-KV GQA decode refuses unsupported F32/I32 inputs at check time and
+  # invalid shape, grouping, split count, scale or tile parameters at recording.
+  project "$work/splitkv-rejected" "$root/packages/tileir"
+  mv "$work/splitkv-rejected/src/main.dawn" "$work/splitkv-rejected/src/kernels.dawn"
+  cp "$here/splitkv-rejected.dawn" "$work/splitkv-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/splitkv-rejected" > "$work/splitkv-rejected.out" 2>&1; then
+    fail "splitkv-type-rejections: invalid Split-KV input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/splitkv-rejected.out" > "$work/splitkv-rejected.errors"
+  cmp -s "$here/splitkv-rejected.expected" "$work/splitkv-rejected.errors" || {
+    diff -u "$here/splitkv-rejected.expected" "$work/splitkv-rejected.errors" >&2 || true
+    fail "splitkv-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/splitkv-domain" "$root/packages/tileir"
+  for probe in zero_batch zero_splits bad_group bad_d bm_non_pow2 bad_scale; do
+    if "$root/bin/dawn" run "$work/splitkv-domain" -- --split-kv-domain-probe "$probe" > "$work/splitkv-domain.$probe.out" 2>&1; then
+      fail "splitkv-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/splitkv-domain" -- --split-kv-domain-probe ok_all > "$work/splitkv-domain.ok.out" 2>&1 || {
+    cat "$work/splitkv-domain.ok.out" >&2
+    fail "splitkv-type-rejections: legal BF16/F16 Split-KV positive controls failed"
+  }
+  echo "PASS  splitkv factory: F32/I32 inputs and invalid shape/group/split/scale/tile domains refused; legal BF16/F16 accepted"
+fi
+
+if run_item splitkv-bad-kv-start; then
+  gemm_mutant splitkv-bad-kv-start split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-short-kv-end; then
+  gemm_mutant splitkv-short-kv-end split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-drop-scale; then
+  gemm_mutant splitkv-drop-scale split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-drop-log2e; then
+  gemm_mutant splitkv-drop-log2e split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-drop-tail-mask; then
+  gemm_mutant splitkv-drop-tail-mask split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-ignore-kv-len; then
+  gemm_mutant splitkv-ignore-kv-len split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-drop-empty-guard; then
+  gemm_mutant splitkv-drop-empty-guard split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-part-drop-online-alpha; then
+  gemm_mutant splitkv-part-drop-online-alpha split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-part-wrong-lse; then
+  gemm_mutant splitkv-part-wrong-lse split_kv_bf16_g7_tail_s8_part
+fi
+if run_item splitkv-combine-drop-lse-max; then
+  gemm_mutant splitkv-combine-drop-lse-max split_kv_bf16_g7_tail_s8_combine
+fi
+if run_item splitkv-combine-unweighted-avg; then
+  gemm_mutant splitkv-combine-unweighted-avg split_kv_bf16_g7_tail_s8_combine
 fi
 
 if run_item gemm-bias-after-convert; then
