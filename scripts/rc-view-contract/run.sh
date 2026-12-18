@@ -2,6 +2,7 @@
 # The borrowed-view contract: what makes a view safe, and that it is cheap.
 #
 #   ./scripts/rc-view-contract/run.sh
+#   ./scripts/rc-view-contract/run.sh --dawnc <native dawnc>
 #
 # A view (selfhost/src/c/views.dawn) is a local with no count of its own, read
 # out of a borrowed parameter. Taking the count away is the whole saving --
@@ -31,8 +32,38 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/rc-view-contract"
 cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  emitc_subcmd="emitc"
+else
+  emitc_subcmd="__emitc"
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -68,7 +99,7 @@ judge() {
     printf 'red\t%s\t%s\n' "$label" "$assertion" >> "$observed"
   }
 
-  if ! "$compiler" __emitc "$here/probe.dawn" -o "$dir/probe.c" > "$dir/emit.out" 2>&1; then
+  if ! "$compiler" "$emitc_subcmd" "$here/probe.dawn" -o "$dir/probe.c" > "$dir/emit.out" 2>&1; then
     red_or_fail emits "$(tail -5 "$dir/emit.out")"
     return 0
   fi
@@ -122,33 +153,68 @@ diff -u "$work/mutants.txt" "$work/mutants.ran.txt" ||
 
 # Every private compiler is built first, side by side: each is one copy of the
 # compiler's own sources with one anchor edited, and a build is the slow part.
-for m in "${mutations[@]}"; do
-  mdir="$work/$m/compiler"
-  mkdir -p "$mdir"
-  cp -R "$root/selfhost" "$mdir/selfhost"
-  cp -R "$root/compiler-plan" "$mdir/compiler-plan"
-  ln -s "$root/packages" "$mdir/packages"
-  python3 "$here/mutate.py" "$m" "$mdir"
-done
-build_one() {
-  local m="$1" mdir="$2/$1/compiler"
-  if ! "$3/bin/dawn" build "$mdir/selfhost" -o "$mdir/compiler.jar" > "$mdir/build.out" 2>&1; then
-    cat "$mdir/build.out" >&2
-    echo "FAIL: $m did not compile" >&2
-    return 1
-  fi
-}
-export -f build_one
-printf '%s\n' "${mutations[@]}" | xargs -P 5 -I{} bash -c 'build_one "$1" "$2" "$3"' _ {} "$work" "$root" ||
-  fail "a mutant compiler did not build"
-for m in "${mutations[@]}"; do
-  mdir="$work/$m/compiler"
-  printf '#!/bin/sh\nexec java -XX:-UsePerfData -Xss512m -Xmx2g -jar "%s" "$@"\n' "$mdir/compiler.jar" > "$mdir/dawn"
-  chmod +x "$mdir/dawn"
-done
+if [ -n "$dawnc" ]; then
+  for m in "${mutations[@]}"; do
+    mdir="$work/$m/compiler"
+    mkdir -p "$mdir"
+    native_entry="$(python3 -B "$root/scripts/native-source-tree.py" "$mdir/src")"
+    printf '%s\n' "$native_entry" > "$mdir/entry.txt"
+    python3 "$here/mutate.py" "$m" "$mdir/src"
+  done
+  avail_cpus="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 4)"
+  cc_per_worker=$((avail_cpus / 4))
+  [ "$cc_per_worker" -lt 1 ] && cc_per_worker=1
+  [ "$cc_per_worker" -gt 8 ] && cc_per_worker=8
+  build_one_native() {
+    local m="$1" work_dir="$2" repo_root="$3" driver="$4" cc_prog="$5" cc_jobs="$6"
+    local mdir="$work_dir/$m/compiler"
+    local entry
+    entry="$(cat "$mdir/entry.txt")"
+    mkdir -p "$mdir/c"
+    if ! "$driver" emitc "$entry" --split "$mdir/c" > "$mdir/build.out" 2>&1 ||
+        ! CC="$cc_prog" CC_JOBS="$cc_jobs" "$repo_root/scripts/cc-units.sh" -o "$mdir/dawn" "$mdir/c" \
+        >> "$mdir/build.out" 2>&1; then
+      cat "$mdir/build.out" >&2
+      echo "FAIL: $m did not compile" >&2
+      return 1
+    fi
+  }
+  export -f build_one_native
+  printf '%s\n' "${mutations[@]}" | xargs -P 4 -I{} bash -c 'build_one_native "$1" "$2" "$3" "$4" "$5" "$6"' _ {} "$work" "$root" "$dawnc" "$cc_bin" "$cc_per_worker" ||
+    fail "a mutant compiler did not build"
+else
+  for m in "${mutations[@]}"; do
+    mdir="$work/$m/compiler"
+    mkdir -p "$mdir"
+    cp -R "$root/selfhost" "$mdir/selfhost"
+    cp -R "$root/compiler-plan" "$mdir/compiler-plan"
+    ln -s "$root/packages" "$mdir/packages"
+    python3 "$here/mutate.py" "$m" "$mdir"
+  done
+  build_one() {
+    local m="$1" mdir="$2/$1/compiler"
+    if ! "$3/bin/dawn" build "$mdir/selfhost" -o "$mdir/compiler.jar" > "$mdir/build.out" 2>&1; then
+      cat "$mdir/build.out" >&2
+      echo "FAIL: $m did not compile" >&2
+      return 1
+    fi
+  }
+  export -f build_one
+  printf '%s\n' "${mutations[@]}" | xargs -P 5 -I{} bash -c 'build_one "$1" "$2" "$3"' _ {} "$work" "$root" ||
+    fail "a mutant compiler did not build"
+  for m in "${mutations[@]}"; do
+    mdir="$work/$m/compiler"
+    printf '#!/bin/sh\nexec java -XX:-UsePerfData -Xss512m -Xmx2g -jar "%s" "$@"\n' "$mdir/compiler.jar" > "$mdir/dawn"
+    chmod +x "$mdir/dawn"
+  done
+fi
 
 echo "== clean =="
-judge "" "$root/bin/dawn" "$work/clean"
+if [ -n "$dawnc" ]; then
+  judge "" "$dawnc" "$work/clean"
+else
+  judge "" "$root/bin/dawn" "$work/clean"
+fi
 
 echo "== mutants =="
 for m in "${mutations[@]}"; do

@@ -7,6 +7,8 @@ controls. The wasm leg is called by wasm-contract with its existing driver and
 SDK. No optional tooling or missing backend is silently skipped.
 """
 import argparse
+import hashlib
+import json
 import os
 
 # JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
@@ -15,15 +17,40 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from compare import compare
 
 ROOT=Path(__file__).resolve().parents[2]
 HERE=ROOT/'scripts/math-contract'
+NATIVE_DRIVER_CONTRACT=ROOT/'scripts/native_driver_contract.py'
 PROGRAM=ROOT/'scripts/spike-native/math_contract.dawn'
 INPUT=PROGRAM.with_suffix('.stdin')
 EXPECT=PROGRAM.with_suffix('.expect')
+
+
+def resolve_native_driver(raw_dawnc):
+    candidate=Path(raw_dawnc)
+    if not candidate.is_absolute():
+        candidate=candidate if candidate.exists() else (ROOT/candidate)
+    probe=subprocess.run([sys.executable,'-B',str(NATIVE_DRIVER_CONTRACT),str(candidate)],capture_output=True,text=True)
+    if probe.returncode!=0:
+        sys.stderr.write(probe.stderr or probe.stdout)
+        raise SystemExit(2)
+    return probe.stdout.strip()
+
+
+def verify_manifest_digests():
+    manifest=json.loads((HERE/'manifest.json').read_text())
+    mpfr_sha=hashlib.sha256((HERE/'mpfr-witnesses.json').read_bytes()).hexdigest()
+    if manifest['mpfr_witnesses_sha256']!=mpfr_sha:
+        raise AssertionError('stale mpfr-witnesses.json digest against manifest.json')
+    for rel,want in manifest['products'].items():
+        p=ROOT/rel
+        if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest()!=want:
+            raise AssertionError(f'stale generated corpus digest against manifest.json: {rel}')
+    print(f"math-contract: {manifest['runtime_rows']} runtime rows, {manifest['comptime_rows']} comptime rows; frozen manifest digests verified",flush=True)
 
 
 def command(args, out=None, stdin=None, env=None):
@@ -46,14 +73,18 @@ def native_build(c, binary, runtime, sanitize=False):
     command([os.environ.get('CC','cc'),*flags,'-I',ROOT/'runtime/c','-o',binary,c,runtime,'-lm'])
 
 
-def emit(std, c):
-    command([ROOT/'bin/dawn','__emitc','--std',std,PROGRAM,'-o',c])
+def emit(std, c, dawnc=None):
+    if dawnc:
+        command([dawnc,'emitc','--std',std,PROGRAM,'-o',c])
+    else:
+        command([ROOT/'bin/dawn','__emitc','--std',std,PROGRAM,'-o',c])
 
 
-def native(work):
-    c=work/'clean.c';emit(ROOT/'std',c)
-    out=work/'clean.jvm'
-    command([ROOT/'bin/dawn','run','--std',ROOT/'std',PROGRAM],out,INPUT);compare(EXPECT,out)
+def native(work, dawnc=None):
+    c=work/'clean.c';emit(ROOT/'std',c,dawnc)
+    if not dawnc:
+        out=work/'clean.jvm'
+        command([ROOT/'bin/dawn','run','--std',ROOT/'std',PROGRAM],out,INPUT);compare(EXPECT,out)
     for sanitize in [False,True]:
         tag='asan' if sanitize else 'native';binary=work/tag;out=work/(tag+'.out')
         native_build(c,binary,ROOT/'runtime/c/dawn_rt.c',sanitize)
@@ -72,10 +103,11 @@ def native(work):
     for name,owner in [('exp-term','exp'),('reduction-split','sin/large'),('round-half','round/boundary')]:
         fork=work/name;fork.mkdir();shutil.copytree(ROOT/'std',fork/'std')
         command(['python3',HERE/'mutate.py',name,fork])
-        c=fork/'mutant.c';emit(fork/'std',c)
+        c=fork/'mutant.c';emit(fork/'std',c,dawnc)
         binary=fork/'mutant';native_build(c,binary,runtime)
         out=fork/'native.out';command([binary],out,INPUT);compare(EXPECT,out,owner)
-        out=fork/'jvm.out';command([ROOT/'bin/dawn','run','--std',fork/'std',PROGRAM],out,INPUT);compare(EXPECT,out,owner)
+        if not dawnc:
+            out=fork/'jvm.out';command([ROOT/'bin/dawn','run','--std',fork/'std',PROGRAM],out,INPUT);compare(EXPECT,out,owner)
 
 
 def wasm(work, driver):
@@ -103,16 +135,38 @@ def wasm(work, driver):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--wasm',action='store_true');p.add_argument('--driver',type=Path);p.add_argument('--out',type=Path)
+    p=argparse.ArgumentParser()
+    p.add_argument('--wasm',action='store_true')
+    p.add_argument('--driver',type=Path)
+    p.add_argument('--dawnc',default=None)
+    p.add_argument('--out',type=Path)
     a=p.parse_args();start=time.monotonic()
-    command(['python3',HERE/'gen.py','--check'])
+    dawnc=None
+    if a.dawnc=='':
+        print('error: --dawnc requires a non-empty path',file=sys.stderr)
+        raise SystemExit(2)
+    raw_dawnc=a.dawnc if a.dawnc is not None else os.environ.get('DAWNC_BIN','')
+    if raw_dawnc and not a.wasm:
+        dawnc=resolve_native_driver(raw_dawnc)
+        os.environ.pop('DAWN_SEED_CHAIN',None)
+        os.environ.pop('DAWN_SEED',None)
+    elif a.dawnc is not None and a.wasm:
+        print('error: --dawnc cannot be combined with --wasm; pass --driver <path>',file=sys.stderr)
+        raise SystemExit(2)
+    if dawnc:
+        verify_manifest_digests()
+    else:
+        command(['python3',HERE/'gen.py','--check'])
     command(['python3',HERE/'provenance.py'])
     with tempfile.TemporaryDirectory(prefix='math-contract-') as tmp:
         work=a.out or Path(tmp);work.mkdir(parents=True,exist_ok=True)
         if a.wasm:
             if not a.driver:raise ValueError('--wasm requires the existing native driver')
             wasm(work,a.driver.resolve())
-        else:native(work)
-    print(f'math-contract: PASS, wall-clock {time.monotonic()-start:.2f}s',flush=True)
+        else:native(work,dawnc)
+    if dawnc:
+        print(f'math-contract: PASS, wall-clock {time.monotonic()-start:.2f}s (--dawnc: manifest SHA-256, provenance, native/ASan, 4 native mutants; gen.py StrictMath oracle and JVM legs skipped under --dawnc)',flush=True)
+    else:
+        print(f'math-contract: PASS, wall-clock {time.monotonic()-start:.2f}s',flush=True)
 
 if __name__=='__main__':main()
