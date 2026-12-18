@@ -219,7 +219,15 @@ def fail(owner: str) -> None:
 
 
 def main() -> int:
-    java, jar, cwd = sys.argv[1:]
+    if len(sys.argv) == 4 and sys.argv[1] == "--native":
+        _, compiler, cwd = sys.argv[1:]
+        lsp_cmd = [compiler, "lsp"]
+    else:
+        java, jar, cwd = sys.argv[1:]
+        lsp_cmd = [
+            java, "-XX:-UsePerfData", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
+            "-Xss512m", "-Xmx2g", "-jar", jar, "lsp",
+        ]
     ctor = TEXT.index("q.Only(header") + len("q.")
     header_bind = TEXT.index("header_value")
     nested_header_completion = header_bind + len("header")
@@ -409,8 +417,7 @@ def main() -> int:
         {"jsonrpc": "2.0", "method": "exit", "params": {}},
     ]
     done = subprocess.run(
-        [java, "-XX:-UsePerfData", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
-         "-Xss512m", "-Xmx2g", "-jar", jar, "lsp"],
+        lsp_cmd,
         input=b"".join(frame(message) for message in messages),
         capture_output=True,
         cwd=cwd,

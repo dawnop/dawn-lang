@@ -27,8 +27,37 @@ export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/builtin-decl-contract"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
-case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  dawn="$dawnc"
+else
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+  case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/builtin-decl-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -60,10 +89,47 @@ cmp -s "$work/matrix.executable" "$work/matrix.recorded" || {
 python3 "$here/check.py" --self-test
 
 "$dawn" --version > /dev/null
-"$dawn" run "$here/dump" > "$work/dump.tsv"
-# P9 reads the published comptime flag as the command prints it, not as
-# doc.dawn would compute it: the export is the thing spec 7.2 points at.
-"$dawn" doc --builtins > "$work/builtins.json"
+if [ -n "$dawnc" ]; then
+  # Stage a portable selfhost copy without [java-deps] so the native driver can
+  # run the pure-Dawn builtin mirror dump with zero Java calls.
+  cp -R "$root/selfhost" "$work/selfhost"
+  cp -R "$root/compiler-plan" "$work/compiler-plan"
+  ln -s "$root/packages" "$work/packages"
+  cp -R "$here/dump" "$work/dump"
+  python3 - "$work/selfhost/dawn.toml" "$work/dump/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+
+selfhost_toml = Path(sys.argv[1])
+out = []
+skipping = False
+for line in selfhost_toml.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+selfhost_toml.write_text("".join(out), encoding="utf-8")
+
+dump_toml = Path(sys.argv[2])
+lines = []
+for line in dump_toml.read_text(encoding="utf-8").splitlines(True):
+    if line.strip().startswith("selfhost ="):
+        lines.append('selfhost = "../selfhost"\n')
+    else:
+        lines.append(line)
+dump_toml.write_text("".join(lines), encoding="utf-8")
+PY
+  "$dawnc" run -O0 "$work/dump" > "$work/dump.tsv"
+  # P9 reads the published comptime flag as the command prints it, not as
+  # doc.dawn would compute it: the export is the thing spec 7.2 points at.
+  "$dawnc" doc --builtins > "$work/builtins.json"
+else
+  "$dawn" run "$here/dump" > "$work/dump.tsv"
+  # P9 reads the published comptime flag as the command prints it, not as
+  # doc.dawn would compute it: the export is the thing spec 7.2 points at.
+  "$dawn" doc --builtins > "$work/builtins.json"
+fi
 
 python3 "$here/check.py" --dump "$work/dump.tsv" --export "$work/builtins.json" --root "$root"
 python3 "$here/check.py" --dump "$work/dump.tsv" --export "$work/builtins.json" --root "$root" --mutants
