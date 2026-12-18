@@ -2,6 +2,7 @@
 # Contract test for the `Array` primitive (docs/native-backend-plan.md D1).
 #
 #   ./scripts/array-contract/run.sh
+#   ./scripts/array-contract/run.sh --dawnc <native dawnc>
 #
 # There is no `--record`. `expected.txt` is the answer value semantics has to
 # give, written down before either backend was asked; recording it from a run
@@ -25,16 +26,38 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/array-contract"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
 
 # the in-place path must beat this by ~3 orders of magnitude; a copying
 # backend misses it by ~2 in the other direction, so the gap is not a race
 linear_budget_ms=3000
-
-# rebuild the toolchain if sources moved, then drive the jar directly: only it
-# takes --std, and the point here is to override the embedded std
-"$root/bin/dawn" --version > /dev/null
-jar="$root/build/dawn-selfhost.jar"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -45,47 +68,54 @@ for d in "$root"/std/*/; do if [ -d "$d" ]; then cp -r "$d" "$work/"; fi; done
 cp "$here/array.dawn" "$work/"
 echo array >> "$work/modules.txt"
 
-out="$work/out.txt"
-java -XX:-UsePerfData -Xss512m -jar "$jar" run --std "$work" "$here/probe.dawn" > "$out"
+if [ -z "$dawnc" ]; then
+  # rebuild the toolchain if sources moved, then drive the jar directly: only it
+  # takes --std, and the point here is to override the embedded std
+  "$root/bin/dawn" --version > /dev/null
+  jar="$root/build/dawn-selfhost.jar"
 
-if ! diff -u "$here/expected.txt" <(grep -v '^linear\|^forked\|^extendlinear' "$out"); then
-  echo "FAIL: Array value semantics changed" >&2
-  exit 1
-fi
+  out="$work/out.txt"
+  java -XX:-UsePerfData -Xss512m -jar "$jar" run --std "$work" "$here/probe.dawn" > "$out"
 
-linear_ms="$(sed -n 's/^linear .* in \([0-9]*\)ms$/\1/p' "$out")"
-forked_ms="$(sed -n 's/^forked .* in \([0-9]*\)ms$/\1/p' "$out")"
-if [ -z "$linear_ms" ] || [ -z "$forked_ms" ]; then
-  echo "FAIL: no timings in output" >&2
-  cat "$out" >&2
-  exit 1
-fi
+  if ! diff -u "$here/expected.txt" <(grep -v '^linear\|^forked\|^extendlinear' "$out"); then
+    echo "FAIL: Array value semantics changed" >&2
+    exit 1
+  fi
 
-if [ "$linear_ms" -gt "$linear_budget_ms" ]; then
-  echo "FAIL: 200k pushes took ${linear_ms}ms (budget ${linear_budget_ms}ms)." >&2
-  echo "      array_push stopped extending in place -- the accumulation loop is" >&2
-  echo "      quadratic again. See docs/collections-dejava-research.md 9.3." >&2
-  exit 1
-fi
+  linear_ms="$(sed -n 's/^linear .* in \([0-9]*\)ms$/\1/p' "$out")"
+  forked_ms="$(sed -n 's/^forked .* in \([0-9]*\)ms$/\1/p' "$out")"
+  if [ -z "$linear_ms" ] || [ -z "$forked_ms" ]; then
+    echo "FAIL: no timings in output" >&2
+    cat "$out" >&2
+    exit 1
+  fi
 
-# `array_extend` accumulating blocks is the same kind of claim as `array_push`
-# extending in place: unobservable from Dawn, so the clock is the oracle. 2M
-# elements in 32-element blocks is milliseconds with the in-place claim and
-# 62500 prefix copies (~60G element moves) without it.
-extend_ms="$(sed -n 's/^extendlinear .* in \([0-9]*\)ms$/\1/p' "$out")"
-if [ -z "$extend_ms" ]; then
-  echo "FAIL: no array_extend timing in output" >&2
-  cat "$out" >&2
-  exit 1
-fi
-if [ "$extend_ms" -gt "$linear_budget_ms" ]; then
-  echo "FAIL: 2M elements via array_extend took ${extend_ms}ms (budget ${linear_budget_ms}ms)." >&2
-  echo "      array_extend stopped extending in place -- block accumulation is" >&2
-  echo "      quadratic again." >&2
-  exit 1
-fi
+  if [ "$linear_ms" -gt "$linear_budget_ms" ]; then
+    echo "FAIL: 200k pushes took ${linear_ms}ms (budget ${linear_budget_ms}ms)." >&2
+    echo "      array_push stopped extending in place -- the accumulation loop is" >&2
+    echo "      quadratic again. See docs/collections-dejava-research.md 9.3." >&2
+    exit 1
+  fi
 
-echo "PASS  values, bounds; 200k linear ${linear_ms}ms vs 20k forked ${forked_ms}ms; 2M extend ${extend_ms}ms"
+  # `array_extend` accumulating blocks is the same kind of claim as `array_push`
+  # extending in place: unobservable from Dawn, so the clock is the oracle. 2M
+  # elements in 32-element blocks is milliseconds with the in-place claim and
+  # 62500 prefix copies (~60G element moves) without it.
+  extend_ms="$(sed -n 's/^extendlinear .* in \([0-9]*\)ms$/\1/p' "$out")"
+  if [ -z "$extend_ms" ]; then
+    echo "FAIL: no array_extend timing in output" >&2
+    cat "$out" >&2
+    exit 1
+  fi
+  if [ "$extend_ms" -gt "$linear_budget_ms" ]; then
+    echo "FAIL: 2M elements via array_extend took ${extend_ms}ms (budget ${linear_budget_ms}ms)." >&2
+    echo "      array_extend stopped extending in place -- block accumulation is" >&2
+    echo "      quadratic again." >&2
+    exit 1
+  fi
+
+  echo "PASS  values, bounds; 200k linear ${linear_ms}ms vs 20k forked ${forked_ms}ms; 2M extend ${extend_ms}ms"
+fi
 
 # ---- native leg: the slot-steal transfer rate -------------------------------
 #
@@ -104,7 +134,7 @@ echo "PASS  values, bounds; 200k linear ${linear_ms}ms vs 20k forked ${forked_ms
 # in-place (45% copied) and no steal calls at all. 80%/20% sits between the
 # two by a wide margin on both sides.
 steal_bin="$work/steal_native"
-"$root/bin/dawn" __emitc "$here/steal_native.dawn" -o "$work/steal_native.c"
+dawn_emitc "$root" "$dawnc" "$here/steal_native.dawn" -o "$work/steal_native.c"
 cc_bin="${CC:-cc}"
 "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   -Wall -Wextra -Werror \
@@ -160,7 +190,11 @@ echo "PASS  steal rate: with ${with_in}/$((with_in + with_cp)) in place, steal $
 # extend workload rides at the end of that binary, and the shell's `timeout`
 # is its clock: milliseconds with the in-place claim, tens of minutes without.
 nat_bin="$work/probe_native"
-java -XX:-UsePerfData -Xss512m -jar "$jar" __emitc --std "$work" "$here/native_probe.dawn" -o "$work/probe_native.c"
+if [ -n "$dawnc" ]; then
+  dawn_emitc "$root" "$dawnc" --std "$work" "$here/native_probe.dawn" -o "$work/probe_native.c"
+else
+  java -XX:-UsePerfData -Xss512m -jar "$jar" __emitc --std "$work" "$here/native_probe.dawn" -o "$work/probe_native.c"
+fi
 "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
   -Wall -Wextra -Werror \
   -Wno-unused-variable -Wno-unused-but-set-variable \
@@ -181,4 +215,8 @@ if [ "$nat_ms" -gt "$linear_budget_ms" ]; then
   echo "FAIL: the native Array probe took ${nat_ms}ms (budget ${linear_budget_ms}ms)" >&2
   exit 1
 fi
-echo "PASS  native values and bounds panics; whole probe incl. 2M extend ${nat_ms}ms"
+if [ -n "$dawnc" ]; then
+  echo "PASS  native values and bounds panics; whole probe incl. 2M extend ${nat_ms}ms (--dawnc: JVM leg skipped under --dawnc)"
+else
+  echo "PASS  native values and bounds panics; whole probe incl. 2M extend ${nat_ms}ms"
+fi

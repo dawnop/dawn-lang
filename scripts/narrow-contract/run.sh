@@ -3,6 +3,7 @@
 # both backends, with a live mutant per rounding rule.
 #
 #   ./scripts/narrow-contract/run.sh
+#   ./scripts/narrow-contract/run.sh --dawnc <native dawnc>
 #
 # Three kinds of check, answering three questions:
 #
@@ -60,10 +61,38 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/narrow-contract"
 program="$root/scripts/spike-native/narrow_round.dawn"
 expect="$root/scripts/spike-native/narrow_round.expect"
 cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
+
 work="$(mktemp -d)"
 # a failure while mutants are still running stops them before their files go
 trap 'kill ${pids[*]:-} 2> /dev/null || true; wait 2> /dev/null || true; rm -rf "$work"' EXIT
@@ -108,13 +137,15 @@ detect_jobs() {
 
 jobs_max="$(detect_jobs)"
 
-"$root/bin/dawn" --version > /dev/null
-head_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
-head_jar="$root/build/dawn-selfhost.jar"
-head_cli="$work/head-cli"
-printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
-  "$head_java" "$head_jar" > "$head_cli"
-chmod +x "$head_cli"
+if [ -z "$dawnc" ]; then
+  "$root/bin/dawn" --version > /dev/null
+  head_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+  head_jar="$root/build/dawn-selfhost.jar"
+  head_cli="$work/head-cli"
+  printf '#!/bin/sh\nexec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+    "$head_java" "$head_jar" > "$head_cli"
+  chmod +x "$head_cli"
+fi
 
 # The runtime is compiled once; every native build below links this object.
 rt_obj="$work/dawn_rt.o"
@@ -134,8 +165,13 @@ run_jvm() { # stddir, out
 
 run_native() { # stddir, out
   local stddir="$1" out="$2"
-  "$head_cli" __emitc --std "$stddir" "$program" -o "$out.c" > "$out.emit" 2>&1 ||
-    { cat "$out.emit" >&2; fail "native emit failed"; }
+  if [ -n "$dawnc" ]; then
+    "$dawnc" emitc --std "$stddir" "$program" -o "$out.c" > "$out.emit" 2>&1 ||
+      { cat "$out.emit" >&2; fail "native emit failed"; }
+  else
+    "$head_cli" __emitc --std "$stddir" "$program" -o "$out.c" > "$out.emit" 2>&1 ||
+      { cat "$out.emit" >&2; fail "native emit failed"; }
+  fi
   "$cc_bin" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
     -I "$root/runtime/c" -o "$out.bin" "$out.c" "$rt_obj" -lm > "$out.cc" 2>&1 ||
     { cat "$out.cc" >&2; fail "native compile failed"; }
@@ -145,13 +181,16 @@ run_native() { # stddir, out
 
 # ---------------------------------------------------------------- contract + mutants
 
-# The owning section's summary line must report a non-zero count on both
-# backends. The program must have run to completion on both (the `total:`
-# line is the witness): a mutant that crashes proves nothing about the rule.
+# The owning section's summary line must report a non-zero count on each active
+# backend. The program must have run to completion (the `total:` line is the
+# witness): a mutant that crashes proves nothing about the rule.
 expect_red() { # name, owner, jvm-out, native-out
   local name="$1" owner="$2"
-  local backend out
-  for backend in jvm native; do
+  local backend out backends=(jvm native)
+  if [ -n "$dawnc" ]; then
+    backends=(native)
+  fi
+  for backend in "${backends[@]}"; do
     if [ "$backend" = jvm ]; then out="$3"; else out="$4"; fi
     grep -q '^total: ' "$out" || { cat "$out" >&2; fail "$name mutant did not run to completion on $backend"; }
     if grep -q "^$owner: [0-9]* cases, 0 bad\$" "$out"; then
@@ -161,8 +200,13 @@ expect_red() { # name, owner, jvm-out, native-out
       { cat "$out" >&2; fail "$name mutant: '$owner' summary line missing on $backend"; }
   done
   local moved
-  moved=$(grep -c ' cases, [1-9][0-9]* bad$' "$3")
-  echo "PASS  mutant: $name ('$owner' turned red on both backends; $moved section(s) moved)"
+  if [ -n "$dawnc" ]; then
+    moved=$(grep -c ' cases, [1-9][0-9]* bad$' "$4")
+    echo "PASS  mutant: $name ('$owner' turned red on native; $moved section(s) moved)"
+  else
+    moved=$(grep -c ' cases, [1-9][0-9]* bad$' "$3")
+    echo "PASS  mutant: $name ('$owner' turned red on both backends; $moved section(s) moved)"
+  fi
 }
 
 fork_std "$work/std-clean"
@@ -257,26 +301,30 @@ run_mutant_native_leg() { # name
   printf '%s\n' "$rc" > "$work/$name.native.rc"
 }
 
-# Schedule clean + heavier native legs first (LPT), then JVM legs.
+# Schedule clean + heavier native legs first (LPT), then JVM legs (default mode only).
 pool_launch run_clean_native_leg
 for name in "${mutant_names[@]}"; do
   pool_launch run_mutant_native_leg "$name"
 done
-pool_launch run_clean_jvm_leg
-for name in "${mutant_names[@]}"; do
-  pool_launch run_mutant_jvm_leg "$name"
-done
+if [ -z "$dawnc" ]; then
+  pool_launch run_clean_jvm_leg
+  for name in "${mutant_names[@]}"; do
+    pool_launch run_mutant_jvm_leg "$name"
+  done
+fi
 for pid in "${pids[@]}"; do
   wait "$pid" || true
 done
 pids=()
 
-if [ ! -f "$work/clean.jvm.rc" ] || [ "$(cat "$work/clean.jvm.rc")" != 0 ]; then
-  [ -f "$work/clean.jvm.err" ] && cat "$work/clean.jvm.err" >&2
-  fail "the corpus does not run on the JVM"
+if [ -z "$dawnc" ]; then
+  if [ ! -f "$work/clean.jvm.rc" ] || [ "$(cat "$work/clean.jvm.rc")" != 0 ]; then
+    [ -f "$work/clean.jvm.err" ] && cat "$work/clean.jvm.err" >&2
+    fail "the corpus does not run on the JVM"
+  fi
+  cmp -s "$expect" "$work/clean.jvm" || { diff "$expect" "$work/clean.jvm" >&2 || true; fail "JVM output differs from narrow_round.expect"; }
+  echo "PASS  contract: jvm matches the oracle ($(grep -c ' cases, ' "$work/clean.jvm") sections)"
 fi
-cmp -s "$expect" "$work/clean.jvm" || { diff "$expect" "$work/clean.jvm" >&2 || true; fail "JVM output differs from narrow_round.expect"; }
-echo "PASS  contract: jvm matches the oracle ($(grep -c ' cases, ' "$work/clean.jvm") sections)"
 
 if [ ! -f "$work/clean.native.rc" ] || [ "$(cat "$work/clean.native.rc")" != 0 ]; then
   [ -f "$work/clean.native.log" ] && cat "$work/clean.native.log" >&2
@@ -284,15 +332,21 @@ if [ ! -f "$work/clean.native.rc" ] || [ "$(cat "$work/clean.native.rc")" != 0 ]
   fail "the corpus does not run natively"
 fi
 cmp -s "$expect" "$work/clean.native" || { diff "$expect" "$work/clean.native" >&2 || true; fail "native output differs from narrow_round.expect"; }
-echo "PASS  contract: native matches the oracle"
+if [ -n "$dawnc" ]; then
+  echo "PASS  contract: native matches the oracle ($(grep -c ' cases, ' "$work/clean.native") sections)"
+else
+  echo "PASS  contract: native matches the oracle"
+fi
 
 for idx in "${!mutant_names[@]}"; do
   name="${mutant_names[$idx]}"
   owner="${mutant_owners[$idx]}"
   cat "$work/$name.md5"
-  if [ ! -f "$work/$name.jvm.rc" ] || [ "$(cat "$work/$name.jvm.rc")" != 0 ]; then
-    [ -f "$work/$name.jvm.err" ] && cat "$work/$name.jvm.err" >&2
-    fail "$name mutant did not compile and run on the JVM"
+  if [ -z "$dawnc" ]; then
+    if [ ! -f "$work/$name.jvm.rc" ] || [ "$(cat "$work/$name.jvm.rc")" != 0 ]; then
+      [ -f "$work/$name.jvm.err" ] && cat "$work/$name.jvm.err" >&2
+      fail "$name mutant did not compile and run on the JVM"
+    fi
   fi
   if [ ! -f "$work/$name.native.rc" ] || [ "$(cat "$work/$name.native.rc")" != 0 ]; then
     [ -f "$work/$name.native.log" ] && cat "$work/$name.native.log" >&2
@@ -302,4 +356,8 @@ for idx in "${!mutant_names[@]}"; do
   expect_red "$name" "$owner" "$work/$name.jvm" "$work/$name.native"
 done
 
-echo "narrow contract ok"
+if [ -n "$dawnc" ]; then
+  echo "narrow contract ok (--dawnc: gen.py oracle, native baseline, 7 native mutants; JVM legs skipped under --dawnc)"
+else
+  echo "narrow contract ok"
+fi

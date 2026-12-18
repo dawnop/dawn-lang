@@ -2,6 +2,7 @@
 # Contract test for the `I64Buf` and `F64Buf` primitives and their byte endpoints (docs/mem-buffer-design.md 5, 6).
 #
 #   ./scripts/mem-contract/run.sh
+#   ./scripts/mem-contract/run.sh --dawnc <native dawnc>
 #
 # There is no `--record`. `expected.txt` is the answer the design gives, written
 # down before either backend was asked; recording it from a run would make it a
@@ -36,7 +37,34 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/mem-contract"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
 
 if [ -n "${DAWN_MEM_CONTRACT_JOBS:-}" ]; then
   case "$DAWN_MEM_CONTRACT_JOBS" in
@@ -47,9 +75,13 @@ if [ -n "${DAWN_MEM_CONTRACT_JOBS:-}" ]; then
   esac
 fi
 
-"$root/bin/dawn" --version > /dev/null
-dawn_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
-jar="$root/build/dawn-selfhost.jar"
+dawn_java=""
+jar=""
+if [ -z "$dawnc" ]; then
+  "$root/bin/dawn" --version > /dev/null
+  dawn_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+  jar="$root/build/dawn-selfhost.jar"
+fi
 cc_bin="${CC:-cc}"
 
 work="$(mktemp -d)"
@@ -64,7 +96,7 @@ rt_c="$root/runtime/c/dawn_rt.c"
 rt_inc="$root/runtime/c"
 
 python3 -B - \
-  "$dawn_java" "$jar" "$cc_bin" "$work" \
+  "$dawn_java" "$jar" "$dawnc" "$cc_bin" "$work" \
   "$probe_src" "$expected_txt" "$order_src" "$kernel_src" "$rt_c" "$rt_inc" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import difflib
@@ -77,6 +109,7 @@ import sys
 (
     dawn_java,
     jar,
+    dawnc,
     cc_bin,
     work_str,
     probe_src,
@@ -85,7 +118,7 @@ import sys
     kernel_src,
     rt_c,
     rt_inc,
-) = sys.argv[1:11]
+) = sys.argv[1:12]
 
 work = Path(work_str)
 expected_bytes = Path(expected_txt).read_text(encoding="utf-8")
@@ -99,6 +132,8 @@ PROBE_JVM = [
     "-jar",
     jar,
 ]
+EMITC_CMD = [dawnc, "emitc"] if dawnc else [*PROBE_JVM, "__emitc"]
+LOWER_CMD = [dawnc, "__lower"] if dawnc else [*PROBE_JVM, "__lower"]
 CFLAGS = [
     "-std=c11",
     "-fwrapv",
@@ -196,7 +231,7 @@ def leg_jvm_probe() -> str:
 
 def leg_emit_probe() -> Path:
     probe_c = work / "probe.c"
-    r = subprocess.run([*PROBE_JVM, "__emitc", probe_src, "-o", str(probe_c)], capture_output=True, text=True)
+    r = subprocess.run([*EMITC_CMD, probe_src, "-o", str(probe_c)], capture_output=True, text=True)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)
         fail("failed to emit C for probe.dawn")
@@ -275,7 +310,7 @@ def leg_inline_asm(probe_c: Path) -> str:
 
 def leg_core_order() -> str:
     core_dir = work / "core"
-    r = subprocess.run([*PROBE_JVM, "__lower", "--dump", str(core_dir), order_src], capture_output=True, text=True)
+    r = subprocess.run([*LOWER_CMD, "--dump", str(core_dir), order_src], capture_output=True, text=True)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)
         fail("failed to lower order.dawn")
@@ -287,7 +322,20 @@ def leg_core_order() -> str:
         print(f"FAIL: Core for order.dawn calls {calls}, want {want}", file=sys.stderr)
         print("      a read or a write was merged, moved or dropped (docs/mem-buffer-design.md 9, K3)", file=sys.stderr)
         raise SystemExit(1)
-    run_r = subprocess.run([*PROBE_JVM, "run", order_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if dawnc:
+        order_c = work / "order.c"
+        order_exe = work / "order_native"
+        em = subprocess.run([*EMITC_CMD, order_src, "-o", str(order_c)], capture_output=True, text=True)
+        if em.returncode != 0:
+            sys.stderr.write(em.stdout + em.stderr)
+            fail("failed to emit C for order.dawn")
+        bld = subprocess.run([cc_bin, *CFLAGS, "-O2", "-o", str(order_exe), str(order_c), rt_c, "-lm"], capture_output=True, text=True)
+        if bld.returncode != 0:
+            sys.stderr.write(bld.stdout + bld.stderr)
+            fail("failed to compile order.c")
+        run_r = subprocess.run([str(order_exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    else:
+        run_r = subprocess.run([*PROBE_JVM, "run", order_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     got = run_r.stdout.rstrip("\n")
     if run_r.returncode != 0 or got != "7":
         fail(f"order.dawn printed '{got}', want 7 (first read 0, second read 7)")
@@ -296,7 +344,7 @@ def leg_core_order() -> str:
 
 def leg_kernel_borrow() -> str:
     kernel_c = work / "kernel.c"
-    r = subprocess.run([*PROBE_JVM, "__emitc", kernel_src, "-o", str(kernel_c)], capture_output=True, text=True)
+    r = subprocess.run([*EMITC_CMD, kernel_src, "-o", str(kernel_c)], capture_output=True, text=True)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)
         fail("failed to emit C for kernel.dawn")
@@ -310,19 +358,23 @@ def leg_kernel_borrow() -> str:
     if bld.returncode != 0:
         sys.stderr.write(bld.stdout + bld.stderr)
         fail("failed to compile kernel.c")
-    jvm_r = subprocess.run([*PROBE_JVM, "run", kernel_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     nat_r = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    want_k = jvm_r.stdout.rstrip("\n")
     got_k = nat_r.stdout.rstrip("\n")
-    if jvm_r.returncode != 0 or nat_r.returncode != 0 or got_k != want_k:
-        fail(f"the native kernel printed '{got_k}', the JVM '{want_k}'")
+    if dawnc:
+        if nat_r.returncode != 0 or not re.fullmatch(r"-?\d+", got_k):
+            fail(f"the native kernel failed or printed non-integer '{got_k}'")
+    else:
+        jvm_r = subprocess.run([*PROBE_JVM, "run", kernel_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        want_k = jvm_r.stdout.rstrip("\n")
+        if jvm_r.returncode != 0 or nat_r.returncode != 0 or got_k != want_k:
+            fail(f"the native kernel printed '{got_k}', the JVM '{want_k}'")
     return "PASS  Mem evidence is borrowed in the generated C"
 
 
 def leg_kernel_neg() -> str:
     owned_c = work / "kernel_owned.c"
     env = {**os.environ, "DAWN_RC_MODE_FLIPS": "kernel:feistel:4:3=both"}
-    r = subprocess.run([*PROBE_JVM, "__emitc", kernel_src, "-o", str(owned_c)], capture_output=True, text=True, env=env)
+    r = subprocess.run([*EMITC_CMD, kernel_src, "-o", str(owned_c)], capture_output=True, text=True, env=env)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)
         fail("failed to emit owned-evidence negative control for kernel.dawn")
@@ -340,7 +392,7 @@ def main() -> None:
     jobs = resolve_jobs()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         f_emit = pool.submit(leg_emit_probe)
-        f_jvm = pool.submit(leg_jvm_probe)
+        f_jvm = None if dawnc else pool.submit(leg_jvm_probe)
         f_order = pool.submit(leg_core_order)
         f_kernel = pool.submit(leg_kernel_borrow)
         f_neg = pool.submit(leg_kernel_neg)
@@ -350,9 +402,13 @@ def main() -> None:
         f_asan = pool.submit(leg_asan_probe, probe_c)
         f_inline = pool.submit(leg_inline_asm, probe_c)
 
-        ordered = [f_jvm, f_native, f_asan, f_inline, f_order, f_kernel, f_neg]
+        ordered = [f_native, f_asan, f_inline, f_order, f_kernel, f_neg]
+        if f_jvm is not None:
+            ordered = [f_jvm, *ordered]
         for fut in ordered:
             print(fut.result(), flush=True)
+        if dawnc:
+            print("PASS  mem contract native suite (--dawnc: JVM probe leg skipped under --dawnc)", flush=True)
 
 
 if __name__ == "__main__":
@@ -360,4 +416,8 @@ if __name__ == "__main__":
 PY
 
 # Domain identity is observable independently of the allocation handlers' bodies.
-python3 "$here/scope.py" --selftest
+if [ -n "$dawnc" ]; then
+  python3 "$here/scope.py" --selftest --dawnc "$dawnc"
+else
+  python3 "$here/scope.py" --selftest
+fi
