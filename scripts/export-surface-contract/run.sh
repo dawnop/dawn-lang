@@ -30,21 +30,36 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/export-surface-contract.XXXXXX")
 task_tmp="$work"
 java_cmd=java
 head_jar=
+selfhost_cp=
 jobs=1
+head_jvm_opts=(-XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Dsun.zip.disableMemoryMapping=true)
+mutant_jvm_opts=(-XX:-UsePerfData -Xss512m -Xmx1536m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Dsun.zip.disableMemoryMapping=true)
+# `mutant_diverges` deliberately triggers infinite recursion in the checker;
+# omit `-Xss512m` there so StackOverflowError trips promptly instead of burning
+# a 512 MB thread stack.
+mutant_diverge_jvm_opts=(-XX:-UsePerfData -Xmx1536m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Dsun.zip.disableMemoryMapping=true)
+
+terminate_pgid() {
+  local pgid=$1
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  kill -KILL -- "-$pgid" 2>/dev/null || true
+}
 
 cleanup() {
-  local p
-  if [ -d "$work/active-pids" ]; then
-    for p in "$work/active-pids"/*; do
+  local p pgid
+  if [ -d "$work/active-pgids" ]; then
+    for p in "$work/active-pgids"/*; do
       [ -f "$p" ] || continue
-      p=$(basename "$p")
-      pkill -KILL -P "$p" 2>/dev/null || true
-      kill -KILL "$p" 2>/dev/null || true
+      pgid=$(basename "$p")
+      terminate_pgid "$pgid"
+      rm -f "$p"
     done
   fi
   rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 shard_i=1
 shard_n=1
@@ -82,6 +97,18 @@ warm_compiler() {
     [ -n "$resolved" ] || fail "could not resolve launcher java"
     java_cmd=$resolved
     head_jar="$root/build/dawn-selfhost.jar"
+    selfhost_cp=""
+    if [ -d "$root/build/lib" ]; then
+      local j
+      for j in "$root/build/lib"/*.jar; do
+        [ -f "$j" ] || continue
+        if [ -z "$selfhost_cp" ]; then
+          selfhost_cp="$j"
+        else
+          selfhost_cp="${selfhost_cp}:$j"
+        fi
+      done
+    fi
     if [ -z "${DAWN_STD:-}" ] && [ -d "$root/std" ]; then
       export DAWN_STD="$root/std"
     fi
@@ -93,11 +120,13 @@ warm_compiler() {
 run_dawn() {
   local compiler=$1
   shift
+  local jtmp="$task_tmp/jtmp"
+  mkdir -p "$jtmp"
   case "$compiler" in
-    *.jar) "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$compiler" "$@" ;;
+    *.jar) "$java_cmd" "${mutant_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$compiler" "$@" ;;
     *)
       if [ -n "$head_jar" ] && [ "$compiler" = "$default_dawn" ]; then
-        "$java_cmd" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$head_jar" "$@"
+        "$java_cmd" "${head_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$head_jar" "$@"
       else
         "$compiler" "$@"
       fi
@@ -105,22 +134,23 @@ run_dawn() {
   esac
 }
 
-# Run `$fn "$item"` across up to `$jobs` concurrent subshells with per-task
-# isolated temp directories, fail-closed termination on first error, and
-# deterministic stdout ordering matching the input item order.
+# Run `$fn "$item"` across up to `$jobs` concurrent process-group-isolated
+# workers with per-task temp directories, fail-closed process-group termination
+# on first error (leaving zero orphan Java grandchildren), and deterministic
+# stdout ordering matching the input item order.
 run_parallel_tasks() {
   local fn=$1 out_dir=$2
   shift 2
   local items=("$@")
   local total=${#items[@]}
   [ "$total" -gt 0 ] || return 0
-  mkdir -p "$out_dir" "$work/active-pids"
+  mkdir -p "$out_dir" "$work/active-pgids"
   if [ "$jobs" -le 1 ] || [ "$total" -le 1 ]; then
     local idx
     for ((idx = 0; idx < total; idx++)); do
       task_tmp="$out_dir/tmp-$idx"
-      mkdir -p "$task_tmp"
-      "$fn" "${items[$idx]}"
+      mkdir -p "$task_tmp/tmp"
+      TMPDIR="$task_tmp/tmp" "$fn" "${items[$idx]}"
       rm -rf "$task_tmp"
     done
     task_tmp="$work"
@@ -133,14 +163,19 @@ run_parallel_tasks() {
     while [ "$running" -lt "$jobs" ] && [ "$next" -lt "$total" ]; do
       idx=$next
       next=$((next + 1))
+      set -m
       (
+        trap - EXIT INT TERM
+        set +m
         task_tmp="$out_dir/tmp-$idx"
-        mkdir -p "$task_tmp"
+        mkdir -p "$task_tmp/tmp"
+        export TMPDIR="$task_tmp/tmp"
         "$fn" "${items[$idx]}"
         rm -rf "$task_tmp"
       ) >"$out_dir/$idx.out" 2>"$out_dir/$idx.err" &
       p=$!
-      : > "$work/active-pids/$p"
+      set +m
+      : > "$work/active-pgids/$p"
       pids+=("$p")
       pid_idx+=("$idx")
       running=$((running + 1))
@@ -148,7 +183,7 @@ run_parallel_tasks() {
     done_pid=""
     rc=0
     wait -n -p done_pid "${pids[@]}" || rc=$?
-    rm -f "$work/active-pids/$done_pid"
+    rm -f "$work/active-pgids/$done_pid"
     local -a new_pids=() new_idx=()
     finished_i=-1
     for ((k = 0; k < ${#pids[@]}; k++)); do
@@ -170,9 +205,8 @@ run_parallel_tasks() {
     if [ "$rc" -ne 0 ]; then
       if [ "${#pids[@]}" -gt 0 ]; then
         for p in "${pids[@]}"; do
-          pkill -KILL -P "$p" 2>/dev/null || true
-          kill -KILL "$p" 2>/dev/null || true
-          rm -f "$work/active-pids/$p"
+          terminate_pgid "$p"
+          rm -f "$work/active-pgids/$p"
         done
         wait "${pids[@]}" 2>/dev/null || true
       fi
@@ -234,18 +268,42 @@ build_mutant() {
     cat "$dir/mutate.out" >&2
     fail "$mutation: mutate.py did not apply the mutation, so no mutant was built"
   fi
-  # Scope C1-only JDK_JAVA_OPTIONS to `dawn build` (which re-execs a child JVM
-  # for selfhost's ASM deps) so short-lived parallel compiler builds avoid 4x C2
-  # JIT contention without emitting JVM stderr notes into `dawn doc` JSON output.
-  if ! JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:--XX:TieredStopAtLevel=1}" \
-       run_dawn "$dawn" build "$dir/selfhost" -o "$dir/compiler.jar" > "$dir/build.out" 2>&1; then
-    cat "$dir/build.out" >&2
-    fail "$mutation mutant did not compile"
+  local tmp_jar="$dir/compiler.tmp.jar"
+  local jtmp="$task_tmp/jtmp"
+  mkdir -p "$jtmp"
+  if [ -n "$selfhost_cp" ] && [ -n "$head_jar" ] && [ "$dawn" = "$default_dawn" ]; then
+    # Reuse the warmed build/lib java-deps directly so `dawn build` does not
+    # re-exec a second JVM per worker or contend on the Coursier cache.
+    if ! DAWN_SELFHOST_CP="$selfhost_cp" \
+         run_dawn "$dawn" build "$dir/selfhost" -o "$tmp_jar" > "$dir/build.out" 2>&1; then
+      cat "$dir/build.out" >&2
+      fail "$mutation mutant did not compile"
+    fi
+  else
+    # Scope C1-only JDK_JAVA_OPTIONS to `dawn build` (which re-execs a child JVM
+    # for selfhost's ASM deps) so short-lived parallel compiler builds avoid 4x C2
+    # JIT contention without emitting JVM stderr notes into `dawn doc` JSON output.
+    if ! JDK_JAVA_OPTIONS="${JDK_JAVA_OPTIONS:--XX:TieredStopAtLevel=1}" \
+         run_dawn "$dawn" build "$dir/selfhost" -o "$tmp_jar" > "$dir/build.out" 2>&1; then
+      cat "$dir/build.out" >&2
+      fail "$mutation mutant did not compile"
+    fi
   fi
-  if ! "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$dir/compiler.jar" --version > "$dir/version.out" 2>&1; then
+  if ! python3 -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    names = set(zf.namelist())
+for req in ("META-INF/MANIFEST.MF", "main.class", "driver/analyze.class"):
+    if req not in names:
+        raise SystemExit(f"missing {req} in {sys.argv[1]}")
+' "$tmp_jar" > "$dir/zipcheck.out" 2>&1; then
+    cat "$dir/zipcheck.out" >&2
+    fail "$mutation mutant jar is incomplete"
+  fi
+  if ! "$java_cmd" "${mutant_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$tmp_jar" --version > "$dir/version.out" 2>&1; then
     cat "$dir/version.out" >&2
     fail "$mutation mutant compiled but could not run"
   fi
+  mv -f "$tmp_jar" "$dir/compiler.jar"
   printf '%s\n' "$dir/compiler.jar"
 }
 
@@ -309,11 +367,50 @@ EOF
     fail "self-test: the half-mutated tree was built before the drift was noticed"
   fi
   echo "PASS  a drifted mutation anchor stops the harness before any build"
+
+  # Negative control 2: when one parallel worker fails, every sibling worker's
+  # entire process group (including grandchildren spawned inside nested
+  # subshells) is terminated immediately with zero orphan processes left behind.
+  local pg_dir="$work/self-test-pg"
+  mkdir -p "$pg_dir"
+  local gc_pid_file="$pg_dir/grandchild.pid"
+  _self_test_pg_worker() {
+    case "$1" in
+      sleeper)
+        (
+          sleep 60 &
+          printf '%s\n' "$!" > "$gc_pid_file"
+          wait
+        ) ;;
+      failer)
+        local _i=0
+        while [ ! -s "$gc_pid_file" ] && [ "$_i" -lt 100 ]; do
+          sleep 0.02
+          _i=$((_i + 1))
+        done
+        fail "deliberate worker failure" ;;
+    esac
+  }
+  local old_jobs=$jobs
+  jobs=2
+  if ( run_parallel_tasks _self_test_pg_worker "$pg_dir/out" sleeper failer ) > "$pg_dir/run.out" 2>&1; then
+    jobs=$old_jobs
+    fail "self-test: parallel fail-fast did not exit non-zero"
+  fi
+  jobs=$old_jobs
+  [ -s "$gc_pid_file" ] || fail "self-test: grandchild sleeper did not start"
+  local gc_pid
+  gc_pid=$(cat "$gc_pid_file")
+  if kill -0 "$gc_pid" 2>/dev/null; then
+    kill -KILL "$gc_pid" 2>/dev/null || true
+    fail "self-test: orphan grandchild pid $gc_pid survived parallel worker failure"
+  fi
+  echo "PASS  parallel worker failure reaps sibling process groups with zero orphans"
 }
 
 if [ -n "$self_test_only" ]; then
   self_test
-  echo "OK: 1 negative control over the harness itself"
+  echo "OK: 2 negative controls over the harness itself"
   exit 0
 fi
 
@@ -656,7 +753,9 @@ mutant_breaks_std() {
   local mutation=$1 message=$2 mutant out
   mutant=$(build_mutant "$mutation")
   out=$(mktemp "$task_tmp/breaks.XXXXXX")
-  if "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$mutant" __check "$cases/accepted.dawn" > "$out" 2>&1; then
+  local jtmp="$task_tmp/jtmp"
+  mkdir -p "$jtmp"
+  if "$java_cmd" "${mutant_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" __check "$cases/accepted.dawn" > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the bundled std still loads"
   fi
@@ -672,7 +771,9 @@ mutant_diverges() {
   local mutation=$1 name=$2 mutant out
   mutant=$(build_mutant "$mutation")
   out=$(mktemp "$task_tmp/diverge.XXXXXX")
-  if timeout 120 "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$mutant" __check "$cases/$name.dawn" > "$out" 2>&1; then
+  local jtmp="$task_tmp/jtmp"
+  mkdir -p "$jtmp"
+  if timeout 120 "$java_cmd" "${mutant_diverge_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" __check "$cases/$name.dawn" > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the recursive type still checks once"
   fi
@@ -699,7 +800,9 @@ mutant_lsp_offers_internal_std() {
   local mutation=$1 mutant out
   mutant=$(build_mutant "$mutation")
   out=$(mktemp "$task_tmp/lsp-use.XXXXXX")
-  if python3 "$root/scripts/lsp-use-completion.py" "$java_cmd" -XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$mutant" lsp > "$out" 2>&1; then
+  local jtmp="$task_tmp/jtmp"
+  mkdir -p "$jtmp"
+  if python3 "$root/scripts/lsp-use-completion.py" "$java_cmd" "${mutant_jvm_opts[@]}" "-Djava.io.tmpdir=$jtmp" -jar "$mutant" lsp > "$out" 2>&1; then
     cat "$out" >&2
     fail "$mutation: the completion list still answers to the audience"
   fi
@@ -925,6 +1028,8 @@ for mutation in "${mutants[@]}"; do
 done
 ran=${#selected_mutants[@]}
 if [ "$ran" -gt 0 ]; then
+  local_dup=$(printf '%s\n' "${selected_mutants[@]}" | sort | uniq -d)
+  [ -z "$local_dup" ] || fail "duplicate mutant name in schedule: $local_dup"
   run_parallel_tasks run_mutant_task "$work/mutants" "${selected_mutants[@]}"
 fi
 
