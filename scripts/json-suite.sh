@@ -18,10 +18,35 @@ set -euo pipefail
 
 # JVM CLI regression oracle; keep this consumer independent of the default chain.
 export DAWN_SEED_CHAIN=jar
-cd "$(dirname "$0")/.."
+root="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+cd "$root"
 
-DAWN=${DAWN_BIN:-./bin/dawn}
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: json-suite.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    *)
+      echo "usage: json-suite.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
 
-"$DAWN" test packages/json
-"$DAWN" test examples/projects/json
-"$DAWN" run examples/projects/json -- --suite examples/projects/json/suite/test_parsing
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  "$dawnc" test -O0 packages/json
+  "$dawnc" test -O0 examples/projects/json
+  "$dawnc" run -O0 examples/projects/json -- --suite examples/projects/json/suite/test_parsing
+else
+  DAWN=${DAWN_BIN:-./bin/dawn}
+  "$DAWN" test packages/json
+  "$DAWN" test examples/projects/json
+  "$DAWN" run examples/projects/json -- --suite examples/projects/json/suite/test_parsing
+fi

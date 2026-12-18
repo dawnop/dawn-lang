@@ -28,7 +28,29 @@ set -uo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 cd "$root" || exit 1
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: mutants.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    *)
+      echo "usage: mutants.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")" || exit $?
+  unset DAWN_SEED_CHAIN DAWN_SEED
+fi
 
 if [ -n "${DAWN_TEA_CONTRACT_JOBS:-}" ]; then
   case "$DAWN_TEA_CONTRACT_JOBS" in
@@ -111,9 +133,13 @@ if [ "$registered" != "$(printf '%s\n' "${mutants[@]}")" ]; then
   exit 1
 fi
 
-./bin/dawn --version > /dev/null || exit 1
-dawn_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)" || exit 1
-jar="$root/build/dawn-selfhost.jar"
+dawn_java=""
+jar=""
+if [ -z "$dawnc" ]; then
+  ./bin/dawn --version > /dev/null || exit 1
+  dawn_java="$(DAWN_LAUNCHER_PRINT_JAVA=1 ./bin/dawn)" || exit 1
+  jar="$root/build/dawn-selfhost.jar"
+fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/tea-mutants.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -126,7 +152,7 @@ tea_dom_dir="$root/packages/tea-dom"
 json_dir="$root/packages/json"
 
 python3 -B - \
-  "$dawn_java" "$jar" "$work" "$mutate_py" "$oracle_dir" \
+  "$dawnc" "$dawn_java" "$jar" "$work" "$mutate_py" "$oracle_dir" \
   "$tea_core_dir" "$tea_term_dir" "$tea_dom_dir" "$json_dir" \
   "${mutants[@]}" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
@@ -137,6 +163,7 @@ import subprocess
 import sys
 
 (
+    dawnc,
     dawn_java,
     jar,
     work_str,
@@ -146,18 +173,23 @@ import sys
     tea_term_dir,
     tea_dom_dir,
     json_dir,
-) = sys.argv[1:10]
-mutants = sys.argv[10:]
+) = sys.argv[1:11]
+mutants = sys.argv[11:]
 work = Path(work_str)
 
-PROBE_JVM = [
-    dawn_java,
-    "-XX:-UsePerfData",
-    "-XX:+UseSerialGC",
-    "-XX:TieredStopAtLevel=1",
-    "-jar",
-    jar,
-]
+PROBE_CMD = (
+    [dawnc, "test", "-O0"]
+    if dawnc
+    else [
+        dawn_java,
+        "-XX:-UsePerfData",
+        "-XX:+UseSerialGC",
+        "-XX:TieredStopAtLevel=1",
+        "-jar",
+        jar,
+        "test",
+    ]
+)
 
 
 def resolve_jobs() -> int:
@@ -205,7 +237,7 @@ def run_one(name: str) -> tuple[str, str]:
             pkgs / "tea-dom",
         ):
             r = subprocess.run(
-                [*PROBE_JVM, "test", str(target)],
+                [*PROBE_CMD, str(target)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
