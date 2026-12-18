@@ -1,0 +1,671 @@
+# Independent Split-KV GQA Decode Attention host oracle (GPU P0 N8).
+#
+# Executes Stage 1 (split_kv_part) and Stage 2 (split_kv_combine) back-to-back
+# on the same CUDA stream over shared device buffers (O_part, LSE_part), reads
+# geometry strictly from the recorder's receipt, and verifies decoded uploaded
+# bit patterns against an independent FP64 host reference:
+#   - e1-p2: power-of-two multi-batch GQA/MQA dyadic mean (0-ULP exact)
+#   - e2-empty: dynamic kv_len = 64 < cap_kv with empty splits (N_blk < S) and
+#     +Inf suffix poison (0-ULP exact)
+#   - e3a-high-offset: +128/+135 scaled hotspot in last split catching dropped
+#     lse_max subtraction (0-ULP exact)
+#   - e3b-split-weight: split-0 0.0 vs last-split +4.0 catching unweighted
+#     combine and dropped Stage-1 online alpha
+#   - e3c-unequal-lse: unequal-length tail split at score 0.0 catching missing
+#     log2(l) in LSE_part and dropped tail-key mask
+#   - e4-scale: two-key scaled score (+1.0 vs 0.0) catching dropped 1/sqrt(d)
+#     and dropped log2(e)
+#   - general: fixed-seed random Q/K/V against F64 reference + S=1 vs S=4
+#     cross-split invariance check
+#   - +Inf tail poison on Q/K/V, >= 64 sentinel rows of -1280.0 on O_part,
+#     LSE_part and O, and read-only input invariance.
+use std/io
+use std/gpu
+use std/gpu.{Gpu, with_gpu_real}
+use std/narrow
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+
+const SENT_ROWS: Int = 64
+const POISON_ELEMS: Int = 4096
+const OUT_SENTINEL: Float = -1280.0
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("splitkv corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn imax(a: Int, b: Int) -> Int = if a > b { a } else { b }
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != 0.0 - INFINITY
+fn fabs(x: Float) -> Float = if x < 0.0 { 0.0 - x } else { x }
+
+fn pow2_le(n: Int) -> Int = {
+  var p = 1
+  while p * 2 <= n { p = p * 2 }
+  p
+}
+
+fn q_in_val(dt: String, x: Float) -> Float =
+  if dt == "bf16" { narrow.round_bf16(x) }
+  else if dt == "f16" { narrow.round_f16(x) }
+  else { narrow.round_f32(x) }
+
+fn ulp_at(dt: String, x: Float) -> Float = {
+  let ax = fabs(x)
+  let mag = if ax < 1.0e-4 { 1.0e-4 } else { ax }
+  if dt == "bf16" { mag / 128.0 }
+  else if dt == "f16" { mag / 1024.0 }
+  else { mag / 8388608.0 }
+}
+
+fn quantize_list(dt: String, xs: List[Float]) -> List[Float] =
+  list.map(xs, x => q_in_val(dt, x))
+
+fn lcg_next(state: Int) -> Int = (state * 1103515245 + 12345) & 0x7FFFFFFF
+
+fn rand_vec(seed: Int, n: Int, amp: Float) -> List[Float] = {
+  var st = seed
+  var out: List[Float] = []
+  for _i in range(0, n) {
+    st = lcg_next(st)
+    let u = to_float(st & 0xFFFF) / 32768.0 - 1.0
+    out = out ++ [u * amp]
+  }
+  out
+}
+
+fn kv_base_val(kvh: Int, col: Int) -> Float = {
+  let sgn = if kvh % 2 == 0 { 1.0 } else { -1.0 }
+  sgn * to_float((col % 4) + 1 + (kvh % 3)) / 16.0
+}
+
+type PairPlan = {
+  id: String,
+  part_cubin: String,
+  part_name: String,
+  combine_cubin: String,
+  combine_name: String,
+  batch: Int,
+  hq: Int,
+  hkv: Int,
+  cap_kv: Int,
+  d: Int,
+  num_splits: Int,
+  bm: Int,
+  bk: Int,
+  in_dt: String,
+  out_dt: String,
+}
+
+type Stats = {
+  ok: Bool,
+  exact: Bool,
+  diff: Int,
+  sent_bad: Int,
+  nonfin: Int,
+  max_err: Float,
+  tol: Float,
+  max_ratio: Float,
+  detail: String,
+}
+
+fn run_device(p: PairPlan, q_in: List[Float], k_in: List[Float], v_in: List[Float],
+  kv_len: Int) -> Result[(List[Float], Int, List[Float], List[Float], List[Float]), ForeignError] !Gpu = {
+  let bhkv = p.batch * p.hkv
+  let bhkv_s = bhkv * p.num_splits
+  let g = p.hq / p.hkv
+  let out_elems = bhkv * g * p.d
+  let opart_elems = bhkv_s * g * p.d
+  let lse_elems = bhkv_s * g
+  let sent_elems = SENT_ROWS * p.d
+  let q_full = q_in ++ fill(POISON_ELEMS, INFINITY)
+  let k_full = k_in ++ fill(POISON_ELEMS, INFINITY)
+  let v_full = v_in ++ fill(POISON_ELEMS, INFINITY)
+  let opart_init = fill(opart_elems + sent_elems, OUT_SENTINEL)
+  let lse_init = fill(lse_elems + SENT_ROWS, OUT_SENTINEL)
+  let o_init = fill(out_elems + sent_elems, OUT_SENTINEL)
+
+  let qh = gpu.gpu_alloc(p.in_dt, len(q_full))?
+  let kh = gpu.gpu_alloc(p.in_dt, len(k_full))?
+  let vh = gpu.gpu_alloc(p.in_dt, len(v_full))?
+  let oph = gpu.gpu_alloc("f32", len(opart_init))?
+  let lph = gpu.gpu_alloc("f32", len(lse_init))?
+  let oh = gpu.gpu_alloc(p.out_dt, len(o_init))?
+
+  gpu.gpu_copy_from_host(qh, gpu.encode_floats(p.in_dt, q_full))?
+  gpu.gpu_copy_from_host(kh, gpu.encode_floats(p.in_dt, k_full))?
+  gpu.gpu_copy_from_host(vh, gpu.encode_floats(p.in_dt, v_full))?
+  gpu.gpu_copy_from_host(oph, gpu.encode_floats("f32", opart_init))?
+  gpu.gpu_copy_from_host(lph, gpu.encode_floats("f32", lse_init))?
+  gpu.gpu_copy_from_host(oh, gpu.encode_floats(p.out_dt, o_init))?
+
+  let gx = ceil_div(g, p.bm)
+  gpu.gpu_launch(p.part_name, gx, 1, bhkv_s, [
+    gpu.Buffer(qh), gpu.Buffer(kh), gpu.Buffer(vh),
+    gpu.Buffer(oph), gpu.Buffer(lph), gpu.Word("i32", kv_len),
+  ])?
+  gpu.gpu_launch(p.combine_name, gx, 1, bhkv, [
+    gpu.Buffer(oph), gpu.Buffer(lph), gpu.Buffer(oh),
+  ])?
+  gpu.gpu_sync()?
+
+  let got = gpu.decode_floats(p.out_dt, gpu.gpu_copy_to_host(oh)?)
+  let opart_after = gpu.decode_floats("f32", gpu.gpu_copy_to_host(oph)?)
+  let lse_after = gpu.decode_floats("f32", gpu.gpu_copy_to_host(lph)?)
+  let q_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(qh)?)
+  let k_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(kh)?)
+  let v_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(vh)?)
+
+  gpu.gpu_free(qh)?
+  gpu.gpu_free(kh)?
+  gpu.gpu_free(vh)?
+  gpu.gpu_free(oph)?
+  gpu.gpu_free(lph)?
+  gpu.gpu_free(oh)?
+
+  var aux_sent_bad = 0
+  for i in range(opart_elems, len(opart_after)) {
+    if opart_after[i] != OUT_SENTINEL { aux_sent_bad = aux_sent_bad + 1 }
+  }
+  for i in range(lse_elems, len(lse_after)) {
+    if lse_after[i] != OUT_SENTINEL { aux_sent_bad = aux_sent_bad + 1 }
+  }
+  Ok((got, aux_sent_bad, q_after, k_after, v_after))
+}
+
+fn verify_readonly(tag: String, dt: String, orig: List[Float], after: List[Float]) -> Unit = {
+  require(len(after) >= len(orig), "${tag}: short readback")
+  for i in range(0, len(orig)) {
+    let want = orig[i]
+    let got = after[i]
+    if is_finite(want) {
+      if got != q_in_val(dt, want) {
+        panic("splitkv readonly violated on ${tag} at ${i}: got=${got} want=${q_in_val(dt, want)}")
+      }
+    } else if got != want {
+      panic("splitkv readonly nonfinite violated on ${tag} at ${i}")
+    }
+  }
+}
+
+fn compare_result(p: PairPlan, got: List[Float], aux_sent_bad: Int, want: List[Float],
+  exact: Bool, tol_f32: Float) -> Stats = {
+  let n = len(want)
+  let total = len(got)
+  var diff = 0
+  var sent_bad = aux_sent_bad
+  var nonfin = 0
+  var max_err = 0.0
+  var max_ratio = 0.0
+  var first = if aux_sent_bad > 0 { "aux-sentinel=${aux_sent_bad}" } else { "" }
+  let eff_tol = if exact { 0.0 }
+  else if p.out_dt == "bf16" { tol_f32 + 1.5 * ulp_at("bf16", 1.0) }
+  else if p.out_dt == "f16" { tol_f32 + 1.5 * ulp_at("f16", 1.0) }
+  else { tol_f32 }
+
+  for i in range(0, n) {
+    let g = got[i]
+    let w = if exact { q_in_val(p.out_dt, want[i]) } else { want[i] }
+    if not is_finite(g) {
+      nonfin = nonfin + 1
+      diff = diff + 1
+      if first == "" { first = "first=${i} got=${g} want=${w}" }
+    } else {
+      let err = fabs(g - w)
+      if err > max_err { max_err = err }
+      let lane_tol = if exact { 0.0 }
+      else if p.out_dt == "f32" { tol_f32 }
+      else { tol_f32 + 1.5 * ulp_at(p.out_dt, w) }
+      if lane_tol > 0.0 {
+        let r = err / lane_tol
+        if r > max_ratio { max_ratio = r }
+      }
+      if err > lane_tol {
+        diff = diff + 1
+        if first == "" { first = "first=${i} got=${g} want=${w} err=${err} tol=${lane_tol}" }
+      }
+    }
+  }
+  for i in range(n, total) {
+    let g = got[i]
+    if not is_finite(g) || g != OUT_SENTINEL {
+      sent_bad = sent_bad + 1
+      if first == "" { first = "sentinel@${i} got=${g} want=${OUT_SENTINEL}" }
+    }
+  }
+  let ok = diff == 0 && sent_bad == 0 && nonfin == 0
+  Stats {
+    ok = ok,
+    exact = exact,
+    diff = diff,
+    sent_bad = sent_bad,
+    nonfin = nonfin,
+    max_err = max_err,
+    tol = eff_tol,
+    max_ratio = max_ratio,
+    detail = first,
+  }
+}
+
+fn ref_splitkv(p: PairPlan, q_in: List[Float], k_in: List[Float], v_in: List[Float],
+  kv_len: Int) -> List[Float] = {
+  let q = quantize_list(p.in_dt, q_in)
+  let k = quantize_list(p.in_dt, k_in)
+  let v = quantize_list(p.in_dt, v_in)
+  let bhkv = p.batch * p.hkv
+  let g = p.hq / p.hkv
+  let d = p.d
+  let scale = 1.0 / math.sqrt(to_float(d))
+  var out: List[Float] = []
+  for kvh in range(0, bhkv) {
+    let kv_h_off = kvh * p.cap_kv * d
+    for qi in range(0, g) {
+      let q_row_off = (kvh * g + qi) * d
+      var scores: List[Float] = []
+      var mx = 0.0 - INFINITY
+      for j in range(0, kv_len) {
+        let k_row_off = kv_h_off + j * d
+        var dot = 0.0
+        for t in range(0, d) { dot = dot + q[q_row_off + t] * k[k_row_off + t] }
+        let sc = dot * scale
+        scores = scores ++ [sc]
+        if sc > mx { mx = sc }
+      }
+      var ws: List[Float] = []
+      var l = 0.0
+      for j in range(0, kv_len) {
+        let w = math.exp(scores[j] - mx)
+        ws = ws ++ [w]
+        l = l + w
+      }
+      for t in range(0, d) {
+        var acc = 0.0
+        for j in range(0, kv_len) {
+          acc = acc + ws[j] * v[kv_h_off + j * d + t]
+        }
+        out = out ++ [acc / l]
+      }
+    }
+  }
+  out
+}
+
+fn mk_e1_dyadic(p: PairPlan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhkv = p.batch * p.hkv
+  let g = p.hq / p.hkv
+  let d = p.d
+  let q = fill(bhkv * g * d, 0.0)
+  let band = if kv_len >= 128 { 64 } else { kv_len / 2 }
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let delta = if j < band { -0.25 }
+        else if j >= kv_len - band { 0.25 }
+        else { 0.0 }
+        for t in range(0, d) {
+          k = k ++ [0.0]
+          v = v ++ [kv_base_val(kvh, t) + delta]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  var want: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for _qi in range(0, g) {
+      for t in range(0, d) { want = want ++ [kv_base_val(kvh, t)] }
+    }
+  }
+  (q, k, v, want)
+}
+
+fn mk_e3a_high_offset(p: PairPlan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhkv = p.batch * p.hkv
+  let g = p.hq / p.hkv
+  let d = p.d
+  let q = fill(bhkv * g * d, 4.0)
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let hot = j == kv_len - 1
+        for t in range(0, d) {
+          k = k ++ [if hot { 4.0 } else { 0.0 }]
+          v = v ++ [if hot { kv_base_val(kvh, t) } else { 0.0 - kv_base_val(kvh, t) }]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  var want: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for _qi in range(0, g) {
+      for t in range(0, d) { want = want ++ [kv_base_val(kvh, t)] }
+    }
+  }
+  (q, k, v, want)
+}
+
+fn mk_e3b_split_weight(p: PairPlan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhkv = p.batch * p.hkv
+  let g = p.hq / p.hkv
+  let d = p.d
+  let k_hi = 4.0 * math.sqrt(to_float(d))
+  var q: List[Float] = []
+  for _kvh in range(0, bhkv) {
+    for _qi in range(0, g) {
+      for t in range(0, d) { q = q ++ [if t == 0 { 1.0 } else { 0.0 }] }
+    }
+  }
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let kval = if j == 0 { 0.0 } else if j == kv_len - 1 { k_hi } else { -1024.0 }
+        let vval = if j == 0 { 1.0 } else if j == kv_len - 1 { -1.0 } else { 0.0 }
+        for t in range(0, d) {
+          k = k ++ [if t == 0 { kval } else { 0.0 }]
+          v = v ++ [if kvh % 2 == 0 { vval } else { 0.0 - vval }]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  let want = ref_splitkv(p, q, k, v, kv_len)
+  (q, k, v, want)
+}
+
+fn mk_e3c_unequal_lse(p: PairPlan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhkv = p.batch * p.hkv
+  let g = p.hq / p.hkv
+  let d = p.d
+  let q = fill(bhkv * g * d, 0.0)
+  let last_blk_start = ((kv_len - 1) / p.bk) * p.bk
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let vval = if j < last_blk_start { 1.0 } else { -1.0 }
+        for _t in range(0, d) {
+          k = k ++ [0.0]
+          v = v ++ [if kvh % 2 == 0 { vval } else { 0.0 - vval }]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  let want = ref_splitkv(p, q, k, v, kv_len)
+  (q, k, v, want)
+}
+
+fn mk_e4_scale(p: PairPlan, kv_len: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhkv = p.batch * p.hkv
+  let g = p.hq / p.hkv
+  let d = p.d
+  var q: List[Float] = []
+  for _kvh in range(0, bhkv) {
+    for _qi in range(0, g) {
+      for t in range(0, d) { q = q ++ [if t == 0 { 1.0 } else { 0.0 }] }
+    }
+  }
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      if j < kv_len {
+        let kval = if j == 0 { 0.0 } else if j == 1 { 8.0 } else { -1024.0 }
+        let vval = if j == 0 { 1.0 } else if j == 1 { -1.0 } else { 0.0 }
+        for t in range(0, d) {
+          k = k ++ [if t == 0 { kval } else { 0.0 }]
+          v = v ++ [if kvh % 2 == 0 { vval } else { 0.0 - vval }]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  let want = ref_splitkv(p, q, k, v, kv_len)
+  (q, k, v, want)
+}
+
+fn mk_general(p: PairPlan, kv_len: Int, seed: Int) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let bhkv = p.batch * p.hkv
+  let g = p.hq / p.hkv
+  let d = p.d
+  let q = rand_vec(seed + 11, bhkv * g * d, 0.5)
+  let k_raw = rand_vec(seed + 29, bhkv * p.cap_kv * d, 0.5)
+  let v_raw = rand_vec(seed + 53, bhkv * p.cap_kv * d, 0.5)
+  var k: List[Float] = []
+  var v: List[Float] = []
+  for kvh in range(0, bhkv) {
+    for j in range(0, p.cap_kv) {
+      let base = (kvh * p.cap_kv + j) * d
+      if j < kv_len {
+        for t in range(0, d) {
+          k = k ++ [k_raw[base + t]]
+          v = v ++ [v_raw[base + t]]
+        }
+      } else {
+        for _t in range(0, d) {
+          k = k ++ [INFINITY]
+          v = v ++ [INFINITY]
+        }
+      }
+    }
+  }
+  let want = ref_splitkv(p, q, k, v, kv_len)
+  (q, k, v, want)
+}
+
+fn run_case(p: PairPlan, label: String, kv_len: Int, exact: Bool, tol_f32: Float,
+  q: List[Float], k: List[Float], v: List[Float], want: List[Float]) -> (Bool, Bool) !(Gpu | io) = {
+  let tag = "${p.id} ${label}"
+  match run_device(p, q, k, v, kv_len) {
+    Err(e) -> {
+      println("FAIL splitkv ${p.in_dt}->${p.out_dt} ${p.id} ${label} blocked=${e.kind}:${e.message}")
+      (false, exact)
+    }
+    Ok((got, aux_sent_bad, qa, ka, va)) -> {
+      verify_readonly("${tag}:q", p.in_dt, q, qa)
+      verify_readonly("${tag}:k", p.in_dt, k, ka)
+      verify_readonly("${tag}:v", p.in_dt, v, va)
+      let st = compare_result(p, got, aux_sent_bad, want, exact, tol_f32)
+      let verb = if st.ok { "PASS" } else { "FAIL" }
+      let hdr = "splitkv ${p.in_dt}->${p.out_dt} ${p.id} ${label}"
+      println("${verb} ${hdr} different=${st.diff} sentinel=${st.sent_bad} nonfinite=${st.nonfin} max-error=${st.max_err} tolerance=${st.tol} max-ratio=${st.max_ratio} ${st.detail}")
+      (st.ok, exact)
+    }
+  }
+}
+
+fn run_plan(p: PairPlan, idx: Int) -> (Int, Int, Int) !(Gpu | io) = {
+  var exact_cnt = 0
+  var tol_cnt = 0
+  var fails = 0
+  let gen_tol = if p.in_dt == "bf16" { 0.008 } else { 0.0012 }
+  let two_tol = if p.in_dt == "bf16" { 0.004 } else { 0.001 }
+
+  # E1: power-of-two kv_len exact multi-batch GQA/MQA dyadic mean
+  let p2 = pow2_le(p.cap_kv)
+  let (q1, k1, v1, w1) = mk_e1_dyadic(p, p2)
+  let (ok1, _e1) = run_case(p, "e1-p2", p2, true, 0.0, q1, k1, v1, w1)
+  exact_cnt = exact_cnt + 1
+  if not ok1 { fails = fails + 1 }
+
+  # E2: dynamic kv_len = 64 < cap_kv with empty splits (N_blk < S) and +Inf suffix poison
+  if p.cap_kv > 64 {
+    let (q2, k2, v2, w2) = mk_e1_dyadic(p, 64)
+    let (ok2, _e2) = run_case(p, "e2-empty", 64, true, 0.0, q2, k2, v2, w2)
+    exact_cnt = exact_cnt + 1
+    if not ok2 { fails = fails + 1 }
+  }
+
+  # E3a: high-offset hotspot in last split catching dropped lse_max subtraction
+  let (q3a, k3a, v3a, w3a) = mk_e3a_high_offset(p, p.cap_kv)
+  let (ok3a, _e3a) = run_case(p, "e3a-high-offset", p.cap_kv, true, 0.0, q3a, k3a, v3a, w3a)
+  exact_cnt = exact_cnt + 1
+  if not ok3a { fails = fails + 1 }
+
+  # E3b: split-0 0.0 vs last-split +4.0 catching unweighted combine and dropped online alpha
+  let (q3b, k3b, v3b, w3b) = mk_e3b_split_weight(p, p.cap_kv)
+  let (ok3b, _e3b) = run_case(p, "e3b-split-weight", p.cap_kv, false, two_tol, q3b, k3b, v3b, w3b)
+  tol_cnt = tol_cnt + 1
+  if not ok3b { fails = fails + 1 }
+
+  # E3c: unequal-length tail split catching missing log2(l) and dropped tail-key mask
+  if p.cap_kv % p.bk != 0 {
+    let (q3c, k3c, v3c, w3c) = mk_e3c_unequal_lse(p, p.cap_kv)
+    let (ok3c, _e3c) = run_case(p, "e3c-unequal-lse", p.cap_kv, false, two_tol, q3c, k3c, v3c, w3c)
+    tol_cnt = tol_cnt + 1
+    if not ok3c { fails = fails + 1 }
+  }
+
+  # E4: two-key scaled score catching dropped 1/sqrt(d) and dropped log2(e)
+  let (q4, k4, v4, w4) = mk_e4_scale(p, p.cap_kv)
+  let (ok4, _e4) = run_case(p, "e4-scale", p.cap_kv, false, two_tol, q4, k4, v4, w4)
+  tol_cnt = tol_cnt + 1
+  if not ok4 { fails = fails + 1 }
+
+  # General: fixed-seed random Q/K/V against independent F64 reference
+  let (qg, kg, vg, wg) = mk_general(p, p.cap_kv, 7001 + idx * 97)
+  let (okg, _eg) = run_case(p, "general", p.cap_kv, false, gen_tol, qg, kg, vg, wg)
+  tol_cnt = tol_cnt + 1
+  if not okg { fails = fails + 1 }
+
+  (exact_cnt, tol_cnt, fails)
+}
+
+fn check_split_invariance(plans: List[PairPlan]) -> (Int, Int) !(Gpu | io) = {
+  var p_s0: Option[PairPlan] = None
+  var p_s4: Option[PairPlan] = None
+  for p in plans {
+    if p.id == "splitkv_bf16_f32_s0" { p_s0 = Some(p) }
+    if p.id == "splitkv_bf16_f32_s4" { p_s4 = Some(p) }
+  }
+  match (p_s0, p_s4) {
+    (Some(pa), Some(pb)) -> {
+      let (q, k, v, _w) = mk_general(pa, pa.cap_kv, 9001)
+      let ra = run_device(pa, q, k, v, pa.cap_kv)
+      let rb = run_device(pb, q, k, v, pb.cap_kv)
+      match (ra, rb) {
+        (Ok((ga, sa, _, _, _)), Ok((gb, sb, _, _, _))) -> {
+          let n = pa.batch * pa.hq * pa.d
+          var max_diff = 0.0
+          var nonfin = 0
+          for i in range(0, n) {
+            let a = ga[i]
+            let b = gb[i]
+            if not is_finite(a) || not is_finite(b) {
+              nonfin = nonfin + 1
+            } else {
+              let df = fabs(a - b)
+              if df > max_diff { max_diff = df }
+            }
+          }
+          let inv_tol = 0.002
+          let ok = nonfin == 0 && sa == 0 && sb == 0 && max_diff <= inv_tol
+          let verb = if ok { "PASS" } else { "FAIL" }
+          println("${verb} splitkv bf16->f32 splitkv_invariance s0-vs-s4 different=${if ok { 0 } else { 1 }} sentinel=${sa + sb} nonfinite=${nonfin} max-error=${max_diff} tolerance=${inv_tol}")
+          (1, if ok { 0 } else { 1 })
+        }
+        _ -> {
+          println("FAIL splitkv bf16->f32 splitkv_invariance s0-vs-s4 blocked=device-error")
+          (1, 1)
+        }
+      }
+    }
+    _ -> (0, 0)
+  }
+}
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(n) -> n
+  None -> panic("splitkv_diff: invalid int ${s}")
+}
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  if len(ps) < 16 || (len(ps) - 1) % 15 != 0 {
+    panic("usage: splitkv_diff <arch> (<part_cubin> <part_name> <combine_cubin> <combine_name> <id> <batch> <hq> <hkv> <cap_kv> <d> <num_splits> <bm> <bk> <in_dt> <out_dt>)...")
+  }
+  let n = (len(ps) - 1) / 15
+  var plans: List[PairPlan] = []
+  var kernels: Map[String, Bytes] = map.empty()
+  for i in range(0, n) {
+    let base = 1 + i * 15
+    let part_cubin = ps[base]
+    let part_name = ps[base + 1]
+    let combine_cubin = ps[base + 2]
+    let combine_name = ps[base + 3]
+    let p = PairPlan {
+      id = ps[base + 4],
+      part_cubin = part_cubin,
+      part_name = part_name,
+      combine_cubin = combine_cubin,
+      combine_name = combine_name,
+      batch = int_arg(ps[base + 5]),
+      hq = int_arg(ps[base + 6]),
+      hkv = int_arg(ps[base + 7]),
+      cap_kv = int_arg(ps[base + 8]),
+      d = int_arg(ps[base + 9]),
+      num_splits = int_arg(ps[base + 10]),
+      bm = int_arg(ps[base + 11]),
+      bk = int_arg(ps[base + 12]),
+      in_dt = ps[base + 13],
+      out_dt = ps[base + 14],
+    }
+    plans = plans ++ [p]
+    let pb = io.with_fs_real(() => match io.read_bytes(part_cubin) {
+      Ok(b) -> b
+      Err(e) -> panic("splitkv_diff: cannot read ${part_cubin}: ${e}")
+    })
+    let cb = io.with_fs_real(() => match io.read_bytes(combine_cubin) {
+      Ok(b) -> b
+      Err(e) -> panic("splitkv_diff: cannot read ${combine_cubin}: ${e}")
+    })
+    kernels = map.insert(kernels, part_name, pb)
+    kernels = map.insert(kernels, combine_name, cb)
+  }
+  let all_plans = plans
+  let (ex_tot, tol_tot, fail_tot) = with_gpu_real(kernels, () => {
+    var ex = 0
+    var tl = 0
+    var fl = 0
+    for i in range(0, len(all_plans)) {
+      let (e, t, f) = run_plan(all_plans[i], i)
+      ex = ex + e
+      tl = tl + t
+      fl = fl + f
+    }
+    let (it, ifl) = check_split_invariance(all_plans)
+    (ex, tl + it, fl + ifl)
+  })
+  println("tiers exact=${ex_tot} tolerance=${tol_tot}")
+  println("tile-gpu-diff: ${if fail_tot == 0 { "pass" } else { "fail" }}")
+  if fail_tot != 0 { io.exit(1) }
+})
