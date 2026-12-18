@@ -70,7 +70,49 @@ ROOT=$(pwd)
 
 OUT=${TMPDIR:-/tmp}/site-dist-diff.$$
 mkdir -p "$OUT"
-if [ -z "${KEEP:-}" ]; then trap 'rm -rf "$OUT"' EXIT; fi
+
+detect_jobs() {
+  local raw="${DAWN_SITE_DIST_DIFF_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*|0)
+        echo "error: DAWN_SITE_DIST_DIFF_JOBS must be a positive integer: $raw" >&2
+        exit 2 ;;
+    esac
+    printf '%s\n' "$raw"
+    return 0
+  fi
+  python3 -c 'import os
+c = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+print(max(1, min(c, 4)))'
+}
+
+JOBS="$(detect_jobs)"
+
+terminate_pgid() {
+  local pgid=$1
+  kill -TERM -- "-$pgid" 2>/dev/null || true
+  kill -KILL -- "-$pgid" 2>/dev/null || true
+}
+
+cleanup() {
+  local p
+  local pgid
+  if [ -d "$OUT/active-pgids" ]; then
+    for p in "$OUT/active-pgids"/*; do
+      [ -f "$p" ] || continue
+      pgid=$(basename "$p")
+      terminate_pgid "$pgid"
+      rm -f "$p"
+    done
+  fi
+  if [ -z "${KEEP:-}" ]; then
+    rm -rf "$OUT"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Everything the *compiler* is made of. bin/dawn's source stamp consumes the
 # Planner's recursive source-input manifest, so compiler-plan and its local
@@ -142,12 +184,93 @@ mv "$SNAP/site/dist" "$OUT/dist-native"
 # The reference consumes the snapshotted source and writes its own documents.
 # No production driver dispatch or cached JSON participates in this leg.
 echo "== documentation: native doc vs JVM doc =="
-mkdir -p "$OUT/docs-jvm/packages"
-(cd "$SNAP" && "$ROOT/bin/dawn" doc --stdlib) > "$OUT/docs-jvm/stdlib.json"
+mkdir -p "$OUT/docs-jvm/packages" "$OUT/doc-logs" "$OUT/active-pgids"
+"$ROOT/bin/dawn" --version > /dev/null
+HEAD_JAVA=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$ROOT/bin/dawn" | tail -n 1)
+[ -n "$HEAD_JAVA" ] || { echo "FAIL: could not resolve launcher java" >&2; exit 1; }
+HEAD_JAR="$ROOT/build/dawn-selfhost.jar"
+[ -f "$HEAD_JAR" ] || { echo "FAIL: missing warmed compiler jar: $HEAD_JAR" >&2; exit 1; }
+JVM_DOC_OPTS=(-XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1)
+
+doc_targets=("--stdlib")
+doc_outputs=("$OUT/docs-jvm/stdlib.json")
 for manifest in "$SNAP"/packages/*/dawn.toml; do
   name="$(basename "$(dirname "$manifest")")"
-  (cd "$SNAP" && "$ROOT/bin/dawn" doc "packages/$name") > "$OUT/docs-jvm/packages/$name.json"
+  doc_targets+=("packages/$name")
+  doc_outputs+=("$OUT/docs-jvm/packages/$name.json")
 done
+
+run_one_jvm_doc() {
+  local target=$1
+  local dest=$2
+  (cd "$SNAP" && DAWN_STD="$ROOT/std" "$HEAD_JAVA" "${JVM_DOC_OPTS[@]}" -jar "$HEAD_JAR" doc "$target") > "$dest"
+}
+
+if [ "$JOBS" -le 1 ] || [ "${#doc_targets[@]}" -le 1 ]; then
+  for ((idx = 0; idx < ${#doc_targets[@]}; idx++)); do
+    run_one_jvm_doc "${doc_targets[$idx]}" "${doc_outputs[$idx]}"
+  done
+else
+  pids=()
+  pid_idx=()
+  next=0
+  running=0
+  total=${#doc_targets[@]}
+  while [ "$next" -lt "$total" ] || [ "$running" -gt 0 ]; do
+    while [ "$running" -lt "$JOBS" ] && [ "$next" -lt "$total" ]; do
+      idx=$next
+      next=$((next + 1))
+      set -m
+      (
+        trap - EXIT INT TERM
+        set +m
+        run_one_jvm_doc "${doc_targets[$idx]}" "${doc_outputs[$idx]}"
+      ) 2>"$OUT/doc-logs/$idx.err" &
+      p=$!
+      set +m
+      : > "$OUT/active-pgids/$p"
+      pids+=("$p")
+      pid_idx+=("$idx")
+      running=$((running + 1))
+    done
+    done_pid=""
+    rc=0
+    wait -n -p done_pid "${pids[@]}" || rc=$?
+    rm -f "$OUT/active-pgids/$done_pid"
+    new_pids=()
+    new_idx=()
+    finished_i=-1
+    for ((k = 0; k < ${#pids[@]}; k++)); do
+      if [ "${pids[$k]}" = "$done_pid" ]; then
+        finished_i=${pid_idx[$k]}
+      else
+        new_pids+=("${pids[$k]}")
+        new_idx+=("${pid_idx[$k]}")
+      fi
+    done
+    if [ "${#new_pids[@]}" -gt 0 ]; then
+      pids=("${new_pids[@]}")
+      pid_idx=("${new_idx[@]}")
+    else
+      pids=()
+      pid_idx=()
+    fi
+    running=${#pids[@]}
+    if [ "$rc" -ne 0 ]; then
+      if [ "${#pids[@]}" -gt 0 ]; then
+        for p in "${pids[@]}"; do
+          terminate_pgid "$p"
+          rm -f "$OUT/active-pgids/$p"
+        done
+        wait "${pids[@]}" 2>/dev/null || true
+      fi
+      if [ "$finished_i" -ge 0 ] && [ -s "$OUT/doc-logs/$finished_i.err" ]; then
+        cat "$OUT/doc-logs/$finished_i.err" >&2
+      fi
+      exit "$rc"
+    fi
+  done
+fi
 docs_rc=0
 { diff "$OUT/docs-jvm/stdlib.json" "$SNAP/site/build/doc-inputs/stdlib.json" &&
   diff -r "$OUT/docs-jvm/packages" "$SNAP/site/build/doc-inputs/packages"; } > "$OUT/docs.diff" 2>&1 || docs_rc=1
@@ -156,7 +279,7 @@ docs_rc=0
 cp "$OUT/docs-jvm/stdlib.json" "$SNAP/site/build/doc-inputs/stdlib.json"
 cp "$OUT/docs-jvm/packages/"*.json "$SNAP/site/build/doc-inputs/packages/"
 echo "== JVM =="
-(cd "$SNAP" && "$ROOT/bin/dawn" run site) > "$OUT/jvm.log" 2>&1 || {
+(cd "$SNAP" && DAWN_STD="$ROOT/std" "$HEAD_JAVA" "${JVM_DOC_OPTS[@]}" -jar "$HEAD_JAR" run site) > "$OUT/jvm.log" 2>&1 || {
   echo "FAIL: the JVM generator did not finish"; tail -20 "$OUT/jvm.log"; exit 1
 }
 mv "$SNAP/site/dist" "$OUT/dist-jvm"
