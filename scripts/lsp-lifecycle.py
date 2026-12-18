@@ -5,8 +5,8 @@ The framing and liveness gates own byte boundaries and scheduling. This gate
 owns the protocol phase before any document update or deferred analysis may be
 observed: initialize, shutdown, exit, request rejection, and pending discard.
 
-Usage: scripts/lsp-lifecycle.py [server command...]  (default ./bin/dawn lsp)
-       scripts/lsp-lifecycle.py --case NAME [server command...]
+Usage: scripts/lsp-lifecycle.py [--dawnc PATH | server command...]  (default ./bin/dawn lsp)
+       scripts/lsp-lifecycle.py --case NAME [--dawnc PATH | server command...]
 """
 import json
 import os
@@ -15,6 +15,8 @@ import os
 os.environ["DAWN_SEED_CHAIN"] = "jar"
 import subprocess
 import sys
+
+from native_driver_contract import verify_native_dawnc
 
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -279,17 +281,59 @@ CASES = {
 }
 
 
-def main():
-    args = sys.argv[1:]
+def parse_cli(argv):
     selected = list(CASES)
-    if args[:1] == ["--case"]:
-        if len(args) < 2 or args[1] not in CASES:
-            print("unknown lifecycle case: %s" % (args[1] if len(args) > 1 else ""),
-                  file=sys.stderr)
-            return 2
-        selected = [args[1]]
-        args = args[2:]
-    server = args or ["./bin/dawn", "lsp"]
+    case_seen = False
+    dawnc = None
+    i = 0
+    rest = []
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--case":
+            if i + 1 >= len(argv) or argv[i + 1] not in CASES:
+                raise ValueError("unknown lifecycle case: %s" % (argv[i + 1] if i + 1 < len(argv) else ""))
+            if case_seen:
+                raise ValueError("--case may be given only once")
+            selected = [argv[i + 1]]
+            case_seen = True
+            i += 2
+            continue
+        if arg == "--dawnc":
+            if i + 1 >= len(argv):
+                raise ValueError("--dawnc requires a path")
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--dawnc="):
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = arg.split("=", 1)[1]
+            i += 1
+            continue
+        rest = argv[i:]
+        break
+    if dawnc is not None and rest:
+        raise ValueError("cannot combine --dawnc with an explicit server command")
+    if dawnc is None and not rest:
+        dawnc = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc is not None:
+        resolved, _banner = verify_native_dawnc(dawnc)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        std_dir = os.path.join(ROOT, "std")
+        if not os.environ.get("DAWN_STD") and os.path.isdir(std_dir):
+            os.environ["DAWN_STD"] = std_dir
+        return selected, [resolved, "lsp"]
+    return selected, rest or ["./bin/dawn", "lsp"]
+
+
+def main():
+    try:
+        selected, server = parse_cli(sys.argv[1:])
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     failures = 0
     for name in selected:
         try:

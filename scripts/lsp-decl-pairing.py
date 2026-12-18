@@ -34,7 +34,7 @@ and a span cannot, and the one a span answers differently:
              types. A span pairing gives each instance its own tree; this
              case is where a revert to it shows.
 
-Usage:  scripts/lsp-decl-pairing.py [dawn-launcher]     (default ./bin/dawn)
+Usage:  scripts/lsp-decl-pairing.py [--dawnc PATH | dawn-launcher]  (default ./bin/dawn)
 """
 import json
 import os
@@ -45,9 +45,9 @@ import subprocess
 import sys
 
 from lsp_hover import hover_code
+from native_driver_contract import verify_native_dawnc
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DAWN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "bin", "dawn")
 
 KEYED = """trait Label[T] {
   fn label(x: T) -> String
@@ -150,8 +150,8 @@ def apply_edits(text, edits):
 
 
 class Session:
-    def __init__(self):
-        self.p = subprocess.Popen([DAWN, "lsp"], cwd=ROOT, stdin=subprocess.PIPE,
+    def __init__(self, cmd):
+        self.p = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.next_id = 0
         self.request("initialize", {"processId": None, "rootUri": None, "capabilities": {}})
@@ -261,9 +261,53 @@ def repeated(s, uri):
     expect("second instance reads the first instance's tree", hover(s, uri, t, "s: String"), "s: Int")
 
 
+def resolve_server(argv):
+    dawnc = None
+    i = 0
+    rest = []
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dawnc":
+            if i + 1 >= len(argv):
+                raise ValueError("--dawnc requires a path")
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--dawnc="):
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = arg.split("=", 1)[1]
+            i += 1
+            continue
+        rest = argv[i:]
+        break
+    if dawnc is not None and rest:
+        raise ValueError("cannot combine --dawnc with a positional launcher path")
+    if len(rest) > 1:
+        raise ValueError("expected at most one dawn launcher path")
+    if dawnc is None and not rest:
+        dawnc = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc is not None:
+        resolved, _banner = verify_native_dawnc(dawnc)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        std_dir = os.path.join(ROOT, "std")
+        if not os.environ.get("DAWN_STD") and os.path.isdir(std_dir):
+            os.environ["DAWN_STD"] = std_dir
+        return [resolved, "lsp"]
+    launcher = os.path.abspath(rest[0]) if rest else os.path.join(ROOT, "bin", "dawn")
+    return [launcher, "lsp"]
+
+
 def main():
+    try:
+        cmd = resolve_server(sys.argv[1:])
+    except ValueError as exc:
+        print("lsp-decl-pairing: %s" % exc, file=sys.stderr)
+        return 2
     work = os.path.join(ROOT, "build", "lsp-decl-pairing")
-    s = Session()
+    s = Session(cmd)
     try:
         keyed(s, "file://" + os.path.join(work, "keyed.dawn"))
         moved(s, "file://" + os.path.join(work, "moved.dawn"))

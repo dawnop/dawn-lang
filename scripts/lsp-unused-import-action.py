@@ -14,7 +14,7 @@ The oracle is the expected text, written out below, not a transcript: a
 transcript of the previous release would be a difference to declare
 (scripts/selfhost-lsp-diff.sh), never an assertion that the edit is right.
 
-Usage:  scripts/lsp-unused-import-action.py [server command...]   (default ./bin/dawn lsp)
+Usage:  scripts/lsp-unused-import-action.py [--dawnc PATH | server command...]  (default ./bin/dawn lsp)
 """
 import json
 import os
@@ -25,6 +25,8 @@ import select
 import subprocess
 import sys
 import time
+
+from native_driver_contract import verify_native_dawnc
 
 DOC_REL = "scripts/zz_unused_import_probe.dawn"
 
@@ -129,9 +131,49 @@ def apply(text, edits):
     return text
 
 
+def resolve_server(argv, root):
+    dawnc = None
+    i = 0
+    rest = []
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dawnc":
+            if i + 1 >= len(argv):
+                raise ValueError("--dawnc requires a path")
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--dawnc="):
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = arg.split("=", 1)[1]
+            i += 1
+            continue
+        rest = argv[i:]
+        break
+    if dawnc is not None and rest:
+        raise ValueError("cannot combine --dawnc with an explicit server command")
+    if dawnc is None and not rest:
+        dawnc = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc is not None:
+        resolved, _banner = verify_native_dawnc(dawnc)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        std_dir = os.path.join(root, "std")
+        if not os.environ.get("DAWN_STD") and os.path.isdir(std_dir):
+            os.environ["DAWN_STD"] = std_dir
+        return [resolved, "lsp"]
+    return rest or ["./bin/dawn", "lsp"]
+
+
 def main():
     root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-    cmd = sys.argv[1:] or ["./bin/dawn", "lsp"]
+    try:
+        cmd = resolve_server(sys.argv[1:], root)
+    except ValueError as exc:
+        print("lsp-unused-import-action: %s" % exc, file=sys.stderr)
+        sys.exit(2)
     uri = "file://" + os.path.join(root, DOC_REL)
     print("lsp-unused-import-action: server = %s" % " ".join(cmd))
     failures = []
