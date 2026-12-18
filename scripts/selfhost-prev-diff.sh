@@ -141,12 +141,12 @@ TAG=$(tr -d ' \n' < scripts/seed-release.txt)
 # revision whose bytes define this gate.
 ECO_URL=${DAWNOP_SITE_URL:-https://github.com/dawnop/dawnop-site.git}
 ECO_REPO=dawnop/dawnop-site
-ECO_REV=f04363784f5d211d6d4925bae23c9e937d0baa4c
+ECO_REV=d4b72c569912f65c08790ecac1cfe7f882ce3d22
 # seed_tree_sha per production source root at ECO_REV; advance them together
 ECO_TREES=(
-  'backend-dawn/core/src 5aa05a9103ba83e1fb5b56941be84bc5a18f04b97f24b7139e2a31caa2b699ca'
-  'backend-dawn/app/jvm/src c2708c9f2820df68ee80678dcc1189204cc084520ccbe204081687e19a2006f0'
-  'backend-dawn/app/native/src 6e8a08db15d37f33119426e1edcc290d66857b9c94d8a8c4e1f3d4ebc5f01b6f'
+  'backend-dawn/core/src b68fa13530a4e8e24395cd46760fc4e7c9d7208a45cff50fcfd0956043739854'
+  'backend-dawn/app/jvm/src 51f8589a3935c727750aaefb341ac9782651b9b6ee2378951df458d6eea707d0'
+  'backend-dawn/app/native/src aec54e5db4bb3103694b92b579266d01a51eed350426630ed7cc59ba02c33e17'
 )
 ECO_ROOTS=()
 for pin in "${ECO_TREES[@]}"; do
