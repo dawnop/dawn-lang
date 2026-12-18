@@ -832,6 +832,35 @@ fn no_host[T](body: fn() -> T !Env !Fs !io) -> T !Fs !io = {
   out
 }
 
+## A fresh per-test scratch directory under host `TMPDIR` (falling back to the
+## system temporary directory when unset or non-absolute), so concurrent
+## `dawn test selfhost` runs never collide on shared paths.
+fn stdlib_scratch(name: String) -> String !Fs !io = {
+  let parent = io.with_env_real(() => match io.getenv("TMPDIR") {
+    Some(d) -> if str.starts_with(d, "/") { d } else { "" }
+    None -> ""
+  })
+  if str.starts_with(parent, "/") {
+    let _ = io.mkdirs(parent)
+  }
+  match io.temp_dir(parent, "dawn-selfhost-stdlib-${name}-") {
+    Ok(d) -> d
+    Err(e) -> panic("test scratch dir: ${e.message}")
+  }
+}
+
+## Recursively remove a scratch directory created by `stdlib_scratch`.
+fn rm_tree(path: String) -> Unit !Fs = {
+  if io.is_dir(path) && not io.is_symlink(path) {
+    match io.list_dir(path) {
+      Ok(names) -> { for f in names { rm_tree("${path}/${f}") } }
+      Err(_) -> ()
+    }
+  }
+  let _ = io.delete(path)
+  ()
+}
+
 test "the embedded std matches std/ on disk" {
   # The real disk, deliberately: the working tree's std/ is the object under
   # assertion, so a table handler here would assert nothing.
@@ -1064,11 +1093,12 @@ test "the loader's id counter opens past every prelude id" {
     # thing not to depend on. It supplies a one-module std whose first
     # declaration is a plain sum type -- the case that does claim an id -- and
     # asks what the loader did with the prelude's ADT table.
-    let root = "/tmp/dawn-selfhost-stdlib/idprobe"
-    let _ = io.mkdirs(root)
+    let root = stdlib_scratch("idprobe")
     put("${root}/modules.txt", "idprobe\n")
     put("${root}/idprobe.dawn", "pub type IdProbe = | IpA | IpB\n")
-    let probe = match load_std(root) {
+    let loaded = load_std(root)
+    rm_tree(root)
+    let probe = match loaded {
       Ok(sc) -> sc
       Err(e) -> panic("probe std: ${std_load_error_text(e)}")
     }
@@ -1300,12 +1330,13 @@ test "a std directory from another release is refused by version, not by symptom
     # message that came out named a std module and a type error: true, and no
     # help at all in working out that the two halves came from different
     # releases.
-    let root = "/tmp/dawn-selfhost-stdlib/skew"
-    let _ = io.mkdirs(root)
+    let root = stdlib_scratch("skew")
     put("${root}/VERSION", "0.0.1-not-this-one\n")
     put("${root}/modules.txt", "skew\n")
     put("${root}/skew.dawn", "pub fn skew() -> Int = 1\n")
-    match load_std(root) {
+    let loaded = load_std(root)
+    rm_tree(root)
+    match loaded {
       Ok(_) -> {
         println("a std stamped 0.0.1-not-this-one loaded into a " ++ VERSION ++ " toolchain")
         assert false
@@ -1333,11 +1364,12 @@ test "an unstamped std directory that will not load is not called a compiler bug
     # std published before the stamp existed, so it must stay loadable and its
     # failures must still point at the directory. Only the copy compiled into
     # this binary earns "this is a bug in dawn".
-    let root = "/tmp/dawn-selfhost-stdlib/unstamped"
-    let _ = io.mkdirs(root)
+    let root = stdlib_scratch("unstamped")
     put("${root}/modules.txt", "broken\n")
     put("${root}/broken.dawn", "pub fn broken() -> Int = \"not an Int\"\n")
-    match load_std(root) {
+    let loaded = load_std(root)
+    rm_tree(root)
+    match loaded {
       Ok(_) -> {
         println("a std whose only module does not check loaded anyway")
         assert false
@@ -1364,9 +1396,10 @@ test "a std directory with no modules.txt falls back to the embedded copy" {
     # the embedded index answers, so the load is the embedded std's and must
     # succeed. This is the negative control for the version check, an absent
     # directory must not be reported as a version mismatch.
-    let root = "/tmp/dawn-selfhost-stdlib/absent"
-    let _ = io.mkdirs(root)
-    match load_std("${root}/nothing-here") {
+    let root = stdlib_scratch("absent")
+    let loaded = load_std("${root}/nothing-here")
+    rm_tree(root)
+    match loaded {
       Ok(std) -> { assert map.has(std.exports, "std/str") }
       Err(e) -> {
         println("embedded fallback failed: ${std_load_error_text(e)}")
@@ -1579,9 +1612,10 @@ test "a std module's file is only known when a directory supplied it" {
     assert std_file_of(std, "std/not-a-module") == absent
 
     # and the embedded half: every module loaded, none of them has a file
-    let root = "/tmp/dawn-selfhost-stdlib/absent"
-    let _ = io.mkdirs(root)
-    match load_std("${root}/nothing-here") {
+    let root = stdlib_scratch("absent")
+    let loaded = load_std("${root}/nothing-here")
+    rm_tree(root)
+    match loaded {
       Ok(emb) -> {
         assert map.has(emb.exports, "std/list")
         assert std_file_of(emb, "std/list") == absent
@@ -1602,15 +1636,16 @@ fn diag_with(ds: List[Diag], msg: String) -> Option[Diag] = {
 
 test "a private std function is outside std's public API, not a missing `pub` (#296)" {
   io.with_fs_real(() => no_host(() => {
-    let root = "/tmp/dawn-selfhost-stdlib/private"
-    let _ = io.mkdirs(root)
+    let root = stdlib_scratch("private")
     put("${root}/modules.txt", "pv\n")
     put("${root}/pv.dawn", join([
       "pub fn open() -> Int = inner()",
       "fn inner() -> Int = 1",
       ""
     ], "\n"))
-    let std = match load_std(root) {
+    let loaded = load_std(root)
+    rm_tree(root)
+    let std = match loaded {
       Ok(s) -> s
       Err(e) -> panic("std: ${std_load_error_text(e)}")
     }
@@ -1635,4 +1670,19 @@ test "a private std function is outside std's public API, not a missing `pub` (#
       None -> panic("no diagnostic for use std/pv.{inner}")
     }
   }))
+}
+
+test "stdlib_scratch allocates distinct directories and rm_tree removes them" {
+  io.with_fs_real(() => {
+    let a = stdlib_scratch("iso")
+    let b = stdlib_scratch("iso")
+    assert a != b
+    assert io.is_dir(a)
+    assert io.is_dir(b)
+    put("${a}/probe.txt", "ok\n")
+    rm_tree(a)
+    rm_tree(b)
+    assert not io.exists(a)
+    assert not io.exists(b)
+  })
 }

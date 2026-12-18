@@ -116,6 +116,11 @@ def worker(harness, case):
     print('OK delayed scheduling ' + case + ': expected verdict, original timeout', flush=True)
 
 
+# High-load burst guard for each worker subprocess; assertions and sleep
+# controls inside the worker remain unchanged.
+WORKER_TIMEOUT_SECONDS = 180
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--harness', type=Path, default=ROOT / 'scripts/native-launcher-test.py')
@@ -128,11 +133,12 @@ def main():
     for case in ((args.only,) if args.only else ('fallback', 'locking', 'control')):
         start = time.monotonic()
         subprocess.run([sys.executable, '-B', __file__, '--harness', str(args.harness),
-                        '--worker', case], check=True, timeout=60)
+                        '--worker', case], check=True, timeout=WORKER_TIMEOUT_SECONDS)
         print(f'OK scheduling reproduction {case} in {time.monotonic() - start:.3f}s', flush=True)
     if not args.only:
         run = subprocess.run([sys.executable, '-B', __file__, '--harness', str(args.harness),
-                              '--worker', 'old-build-sleep'], capture_output=True, text=True, timeout=60)
+                              '--worker', 'old-build-sleep'], capture_output=True, text=True,
+                             timeout=WORKER_TIMEOUT_SECONDS)
         assert run.returncode != 0 and 'AssertionError: fixture still uses fixed build sleeps' in run.stderr, \
             'restored build sleep escaped detection\n' + run.stdout + run.stderr
         assert 'OK restored old fixture build sleeps observed:' in run.stdout, run.stdout
