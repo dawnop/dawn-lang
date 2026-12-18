@@ -166,10 +166,11 @@ site, including through nested constructors. Wrappers declare and forward
 attributes an illegal error header to the rendering call. Returned 400 errors
 keep their wording; `json_ok` and `try_with_header` keep their signatures.
 
-The package identity is `web9` 9.0.0; the source callback remains the version 8
-`read(pos, n)` protocol. The JVM adapter is `web_jvm2` 2.0.0. Upgrade both
-from the same release tag;
-keep the dependency aliases `web` and `web_jvm`. See [migration](MIGRATION.md).
+The package identity is `web10` 10.0.0; the source callback remains the version 8
+`read(pos, n)` protocol and `Transport.write` now takes `(pos, b)` with the
+cumulative response wire offset. The JVM adapter remains `web_jvm2` 2.0.1.
+Upgrade both from the same release tag; keep the dependency aliases `web` and
+`web_jvm`. See [migration](MIGRATION.md).
 
 An `HttpError` whose status is outside `200..599` is answered as the neutral
 `500`, keeping its headers.
@@ -207,10 +208,16 @@ pub fn main() -> Unit !io =
 ```
 
 A `Transport` is `read(pos, n)` (up to `n` bytes of the request from offset
-`pos`; a real stream ignores `pos`; empty at the end) and `write(bytes)`.
-`stdio_transport()` is the one for a process with the connection as stdin and
-stdout: it reads `std/io.read_stdin` and writes `write_stdout`, flushing after
-each write so a streamed body reaches the peer piece by piece. A `"stream-body"`
+`pos`; a real stream ignores `pos`; empty at the end) and `write(pos, bytes)`
+(append `bytes` to the response, where `pos` is the cumulative wire byte offset
+written by the server before this call: `pos == 0` for the single non-empty
+response head write, and `pos > 0` advancing by `len(bytes)` for every body,
+chunk, and terminating chunk write). A stream ignores `pos`; a pure Dawn
+head-rewriting wrapper branches on `pos == 0` with no external mutable state or
+FFI. `stdio_transport()` is the one for a process with the connection as stdin
+and stdout: it reads `std/io.read_stdin` and writes `write_stdout` (ignoring
+`pos`), flushing after each write so a streamed body reaches the peer piece by
+piece. A `"stream-body"`
 upload is appended to its temp file 64 KiB at a time, so the process holds a few
 pieces and not the body (a 256 MiB PUT peaks at 16 MiB resident).
 stdout is the wire, so the application must not print to it: use
