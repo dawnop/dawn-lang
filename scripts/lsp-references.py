@@ -25,9 +25,12 @@ other occurrence as a read (2). Definition and hover at a call of a
 parameter must name the parameter, not the top-level function of its name.
 
 Usage:
-  scripts/lsp-references.py [--server CMD...]   positive run (default ./bin/dawn lsp)
-  scripts/lsp-references.py --dump              print every case's reply and exit
-  scripts/lsp-references.py --mutants           positive run, then compile each mutant
+  scripts/lsp-references.py [--dawnc PATH | --server CMD...]
+                                                positive run (default ./bin/dawn lsp)
+  scripts/lsp-references.py --dump [--dawnc PATH]
+                                                print every case's reply and exit
+  scripts/lsp-references.py --mutants [--dawnc PATH]
+                                                positive run, then compile each mutant
                                                 from a private selfhost copy and require
                                                 its owning case red
 
@@ -47,7 +50,11 @@ import sys
 import tempfile
 import threading
 
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 from lsp_hover import hover_code
+from native_driver_contract import verify_native_dawnc
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -445,20 +452,124 @@ def build_mutant(builder, work, name, stop):
     return d, ["java", "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-jar", jar, "lsp"]
 
 
+def build_native_mutant(dawnc, work, name, stop, workers):
+    if stop.is_set():
+        return None, None
+    d = os.path.join(work, name)
+    os.makedirs(d)
+    src_root = os.path.join(d, "src")
+    res = subprocess.run(
+        [sys.executable, "-B", os.path.join(ROOT, "scripts", "native-source-tree.py"), src_root],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stdout + res.stderr)
+        raise RuntimeError("%s: native-source-tree failed" % name)
+    entry = res.stdout.strip()
+    subprocess.run([sys.executable, MUTATE, name, src_root], check=True)
+    if stop.is_set():
+        return None, None
+    cdir = os.path.join(d, "c")
+    out_bin = os.path.join(d, "dawnc")
+    build_env = dict(os.environ)
+    build_env.pop("DAWN_SEED_CHAIN", None)
+    build_env.pop("DAWN_SEED", None)
+    build_env.setdefault("DAWN_STD", os.path.join(ROOT, "std"))
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    build_env["CC_JOBS"] = str(max(1, min(8, cpus // max(1, workers))))
+    for step_label, step_cmd in (
+        ("emitc", [dawnc, "emitc", entry, "--split", cdir]),
+        ("cc", [os.path.join(ROOT, "scripts", "cc-units.sh"), "-o", out_bin, cdir]),
+    ):
+        if stop.is_set():
+            return None, None
+        proc = subprocess.Popen(
+            step_cmd, env=build_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, start_new_session=True,
+        )
+        with _ACTIVE_LOCK:
+            _ACTIVE_PROCS.add(proc)
+        try:
+            out, _ = proc.communicate(timeout=300)
+        except BaseException:
+            _kill_process_group(proc)
+            raise
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE_PROCS.discard(proc)
+        if proc.returncode != 0:
+            if stop.is_set():
+                return None, None
+            sys.stderr.write(out)
+            raise RuntimeError("%s: native mutant %s failed" % (name, step_label))
+    shutil.rmtree(src_root, ignore_errors=True)
+    shutil.rmtree(cdir, ignore_errors=True)
+    return d, [out_bin, "lsp"]
+
+
+def parse_args(argv):
+    dump = False
+    mutants = False
+    dawnc = None
+    server = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dump":
+            dump = True
+            i += 1
+            continue
+        if arg == "--mutants":
+            mutants = True
+            i += 1
+            continue
+        if arg == "--dawnc":
+            if i + 1 >= len(argv):
+                raise ValueError("--dawnc requires a path")
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--dawnc="):
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--server":
+            server = argv[i + 1:]
+            if not server:
+                raise ValueError("--server requires a command")
+            break
+        raise ValueError("unknown argument: %s" % arg)
+    if dawnc is not None and server is not None:
+        raise ValueError("cannot combine --dawnc with --server")
+    if dump and mutants:
+        raise ValueError("cannot combine --dump with --mutants")
+    if dawnc is None and server is None:
+        dawnc = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc is not None:
+        resolved, _banner = verify_native_dawnc(dawnc)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        return dump, mutants, resolved, [resolved, "lsp"]
+    dawn = os.path.join(ROOT, "bin", "dawn")
+    return dump, mutants, None, server or [dawn, "lsp"]
+
+
 def main():
-    args = sys.argv[1:]
+    try:
+        dump, mutants, dawnc, server = parse_args(sys.argv[1:])
+    except ValueError as exc:
+        print("lsp-references: %s" % exc, file=sys.stderr)
+        return 2
     dawn = os.path.join(ROOT, "bin", "dawn")
     env = dict(os.environ)
     env.setdefault("DAWN_STD", os.path.join(ROOT, "std"))
-    server = [dawn, "lsp"]
-    mutants = False
-    if args[:1] == ["--dump"]:
+    if dump:
         contract(server, env, dump=True)
         return 0
-    if args[:1] == ["--mutants"]:
-        mutants = True
-    elif args[:1] == ["--server"]:
-        server = args[1:]
     contract(server, env)
     if failures:
         print("\nlsp-references: %d assertion(s) failed" % len(failures), file=sys.stderr)
@@ -466,14 +577,18 @@ def main():
     print("\nlsp-references: positive OK")
     if not mutants:
         return 0
-    builder = warm_builder(dawn)
+    builder = None if dawnc else warm_builder(dawn)
     workers = detect_jobs(len(MUTANTS))
     work = tempfile.mkdtemp(prefix="lsp-references-mutants.")
     stop = threading.Event()
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
     try:
-        built = [(name, owner, pool.submit(build_mutant, builder, work, name, stop))
-                 for name, owner in MUTANTS]
+        if dawnc:
+            built = [(name, owner, pool.submit(build_native_mutant, dawnc, work, name, stop, workers))
+                     for name, owner in MUTANTS]
+        else:
+            built = [(name, owner, pool.submit(build_mutant, builder, work, name, stop))
+                     for name, owner in MUTANTS]
         for name, owner, fut in built:
             d, cmd = fut.result()
             print("PASS  %s mutant compiles" % name)
@@ -499,4 +614,5 @@ def main():
     return 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

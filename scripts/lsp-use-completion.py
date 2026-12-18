@@ -21,7 +21,7 @@ not a trick to avoid writing a file: an unsaved new buffer is exactly when a
 user types their first `use`, and the server has to answer from the buffer's
 *path* -- the tree around a file that is not in it yet.
 
-Usage:  scripts/lsp-use-completion.py [server command...]   (default ./bin/dawn lsp)
+Usage:  scripts/lsp-use-completion.py [--dawnc PATH | server command...]   (default ./bin/dawn lsp)
 """
 import json
 import os
@@ -29,8 +29,15 @@ import os
 # JVM LSP regression and Java resolution oracle; keep this consumer independent of the default chain.
 os.environ["DAWN_SEED_CHAIN"] = "jar"
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from native_driver_contract import verify_native_dawnc
 
 # The buffer: inside the selfhost tree (so the module root is selfhost/src),
 # not on disk (so nothing in the repo has to be created or cleaned up).
@@ -170,10 +177,87 @@ def labels(result):
     return sorted(it["label"] for it in result) if isinstance(result, list) else None
 
 
+def stage_native_selfhost(root, work):
+    """Stage selfhost without [java-deps] so native dawnc lsp opens the tree.
+
+    selfhost/dawn.toml declares [java-deps] for the JVM codegen backend, which
+    native dawnc intentionally refuses at the project lease gate. Stripping
+    only [java-deps] and copying selfhost/src preserves the exact module tree
+    and [deps] aliases without touching the repo.
+    """
+    src_manifest = os.path.join(root, "selfhost", "dawn.toml")
+    staged = os.path.join(work, "selfhost")
+    shutil.copytree(os.path.join(root, "selfhost", "src"), os.path.join(staged, "src"))
+    out_lines = []
+    section = ""
+    selfhost_dir = os.path.join(root, "selfhost")
+    for raw in open(src_manifest):
+        stripped = raw.split("#", 1)[0].strip()
+        if stripped.startswith("["):
+            section = stripped
+            if section == "[java-deps]":
+                continue
+            out_lines.append(raw)
+            continue
+        if section == "[java-deps]":
+            continue
+        if section == "[deps]" and "=" in stripped:
+            key, val = stripped.split("=", 1)
+            rel = val.strip().strip('"')
+            target = os.path.abspath(os.path.join(selfhost_dir, rel))
+            out_lines.append('%s = "%s"\n' % (key.strip(), target))
+            continue
+        out_lines.append(raw)
+    with open(os.path.join(staged, "dawn.toml"), "w") as out:
+        out.writelines(out_lines)
+    return work
+
+
+def resolve_server(argv, root):
+    dawnc = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dawnc":
+            if i + 1 >= len(argv):
+                raise ValueError("--dawnc requires a path")
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--dawnc="):
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = arg.split("=", 1)[1]
+            i += 1
+            continue
+        rest = argv[i:]
+        break
+    if dawnc is not None and rest:
+        raise ValueError("cannot combine --dawnc with a positional server command")
+    if dawnc is None and not rest:
+        dawnc = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc is not None:
+        resolved, _banner = verify_native_dawnc(dawnc)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        std_dir = os.path.join(root, "std")
+        if not os.environ.get("DAWN_STD") and os.path.isdir(std_dir):
+            os.environ["DAWN_STD"] = std_dir
+        return [resolved, "lsp"], True
+    return rest or ["./bin/dawn", "lsp"], False
+
+
 def main():
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     root = os.path.abspath(root)
-    server = sys.argv[1:] or ["./bin/dawn", "lsp"]
+    try:
+        server, is_native = resolve_server(sys.argv[1:], root)
+    except ValueError as exc:
+        print("lsp-use-completion: %s" % exc, file=sys.stderr)
+        return 2
     src = os.path.join(root, "selfhost/src")
 
     # ---- what each line should answer, computed from the tree --------------
@@ -208,7 +292,15 @@ def main():
         "effect Ask { fn ask() -> Int }\nfn f() -> Int !",
     ]
     print("lsp-use-completion: server = %s" % " ".join(server))
-    got = run_session(server, root, cases)
+    if is_native:
+        work = tempfile.mkdtemp(prefix="dawn-lsp-use-completion.")
+        try:
+            session_root = stage_native_selfhost(root, work)
+            got = run_session(server, session_root, cases)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    else:
+        got = run_session(server, root, cases)
 
     checks = []
 
