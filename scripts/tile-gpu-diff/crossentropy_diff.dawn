@@ -1,0 +1,609 @@
+# Independent Fused Online Cross-Entropy Loss host oracle (GPU P0 N9).
+#
+# Reads kernel geometry strictly from the recorder's receipt and verifies
+# decoded uploaded bit patterns on device against an independent FP64 host
+# reference across cross_entropy_record (trace5), smooth_cross_entropy_record
+# (trace6), and cross_entropy_reduce_record (trace4):
+#   - e1-ignore-neg100 / e1-ignore-custom: +Inf poisoned ignored rows returning
+#     exact 0.0 loss and 0.0 lse (default -100 and custom ignore_index = 0)
+#   - e2-onehot: +100.0 vs -100.0 spikes at {0, bv-1, bv, V-1} verifying
+#     cancellation-free (m - z_tgt) + log(l) == 0.0 and lse == 100.0 (0-ULP)
+#   - e3-v1-zero / e3-v1-nonzero: single-class V=1 exact identity
+#   - e4-all-valid / e4-half-ignored / e4-custom-ign / e4-all-ignored: Stage 2
+#     filtered sum/mean reduction (including all-ignored mean == NaN)
+#   - e5-oob-tail: out-of-range tail target tgt = V catching dropped lt_i(cols, V)
+#   - g-neg-tail: negative uniform logits catching PadZero tail pollution
+#   - g-rising-peak: multi-chunk rising peak catching dropped online alpha
+#   - g-high-offset: [+60, +90] logits catching dropped max shift
+#   - general / smooth-eps01 / smooth-eps10: fixed-seed random logits across
+#     V in {257, 1024, 32000, 50257, 128256, 152064} and BF16/F16/F32 inputs
+#   - +Inf tail poison on inputs, >= 64 sentinels of -1280.0 on outputs, and
+#     read-only input invariance.
+use std/io
+use std/gpu
+use std/gpu.{Gpu, with_gpu_real}
+use std/narrow
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+
+const SENT_LEN: Int = 64
+const POISON_ELEMS: Int = 4096
+const OUT_SENTINEL: Float = -1280.0
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("crossentropy corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn fill_i(n: Int, v: Int) -> List[Int] = list.map(range(0, n), _i => v)
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != 0.0 - INFINITY
+fn is_nan(x: Float) -> Bool = x != x
+fn fabs(x: Float) -> Float = if x < 0.0 { 0.0 - x } else { x }
+fn fmax(a: Float, b: Float) -> Float = if a > b { a } else { b }
+
+fn q_in_val(dt: String, x: Float) -> Float =
+  if dt == "bf16" { narrow.round_bf16(x) }
+  else if dt == "f16" { narrow.round_f16(x) }
+  else { narrow.round_f32(x) }
+
+fn ints_to_floats(xs: List[Int]) -> List[Float] = list.map(xs, x => to_float(x))
+
+fn pseudo_val(seed: Int, idx: Int, lo: Float, hi: Float) -> Float = {
+  let h0 = ((idx + 1) * 1103515245 + seed * 2654435761 + 12345) & 0x7FFFFFFF
+  let h1 = ((h0 >> 7) ^ (h0 * 2246822519)) & 0xFFFF
+  let u = to_float(h1) / 65535.0
+  lo + u * (hi - lo)
+}
+
+type Plan = {
+  cubin: String,
+  name: String,
+  kind: String,
+  rows: Int,
+  vocab: Int,
+  bv: Int,
+  in_dt: String,
+}
+
+type Stats = {
+  ok: Bool,
+  exact: Bool,
+  diff: Int,
+  sent_bad: Int,
+  nonfin: Int,
+  max_err: Float,
+  tol: Float,
+  max_ratio: Float,
+  detail: String,
+}
+
+fn verify_readonly_f(tag: String, dt: String, orig: List[Float], after: List[Float]) -> Unit = {
+  require(len(after) >= len(orig), "${tag}: short readback")
+  for i in range(0, len(orig)) {
+    let want = orig[i]
+    let got = after[i]
+    if is_finite(want) {
+      if got != q_in_val(dt, want) {
+        panic("crossentropy readonly violated on ${tag} at ${i}: got=${got} want=${q_in_val(dt, want)}")
+      }
+    } else if got != want {
+      panic("crossentropy readonly nonfinite violated on ${tag} at ${i}")
+    }
+  }
+}
+
+fn verify_readonly_i(tag: String, orig: List[Int], after: List[Float]) -> Unit = {
+  require(len(after) >= len(orig), "${tag}: short readback")
+  for i in range(0, len(orig)) {
+    if after[i] != to_float(orig[i]) {
+      panic("crossentropy readonly i32 violated on ${tag} at ${i}: got=${after[i]} want=${orig[i]}")
+    }
+  }
+}
+
+fn run_ce_device(p: Plan, logits: List[Float], targets: List[Int], ign: Int, eps: Float) -> Result[(List[Float], List[Float], List[Float], List[Float]), ForeignError] !Gpu = {
+  let z_full = logits ++ fill(POISON_ELEMS, INFINITY)
+  let t_full = ints_to_floats(targets ++ fill_i(64, -999999))
+  let out_init = fill(p.rows + SENT_LEN, OUT_SENTINEL)
+
+  let zh = gpu.gpu_alloc(p.in_dt, len(z_full))?
+  let th = gpu.gpu_alloc("i32", len(t_full))?
+  let lh = gpu.gpu_alloc("f32", len(out_init))?
+  let eh = gpu.gpu_alloc("f32", len(out_init))?
+
+  gpu.gpu_copy_from_host(zh, gpu.encode_floats(p.in_dt, z_full))?
+  gpu.gpu_copy_from_host(th, gpu.encode_floats("i32", t_full))?
+  gpu.gpu_copy_from_host(lh, gpu.encode_floats("f32", out_init))?
+  gpu.gpu_copy_from_host(eh, gpu.encode_floats("f32", out_init))?
+
+  if p.kind == "smooth" {
+    let eps_bits = narrow.f32_bits(eps)
+    gpu.gpu_launch(p.name, p.rows, 1, 1, [
+      gpu.Buffer(zh), gpu.Buffer(th), gpu.Buffer(lh), gpu.Buffer(eh),
+      gpu.Word("i32", ign), gpu.Word("f32", eps_bits),
+    ])?
+  } else {
+    gpu.gpu_launch(p.name, p.rows, 1, 1, [
+      gpu.Buffer(zh), gpu.Buffer(th), gpu.Buffer(lh), gpu.Buffer(eh),
+      gpu.Word("i32", ign),
+    ])?
+  }
+  gpu.gpu_sync()?
+
+  let got_loss = gpu.decode_floats("f32", gpu.gpu_copy_to_host(lh)?)
+  let got_lse = gpu.decode_floats("f32", gpu.gpu_copy_to_host(eh)?)
+  let z_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(zh)?)
+  let t_after = gpu.decode_floats("i32", gpu.gpu_copy_to_host(th)?)
+
+  gpu.gpu_free(zh)?
+  gpu.gpu_free(th)?
+  gpu.gpu_free(lh)?
+  gpu.gpu_free(eh)?
+
+  Ok((got_loss, got_lse, z_after, t_after))
+}
+
+fn run_reduce_device(p: Plan, loss_in: List[Float], targets: List[Int], ign: Int) -> Result[(List[Float], List[Float], List[Float]), ForeignError] !Gpu = {
+  let l_full = loss_in ++ fill(64, INFINITY)
+  let t_full = ints_to_floats(targets ++ fill_i(64, -999999))
+  let out_init = fill(1 + SENT_LEN, OUT_SENTINEL)
+
+  let lh = gpu.gpu_alloc("f32", len(l_full))?
+  let th = gpu.gpu_alloc("i32", len(t_full))?
+  let oh = gpu.gpu_alloc("f32", len(out_init))?
+
+  gpu.gpu_copy_from_host(lh, gpu.encode_floats("f32", l_full))?
+  gpu.gpu_copy_from_host(th, gpu.encode_floats("i32", t_full))?
+  gpu.gpu_copy_from_host(oh, gpu.encode_floats("f32", out_init))?
+
+  gpu.gpu_launch(p.name, 1, 1, 1, [
+    gpu.Buffer(lh), gpu.Buffer(th), gpu.Buffer(oh), gpu.Word("i32", ign),
+  ])?
+  gpu.gpu_sync()?
+
+  let got_out = gpu.decode_floats("f32", gpu.gpu_copy_to_host(oh)?)
+  let l_after = gpu.decode_floats("f32", gpu.gpu_copy_to_host(lh)?)
+  let t_after = gpu.decode_floats("i32", gpu.gpu_copy_to_host(th)?)
+
+  gpu.gpu_free(lh)?
+  gpu.gpu_free(th)?
+  gpu.gpu_free(oh)?
+
+  Ok((got_out, l_after, t_after))
+}
+
+fn compare_pair(got_loss: List[Float], got_lse: List[Float], want_loss: List[Float],
+  want_lse: List[Float], exact: Bool, abs_floor: Float, rel_tol: Float) -> Stats = {
+  let n = len(want_loss)
+  var diff = 0
+  var sent_bad = 0
+  var nonfin = 0
+  var max_err = 0.0
+  var max_ratio = 0.0
+  var first = ""
+  for i in range(0, n) {
+    let gl = got_loss[i]
+    let wl = if exact { narrow.round_f32(want_loss[i]) } else { want_loss[i] }
+    if not is_finite(gl) {
+      nonfin = nonfin + 1
+      diff = diff + 1
+      if first == "" { first = "loss@${i} got=${gl} want=${wl}" }
+    } else {
+      let err = fabs(gl - wl)
+      if err > max_err { max_err = err }
+      let tol = if exact { 0.0 } else { fmax(abs_floor, rel_tol * fabs(wl)) }
+      if tol > 0.0 {
+        let r = err / tol
+        if r > max_ratio { max_ratio = r }
+      }
+      if err > tol {
+        diff = diff + 1
+        if first == "" { first = "loss@${i} got=${gl} want=${wl} err=${err} tol=${tol}" }
+      }
+    }
+    let ge = got_lse[i]
+    let we = if exact { narrow.round_f32(want_lse[i]) } else { want_lse[i] }
+    if not is_finite(ge) {
+      nonfin = nonfin + 1
+      diff = diff + 1
+      if first == "" { first = "lse@${i} got=${ge} want=${we}" }
+    } else {
+      let err = fabs(ge - we)
+      if err > max_err { max_err = err }
+      let tol = if exact { 0.0 } else { fmax(abs_floor, rel_tol * fabs(we)) }
+      if tol > 0.0 {
+        let r = err / tol
+        if r > max_ratio { max_ratio = r }
+      }
+      if err > tol {
+        diff = diff + 1
+        if first == "" { first = "lse@${i} got=${ge} want=${we} err=${err} tol=${tol}" }
+      }
+    }
+  }
+  for i in range(n, len(got_loss)) {
+    if not is_finite(got_loss[i]) || got_loss[i] != OUT_SENTINEL {
+      sent_bad = sent_bad + 1
+      if first == "" { first = "loss-sentinel@${i} got=${got_loss[i]}" }
+    }
+  }
+  for i in range(n, len(got_lse)) {
+    if not is_finite(got_lse[i]) || got_lse[i] != OUT_SENTINEL {
+      sent_bad = sent_bad + 1
+      if first == "" { first = "lse-sentinel@${i} got=${got_lse[i]}" }
+    }
+  }
+  let ok = diff == 0 && sent_bad == 0 && nonfin == 0
+  Stats {
+    ok = ok,
+    exact = exact,
+    diff = diff,
+    sent_bad = sent_bad,
+    nonfin = nonfin,
+    max_err = max_err,
+    tol = if exact { 0.0 } else { abs_floor },
+    max_ratio = max_ratio,
+    detail = first,
+  }
+}
+
+fn ref_ce(p: Plan, logits: List[Float], targets: List[Int], ign: Int, eps: Float) -> (List[Float], List[Float]) = {
+  let rows = p.rows
+  let v = p.vocab
+  var w_loss: List[Float] = []
+  var w_lse: List[Float] = []
+  for r in range(0, rows) {
+    let t = targets[r]
+    if t == ign {
+      w_loss = w_loss ++ [0.0]
+      w_lse = w_lse ++ [0.0]
+    } else {
+      let base = r * v
+      var m = 0.0 - INFINITY
+      var sum_z = 0.0
+      var z_tgt = 0.0
+      for j in range(0, v) {
+        let x = q_in_val(p.in_dt, logits[base + j])
+        if x > m { m = x }
+        sum_z = sum_z + x
+        if j == t { z_tgt = x }
+      }
+      var l = 0.0
+      for j in range(0, v) {
+        let x = q_in_val(p.in_dt, logits[base + j])
+        l = l + math.exp(x - m)
+      }
+      let log_l = math.log(l)
+      let lse = m + log_l
+      let nll = (m - z_tgt) + log_l
+      let loss = if eps > 0.0 {
+        (1.0 - eps) * nll + eps * ((m - sum_z / to_float(v)) + log_l)
+      } else { nll }
+      w_loss = w_loss ++ [loss]
+      w_lse = w_lse ++ [lse]
+    }
+  }
+  (w_loss, w_lse)
+}
+
+fn mk_e1_ignore(p: Plan, ign: Int) -> (List[Float], List[Int], List[Float], List[Float]) = {
+  let rows = p.rows
+  let v = p.vocab
+  let targets = list.map(range(0, rows), r => if r % 2 == 0 { ign } else { if ign == 0 { v - 1 } else { 0 } })
+  let logits = list.map(range(0, rows * v), idx => {
+    let r = idx / v
+    let c = idx % v
+    if r % 2 == 0 { INFINITY }
+    else {
+      let t = targets[r]
+      if c == t { if ign == 0 { 100.0 } else { 0.0 } } else { -100.0 }
+    }
+  })
+  let want_loss = fill(rows, 0.0)
+  let want_lse = list.map(range(0, rows), r => if r % 2 == 0 { 0.0 } else if ign == 0 { 100.0 } else { 0.0 })
+  (logits, targets, want_loss, want_lse)
+}
+
+fn mk_e2_onehot(p: Plan) -> (List[Float], List[Int], List[Float], List[Float]) = {
+  let rows = p.rows
+  let v = p.vocab
+  let bv = p.bv
+  let targets = list.map(range(0, rows), r => {
+    let slot = r % 4
+    if slot == 0 { 0 }
+    else if slot == 1 { if bv - 1 < v { bv - 1 } else { v - 1 } }
+    else if slot == 2 { if bv < v { bv } else { v - 1 } }
+    else { v - 1 }
+  })
+  let logits = list.map(range(0, rows * v), idx => {
+    let r = idx / v
+    let c = idx % v
+    if c == targets[r] { 100.0 } else { -100.0 }
+  })
+  (logits, targets, fill(rows, 0.0), fill(rows, 100.0))
+}
+
+fn mk_e5_oob_tail(p: Plan) -> (List[Float], List[Int], List[Float], List[Float]) = {
+  let rows = p.rows
+  let v = p.vocab
+  let targets = fill_i(rows, v)
+  let logits = list.map(range(0, rows * v), idx => {
+    let c = idx % v
+    if c == 0 { 0.0 } else { -100.0 }
+  })
+  (logits, targets, fill(rows, 0.0), fill(rows, 0.0))
+}
+
+fn mk_neg_tail(p: Plan) -> (List[Float], List[Int], List[Float], List[Float]) = {
+  let rows = p.rows
+  let v = p.vocab
+  let targets = fill_i(rows, 0)
+  let logits = fill(rows * v, -10.0)
+  let (wl, we) = ref_ce(p, logits, targets, -100, 0.0)
+  (logits, targets, wl, we)
+}
+
+fn mk_rising_peak(p: Plan) -> (List[Float], List[Int], List[Float], List[Float]) = {
+  let rows = p.rows
+  let v = p.vocab
+  let bv = p.bv
+  let targets = fill_i(rows, 0)
+  let logits = list.map(range(0, rows * v), idx => {
+    let c = idx % v
+    if c == v - 1 { 6.0 } else if c < bv { 0.0 } else { -20.0 }
+  })
+  let (wl, we) = ref_ce(p, logits, targets, -100, 0.0)
+  (logits, targets, wl, we)
+}
+
+fn mk_high_offset(p: Plan, seed: Int) -> (List[Float], List[Int], List[Float], List[Float]) = {
+  let rows = p.rows
+  let v = p.vocab
+  let targets = list.map(range(0, rows), r => (r * 997 + 13) % v)
+  let logits = list.map(range(0, rows * v), idx => pseudo_val(seed, idx, 60.0, 90.0))
+  let (wl, we) = ref_ce(p, logits, targets, -100, 0.0)
+  (logits, targets, wl, we)
+}
+
+fn mk_general(p: Plan, seed: Int, eps: Float) -> (List[Float], List[Int], List[Float], List[Float]) = {
+  let rows = p.rows
+  let v = p.vocab
+  let bv = p.bv
+  let targets = list.map(range(0, rows), r => {
+    let slot = r % 5
+    if slot == 0 { 0 }
+    else if slot == 1 { if bv - 1 < v { bv - 1 } else { v - 1 } }
+    else if slot == 2 { if bv < v { bv } else { v - 1 } }
+    else if slot == 3 { v - 1 }
+    else { -100 }
+  })
+  let logits = list.map(range(0, rows * v), idx => pseudo_val(seed, idx, -3.0, 3.0))
+  let (wl, we) = ref_ce(p, logits, targets, -100, eps)
+  (logits, targets, wl, we)
+}
+
+fn run_ce_case(p: Plan, label: String, ign: Int, eps: Float, exact: Bool,
+  logits: List[Float], targets: List[Int], want_loss: List[Float], want_lse: List[Float]) -> (Bool, Bool) !(Gpu | io) = {
+  let tag = "${p.name} ${label}"
+  let abs_floor = if eps > 0.0 { 2.0e-4 } else { 1.0e-4 }
+  let rel_tol = if eps > 0.0 { 5.0e-5 } else { 2.0e-5 }
+  match run_ce_device(p, logits, targets, ign, eps) {
+    Err(e) -> {
+      println("FAIL crossentropy ${p.kind} ${p.in_dt}->f32 ${p.name} ${label} blocked=${e.kind}:${e.message}")
+      (false, exact)
+    }
+    Ok((gl, ge, za, ta)) -> {
+      verify_readonly_f("${tag}:logits", p.in_dt, logits, za)
+      verify_readonly_i("${tag}:targets", targets, ta)
+      let st = compare_pair(gl, ge, want_loss, want_lse, exact, abs_floor, rel_tol)
+      let verb = if st.ok { "PASS" } else { "FAIL" }
+      let hdr = "crossentropy ${p.kind} ${p.in_dt}->f32 ${p.name} ${label}"
+      println("${verb} ${hdr} different=${st.diff} sentinel=${st.sent_bad} nonfinite=${st.nonfin} max-error=${st.max_err} tolerance=${st.tol} max-ratio=${st.max_ratio} ${st.detail}")
+      (st.ok, exact)
+    }
+  }
+}
+
+fn run_ce_plan(p: Plan, idx: Int) -> (Int, Int, Int) !(Gpu | io) = {
+  var ex = 0
+  var tl = 0
+  var fl = 0
+  if p.vocab == 1 {
+    let (ok0, _) = run_ce_case(p, "e3-v1-zero", -100, 0.0, true, [0.0], [0], [0.0], [0.0])
+    ex = ex + 1
+    if not ok0 { fl = fl + 1 }
+    let (ok1, _) = run_ce_case(p, "e3-v1-nonzero", -100, 0.0, true, [3.5], [0], [0.0], [3.5])
+    ex = ex + 1
+    if not ok1 { fl = fl + 1 }
+    let (ok2, _) = run_ce_case(p, "e1-ignore-zero", 0, 0.0, true, [INFINITY], [0], [0.0], [0.0])
+    ex = ex + 1
+    if not ok2 { fl = fl + 1 }
+    return (ex, tl, fl)
+  }
+
+  if p.kind == "smooth" {
+    let (z1, t1, wl1, we1) = mk_general(p, 8101 + idx * 31, 0.1)
+    let (ok1, _) = run_ce_case(p, "smooth-eps01", -100, 0.1, false, z1, t1, wl1, we1)
+    tl = tl + 1
+    if not ok1 { fl = fl + 1 }
+
+    let (z2, t2, wl2, we2) = mk_general(p, 8209 + idx * 31, 1.0)
+    let (ok2, _) = run_ce_case(p, "smooth-eps10", -100, 1.0, false, z2, t2, wl2, we2)
+    tl = tl + 1
+    if not ok2 { fl = fl + 1 }
+    return (ex, tl, fl)
+  }
+
+  # E1: ignore_index = -100 and custom ignore_index = 0 with +Inf poison
+  let (zi1, ti1, wli1, wei1) = mk_e1_ignore(p, -100)
+  let (oki1, _) = run_ce_case(p, "e1-ignore-neg100", -100, 0.0, true, zi1, ti1, wli1, wei1)
+  ex = ex + 1
+  if not oki1 { fl = fl + 1 }
+
+  let (zi2, ti2, wli2, wei2) = mk_e1_ignore(p, 0)
+  let (oki2, _) = run_ce_case(p, "e1-ignore-custom", 0, 0.0, true, zi2, ti2, wli2, wei2)
+  ex = ex + 1
+  if not oki2 { fl = fl + 1 }
+
+  # E2: one-hot +100/-100 across block boundaries (0-ULP exact)
+  let (z2, t2, wl2, we2) = mk_e2_onehot(p)
+  let (ok2, _) = run_ce_case(p, "e2-onehot", -100, 0.0, true, z2, t2, wl2, we2)
+  ex = ex + 1
+  if not ok2 { fl = fl + 1 }
+
+  # E5: out-of-range tail target tgt = V on non-aligned vocabs (0-ULP exact)
+  if p.vocab % p.bv != 0 {
+    let (z5, t5, wl5, we5) = mk_e5_oob_tail(p)
+    let (ok5, _) = run_ce_case(p, "e5-oob-tail", -100, 0.0, true, z5, t5, wl5, we5)
+    ex = ex + 1
+    if not ok5 { fl = fl + 1 }
+  }
+
+  # Low negative uniform logits catching PadZero on non-aligned vocabs
+  if p.vocab == 257 || p.vocab == 1024 || p.vocab == 50257 {
+    let (zn, tn, wln, wen) = mk_neg_tail(p)
+    let (okn, _) = run_ce_case(p, "g-neg-tail", -100, 0.0, false, zn, tn, wln, wen)
+    tl = tl + 1
+    if not okn { fl = fl + 1 }
+  }
+
+  # Multi-chunk rising peak (plus single-chunk aligned control on V=1024)
+  if p.vocab == 1024 || p.vocab >= 32000 {
+    let (zr, tr, wlr, wer) = mk_rising_peak(p)
+    let (okr, _) = run_ce_case(p, "g-rising-peak", -100, 0.0, false, zr, tr, wlr, wer)
+    tl = tl + 1
+    if not okr { fl = fl + 1 }
+  }
+
+  # High-offset [+60, +90] catching dropped max subtraction
+  if p.vocab <= 50257 {
+    let (zh, th, wlh, weh) = mk_high_offset(p, 9101 + idx * 41)
+    let (okh, _) = run_ce_case(p, "g-high-offset", -100, 0.0, false, zh, th, wlh, weh)
+    tl = tl + 1
+    if not okh { fl = fl + 1 }
+  }
+
+  # General random logits in [-3, 3]
+  let (zg, tg, wlg, weg) = mk_general(p, 7101 + idx * 59, 0.0)
+  let (okg, _) = run_ce_case(p, "general", -100, 0.0, false, zg, tg, wlg, weg)
+  tl = tl + 1
+  if not okg { fl = fl + 1 }
+
+  (ex, tl, fl)
+}
+
+fn check_reduce_case(p: Plan, label: String, loss_in: List[Float], targets: List[Int],
+  ign: Int, expect_nan: Bool, want: Float) -> Bool !(Gpu | io) = {
+  let tag = "${p.name} ${label}"
+  match run_reduce_device(p, loss_in, targets, ign) {
+    Err(e) -> {
+      println("FAIL crossentropy ${p.kind} f32->f32 ${p.name} ${label} blocked=${e.kind}:${e.message}")
+      false
+    }
+    Ok((got, la, ta)) -> {
+      verify_readonly_f("${tag}:loss", "f32", loss_in, la)
+      verify_readonly_i("${tag}:targets", targets, ta)
+      var sent_bad = 0
+      for i in range(1, len(got)) {
+        if not is_finite(got[i]) || got[i] != OUT_SENTINEL { sent_bad = sent_bad + 1 }
+      }
+      let g0 = got[0]
+      let ok_val = if expect_nan { is_nan(g0) } else { is_finite(g0) && g0 == narrow.round_f32(want) }
+      let ok = ok_val && sent_bad == 0
+      let diff = if ok_val { 0 } else { 1 }
+      let nonfin = if expect_nan { if is_nan(g0) { 0 } else { 1 } } else { if is_finite(g0) { 0 } else { 1 } }
+      let err = if expect_nan || not is_finite(g0) { 0.0 } else { fabs(g0 - narrow.round_f32(want)) }
+      let verb = if ok { "PASS" } else { "FAIL" }
+      let det = if ok { "" } else { "got=${g0} want=${want}" }
+      println("${verb} crossentropy ${p.kind} f32->f32 ${p.name} ${label} different=${diff} sentinel=${sent_bad} nonfinite=${nonfin} max-error=${err} tolerance=0.0 max-ratio=0.0 ${det}")
+      ok
+    }
+  }
+}
+
+fn run_reduce_plan(p: Plan) -> (Int, Int, Int) !(Gpu | io) = {
+  let n = p.rows
+  let is_mean = p.kind == "reduce_mean"
+  var fl = 0
+
+  # E4a: all valid rows with dyadic loss = 0.5 -> sum = n * 0.5, mean = 0.5
+  let l1 = fill(n, 0.5)
+  let t1 = fill_i(n, 0)
+  let w1 = if is_mean { 0.5 } else { to_float(n) * 0.5 }
+  if not check_reduce_case(p, "e4-all-valid", l1, t1, -100, false, w1) { fl = fl + 1 }
+
+  # E4b: 50% ignored rows -> sum = (n/2) * 1.0, mean = 1.0
+  let l2 = list.map(range(0, n), r => if r % 2 == 0 { 1.0 } else { 0.0 })
+  let t2 = list.map(range(0, n), r => if r % 2 == 0 { 0 } else { -100 })
+  let w2 = if is_mean { 1.0 } else { to_float(n / 2) }
+  if not check_reduce_case(p, "e4-half-ignored", l2, t2, -100, false, w2) { fl = fl + 1 }
+
+  # E4c: custom ignore_index = 7, 50% ignored -> sum = (n/2) * 1.5, mean = 1.5
+  let l3 = list.map(range(0, n), r => if r % 2 == 0 { 1.5 } else { 0.0 })
+  let t3 = list.map(range(0, n), r => if r % 2 == 0 { 0 } else { 7 })
+  let w3 = if is_mean { 1.5 } else { to_float(n / 2) * 1.5 }
+  if not check_reduce_case(p, "e4-custom-ign", l3, t3, 7, false, w3) { fl = fl + 1 }
+
+  # E4d: all ignored -> sum = 0.0, mean = NaN
+  let l4 = fill(n, 0.0)
+  let t4 = fill_i(n, -100)
+  if not check_reduce_case(p, "e4-all-ignored", l4, t4, -100, is_mean, 0.0) { fl = fl + 1 }
+
+  (4, 0, fl)
+}
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(n) -> n
+  None -> panic("crossentropy_diff: invalid int ${s}")
+}
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  if len(ps) < 8 || (len(ps) - 1) % 7 != 0 {
+    panic("usage: crossentropy_diff <arch> (<cubin> <name> <kind> <rows> <vocab> <bv> <in_dt>)...")
+  }
+  let n = (len(ps) - 1) / 7
+  var plans: List[Plan] = []
+  var kernels: Map[String, Bytes] = map.empty()
+  for i in range(0, n) {
+    let base = 1 + i * 7
+    let cubin = ps[base]
+    let name = ps[base + 1]
+    let p = Plan {
+      cubin = cubin,
+      name = name,
+      kind = ps[base + 2],
+      rows = int_arg(ps[base + 3]),
+      vocab = int_arg(ps[base + 4]),
+      bv = int_arg(ps[base + 5]),
+      in_dt = ps[base + 6],
+    }
+    plans = plans ++ [p]
+    let bytes = io.with_fs_real(() => match io.read_bytes(cubin) {
+      Ok(b) -> b
+      Err(e) -> panic("crossentropy_diff: cannot read ${cubin}: ${e}")
+    })
+    kernels = map.insert(kernels, name, bytes)
+  }
+  let all_plans = plans
+  let (ex_tot, tol_tot, fail_tot) = with_gpu_real(kernels, () => {
+    var ex = 0
+    var tl = 0
+    var fl = 0
+    for i in range(0, len(all_plans)) {
+      let p = all_plans[i]
+      let (e, t, f) = if p.kind == "reduce_mean" || p.kind == "reduce_sum" {
+        run_reduce_plan(p)
+      } else {
+        run_ce_plan(p, i)
+      }
+      ex = ex + e
+      tl = tl + t
+      fl = fl + f
+    }
+    (ex, tl, fl)
+  })
+  println("tiers exact=${ex_tot} tolerance=${tol_tot}")
+  println("tile-gpu-diff: ${if fail_tot == 0 { "pass" } else { "fail" }}")
+  if fail_tot != 0 { io.exit(1) }
+})
