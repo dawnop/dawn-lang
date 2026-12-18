@@ -1,0 +1,16 @@
+# Split-KV GQA decode factories only offer BF16 and F16 input impls.
+# Unsupported F32 or integer inputs must fail in the type checker before any
+# recording or assembly runs.
+use std/int/i32.{I32}
+use std/narrow.{F32}
+use kernels.{Generic, SplitKvShape, split_kv_part_record, split_kv_decode_record}
+
+pub fn no_f32_split_kv() -> Unit = {
+  let _p = split_kv_part_record("s", F32, Generic,
+    SplitKvShape { batch = 1, hq = 4, hkv = 2, cap_kv = 64, d = 64, num_splits = 2 })
+}
+
+pub fn no_i32_split_kv() -> Unit = {
+  let (_p, _c) = split_kv_decode_record("sp", "sc", I32, F32, Generic,
+    SplitKvShape { batch = 1, hq = 4, hkv = 2, cap_kv = 64, d = 64, num_splits = 2 })
+}
