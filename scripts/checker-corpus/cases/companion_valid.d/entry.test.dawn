@@ -1,0 +1,15 @@
+# Sibling companion test file for companion_valid (#1127): exercises private
+# function/constant access, `opaque type` sees_through transparency, private
+# companion helper declarations, and bidirectional import isolation with
+# `use std/bytes` while entry.dawn binds `let bytes = 1`.
+use std/bytes
+
+fn helper_len() -> Int = len(bytes.utf8("ok"))
+
+test "white-box companion accesses private items, opaque repr, and isolated imports" {
+  let b = make_box(10)
+  let raw: RawBox = b
+  assert raw.n == 10
+  assert secret(helper_len()) == 2 + OFFSET
+  assert run_main() == 8
+}
