@@ -3,6 +3,7 @@
 # reddens the rule it is about and nothing else.
 #
 #   ./scripts/display-layering-contract/run.sh
+#   ./scripts/display-layering-contract/run.sh --dawnc <native dawnc>
 #
 # Two tracked files and no `--record` for either. `probe.expect` is the labelled
 # answer the rules require; `matrix.txt` is the declaration of which mutant
@@ -35,14 +36,45 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/display-layering-contract"
 probe="$here/probe.dawn"
 expect="$here/probe.expect"
+cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      exit 2
+      ;;
+  esac
+done
+
 custom_dawn=0
-if [ -n "${DAWN_BIN:-}" ]; then
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
   custom_dawn=1
+  dawn="$dawnc"
+else
+  if [ -n "${DAWN_BIN:-}" ]; then
+    custom_dawn=1
+  fi
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
 fi
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
 work=$(mktemp -d "${TMPDIR:-/tmp}/display-layering-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -88,9 +120,17 @@ mapfile -t mutations < <(awk -F '\t' '$1 == "role" { print $2 }' "$here/matrix.t
 version_answers() { # output-file
   local output=$1 lines
   lines=$(wc -l < "$output" | tr -d ' ')
-  [ "$lines" -eq 1 ] && grep -Eq '^dawn [^[:space:]].*$' "$output"
+  if [ -n "$dawnc" ]; then
+    [ "$lines" -eq 1 ] && grep -Eq '^dawnc [^[:space:]].*$' "$output"
+  else
+    [ "$lines" -eq 1 ] && grep -Eq '^dawn [^[:space:]].*$' "$output"
+  fi
 }
-printf 'dawn self-test\n' > "$work/version-good"
+if [ -n "$dawnc" ]; then
+  printf 'dawnc self-test\n' > "$work/version-good"
+else
+  printf 'dawn self-test\n' > "$work/version-good"
+fi
 : > "$work/version-empty"
 printf 'compiler self-test\n' > "$work/version-wrong"
 version_answers "$work/version-good" || fail "version output shape rejects dawn output"
@@ -110,7 +150,11 @@ assess() { # compiler tag
   dir="$work/assess-$tag"
   mkdir -p "$dir"
   rc=0
-  "$compiler" run --std "$root/std" "$probe" > "$dir/out" 2> "$dir/err" || rc=$?
+  if [ -n "$dawnc" ]; then
+    "$compiler" run -O0 --std "$root/std" "$probe" > "$dir/out" 2> "$dir/err" || rc=$?
+  else
+    "$compiler" run --std "$root/std" "$probe" > "$dir/out" 2> "$dir/err" || rc=$?
+  fi
   for a in "${assertions[@]}"; do
     if [ "$rc" -ne 0 ]; then
       echo "$a FAIL"
@@ -143,6 +187,83 @@ EOF
   build_dawn="$work/compiler-dawn"
 fi
 
+if [ -n "$dawnc" ]; then
+  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
+    -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" \
+    -c -o "$work/dawn_rt_o0.o" "$root/runtime/c/dawn_rt.c"
+fi
+
+build_native_compiler() { # source-dir output-bin build-log
+  local source_dir=$1 output_bin=$2 build_log=$3
+  local c_dir="$output_bin.units"
+  local cc_jobs=$(( jobs / 2 ))
+  if [ "$cc_jobs" -lt 1 ]; then cc_jobs=1; fi
+  rm -rf "$c_dir"
+  python3 - "$source_dir/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+  if ! "$dawnc" emitc "$source_dir/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
+      > "$build_log" 2>&1; then
+    return 1
+  fi
+  python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$output_bin" "$cc_jobs" \
+      >> "$build_log" 2>&1 <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+units_dir = Path(sys.argv[1])
+rt_dir = Path(sys.argv[2])
+rt_obj = sys.argv[3]
+out_bin = sys.argv[4]
+jobs = max(1, int(sys.argv[5]))
+cc = os.environ.get("CC") or "cc"
+
+srcs = sorted(units_dir.glob("tu*.c"))
+if not srcs:
+    srcs = [units_dir / "main.c"]
+
+flags = [
+    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+    "-I", str(units_dir), "-I", str(rt_dir),
+]
+
+with tempfile.TemporaryDirectory(prefix="dawn-display-cc-") as objdir:
+    items = [(p.stat().st_size, idx, str(p), os.path.join(objdir, f"{idx:03d}.o"))
+             for idx, p in enumerate(srcs)]
+
+    def compile_one(item):
+        _, _, src, obj = item
+        return subprocess.run([cc] + flags + ["-c", src, "-o", obj]).returncode
+
+    with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as pool:
+        rcs = list(pool.map(compile_one, sorted(items, reverse=True)))
+    for rc in rcs:
+        if rc != 0:
+            sys.exit(rc)
+
+    objs = [obj for _, _, _, obj in sorted(items, key=lambda item: item[1])]
+    objs.append(rt_obj)
+    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
+    sys.exit(link.returncode)
+PY
+}
+
 run_baseline_job() {
   local baseline
   baseline=$(assess "$build_dawn" baseline)
@@ -164,25 +285,40 @@ run_mutation_job() {
   ln -s "$root/compiler-plan" "$mutant/compiler-plan"
   python3 "$here/mutate.py" "$mutation" "$mutant"
 
-  if ! "$build_dawn" build "$mutant/selfhost" -o "$mutant/compiler.jar" \
-      > "$mutant/build.out" 2>&1; then
-    cat "$mutant/build.out" >&2
-    fail "$mutation mutant did not compile"
-  fi
-  if ! "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
-      -jar "$mutant/compiler.jar" --version > "$mutant/version.out" 2>&1; then
-    cat "$mutant/version.out" >&2
-    fail "$mutation mutant compiled but --version exited nonzero"
-  fi
-  if ! version_answers "$mutant/version.out"; then
-    cat "$mutant/version.out" >&2
-    fail "$mutation mutant --version did not print one dawn version line"
-  fi
-  cat > "$mutant/dawn" <<EOF
+  if [ -n "$dawnc" ]; then
+    if ! build_native_compiler "$mutant/selfhost" "$mutant/dawn" "$mutant/build.out"; then
+      cat "$mutant/build.out" >&2
+      fail "$mutation mutant did not compile"
+    fi
+    if ! "$mutant/dawn" --version > "$mutant/version.out" 2>&1; then
+      cat "$mutant/version.out" >&2
+      fail "$mutation mutant compiled but --version exited nonzero"
+    fi
+    if ! version_answers "$mutant/version.out"; then
+      cat "$mutant/version.out" >&2
+      fail "$mutation mutant --version did not print one dawn version line"
+    fi
+  else
+    if ! "$build_dawn" build "$mutant/selfhost" -o "$mutant/compiler.jar" \
+        > "$mutant/build.out" 2>&1; then
+      cat "$mutant/build.out" >&2
+      fail "$mutation mutant did not compile"
+    fi
+    if ! "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 \
+        -jar "$mutant/compiler.jar" --version > "$mutant/version.out" 2>&1; then
+      cat "$mutant/version.out" >&2
+      fail "$mutation mutant compiled but --version exited nonzero"
+    fi
+    if ! version_answers "$mutant/version.out"; then
+      cat "$mutant/version.out" >&2
+      fail "$mutation mutant --version did not print one dawn version line"
+    fi
+    cat > "$mutant/dawn" <<EOF
 #!/bin/sh
 exec "$compiler_java" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -jar "$mutant/compiler.jar" "\$@"
 EOF
-  chmod +x "$mutant/dawn"
+    chmod +x "$mutant/dawn"
+  fi
 
   assess "$mutant/dawn" "$mutation" | while read -r name state; do
     if [ "$state" = FAIL ]; then printf 'red\t%s\t%s\n' "$mutation" "$name"; fi
