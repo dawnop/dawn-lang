@@ -41,12 +41,12 @@
 use std/io.{Fs, Env}
 use std/map
 use driver/analyze.{
-  LoadedModule, LoadResult, Program, CheckedMod, ModuleStep, AnalysisCarry,
-  initial_carry, analyze_module_step, world_after
+  LoadedModule, LoadedCompanion, LoadResult, LocDiag, Program, CheckedMod, ModuleStep, AnalysisCarry,
+  initial_carry, analyze_module_step, analyze_companion_step, world_after
 }
 use driver/stdlib.{StdCtx, std_module_of}
 use check/cx.{ModExports, Cx, exports_seen_by, package_of}
-use check/identity.{Minted}
+use check/identity.{Minted, DeclSpans, declaration_spans}
 use check/types.{Impls}
 use check/jsig.{Jsig}
 use front/ast.{Module, module_uses}
@@ -87,6 +87,24 @@ type Entry = {
   step: ModuleStep
 }
 
+## One companion test file's remembered check result, keyed by the companion
+## module path (`<main>$test`). Invalidated whenever its main module is
+## re-checked (M9), its own syntax/text changes, or any surface/table it read
+## from the final regular-module carry changes.
+type CompEntry = {
+  main_path: String,
+  comp: LoadedCompanion,
+  reads: List[Read],
+  std_names: Option[List[String]],
+  impls_in: Impls,
+  ids_in: Map[Int, Minted],
+  payload_in: Int,
+  main_comptime_ok: Bool,
+  checked: Option[CheckedMod],
+  diags: List[LocDiag],
+  spans: DeclSpans
+}
+
 type State = {
   std: StdCtx,
   opts: CtOpts,
@@ -94,6 +112,8 @@ type State = {
   # the previous analysis's steps by the loader's module path; only that one
   # analysis, so a module that left the program is forgotten with it
   memo: Map[String, Entry],
+  # remembered companion test file results by `<main>$test`
+  comp_memo: Map[String, CompEntry],
   max_modules: Int,
   baseline: AnalysisCarry
 }
@@ -124,16 +144,23 @@ pub(pkg) type Update = { session: Session, program: Program, stats: Stats, reuse
 pub(pkg) fn new(std: StdCtx, opts: CtOpts, js: Jsig, max_modules: Int) -> Session = {
   if max_modules < 0 { panic("negative analysis cache limit") }
   let none: Map[String, Entry] = map.empty()
+  let no_comp: Map[String, CompEntry] = map.empty()
   State {
-    std = std, opts = opts, js = js, memo = none,
+    std = std, opts = opts, js = js, memo = none, comp_memo = no_comp,
     max_modules = max_modules,
     baseline = initial_carry(std)
   }
 }
 
+fn clear_companions(session: State) -> State = {
+  let no_comp: Map[String, CompEntry] = map.empty()
+  State { ..session, comp_memo = no_comp }
+}
+
 ## Eviction drops remembered steps, not the caller's current query Program.
 pub fn evict(owner: Session) -> Session = {
-  let session: State = owner
+  let raw_session: State = owner
+  let session: State = clear_companions(raw_session)
   let none: Map[String, Entry] = map.empty()
   State { ..session, memo = none }
 }
@@ -145,7 +172,8 @@ pub(pkg) fn limit_results(owner: Session, limit: Int) -> Session = {
   let session: State = owner
   if session.opts.session_limit == limit { return owner }
   let none: Map[String, Entry] = map.empty()
-  State { ..session, opts = CtOpts { ..session.opts, session_limit = limit }, memo = none }
+  let no_comp: Map[String, CompEntry] = map.empty()
+  State { ..session, opts = CtOpts { ..session.opts, session_limit = limit }, memo = none, comp_memo = no_comp }
 }
 
 ## A permanent cold switch for this owner; reconstruct an owner to re-enable.
@@ -153,7 +181,8 @@ pub(pkg) fn limit_results(owner: Session, limit: Int) -> Session = {
 pub fn disable_reuse(owner: Session) -> Session = {
   let session: State = owner
   let none: Map[String, Entry] = map.empty()
-  State { ..session, memo = none, max_modules = 0 }
+  let no_comp: Map[String, CompEntry] = map.empty()
+  State { ..session, memo = none, comp_memo = no_comp, max_modules = 0 }
 }
 
 ## The whole loaded module, except that its line starts are taken as equal:
@@ -427,6 +456,75 @@ pub(pkg) fn analyze(owner: Session, loaded: LoadResult) -> Update !Fs !Env !io =
   update
 }
 
+fn companion_reads_hold(
+  ce: CompEntry,
+  exports: Map[String, ModExports],
+  seen: Set[String],
+  fresh: Set[String],
+  named_base: Map[String, ModExports]
+) -> Bool = {
+  for r in ce.reads {
+    let path = r.path
+    let holds = match r.found {
+      InStep -> set.has(seen, path) && (
+        not set.has(fresh, path) || (
+          len(ce.diags) == 0 &&
+            match (r.names, map.get(named_base, path), map.get(exports, path)) {
+              (Some(names), Some(before), Some(now)) -> same_named(before, now, names)
+              _ -> false
+            }
+        )
+      )
+      InBaseline -> not set.has(seen, path) && map.has(exports, path)
+      NotFound -> not map.has(exports, path)
+    }
+    if not holds { return false }
+  }
+  match ce.std_names {
+    Some(names) -> std_names_of(exports) == names
+    None -> true
+  }
+}
+
+## Whether a remembered companion check result still holds. Invalidated if the
+## main module was re-checked (M9), the main module's comptime eligibility
+## changed, the companion's own text/AST changed, or any imported surface or
+## whole-program table it read changed.
+fn companion_kept(
+  ce: CompEntry,
+  mf: LoadedModule,
+  comp: LoadedCompanion,
+  carry: AnalysisCarry,
+  seen: Set[String],
+  fresh: Set[String],
+  named_base: Map[String, ModExports],
+  rechecked: Set[String],
+  baseline: AnalysisCarry,
+  main_comptime_ok: Bool
+) -> Bool = {
+  if set.has(rechecked, mf.mod_path) { return false }
+  if ce.main_comptime_ok != main_comptime_ok { return false }
+  if (LoadedCompanion { ..ce.comp, line_starts = comp.line_starts }) != comp { return false }
+  if not companion_reads_hold(ce, carry.exports, seen, fresh, named_base) { return false }
+  if not same_rows(carry.impls, ce.impls_in) { return false }
+  if not same_rows(carry.identities, ce.ids_in) { return false }
+  match ce.checked {
+    Some(cm) -> {
+      let ct = cm.ct
+      if ct.missed { return false }
+      if carry.ct_world.payload != ce.payload_in { return false }
+      for p in set.to_list(ct.reads) {
+        let holds = if set.has(seen, p) { not set.has(rechecked, p) } else {
+          map.has(baseline.ct_world.consts, p)
+        }
+        if not holds { return false }
+      }
+      true
+    }
+    None -> true
+  }
+}
+
 ## `analyze`, telling `placed` about each module of `watch` (by the loader's
 ## module path) the moment its step is in the carry, reused or checked again.
 ## The language server publishes an open document's diagnostics there rather
@@ -468,12 +566,27 @@ pub(pkg) fn analyze_placing[S](
   var diags = loaded.diags
   var modules: List[CheckedMod] = []
   var memo: Map[String, Entry] = map.empty()
+  var comp_memo: Map[String, CompEntry] = map.empty()
   var retained = 0
   var reused = 0
   var reused_paths: Set[String] = set.empty()
   var checked = 0
   var ct_runs = 0
-  for raw in loaded.modules {
+  var main_mods: List[LoadedModule] = []
+  var comp_pairs: List[(LoadedModule, LoadedCompanion)] = []
+  for raw0 in loaded.modules {
+    match raw0.companion {
+      Some(comp) -> {
+        let stripped = LoadedModule { ..raw0, companion = None }
+        main_mods = main_mods ++ [stripped]
+        comp_pairs = comp_pairs ++ [(stripped, comp)]
+      }
+      None -> { main_mods = main_mods ++ [raw0] }
+    }
+  }
+  var checked_cx: Map[String, Cx] = map.empty()
+  var comptime_ok: Set[String] = set.empty()
+  for raw in main_mods {
     # std identity depends on canonical paths, including the current Env.
     # Recompute it even for a hit; raw text alone is never a cache key.
     let identity = std_module_of(session.std, raw.path)
@@ -586,6 +699,10 @@ pub(pkg) fn analyze_placing[S](
     seen = set.insert(seen, step.checked.mod_path)
     diags = diags ++ step.diags
     modules = modules ++ [entry.step.checked]
+    checked_cx = map.insert(checked_cx, raw.mod_path, entry.step.checked.cx)
+    if step.comptime_runs == 1 && len(entry.step.checked.ct.diags) == 0 {
+      comptime_ok = set.insert(comptime_ok, raw.mod_path)
+    }
     if retained < session.max_modules {
       memo = map.insert(memo, raw.mod_path, entry)
       retained = retained + 1
@@ -596,8 +713,66 @@ pub(pkg) fn analyze_placing[S](
         decl_spans = carry.decl_spans, ct_world = carry.ct_world })
     }
   }
+  for pair in comp_pairs {
+    let (mf, comp) = pair
+    let main_ct_ok = set.has(comptime_ok, mf.mod_path)
+    let prev_comp = map.get(session.comp_memo, comp.mod_path)
+    let hit: Option[CompEntry] = match prev_comp {
+      Some(ce) ->
+        if companion_kept(ce, mf, comp, carry, seen, fresh, named_base, rechecked,
+          session.baseline, main_ct_ok) {
+          Some(ce)
+        } else {
+          None
+        }
+      None -> None
+    }
+    let ce = match hit {
+      Some(kept_ce) -> {
+        reused = reused + 1
+        reused_paths = set.insert(reused_paths, comp.mod_path)
+        kept_ce
+      }
+      None -> {
+        let (c_reads, c_std_names) = reads_of(comp.m, carry.exports, seen)
+        match map.get(checked_cx, mf.mod_path) {
+          None -> CompEntry {
+            main_path = mf.mod_path, comp = comp, reads = c_reads, std_names = c_std_names,
+            impls_in = carry.impls, ids_in = carry.identities, payload_in = carry.ct_world.payload,
+            main_comptime_ok = main_ct_ok, checked = None, diags = [],
+            spans = declaration_spans(comp.m)
+          }
+          Some(main_cx) -> {
+            let (c_mod, c_diags, c_spans, c_chk, c_ct) = analyze_companion_step(
+              mf, comp, main_cx, main_ct_ok, carry, session.std, session.opts)
+            checked = checked + c_chk
+            ct_runs = ct_runs + c_ct
+            CompEntry {
+              main_path = mf.mod_path, comp = comp, reads = c_reads, std_names = c_std_names,
+              impls_in = carry.impls, ids_in = carry.identities, payload_in = carry.ct_world.payload,
+              main_comptime_ok = main_ct_ok, checked = c_mod, diags = c_diags, spans = c_spans
+            }
+          }
+        }
+      }
+    }
+    carry = AnalysisCarry { ..carry, decl_spans = map.insert(carry.decl_spans, comp.mod_path, ce.spans) }
+    diags = diags ++ ce.diags
+    match ce.checked {
+      Some(cm) -> { modules = modules ++ [cm] }
+      None -> ()
+    }
+    if session.max_modules > retained {
+      comp_memo = map.insert(comp_memo, comp.mod_path, ce)
+      retained = retained + 1
+    }
+    if set.has(watch, comp.mod_path) {
+      told = placed(told, comp.mod_path, Program { modules = modules, diags = loaded.diags ++ ce.diags,
+        decl_spans = carry.decl_spans, ct_world = carry.ct_world })
+    }
+  }
   let update = Update {
-    session = State { ..session, memo = memo },
+    session = State { ..session, memo = memo, comp_memo = comp_memo },
     program = Program { modules = modules, diags = diags, decl_spans = carry.decl_spans,
       ct_world = carry.ct_world },
     stats = Stats {

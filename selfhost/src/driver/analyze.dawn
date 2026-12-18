@@ -16,7 +16,7 @@ use compiler_plan/pkgfetch
 use compiler_plan/envmem
 use compiler_plan/procmem
 use compiler_plan/source
-use compiler_plan/source.{canon, canon_identity}
+use compiler_plan/source.{SourcePlan, canon, canon_identity}
 use check/cx.{ModExports, Cx, cx_new}
 use check/checker.{check_module, check_module_headers, check_module_bodies, check_companion_module, ModuleHeaders, exports_of, exported_impl}
 use check/identity
@@ -768,8 +768,35 @@ pub(pkg) fn load_entries_snapshots(
   previous: ParseMemo,
   snapshots: Map[String, lexer.SourceSnapshot]
 ) -> ReusingLoad !Fs !Env !io = {
-  let read = load_source_snapshots(plan.source, entries, over, previous, snapshots)
-  let loaded = LoadResult { ..read.loaded, diags = walk_diags_of(plan) ++ read.loaded.diags }
+  var regular: List[String] = []
+  var companions: List[String] = []
+  for e in entries {
+    if is_companion_file(e) { companions = companions ++ [e] } else { regular = regular ++ [e] }
+  }
+  if len(companions) == 0 {
+    let read = load_source_snapshots(plan.source, entries, over, previous, snapshots)
+    let loaded = LoadResult { ..read.loaded, diags = walk_diags_of(plan) ++ read.loaded.diags }
+    return ReusingLoad { ..read, loaded = loaded }
+  }
+  var seen_reg: Set[String] = set.empty()
+  for r in regular { seen_reg = set.insert(seen_reg, canon_identity(r)) }
+  var unique_comp: List[String] = []
+  var seen_comp: Set[String] = set.empty()
+  for cf in companions {
+    let cid = canon_identity(cf)
+    if set.has(seen_comp, cid) { continue }
+    seen_comp = set.insert(seen_comp, cid)
+    unique_comp = unique_comp ++ [cf]
+    let mf = companion_main_file(cf)
+    let mid = canon_identity(mf)
+    if not set.has(seen_reg, mid) && (io.exists(mf) || map.has(over, mid)) {
+      regular = regular ++ [mf]
+      seen_reg = set.insert(seen_reg, mid)
+    }
+  }
+  let read = load_source_snapshots(plan.source, regular, over, previous, snapshots)
+  let attached = attach_companions(plan.source, read.loaded, unique_comp, over)
+  let loaded = LoadResult { ..attached, diags = walk_diags_of(plan) ++ attached.diags }
   ReusingLoad { ..read, loaded = loaded }
 }
 
@@ -1582,7 +1609,7 @@ fn load_entries_with_companions(
   attach_companions(plan.source, base, companions, over)
 }
 
-fn load_file_with_companions_source(
+pub(pkg) fn load_file_with_companions_source(
   sp: source.SourcePlan,
   file: String,
   over: Map[String, String]
@@ -1851,6 +1878,65 @@ pub(pkg) fn analyze_product(loaded: LoadResult, std: StdCtx, opts: CtOpts, js: J
 ## The cold path remains the production entry. Observation is opt-in and
 ## cannot add diagnostics, change the wire protocol, or turn an error into a
 ## cached success. The caller owns any timing and counter state.
+## Check one attached companion test file against its main module's post-check
+## context and the final regular-module carry. Shared by both the cold batch
+## path (`analyze_companions`) and the incremental LSP session (`driver/incremental`)
+## so the two cannot diverge.
+pub(pkg) fn analyze_companion_step(
+  mf: LoadedModule,
+  comp: LoadedCompanion,
+  main_cx: Cx,
+  main_comptime_ok: Bool,
+  carry: AnalysisCarry,
+  std: StdCtx,
+  opts: CtOpts
+) -> (Option[CheckedMod], List[LocDiag], identity.DeclSpans, Int, Int) !io = {
+  let spans = identity.declaration_spans(comp.m)
+  if len(comp.pdiags) > 0 {
+    var pds: List[LocDiag] = []
+    for d in comp.pdiags { pds = pds ++ [LocDiag { path = comp.path, d = d }] }
+    return (None, pds, spans, 0, 0)
+  }
+  if len(mf.pdiags) > 0 {
+    return (None, [], spans, 0, 0)
+  }
+  let comp_class = mf.class_name ++ "\$test"
+  let comp_input = Cx {
+    ..main_cx,
+    impl_table = carry.impls,
+    identities = carry.identities,
+    src_path = Some(comp.path),
+    site_path = Some(comp.site_path),
+    mod_path = Some(comp.mod_path),
+    line_starts = comp.line_starts,
+    source = comp.text,
+    is_entry_module = false
+  }
+  let (ccx, ctm) = check_companion_module(comp_input, comp.m, carry.exports)
+  var out_diags: List[LocDiag] = []
+  for d in ccx.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
+  var comp_ct = empty_ctout()
+  var ct_runs = 0
+  if len(ccx.diags) == 0 && main_comptime_ok {
+    let scope = ConstScope { path = comp.mod_path, imported = ccx.imported_names,
+      renames = ccx.import_renames }
+    comp_ct = eval_comptime_in(ctm, carry.ct_world, scope, std.fn_decls, std.by_owner,
+      std.impl_fns, std.std_names, ccx.adts, ccx.traits, ccx.impl_table, comp_class, opts)
+    ct_runs = 1
+    for d in comp_ct.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
+  }
+  let checked = CheckedMod {
+    mod_path = comp.mod_path,
+    class_name = comp_class,
+    path = comp.path,
+    m = comp.m,
+    cx = ccx,
+    tm = ctm,
+    ct = comp_ct
+  }
+  (Some(checked), out_diags, spans, 1, ct_runs)
+}
+
 ## Check every attached companion test file after all regular modules have
 ## completed topological analysis, without writing back to `exports`, `impls`,
 ## or `ct_world`. Each checked companion becomes a test-only `CheckedMod`
@@ -1870,44 +1956,19 @@ fn analyze_companions(
     match mf.companion {
       None -> ()
       Some(comp) -> {
-        spans = map.insert(spans, comp.mod_path, identity.declaration_spans(comp.m))
-        if len(comp.pdiags) > 0 {
-          for d in comp.pdiags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
-        } else if len(mf.pdiags) == 0 {
-          match map.get(checked_cx, mf.mod_path) {
-            None -> ()
-            Some(main_cx) -> {
-              let comp_class = mf.class_name ++ "\$test"
-              let comp_input = Cx {
-                ..main_cx,
-                impl_table = carry.impls,
-                identities = carry.identities,
-                src_path = Some(comp.path),
-                site_path = Some(comp.site_path),
-                mod_path = Some(comp.mod_path),
-                line_starts = comp.line_starts,
-                source = comp.text,
-                is_entry_module = false
-              }
-              let (ccx, ctm) = check_companion_module(comp_input, comp.m, carry.exports)
-              for d in ccx.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
-              var comp_ct = empty_ctout()
-              if len(ccx.diags) == 0 && set.has(comptime_ok, mf.mod_path) {
-                let scope = ConstScope { path = comp.mod_path, imported = ccx.imported_names,
-                  renames = ccx.import_renames }
-                comp_ct = eval_comptime_in(ctm, carry.ct_world, scope, std.fn_decls, std.by_owner,
-                  std.impl_fns, std.std_names, ccx.adts, ccx.traits, ccx.impl_table, comp_class, opts)
-                for d in comp_ct.diags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
-              }
-              out_mods = out_mods ++ [CheckedMod {
-                mod_path = comp.mod_path,
-                class_name = comp_class,
-                path = comp.path,
-                m = comp.m,
-                cx = ccx,
-                tm = ctm,
-                ct = comp_ct
-              }]
+        match map.get(checked_cx, mf.mod_path) {
+          None -> {
+            spans = map.insert(spans, comp.mod_path, identity.declaration_spans(comp.m))
+            for d in comp.pdiags { out_diags = out_diags ++ [LocDiag { path = comp.path, d = d }] }
+          }
+          Some(main_cx) -> {
+            let (checked_opt, c_diags, c_spans, _, _) = analyze_companion_step(
+              mf, comp, main_cx, set.has(comptime_ok, mf.mod_path), carry, std, opts)
+            spans = map.insert(spans, comp.mod_path, c_spans)
+            out_diags = out_diags ++ c_diags
+            match checked_opt {
+              Some(cm) -> { out_mods = out_mods ++ [cm] }
+              None -> ()
             }
           }
         }
@@ -2307,6 +2368,37 @@ pub(pkg) fn analyze_standalone_snapshot(
   js: Jsig
 ) -> Program !Fs !Env !io = {
   let text = snapshot.text
+  if is_companion_file(path) {
+    let base = base_name(path)
+    let stem = str.strip_suffix(base, ".test.dawn").unwrap_or(base)
+    let bad = bad_segments(stem)
+    if len(bad) > 0 {
+      return Program { modules = [], diags = [invalid_companion_diag(path, bad[0])],
+        decl_spans = map.empty(), ct_world = std.ct_world }
+    }
+    let main_file = companion_main_file(path)
+    if not io.exists(main_file) {
+      return Program { modules = [], diags = [orphan_companion_diag(path, main_file)],
+        decl_spans = map.empty(), ct_world = std.ct_world }
+    }
+    let dir = match str.last_index_of(path, "/") {
+      Some(i) -> if i == 0 { "/" } else { str.take(path, i) }
+      None -> "."
+    }
+    let no_pkgs: Map[String, source.PkgR] = map.empty()
+    let sp = SourcePlan {
+      target = source.SourceFile(path),
+      project = dir,
+      source_root = dir,
+      pkgs = no_pkgs,
+      java_coords = [],
+      java_coord_origin = map.empty(),
+      diags = []
+    }
+    let over: Map[String, String] = map.insert(map.empty(), canon_identity(path), text)
+    let loaded = load_file_with_companions_source(sp, path, over)
+    return analyze_program(loaded, std, opts, js)
+  }
   let (m, pdiags, marks) = parser.parse_module_snapshot(snapshot)
   var diags: List[LocDiag] = []
   match entry_name_of(path) {

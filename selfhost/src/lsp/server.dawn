@@ -28,6 +28,7 @@ use driver/analyze.{
   rendered_diags,
   analyze_standalone_snapshot, standalone_entry, project_plan,
   project_module_path, project_files_now, workspace_walk_diags,
+  is_companion_file,
   ParseMemo, no_parses, load_entries_reusing, load_entries_snapshots, use_candidates
 }
 use compiler_plan/source
@@ -653,12 +654,46 @@ fn checked_entries(paths: Map[String, String], prog: Program) -> Map[String, Str
   out
 }
 
+## Pure path mapping between a sibling companion test file (`foo.test.dawn`)
+## and its main module (`foo.dawn`), without reading any manifest
+## (docs/companion-test-file-design.md §4.4).
+fn companion_main_path(path: String) -> Option[String] =
+  match str.strip_suffix(path, ".test.dawn") {
+    Some(stem) -> Some(stem ++ ".dawn")
+    None -> None
+  }
+
+fn main_companion_path(path: String) -> Option[String] =
+  if str.ends_with(path, ".test.dawn") {
+    None
+  } else {
+    match str.strip_suffix(path, ".dawn") {
+      Some(stem) -> Some(stem ++ ".test.dawn")
+      None -> None
+    }
+  }
+
+## Legal module path for a workspace member: ordinary `foo.dawn` -> `foo`,
+## sibling companion `foo.test.dawn` -> `foo$test` (when `foo.dawn` has a
+## legal module path inside `plan`). Multi-segment names such as `a.b.test.dawn`
+## return None and are diagnosed on the standalone companion path.
+fn workspace_member_path(plan: ProjectPlan, path: String) -> Option[String] !Fs !Env =
+  match companion_main_path(path) {
+    Some(main_path) ->
+      match project_module_path(plan, main_path) {
+        Some(mp) -> Some(mp ++ "\$test")
+        None -> None
+      }
+    None -> project_module_path(plan, path)
+  }
+
 ## Every export surface in the program, std's and each module's own, before
 ## anyone's visibility is applied. A request that reads many modules builds it
 ## once (docs/lsp-references-design.md §R2).
 fn program_exports(st: LspState, prog: Program) -> Map[String, ModExports] = {
   var env = st.std.exports
   for cm in prog.modules {
+    if str.ends_with(cm.mod_path, "\$test") { continue }
     env = map.insert(env, cm.mod_path, exports_of(cm.cx, cm.m, cm.mod_path, cm.class_name))
   }
   env
@@ -1977,8 +2012,12 @@ fn project_seeds(plan: ProjectPlan) -> List[String] !Fs !Env = {
   if not io.exists(canon(plan.source.project) ++ "/dawn.toml") { return [] }
   var out: List[String] = []
   for f in project_files_now(plan) {
-    match project_module_path(plan, f) {
-      Some(_) -> { out = out ++ [f] }
+    match workspace_member_path(plan, f) {
+      Some(_) ->
+        match companion_main_path(f) {
+          Some(main_path) -> if io.exists(main_path) { out = out ++ [f] }
+          None -> { out = out ++ [f] }
+        }
       None -> ()
     }
   }
@@ -2019,7 +2058,13 @@ fn refs_world(st: LspState, ws: Workspace, verify: Bool) -> Option[RefsWorld] !F
       let cache = incremental.limit_results(w0.cache, result_limit(st, ReferencesResults(key)))
       let checked = incremental.analyze(cache, read.loaded)
       var texts: Map[String, String] = map.empty()
-      for lm in read.loaded.modules { texts = map.insert(texts, lm.mod_path, lm.text) }
+      for lm in read.loaded.modules {
+        texts = map.insert(texts, lm.mod_path, lm.text)
+        match lm.companion {
+          Some(comp) -> { texts = map.insert(texts, comp.mod_path, comp.text) }
+          None -> ()
+        }
+      }
       # an index entry lives exactly as long as the step it was read from
       var refs: Map[String, ModRefs] = map.empty()
       for pr in map.entries(w0.refs) {
@@ -2140,7 +2185,7 @@ fn workspace_inputs(
       }
     }
     entries = entries ++ [path]
-    let entry = project_module_path(plan, path).expect("valid workspace member")
+    let entry = workspace_member_path(plan, path).expect("valid workspace member")
     entry_by_uri = map.insert(entry_by_uri, uri, entry)
   }
   if set.is_empty(conflicts) {
@@ -2510,6 +2555,16 @@ fn standalone_snapshot_analysis(st: LspState, uri: String, source_path: String, 
   analyze_standalone_snapshot(source_path, snapshot, st.std, opts, lease.jsig)
 }
 
+fn standalone_doc_entry(source_path: String, prog: Program) -> String =
+  if is_companion_file(source_path) {
+    match list.find(prog.modules, cm => str.ends_with(cm.mod_path, "\$test")) {
+      Some(cm) -> cm.mod_path
+      None -> standalone_entry(prog)
+    }
+  } else {
+    standalone_entry(prog)
+  }
+
 fn standalone_doc(
   st: LspState,
   uri: String,
@@ -2533,7 +2588,7 @@ fn standalone_doc(
     text = text,
     view = snapshot.view,
     ls = snapshot.line_starts,
-    analysis = Standalone(prog, standalone_entry(prog), modules)
+    analysis = Standalone(prog, standalone_doc_entry(source_path, prog), modules)
   }
 }
 
@@ -2571,7 +2626,7 @@ fn open_new_doc(st0: LspState, uri: String, text: String, version: Int) -> LspSt
     Some(path) -> {
       let canonical_path = canon_identity(path)
       let plan = project_plan(source.SourceFile(canonical_path))
-      match project_module_path(plan, canonical_path) {
+      match workspace_member_path(plan, canonical_path) {
         None -> {
           let modules: Option[Map[String, String]] = Some(plan.modules.by_use)
           let d = standalone_doc(
@@ -2656,7 +2711,7 @@ fn update_existing_doc(st0: LspState, old: Doc, text: String, version: Int) -> L
         text = text,
         view = snapshot.view,
         ls = snapshot.line_starts,
-        analysis = Standalone(prog, standalone_entry(prog), modules)
+        analysis = Standalone(prog, standalone_doc_entry(source_path, prog), modules)
       }
       let st = LspState { ..st0, docs = map.insert(st0.docs, old.uri, d) }
       publish_uris(st, set.from([old.uri]))
@@ -4025,7 +4080,11 @@ fn handle_rename(st: LspState, params: Json) -> (Result[Json, String], LspState)
       var over = overlay
       for cm in prog.modules {
         let id = map.get(rs.ident, cm.path).expect("module identity")
-        if map.has(by_path, id) { over = map.insert(over, cm.path, map.get(after_texts, id).expect("edited text")) }
+        if map.has(by_path, id) {
+          let edited = map.get(after_texts, id).expect("edited text")
+          over = map.insert(over, cm.path, edited)
+          over = map.insert(over, id, edited)
+        }
       }
       for pr in map.entries(rs.ws.path_by_uri) {
         let (_, p) = pr
@@ -8466,5 +8525,305 @@ test "module completion offers visible records and sum constructors across same-
         assert oint(big_item, "kind") == 20 && ostr(big_item, "detail") == "Big"
         let cur_rep = handle_completion(st, d7_params(doc, "let g = Cur\n", 11))
         assert not list.contains(ai_labels(cur_rep), "cursor.Cursor")
+      })))
+}
+
+test "companion path mapping functions are pure and deterministic" {
+  assert companion_main_path("/proj/src/foo.test.dawn") == Some("/proj/src/foo.dawn")
+  assert companion_main_path("/proj/src/sub/bar.test.dawn") == Some("/proj/src/sub/bar.dawn")
+  assert companion_main_path("/proj/src/foo.dawn") == None
+  assert companion_main_path("/proj/src/foo.txt") == None
+  assert main_companion_path("/proj/src/foo.dawn") == Some("/proj/src/foo.test.dawn")
+  assert main_companion_path("/proj/src/sub/bar.dawn") == Some("/proj/src/sub/bar.test.dawn")
+  assert main_companion_path("/proj/src/foo.test.dawn") == None
+  assert main_companion_path("/proj/src/foo.txt") == None
+}
+
+test "companion LSP cross-file definition, hover, and isolated completion" {
+  let root = memfs.BASE ++ "/comp_lsp_nav"
+  let foo_path = root ++ "/src/foo.dawn"
+  let comp_path = root ++ "/src/foo.test.dawn"
+  let foo_uri = path_to_uri(foo_path)
+  let comp_uri = path_to_uri(comp_path)
+  let foo_text =
+    "use std/str\n" ++
+    "## Private magic constant.\n" ++
+    "const SECRET: Int = 20\n" ++
+    "## Internal record behind Token.\n" ++
+    "type Hidden = { val: Int }\n" ++
+    "## Opaque token wrapper.\n" ++
+    "pub opaque type Token = Hidden\n" ++
+    "## Private helper docstring.\n" ++
+    "fn secret_fn(x: Int) -> Int = x + SECRET\n" ++
+    "fn make_tok(n: Int) -> Token = Hidden { val = n }\n" ++
+    "pub fn work() -> Int = {\n" ++
+    "  let bytes = 1\n" ++
+    "  secret_fn(bytes) + len(str.trim(\" hi \"))\n" ++
+    "}\n"
+  let comp_text =
+    "use std/bytes\n" ++
+    "fn check_all() -> Int = {\n" ++
+    "  let t: Token = make_tok(7)\n" ++
+    "  let u: Hidden = t\n" ++
+    "  let h = Hidden { val = SECRET }\n" ++
+    "  let n = secret_fn(u.val) + h.val + len(bytes.utf8(\"ok\"))\n" ++
+    "  n\n" ++
+    "}\n" ++
+    "test \"comp\" {\n" ++
+    "  assert check_all() > 0 && work() > 0\n" ++
+    "}\n"
+  let pos_of = (doc: Doc, needle: String, delta: Int) => {
+    let off = str.index_of(doc.text, needle).expect("needle " ++ needle) + delta
+    let (line, ch) = lsp_position(doc.view, doc.ls, off)
+    jobj([
+      ("textDocument", jobj([("uri", JStr(doc.uri))])),
+      ("position", jobj([("line", JInt(line)), ("character", JInt(ch))]))
+    ])
+  }
+  var files = fsmem.mem_std(memfs.BASE)
+  files = memfs.put(files, root ++ "/dawn.toml", "schema = 1\nname = \"comp_lsp\"\n")
+  files = memfs.put(files, foo_path, foo_text)
+  files = memfs.put(files, comp_path, comp_text)
+  let _ = memfs.with_fs(files, () => io.with_proc_real(() =>
+      envmem.with_env_table(memfs.BASE, [], () => {
+        let std = match load_std(fsmem.mem_std_dir(memfs.BASE)) {
+          Ok(s) -> s
+          Err(e) -> panic(std_load_error_text(e))
+        }
+        let plan = project_plan(source.SourceFile(comp_path))
+        assert workspace_member_path(plan, foo_path) == Some("foo")
+        assert workspace_member_path(plan, comp_path) == Some("foo\$test")
+        assert workspace_member_path(plan, root ++ "/src/a.b.test.dawn") == None
+        let identity = workspace_identity(plan)
+        let foo_doc = Doc {
+          uri = foo_uri, version = 1, path = Some(foo_path), canonical_path = Some(foo_path),
+          text = foo_text, view = view_of(foo_text), ls = line_starts_of(foo_text),
+          analysis = WorkspaceMember(identity)
+        }
+        let comp_doc = Doc {
+          uri = comp_uri, version = 1, path = Some(comp_path), canonical_path = Some(comp_path),
+          text = comp_text, view = view_of(comp_text), ls = line_starts_of(comp_text),
+          analysis = WorkspaceMember(identity)
+        }
+        let base = def_probe_state(std)
+        let docs0 = map.insert(map.insert(base.docs, foo_uri, foo_doc), comp_uri, comp_doc)
+        let st0 = LspState { ..base, docs = docs0 }
+        let lease = jsig_refused_lease()
+        let paths0 = map.insert(map.insert(map.empty(), foo_uri, foo_path), comp_uri, comp_path)
+        let ws_empty = Workspace {
+          plan = plan, path_by_uri = paths0,
+          prog = None, entry_by_uri = map.empty(), lease = lease,
+          cache = incremental.new(std, ct_default(), lease.jsig, 128),
+          analysis_stats = None, parses = no_parses(), diag_by_uri = map.empty(),
+          refresh_problem = None, world = None
+        }
+        let ws1 = rebuild_workspace(st0, ws_empty)
+        let st1 = LspState { ..st0, workspaces = map.insert(st0.workspaces, identity.lookup_key, Ready(ws1)) }
+        assert diagnostics_for_uri(st1, foo_uri) == []
+        assert diagnostics_for_uri(st1, comp_uri) == []
+
+        let def_uri = (reply: Json) => match reply {
+          JArr(locs) -> if len(locs) > 0 { ostr(locs[0], "uri") } else { "" }
+          _ -> ""
+        }
+        assert def_uri(handle_definition(st1, pos_of(comp_doc, "secret_fn(u.val)", 1))) == foo_uri
+        assert def_uri(handle_definition(st1, pos_of(comp_doc, "SECRET", 1))) == foo_uri
+        assert def_uri(handle_definition(st1, pos_of(comp_doc, "Hidden { val", 1))) == foo_uri
+        assert def_uri(handle_definition(st1, pos_of(comp_doc, "Token =", 1))) == foo_uri
+        assert def_uri(handle_definition(st1, pos_of(comp_doc, "u.val", 3))) == foo_uri
+
+        let (hov_fn, st1b) = handle_hover(st1, pos_of(comp_doc, "secret_fn(u.val)", 1))
+        let hov_fn_txt = ostr(get_or_null(hov_fn, "contents"), "value")
+        assert str.contains(hov_fn_txt, "fn secret_fn") && str.contains(hov_fn_txt, "Private helper docstring.")
+        let (hov_tok, st1c) = handle_hover(st1b, pos_of(comp_doc, "Token =", 1))
+        let hov_tok_txt = ostr(get_or_null(hov_tok, "contents"), "value")
+        assert str.contains(hov_tok_txt, "Token") && str.contains(hov_tok_txt, "Opaque token wrapper.")
+
+        let bare_rep = handle_completion(st1c, pos_of(comp_doc, "  n\n", 2))
+        let bare_ls = ai_labels(bare_rep)
+        assert list.contains(bare_ls, "secret_fn")
+        assert list.contains(bare_ls, "Hidden")
+        assert list.contains(bare_ls, "Token")
+        assert list.contains(bare_ls, "SECRET")
+        let dot_rec = handle_completion(st1c, pos_of(comp_doc, "u.val", 2))
+        assert list.contains(ai_labels(dot_rec), "val")
+
+        let comp_str_text = comp_text ++ "fn probe_iso() -> Unit = {\n  str.\n}\n"
+        let comp_str_doc = Doc {
+          ..comp_doc, version = 2, text = comp_str_text,
+          view = view_of(comp_str_text), ls = line_starts_of(comp_str_text)
+        }
+        let st_iso0 = LspState { ..st1c, docs = map.insert(st1c.docs, comp_uri, comp_str_doc) }
+        let ws_iso = rebuild_workspace(st_iso0, ws1)
+        let st_iso = LspState { ..st_iso0, workspaces = map.insert(st_iso0.workspaces, identity.lookup_key, Ready(ws_iso)) }
+        let str_dot_rep = handle_completion(st_iso, pos_of(comp_str_doc, "  str.\n", 6))
+        assert not list.contains(ai_labels(str_dot_rep), "trim")
+      })))
+}
+
+test "companion LSP references, rename, incremental reuse, and M9 invalidation" {
+  let root = memfs.BASE ++ "/comp_lsp_m9"
+  let foo_path = root ++ "/src/foo.dawn"
+  let comp_path = root ++ "/src/foo.test.dawn"
+  let foo_uri = path_to_uri(foo_path)
+  let comp_uri = path_to_uri(comp_path)
+  let foo_text =
+    "const SECRET: Int = 20\n" ++
+    "fn secret_fn(x: Int) -> Int = x + SECRET\n" ++
+    "pub fn work() -> Int = {\n" ++
+    "  let bytes = 1\n" ++
+    "  secret_fn(bytes)\n" ++
+    "}\n"
+  let comp_text =
+    "use std/bytes\n" ++
+    "test \"comp\" {\n" ++
+    "  assert secret_fn(len(bytes.utf8(\"ok\"))) == 22\n" ++
+    "}\n"
+  let pos_of = (doc: Doc, needle: String, delta: Int) => {
+    let off = str.index_of(doc.text, needle).expect("needle " ++ needle) + delta
+    let (line, ch) = lsp_position(doc.view, doc.ls, off)
+    jobj([("line", JInt(line)), ("character", JInt(ch))])
+  }
+  var files = fsmem.mem_std(memfs.BASE)
+  files = memfs.put(files, root ++ "/dawn.toml", "schema = 1\nname = \"comp_m9\"\n")
+  files = memfs.put(files, foo_path, foo_text)
+  files = memfs.put(files, comp_path, comp_text)
+  let _ = memfs.with_fs(files, () => io.with_proc_real(() =>
+      envmem.with_env_table(memfs.BASE, [], () => {
+        let std = match load_std(fsmem.mem_std_dir(memfs.BASE)) {
+          Ok(s) -> s
+          Err(e) -> panic(std_load_error_text(e))
+        }
+        let plan = project_plan(source.SourceFile(foo_path))
+        let identity = workspace_identity(plan)
+        let foo_doc = Doc {
+          uri = foo_uri, version = 1, path = Some(foo_path), canonical_path = Some(foo_path),
+          text = foo_text, view = view_of(foo_text), ls = line_starts_of(foo_text),
+          analysis = WorkspaceMember(identity)
+        }
+        let base = def_probe_state(std)
+        let lease = jsig_refused_lease()
+        # 1. References & rename from foo.dawn find and update closed foo.test.dawn on disk.
+        let st_closed0 = LspState { ..base, docs = map.insert(base.docs, foo_uri, foo_doc) }
+        let ws_closed0 = Workspace {
+          plan = plan, path_by_uri = map.insert(map.empty(), foo_uri, foo_path),
+          prog = None, entry_by_uri = map.empty(), lease = lease,
+          cache = incremental.new(std, ct_default(), lease.jsig, 128),
+          analysis_stats = None, parses = no_parses(), diag_by_uri = map.empty(),
+          refresh_problem = None, world = None
+        }
+        let ws_closed = rebuild_workspace(st_closed0, ws_closed0)
+        let st_closed = LspState {
+          ..st_closed0, workspaces = map.insert(st_closed0.workspaces, identity.lookup_key, Ready(ws_closed))
+        }
+        let ref_params = jobj([
+          ("textDocument", jobj([("uri", JStr(foo_uri))])),
+          ("position", pos_of(foo_doc, "fn secret_fn", 4)),
+          ("context", jobj([("includeDeclaration", JBool(true))]))
+        ])
+        let (refs_json, st_ref) = handle_references(st_closed, ref_params)
+        var ref_uris: List[String] = []
+        match refs_json {
+          JArr(locs) -> { for l in locs { ref_uris = ref_uris ++ [ostr(l, "uri")] } }
+          _ -> { assert false }
+        }
+        assert list.contains(ref_uris, foo_uri) && list.contains(ref_uris, comp_uri)
+        let ren_params = jobj([
+          ("textDocument", jobj([("uri", JStr(foo_uri))])),
+          ("position", pos_of(foo_doc, "fn secret_fn", 4)),
+          ("newName", JStr("hidden_add"))
+        ])
+        let (ren_res, _) = handle_rename(st_ref, ren_params)
+        match ren_res {
+          Ok(we) -> {
+            let changes = get_or_null(we, "changes")
+            match oget(changes, foo_uri) { Some(JArr(es)) -> { assert len(es) >= 2 }, _ -> { assert false } }
+            match oget(changes, comp_uri) { Some(JArr(es)) -> { assert len(es) == 1 }, _ -> { assert false } }
+          }
+          Err(why) -> panic("companion rename failed: " ++ why)
+        }
+
+        # 2. Both open: editing foo.test.dawn reuses foo.dawn without re-checking main!
+        let comp_doc = Doc {
+          uri = comp_uri, version = 1, path = Some(comp_path), canonical_path = Some(comp_path),
+          text = comp_text, view = view_of(comp_text), ls = line_starts_of(comp_text),
+          analysis = WorkspaceMember(identity)
+        }
+        let docs_both = map.insert(map.insert(base.docs, foo_uri, foo_doc), comp_uri, comp_doc)
+        let st1_0 = LspState { ..base, docs = docs_both }
+        let paths_both = map.insert(map.insert(map.empty(), foo_uri, foo_path), comp_uri, comp_path)
+        let ws1 = rebuild_workspace(st1_0, Workspace {
+          ..ws_closed0, path_by_uri = paths_both
+        })
+        let comp_doc2 = revised_doc(comp_doc, comp_text ++ "# harmless edit\n", 2)
+        let st2_0 = LspState { ..st1_0, docs = map.insert(docs_both, comp_uri, comp_doc2) }
+        let ws2 = rebuild_workspace(st2_0, ws1)
+        let stats2 = ws2.analysis_stats.expect("incremental stats after companion edit")
+        assert stats2.reused_modules == 1 && stats2.checked_modules == 1
+        let st2 = LspState { ..st2_0, workspaces = map.insert(st2_0.workspaces, identity.lookup_key, Ready(ws2)) }
+        assert diagnostics_for_uri(st2, comp_uri) == []
+
+        # 3. M9 invalidation: editing foo.dawn private signature (public exports unchanged!)
+        #    MUST invalidate foo.test.dawn's companion cache and report the breakage diagnostic!
+        let foo_broken =
+          "const SECRET: Int = 20\n" ++
+          "fn secret_fn(x: String) -> Int = len(x) + SECRET\n" ++
+          "pub fn work() -> Int = {\n" ++
+          "  let bytes = 1\n" ++
+          "  secret_fn(\"a\") + bytes\n" ++
+          "}\n"
+        let foo_doc2 = revised_doc(foo_doc, foo_broken, 2)
+        let st3_0 = LspState { ..st2, docs = map.insert(st2.docs, foo_uri, foo_doc2) }
+        let ws3 = rebuild_workspace(st3_0, ws2)
+        let st3 = LspState { ..st3_0, workspaces = map.insert(st3_0.workspaces, identity.lookup_key, Ready(ws3)) }
+        assert diagnostics_for_uri(st3, foo_uri) == []
+        assert len(diagnostics_for_uri(st3, comp_uri)) > 0
+      })))
+}
+
+test "companion LSP reports orphan and multi-segment companion diagnostics" {
+  let root = memfs.BASE ++ "/comp_lsp_orphan"
+  let orphan_path = root ++ "/src/orphan.test.dawn"
+  let multi_path = root ++ "/src/a.b.test.dawn"
+  let orphan_uri = path_to_uri(orphan_path)
+  let multi_uri = path_to_uri(multi_path)
+  let src = "test \"x\" { assert true }\n"
+  var files = fsmem.mem_std(memfs.BASE)
+  files = memfs.put(files, root ++ "/dawn.toml", "schema = 1\nname = \"comp_orphan\"\n")
+  files = memfs.put(files, orphan_path, src)
+  files = memfs.put(files, multi_path, src)
+  let _ = memfs.with_fs(files, () => io.with_proc_real(() =>
+      envmem.with_env_table(memfs.BASE, [], () => {
+        let std = match load_std(fsmem.mem_std_dir(memfs.BASE)) {
+          Ok(s) -> s
+          Err(e) -> panic(std_load_error_text(e))
+        }
+        let plan = project_plan(source.SourceFile(orphan_path))
+        let identity = workspace_identity(plan)
+        let orp_doc = Doc {
+          uri = orphan_uri, version = 1, path = Some(orphan_path), canonical_path = Some(orphan_path),
+          text = src, view = view_of(src), ls = line_starts_of(src),
+          analysis = WorkspaceMember(identity)
+        }
+        let base = def_probe_state(std)
+        let st0 = LspState { ..base, docs = map.insert(base.docs, orphan_uri, orp_doc) }
+        let lease = jsig_refused_lease()
+        let ws0 = Workspace {
+          plan = plan, path_by_uri = map.insert(map.empty(), orphan_uri, orphan_path),
+          prog = None, entry_by_uri = map.empty(), lease = lease,
+          cache = incremental.new(std, ct_default(), lease.jsig, 128),
+          analysis_stats = None, parses = no_parses(), diag_by_uri = map.empty(),
+          refresh_problem = None, world = None
+        }
+        let ws1 = rebuild_workspace(st0, ws0)
+        let st1 = LspState { ..st0, workspaces = map.insert(st0.workspaces, identity.lookup_key, Ready(ws1)) }
+        let orp_ds = diagnostics_for_uri(st1, orphan_uri)
+        assert len(orp_ds) > 0 && str.contains(ostr(orp_ds[0], "message"), "orphan companion test file")
+
+        # Multi-segment companion falls to standalone_doc and publishes invalid segment diagnostic.
+        let m_doc = standalone_doc(base, multi_uri, Some(multi_path), Some(multi_path), src, 1, None)
+        let st2 = LspState { ..base, docs = map.insert(base.docs, multi_uri, m_doc) }
+        let m_ds = diagnostics_for_uri(st2, multi_uri)
+        assert len(m_ds) > 0 && str.contains(ostr(m_ds[0], "message"), "is not a valid companion test file name segment")
       })))
 }

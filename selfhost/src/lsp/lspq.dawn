@@ -1037,7 +1037,9 @@ pub(pkg) fn sig_by_owner(qc: QCx, owner: Option[String], name: String, trait_id:
   match owner {
     None -> sig_of(qc, name)
     Some(o) -> {
-      if o == qc.entry.class_name { return map.get(qc.entry.cx.fns, name) }
+      if o == qc.entry.class_name || qc.entry.class_name == o ++ "\$test" {
+        return map.get(qc.entry.cx.fns, name)
+      }
       for pr in map.entries(qc.exports_env) {
         let (_, exp) = pr
         if exp.class_name == o {
@@ -1378,7 +1380,11 @@ fn scope_doc_site(qc: QCx, label: String, kind: Int) -> Option[DocSite] = {
   }
   match map.get(qc.entry.cx.imported_names, label) {
     Some(mp) -> member_doc_site(qc, mp, unwrap_or(map.get(qc.entry.cx.import_renames, label), label))
-    None -> None
+    None ->
+      match str.strip_suffix(qc.entry.mod_path, "\$test") {
+        Some(mp) -> member_doc_site(qc, mp, label)
+        None -> None
+      }
   }
 }
 
@@ -3092,6 +3098,12 @@ fn offer_range(qc: QCx, q: Q, from: Expr, to: Expr, tfrom: TExpr, tto: TExpr) ->
 
 # ---- operators (docs/lsp-hover-design.md §O1) ----
 
+fn peel_opaque_ty(t: Ty) -> Ty =
+  match t {
+    TyOpaque(_, _, _, _, tgt, _, _, _) -> peel_opaque_ty(tgt)
+    _ -> t
+  }
+
 fn head_name_of(qc: QCx, t: Ty) -> Option[String] =
   match t {
     TyAdt(aid, _, _, _) -> Some(adt_of(qc.entry.cx.adts, aid).name)
@@ -3518,7 +3530,8 @@ fn walk_e(qc: QCx, q0: Q, pe: Expr, te: Option[TExpr]) -> Q = {
       match te {
         Some(XField(tt, fi, _, _, _)) -> {
           q = walk_e(qc, q, target, Some(tt))
-          match tex_ty(tt) {
+          let rec_ty = peel_opaque_ty(tex_ty(tt))
+          match rec_ty {
             TyAdt(aid, _, _, _) -> {
               let a = adt_of(qc.entry.cx.adts, aid)
               if a.is_record && len(a.ctors) > 0 {
