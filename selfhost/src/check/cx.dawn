@@ -1403,7 +1403,10 @@ pub(pkg) fn local_value_candidates(cx: Cx, include_constants: Bool) -> List[Stri
 }
 
 pub(pkg) fn constant_visible(cx: Cx, name: String) -> Bool =
-  match cx.const_cutoff { None -> true, Some(cutoff) -> set.has(cutoff, name) }
+  match cx.const_cutoff {
+    None -> true
+    Some(cutoff) -> set.has(cutoff, name) || map.has(cx.imported_names, name)
+  }
 
 fn is_upper_name(s: String) -> Bool = {
   for c in code_points(s) {

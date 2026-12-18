@@ -40,7 +40,8 @@ use driver/stdlib.{
 }
 use driver/analyze.{
   CheckedMod, LocDiag, LoadResult, Program, ProjectPlan,
-  load_file, load_target, load_planned, project_plan_for_load, std_dir_target,
+  load_file, load_target, load_planned, load_closure_with_companions, is_companion_file,
+  project_plan_for_load, std_dir_target,
   analyze_program, analyze_product, rendered_diags, dawn_files_under, planner_diags, own_module_paths,
   std_imports, union_imports
 }
@@ -287,10 +288,11 @@ fn collect_program(
   opts: CtOpts,
   closure: Bool,
   std_tests: Bool,
-  dependency_tests: Bool = false
+  dependency_tests: Bool = false,
+  include_companions: Bool = false
 ) -> (List[(String, Bytes)], String, List[(String, String, List[String])]) !Fs !Proc !Env !Exit !Console !io = {
   let (classes, entry, tests_info, _) =
-    collect_program_roots(target, std_flag, opts, closure, std_tests, dependency_tests)
+    collect_program_roots(target, std_flag, opts, closure, std_tests, dependency_tests, include_companions)
   (classes, entry, tests_info)
 }
 
@@ -305,10 +307,11 @@ fn collect_program_roots(
   opts: CtOpts,
   closure: Bool,
   std_tests: Bool,
-  dependency_tests: Bool = false
+  dependency_tests: Bool = false,
+  include_companions: Bool = false
 ) -> (List[(String, Bytes)], String, List[(String, String, List[String])], List[(String, String)]) !Fs !Proc !Env !Exit !Console !io = {
   let (classes, entry, tests_info, root_files, _) =
-    collect_program_full(target, std_flag, opts, closure, std_tests, false, dependency_tests)
+    collect_program_full(target, std_flag, opts, closure, std_tests, false, dependency_tests, include_companions)
   (classes, entry, tests_info, root_files)
 }
 
@@ -443,7 +446,8 @@ fn collect_program_full(
   closure: Bool,
   std_tests: Bool,
   mapping: Bool,
-  dependency_tests: Bool = false
+  dependency_tests: Bool = false,
+  include_companions: Bool = false
 ) -> (List[(String, Bytes)], String, List[(String, String, List[String])], List[(String, String)], String) !Fs !Proc !Env !Exit !Console !io = {
   var jmods: List[JModMap] = []
   var root_files: List[(String, String)] = []
@@ -480,9 +484,9 @@ fn collect_program_full(
           if not io.exists(entry_file) {
             cli_error("--closure needs an entry module (expected " ++ entry_file ++ ")")
           }
-          load_file(entry_file)
+          if include_companions { load_closure_with_companions(entry_file) } else { load_file(entry_file) }
         } else {
-          load_target(std, target)
+          load_target(std, target, include_companions)
         }
       for lm in loaded.modules {
         match lm.pkg {
@@ -1495,7 +1499,16 @@ fn run_test(rest0: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
     "usage: dawn test [--cp jars] <file.dawn | project-dir> | dawn test --stdlib",
     (if target != "" { 1 } else { 0 }) + (if std_tests { 1 } else { 0 })
   )
-  let (classes, _, tests_info) = collect_program(target, std_flag, opts, closure2, std_tests, true)
+  let (classes, _, tests_info0) =
+    collect_program(target, std_flag, opts, closure2, std_tests, true, not std_tests)
+  let only_companion = target != "" && not io.is_dir(target) && is_companion_file(target)
+  var tests_info: List[(String, String, List[String])] = []
+  for mi in tests_info0 {
+    let (_, mod_path, _) = mi
+    if not only_companion || str.ends_with(mod_path, "\$test") {
+      tests_info = tests_info ++ [mi]
+    }
+  }
   if len(tests_info) == 0 {
     return cli_error(if std_tests { "${std_choice_text(cli_std_choice(std_flag))} has no test blocks" }
     else { "${target} has no test blocks" })
