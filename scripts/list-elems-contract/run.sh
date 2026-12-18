@@ -2,6 +2,7 @@
 # The list-literal element forms' negative control (spec §4.11).
 #
 #   ./scripts/list-elems-contract/run.sh                  # everything
+#   ./scripts/list-elems-contract/run.sh --dawnc <native dawnc>
 #   ./scripts/list-elems-contract/run.sh --only cond-body-loses-expectation
 #   ./scripts/list-elems-contract/run.sh --record         # re-record matrix.txt
 #
@@ -47,14 +48,10 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/list-elems-contract"
 cases="$here/cases"
-custom_dawn=0
-if [ -n "${DAWN_BIN:-}" ]; then
-  custom_dawn=1
-fi
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
-case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/list-elems-contract.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -65,14 +62,42 @@ fail() {
 
 mode=check
 only=""
+dawnc="${DAWNC_BIN:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --record) mode=record ;;
-    --only) shift; only="${1:-}" ;;
+    --record) mode=record; shift ;;
+    --only)
+      [ $# -ge 2 ] || { echo "usage: run.sh [--record] [--only <mutant>] [--dawnc <native dawnc>]" >&2; exit 2; }
+      only="$2"
+      shift 2
+      ;;
+    --dawnc)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--record] [--only <mutant>] [--dawnc <native dawnc>]" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--record] [--only <mutant>] [--dawnc <native dawnc>]" >&2; exit 2; }
+      shift
+      ;;
     *) fail "unknown argument: $1" ;;
   esac
-  shift
 done
+
+custom_dawn=0
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  custom_dawn=1
+  dawn="$dawnc"
+else
+  if [ -n "${DAWN_BIN:-}" ]; then
+    custom_dawn=1
+  fi
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+  case "$dawn" in /*) ;; *) dawn="$root/$dawn" ;; esac
+fi
 
 if [ -n "${DAWN_LIST_ELEMS_JOBS:-}" ]; then
   case "$DAWN_LIST_ELEMS_JOBS" in
@@ -89,11 +114,13 @@ python3 "$here/matrix.py" --validate "$here/matrix.txt"
 
 dawn_java=
 dawn_jar=
-if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
-  dawn_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")
-  dawn_jar="$root/build/dawn-selfhost.jar"
-else
-  dawn_java=$(command -v java)
+if [ -z "$dawnc" ]; then
+  if [ "$custom_dawn" -eq 0 ] && [ -f "$root/build/dawn-selfhost.jar" ]; then
+    dawn_java=$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")
+    dawn_jar="$root/build/dawn-selfhost.jar"
+  else
+    dawn_java=$(command -v java)
+  fi
 fi
 
 # Keep explicit references to helper scripts and inputs visible here for static
@@ -105,13 +132,15 @@ std_dir="$root/std"
 selfhost_dir="$root/selfhost"
 packages_dir="$root/packages"
 plan_dir="$root/compiler-plan"
+runtime_c_dir="$root/runtime/c"
 observed="$work/observed.txt"
 
 python3 -B - \
   "$cases" "$work" "$observed" "$mode" "$only" \
   "$dawn" "$dawn_java" "$dawn_jar" "$custom_dawn" \
   "$matrix_script" "$matrix_record" "$mutate_script" \
-  "$std_dir" "$selfhost_dir" "$packages_dir" "$plan_dir" <<'PY'
+  "$std_dir" "$selfhost_dir" "$packages_dir" "$plan_dir" \
+  "$dawnc" "$runtime_c_dir" <<'PY'
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
@@ -139,9 +168,12 @@ import sys
     selfhost_dir,
     packages_dir,
     plan_dir,
-) = sys.argv[1:17]
+    dawnc_bin,
+    runtime_c_dir,
+) = sys.argv[1:19]
 
 custom_dawn = custom_dawn_str == "1"
+native_mode = bool(dawnc_bin)
 
 CONTROL = "plain_literal_unmoved"
 
@@ -187,7 +219,39 @@ PROBE_JVM_FLAGS = [
     "-Xss512m",
     "-Xmx2g",
 ]
-VERSION_RE = re.compile(r"^dawn [^\s]", re.MULTILINE)
+VERSION_RE = re.compile(r"^dawnc [^\s]" if native_mode else r"^dawn [^\s]", re.MULTILINE)
+RT_OBJ = str(Path(work) / "dawn_rt_o0.o")
+
+
+def strip_java_deps(manifest: Path) -> None:
+    out: list[str] = []
+    skipping = False
+    for line in manifest.read_text(encoding="utf-8").splitlines(True):
+        s = line.strip()
+        if s.startswith("["):
+            skipping = (s == "[java-deps]")
+        if not skipping:
+            out.append(line)
+    manifest.write_text("".join(out), encoding="utf-8")
+
+
+def precompile_rt() -> None:
+    cc = os.environ.get("CC") or "cc"
+    flags = [
+        "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+        "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+        "-I", runtime_c_dir,
+    ]
+    res = subprocess.run(
+        [cc, *flags, "-c", os.path.join(runtime_c_dir, "dawn_rt.c"), "-o", RT_OBJ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    if res.returncode != 0:
+        sys.stderr.write(res.stdout)
+        fail("could not precompile runtime/c/dawn_rt.c")
 
 
 def fail(msg: str) -> None:
@@ -272,8 +336,9 @@ def eval_check_batch(compiler: str) -> dict[str, bool]:
 def eval_run_case(compiler: str, name: str) -> dict[str, bool]:
     src = os.path.join(cases, f"{name}.dawn")
     expect = Path(cases) / f"{name}.expect"
+    cmd = [compiler, "run", "-O0", "--std", std_dir, src] if native_mode else [compiler, "run", "--std", std_dir, src]
     proc = subprocess.run(
-        [compiler, "run", "--std", std_dir, src],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
@@ -306,35 +371,90 @@ def build_mutant(mutation: str) -> str:
         sys.stderr.write(mut.stdout)
         fail(f"{mutation} mutation failed to apply")
 
-    jar_out = str(mdir / "compiler.jar")
-    if not custom_dawn and dawn_jar:
-        build_cmd = [
-            dawn_java,
-            *BUILD_JVM_FLAGS,
-            "-jar",
-            dawn_jar,
-            "build",
-            str(mdir / "selfhost"),
-            "-o",
-            jar_out,
+    if native_mode:
+        strip_java_deps(mdir / "selfhost/dawn.toml")
+        units_dir = mdir / "units"
+        emit = subprocess.run(
+            [dawnc_bin, "emitc", str(mdir / "selfhost/src/nmain.dawn"), "--split", str(units_dir), "--std", std_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if emit.returncode != 0:
+            tail = "\n".join(emit.stdout.splitlines()[-30:])
+            if tail:
+                sys.stderr.write(tail + "\n")
+            fail(f"{mutation} mutant did not emit C")
+        cc = os.environ.get("CC") or "cc"
+        srcs = sorted(units_dir.glob("tu*.c"))
+        if not srcs:
+            srcs = [units_dir / "main.c"]
+        flags = [
+            "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+            "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+            "-I", str(units_dir), "-I", runtime_c_dir,
         ]
+        driver = str(mdir / "dawn")
+        objdir = mdir / "objs"
+        objdir.mkdir()
+        objs: list[str] = []
+        for idx, src in enumerate(srcs):
+            obj = str(objdir / f"{idx:03d}.o")
+            res = subprocess.run(
+                [cc, *flags, "-c", str(src), "-o", obj],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+            )
+            if res.returncode != 0:
+                sys.stderr.write(res.stdout)
+                fail(f"{mutation} mutant C compile failed")
+            objs.append(obj)
+        objs.append(RT_OBJ)
+        link = subprocess.run(
+            [cc, *flags, "-o", driver, *objs, "-lm"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if link.returncode != 0:
+            sys.stderr.write(link.stdout)
+            fail(f"{mutation} mutant C link failed")
+        shutil.rmtree(units_dir, ignore_errors=True)
+        shutil.rmtree(objdir, ignore_errors=True)
     else:
-        build_cmd = [dawn_bin, "build", str(mdir / "selfhost"), "-o", jar_out]
+        jar_out = str(mdir / "compiler.jar")
+        if not custom_dawn and dawn_jar:
+            build_cmd = [
+                dawn_java,
+                *BUILD_JVM_FLAGS,
+                "-jar",
+                dawn_jar,
+                "build",
+                str(mdir / "selfhost"),
+                "-o",
+                jar_out,
+            ]
+        else:
+            build_cmd = [dawn_bin, "build", str(mdir / "selfhost"), "-o", jar_out]
 
-    bld = subprocess.run(
-        build_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-    )
-    if bld.returncode != 0:
-        tail = "\n".join(bld.stdout.splitlines()[-30:])
-        if tail:
-            sys.stderr.write(tail + "\n")
-        fail(f"{mutation} mutant did not compile")
+        bld = subprocess.run(
+            build_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if bld.returncode != 0:
+            tail = "\n".join(bld.stdout.splitlines()[-30:])
+            if tail:
+                sys.stderr.write(tail + "\n")
+            fail(f"{mutation} mutant did not compile")
 
-    driver = write_driver(mdir / "dawn", jar_out)
+        driver = write_driver(mdir / "dawn", jar_out)
     ver = subprocess.run(
         [driver, "--version"],
         stdout=subprocess.PIPE,
@@ -361,7 +481,10 @@ def main() -> None:
         selected = list(ALL_MUTANTS)
 
     jobs = resolve_jobs()
-    if not custom_dawn and dawn_jar:
+    if native_mode:
+        precompile_rt()
+        baseline_compiler = dawnc_bin
+    elif not custom_dawn and dawn_jar:
         baseline_compiler = write_driver(Path(work) / "baseline-dawn", dawn_jar)
     else:
         baseline_compiler = dawn_bin

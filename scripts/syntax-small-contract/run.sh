@@ -3,6 +3,7 @@
 # singleton/nullary boundary, each held by a compiling production mutant.
 #
 #   ./scripts/syntax-small-contract/run.sh                      # everything
+#   ./scripts/syntax-small-contract/run.sh --dawnc <native dawnc>
 #   ./scripts/syntax-small-contract/run.sh --shard 2/3          # fixtures + a third
 #   ./scripts/syntax-small-contract/run.sh --only <mutant>      # one mutant, no children
 #
@@ -19,7 +20,38 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+passthrough_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "syntax-small-contract: --dawnc requires a path" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "syntax-small-contract: --dawnc requires a path" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      passthrough_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  dawn="$dawnc"
+else
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+fi
 fixture="$root/scripts/grammar-corpus/reject/declaration_recovery_opaque.dawn"
 return_fixture="$root/scripts/grammar-corpus/accept/bare_return_delimiters.dawn"
 builtin_hint_fixture="$root/scripts/checker-corpus/cases/builtin_alias_hint.dawn"
@@ -34,7 +66,7 @@ trap 'rm -rf "$work"' EXIT
 source "$root/scripts/mutant-coverage/shard.sh"
 # shellcheck source=scripts/syntax-pool/phase.sh
 source "$root/scripts/syntax-pool/phase.sh"
-shard_parse "$@"
+shard_parse "${passthrough_args[@]}"
 syntax_phase_parse "${shard_rest[@]}"
 shard_rest=("${syntax_phase_rest[@]}")
 only=
@@ -79,7 +111,7 @@ cmp -s "$work/matrix.executable" "$work/matrix.recorded" || {
 java_bin="${DAWN_SYNTAX_POOL_JAVA:-java}"
 compiler_jvm_opts=(-XX:-UsePerfData -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g)
 use_direct_jar=0
-if [ -z "${DAWN_BIN:-}" ]; then
+if [ -z "$dawnc" ] && [ -z "${DAWN_BIN:-}" ]; then
   if [ -z "${DAWN_SYNTAX_POOL_JAVA:-}" ]; then
     "$dawn" --version > /dev/null
     java_bin="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$dawn")"
@@ -90,7 +122,16 @@ if [ -z "${DAWN_BIN:-}" ]; then
 fi
 
 run_dawn() {
-  if [ "$use_direct_jar" = 1 ]; then
+  if [ -n "$dawnc" ]; then
+    if [ "${DAWN_SYNTAX_POOL_STD_EMBEDDED:-0}" = 1 ]; then
+      (
+        unset DAWN_STD
+        "$dawnc" "$@"
+      )
+    else
+      DAWN_STD="$root/std" "$dawnc" "$@"
+    fi
+  elif [ "$use_direct_jar" = 1 ]; then
     if [ "${DAWN_SYNTAX_POOL_STD_EMBEDDED:-0}" = 1 ]; then
       (
         unset DAWN_STD
@@ -105,7 +146,9 @@ run_dawn() {
 }
 
 run_dawn_with_std() {
-  if [ "$use_direct_jar" = 1 ]; then
+  if [ -n "$dawnc" ]; then
+    DAWN_STD="$root/std" "$dawnc" "$@"
+  elif [ "$use_direct_jar" = 1 ]; then
     DAWN_STD="$root/std" "$java_bin" "${compiler_jvm_opts[@]}" -jar "$root/build/dawn-selfhost.jar" "$@"
   else
     "$dawn" "$@"
@@ -123,8 +166,13 @@ capture_checker_jar() {
   local jar_path=$1
   local fixture_path=$2
   local output_path=$3
-  "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar_path" __check "$fixture_path" | grep '^D' |
-    sed 's|\t[^\t]*/\([^\t/]*\)\t|\t\1\t|' > "$output_path"
+  if [ -n "$dawnc" ]; then
+    DAWN_STD="$root/std" "$jar_path" __check "$fixture_path" | grep '^D' |
+      sed 's|\t[^\t]*/\([^\t/]*\)\t|\t\1\t|' > "$output_path"
+  else
+    "$java_bin" "${compiler_jvm_opts[@]}" -jar "$jar_path" __check "$fixture_path" | grep '^D' |
+      sed 's|\t[^\t]*/\([^\t/]*\)\t|\t\1\t|' > "$output_path"
+  fi
 }
 
 assert_parser_neutral() {
@@ -221,15 +269,100 @@ echo "PASS  builtin alias ownership, uniform hints, and nominal boundaries"
 fi
 if [ "$syntax_phase" = fixtures ]; then exit 0; fi
 
+if [ -n "$dawnc" ]; then
+  rt_dir="$root/runtime/c"
+  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
+    -fno-strict-aliasing -ffp-contract=off -pthread -I "$rt_dir" \
+    -c -o "$work/dawn_rt_o0.o" "$rt_dir/dawn_rt.c"
+fi
+
 new_syntax_mutant() {
   mdir="$work/$1"
   mkdir -p "$mdir"
   cp -R "$root/selfhost" "$mdir/selfhost"
   cp -R "$root/compiler-plan" "$mdir/compiler-plan"
   ln -s "$root/packages" "$mdir/packages"
+  if [ -n "$dawnc" ]; then
+    python3 - "$mdir/selfhost/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+  fi
 }
 
 build_syntax_mutant() {
+  if [ -n "$dawnc" ]; then
+    local c_dir="$mdir/units"
+    local mself="$mdir/selfhost"
+    rm -rf "$c_dir"
+    if ! "$dawnc" emitc "$mself/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
+        > "$mdir/build.out" 2>&1; then
+      cat "$mdir/build.out" >&2
+      fail "$1 mutant did not emit C"
+    fi
+    if ! python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$mdir/dawnc" \
+        >> "$mdir/build.out" 2>&1 <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+units_dir = Path(sys.argv[1])
+rt_dir = Path(sys.argv[2])
+rt_obj = sys.argv[3]
+out_bin = sys.argv[4]
+cc = os.environ.get("CC") or "cc"
+avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+jobs = max(1, min(avail, 4))
+
+srcs = sorted(units_dir.glob("tu*.c"))
+if not srcs:
+    srcs = [units_dir / "main.c"]
+
+flags = [
+    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+    "-I", str(units_dir), "-I", str(rt_dir),
+]
+
+with tempfile.TemporaryDirectory(prefix="dawn-syntax-small-cc-") as objdir:
+    items = [(p.stat().st_size, idx, str(p), os.path.join(objdir, f"{idx:03d}.o"))
+             for idx, p in enumerate(srcs)]
+
+    def compile_one(item):
+        _, _, src, obj = item
+        return subprocess.run([cc] + flags + ["-c", src, "-o", obj]).returncode
+
+    with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as pool:
+        rcs = list(pool.map(compile_one, sorted(items, reverse=True)))
+    for rc in rcs:
+        if rc != 0:
+            sys.exit(rc)
+
+    objs = [obj for _, _, _, obj in sorted(items, key=lambda item: item[1])]
+    objs.append(rt_obj)
+    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
+    sys.exit(link.returncode)
+PY
+    then
+      cat "$mdir/build.out" >&2
+      fail "$1 mutant did not compile"
+    fi
+    rm -rf "$c_dir"
+    return
+  fi
   if ! run_dawn_with_std build "$mdir/selfhost" -o "$mdir/compiler.jar" \
       > "$mdir/build.out" 2>&1; then
     cat "$mdir/build.out" >&2
@@ -239,7 +372,12 @@ build_syntax_mutant() {
 
 expect_owning_test_red() {
   local name=$1 owning_test=$2
-  if run_dawn_with_std test "$mdir/selfhost" > "$mdir/test.out" 2>&1; then
+  local mself="$mdir/selfhost"
+  if [ -n "$dawnc" ]; then
+    if run_dawn_with_std test -O0 "$mself/src/front/parser_test.dawn" > "$mdir/test.out" 2>&1; then
+      fail "$name mutant stayed green"
+    fi
+  elif run_dawn_with_std test "$mself" > "$mdir/test.out" 2>&1; then
     fail "$name mutant stayed green"
   fi
   if ! grep -Fxq "$owning_test" "$mdir/test.out"; then
@@ -271,8 +409,15 @@ run_syntax_mutant() {
 
     restore-parser-builtin-branch)
       build_syntax_mutant "$1"
-      "$java_bin" "${compiler_jvm_opts[@]}" -jar "$mdir/compiler.jar" __parse "$builtin_hint_fixture" \
-        > "$mdir/parser.out"
+      local mutant_bin="$mdir/compiler.jar"
+      if [ -n "$dawnc" ]; then
+        mutant_bin="$mdir/dawnc"
+        DAWN_STD="$root/std" "$mutant_bin" __parse "$builtin_hint_fixture" \
+          > "$mdir/parser.out"
+      else
+        "$java_bin" "${compiler_jvm_opts[@]}" -jar "$mutant_bin" __parse "$builtin_hint_fixture" \
+          > "$mdir/parser.out"
+      fi
       if assert_parser_neutral "$mdir/parser.out" \
           > "$mdir/assert.out" 2>&1; then
         fail "restore-parser-builtin-branch mutant stayed green"
@@ -283,7 +428,7 @@ run_syntax_mutant() {
         cat "$mdir/assert.out" >&2
         fail "restore-parser-builtin-branch mutant missed its owning assertion"
       fi
-      capture_checker_jar "$mdir/compiler.jar" "$builtin_boundary_fixture" \
+      capture_checker_jar "$mutant_bin" "$builtin_boundary_fixture" \
         "$mdir/boundary.out"
       assert_checker_exact "$mdir/boundary.out" "$builtin_boundary_expected" \
         "only singleton nullary builtin constructors get the alias hint" ||
@@ -293,12 +438,14 @@ run_syntax_mutant() {
 
     narrow-checker-builtin-hint)
       build_syntax_mutant "$1"
-      capture_checker_jar "$mdir/compiler.jar" "$builtin_boundary_fixture" \
+      local mutant_bin="$mdir/compiler.jar"
+      if [ -n "$dawnc" ]; then mutant_bin="$mdir/dawnc"; fi
+      capture_checker_jar "$mutant_bin" "$builtin_boundary_fixture" \
         "$mdir/boundary.out"
       assert_checker_exact "$mdir/boundary.out" "$builtin_boundary_expected" \
         "only singleton nullary builtin constructors get the alias hint" ||
         fail "narrow-checker-builtin-hint mutant crossed the boundary assertion"
-      capture_checker_jar "$mdir/compiler.jar" "$builtin_hint_fixture" \
+      capture_checker_jar "$mutant_bin" "$builtin_hint_fixture" \
         "$mdir/hint.out"
       if assert_checker_exact "$mdir/hint.out" "$builtin_hint_expected" \
           "all compiler-owned nongeneric aliases must share the checker hint" \
@@ -316,12 +463,14 @@ run_syntax_mutant() {
 
     drop-builtin-alias-boundary)
       build_syntax_mutant "$1"
-      capture_checker_jar "$mdir/compiler.jar" "$builtin_hint_fixture" \
+      local mutant_bin="$mdir/compiler.jar"
+      if [ -n "$dawnc" ]; then mutant_bin="$mdir/dawnc"; fi
+      capture_checker_jar "$mutant_bin" "$builtin_hint_fixture" \
         "$mdir/hint.out"
       assert_checker_exact "$mdir/hint.out" "$builtin_hint_expected" \
         "all compiler-owned nongeneric aliases must share the checker hint" ||
         fail "drop-builtin-alias-boundary mutant crossed the uniform-hint assertion"
-      capture_checker_jar "$mdir/compiler.jar" "$builtin_boundary_fixture" \
+      capture_checker_jar "$mutant_bin" "$builtin_boundary_fixture" \
         "$mdir/boundary.out"
       if assert_checker_exact "$mdir/boundary.out" "$builtin_boundary_expected" \
           "only singleton nullary builtin constructors get the alias hint" \
@@ -364,6 +513,11 @@ else
   done
   shard_report "${#mutants[@]}"
 
-  "$root/scripts/pattern-or-contract/run.sh" --shard "$shard_index/$shard_total"
-  "$root/scripts/for-pattern-contract/run.sh" --shard "$shard_index/$shard_total"
+  if [ -n "$dawnc" ]; then
+    echo "NOTE  pattern-or-contract skipped under --dawnc (remains on JVM chain)"
+    "$root/scripts/for-pattern-contract/run.sh" --dawnc "$dawnc" --shard "$shard_index/$shard_total"
+  else
+    "$root/scripts/pattern-or-contract/run.sh" --shard "$shard_index/$shard_total"
+    "$root/scripts/for-pattern-contract/run.sh" --shard "$shard_index/$shard_total"
+  fi
 fi

@@ -61,7 +61,12 @@ def detect_probe_jobs():
     return max(1, min(cpus, 4))
 
 
+_NATIVE_MODE = False
+
+
 def java_command(jar, *args):
+    if _NATIVE_MODE:
+        return [str(jar), *args]
     java_bin = os.environ.get("DAWN_JAVA") or "java"
     return [
         java_bin,
@@ -595,10 +600,17 @@ def doc_results(jar):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("usage: probe.py <compiler.jar>", file=sys.stderr)
+    global _NATIVE_MODE
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--native":
+        _NATIVE_MODE = True
+        jar = Path(args[1]).resolve()
+    elif len(args) == 1 and args[0] != "--native":
+        _NATIVE_MODE = False
+        jar = Path(args[0]).resolve()
+    else:
+        print("usage: probe.py [--native] <compiler>", file=sys.stderr)
         return 2
-    jar = Path(sys.argv[1]).resolve()
     jobs = detect_probe_jobs()
     if jobs > 1:
         with ThreadPoolExecutor(max_workers=jobs) as pool:

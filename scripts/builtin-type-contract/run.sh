@@ -5,6 +5,7 @@
 # function-membership check.
 #
 #   ./scripts/builtin-type-contract/run.sh                 # everything
+#   ./scripts/builtin-type-contract/run.sh --dawnc <native dawnc>
 #   ./scripts/builtin-type-contract/run.sh --shard 2/4     # probe + a quarter
 #   ./scripts/builtin-type-contract/run.sh --only <mutant> # one mutant
 #
@@ -23,7 +24,38 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-dawn=${DAWN_BIN:-"$root/bin/dawn"}
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
+cc_bin="${CC:-cc}"
+
+dawnc="${DAWNC_BIN:-}"
+passthrough_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "builtin-type-contract: --dawnc requires a path" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "builtin-type-contract: --dawnc requires a path" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      passthrough_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  dawn="$dawnc"
+else
+  dawn=${DAWN_BIN:-"$root/bin/dawn"}
+fi
 probe="$root/scripts/builtin-type-contract/probe.py"
 matrix="$root/scripts/builtin-type-contract/matrix.txt"
 work=$(mktemp -d "${TMPDIR:-/tmp}/builtin-type-contract.XXXXXX")
@@ -31,7 +63,7 @@ trap 'rm -rf "$work"' EXIT
 
 # shellcheck source=scripts/mutant-coverage/shard.sh
 source "$root/scripts/mutant-coverage/shard.sh"
-shard_parse "$@"
+shard_parse "${passthrough_args[@]}"
 only=
 if [ "${#shard_rest[@]}" -gt 0 ]; then
   case "${shard_rest[0]}" in
@@ -98,9 +130,88 @@ new_mutant() { # name
   ln -s "$root/packages" "$mutant/packages"
 }
 
-build_mutant() { # name
+build_mutant() { # name cc_jobs
   local name="$1"
+  local cc_jobs="${2:-1}"
   local mutant="$work/$name"
+  if [ -n "$dawnc" ]; then
+    local c_dir="$mutant/units"
+    rm -rf "$c_dir"
+    python3 - "$mutant/selfhost/dawn.toml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+skipping = False
+for line in p.read_text(encoding="utf-8").splitlines(True):
+    s = line.strip()
+    if s.startswith("["):
+        skipping = (s == "[java-deps]")
+    if not skipping:
+        out.append(line)
+p.write_text("".join(out), encoding="utf-8")
+PY
+    if ! "$dawnc" emitc "$mutant/selfhost/src/nmain.dawn" --split "$c_dir" --std "$root/std" \
+        > "$mutant/build.out" 2>&1; then
+      cat "$mutant/build.out" >&2
+      fail "$name mutant did not emit C"
+    fi
+    if ! python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$mutant/dawnc" "$cc_jobs" \
+        >> "$mutant/build.out" 2>&1 <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+units_dir = Path(sys.argv[1])
+rt_dir = Path(sys.argv[2])
+rt_obj = sys.argv[3]
+out_bin = sys.argv[4]
+jobs = max(1, int(sys.argv[5]))
+cc = os.environ.get("CC") or "cc"
+
+srcs = sorted(units_dir.glob("tu*.c"))
+if not srcs:
+    srcs = [units_dir / "main.c"]
+
+flags = [
+    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
+    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
+    "-I", str(units_dir), "-I", str(rt_dir),
+]
+
+with tempfile.TemporaryDirectory(prefix="dawn-builtin-type-cc-") as objdir:
+    items = [(p.stat().st_size, idx, str(p), os.path.join(objdir, f"{idx:03d}.o"))
+             for idx, p in enumerate(srcs)]
+
+    def compile_one(item):
+        _, _, src, obj = item
+        return subprocess.run([cc] + flags + ["-c", src, "-o", obj]).returncode
+
+    with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as pool:
+        rcs = list(pool.map(compile_one, sorted(items, reverse=True)))
+    for rc in rcs:
+        if rc != 0:
+            sys.exit(rc)
+
+    objs = [obj for _, _, _, obj in sorted(items, key=lambda item: item[1])]
+    objs.append(rt_obj)
+    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
+    sys.exit(link.returncode)
+PY
+    then
+      cat "$mutant/build.out" >&2
+      fail "$name mutant did not compile"
+    fi
+    rm -rf "$c_dir"
+    if ! "$mutant/dawnc" --version > "$mutant/version.out" 2>&1; then
+      cat "$mutant/version.out" >&2
+      fail "$name mutant dawnc did not answer --version"
+    fi
+    return
+  fi
   if ! "$BUILD_DAWN" build "$mutant/selfhost" -o "$mutant/compiler.jar" \
       > "$mutant/build.out" 2>&1; then
     cat "$mutant/build.out" >&2
@@ -118,7 +229,12 @@ expect_marker() { # name marker probe_jobs
   local marker="$2"
   local probe_jobs="$3"
   local mutant="$work/$name"
-  if DAWN_JAVA="$RUN_JAVA" DAWN_PROBE_JOBS="$probe_jobs" \
+  if [ -n "$dawnc" ]; then
+    if DAWN_PROBE_JOBS="$probe_jobs" \
+        python3 "$probe" --native "$mutant/dawnc" > "$mutant/probe.out" 2>&1; then
+      fail "$name mutant stayed green"
+    fi
+  elif DAWN_JAVA="$RUN_JAVA" DAWN_PROBE_JOBS="$probe_jobs" \
       python3 "$probe" "$mutant/compiler.jar" > "$mutant/probe.out" 2>&1; then
     fail "$name mutant stayed green"
   fi
@@ -196,9 +312,9 @@ run_builtin_mutant() { # name probe_jobs
   marker=$(marker_of "$name") || fail "no assertion for mutant $name"
   new_mutant "$name"
   python3 "$root/scripts/builtin-type-contract/mutate.py" "$name" "$mutant"
-  build_mutant "$name"
+  build_mutant "$name" "$probe_jobs"
   expect_marker "$name" "$marker" "$probe_jobs"
-  rm -rf "$mutant/selfhost" "$mutant/compiler-plan" "$mutant/compiler.jar"
+  rm -rf "$mutant/selfhost" "$mutant/compiler-plan" "$mutant/compiler.jar" "$mutant/dawnc"
 }
 
 # Per-mutant wall clock, when ITEM_TIMES names a file. The round-robin deal in
@@ -241,17 +357,23 @@ JOBS="$(detect_jobs)"
 "$dawn" --version > /dev/null
 BUILD_DAWN="$dawn"
 RUN_JAVA="${DAWN_JAVA:-java}"
-if [ -z "${DAWN_BIN:-}" ]; then
-  HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
-  HEAD_JAR="$root/build/dawn-selfhost.jar"
-  printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
-    "$root/std" "$HEAD_JAVA" "$HEAD_JAR" > "$work/head-cli"
-  chmod +x "$work/head-cli"
-  BUILD_DAWN="$work/head-cli"
-  RUN_JAVA="$HEAD_JAVA"
+if [ -n "$dawnc" ]; then
+  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
+    -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" \
+    -c -o "$work/dawn_rt_o0.o" "$root/runtime/c/dawn_rt.c"
+  DAWN_PROBE_JOBS="$JOBS" python3 "$probe" --native "$dawnc"
+else
+  if [ -z "${DAWN_BIN:-}" ]; then
+    HEAD_JAVA="$(DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
+    HEAD_JAR="$root/build/dawn-selfhost.jar"
+    printf '#!/bin/sh\nDAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"\n' \
+      "$root/std" "$HEAD_JAVA" "$HEAD_JAR" > "$work/head-cli"
+    chmod +x "$work/head-cli"
+    BUILD_DAWN="$work/head-cli"
+    RUN_JAVA="$HEAD_JAVA"
+  fi
+  DAWN_JAVA="$RUN_JAVA" DAWN_PROBE_JOBS="$JOBS" python3 "$probe" "$root/build/dawn-selfhost.jar"
 fi
-
-DAWN_JAVA="$RUN_JAVA" DAWN_PROBE_JOBS="$JOBS" python3 "$probe" "$root/build/dawn-selfhost.jar"
 
 if [ -n "$only" ]; then
   found=0
