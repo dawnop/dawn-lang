@@ -25,7 +25,7 @@ somewhere else, and the run from the repo root is present only as the control.
 Also the #314 negative controls, because the risk of finding std more eagerly
 is handing std identity to a file that is not std.
 
-Usage:  scripts/lsp-std-resolution.py [dawn-launcher]     (default ./bin/dawn)
+Usage:  scripts/lsp-std-resolution.py [--dawnc PATH | dawn-launcher]  (default ./bin/dawn)
 """
 import json
 import os
@@ -37,8 +37,14 @@ import subprocess
 import sys
 import tempfile
 
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from native_driver_contract import verify_native_dawnc
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DAWN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "bin", "dawn")
+DAWN = os.path.join(ROOT, "bin", "dawn")
+IS_NATIVE = False
 
 failures = []
 
@@ -120,11 +126,58 @@ def messages(diags):
     return "; ".join(d["message"].split("\n")[0] for d in (diags or [])[:3])
 
 
+def resolve_driver(argv):
+    dawnc = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--dawnc":
+            if i + 1 >= len(argv):
+                raise ValueError("--dawnc requires a path")
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--dawnc="):
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = arg.split("=", 1)[1]
+            i += 1
+            continue
+        rest = argv[i:]
+        break
+    if dawnc is not None and rest:
+        raise ValueError("cannot combine --dawnc with a positional launcher path")
+    if len(rest) > 1:
+        raise ValueError("expected at most one dawn launcher path")
+    if dawnc is None and not rest:
+        dawnc = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc is not None:
+        resolved, _banner = verify_native_dawnc(dawnc)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        return resolved, True
+    launcher = os.path.abspath(rest[0]) if rest else os.path.join(ROOT, "bin", "dawn")
+    return launcher, False
+
+
 def main():
-    std_file = os.path.join(ROOT, "std", "cursor.dawn")
+    global DAWN, IS_NATIVE
+    try:
+        DAWN, IS_NATIVE = resolve_driver(sys.argv[1:])
+    except ValueError as exc:
+        print("lsp-std-resolution: %s" % exc, file=sys.stderr)
+        return 2
+
+    std_dir = os.path.join(ROOT, "std")
+    std_file = os.path.join(std_dir, "cursor.dawn")
     if not os.path.exists(std_file):
         print("skip: no std/ checkout to resolve against", file=sys.stderr)
         return 0
+
+    base_env = {"DAWN_STD": std_dir} if IS_NATIVE else None
 
     work = tempfile.mkdtemp(prefix="dawn-lsp-std-resolution.")
     try:
@@ -136,7 +189,7 @@ def main():
         above = os.path.dirname(ROOT)
 
         for cwd in (elsewhere, above, work):
-            d = diagnostics(cwd, std_file)
+            d = diagnostics(cwd, std_file, env_overrides=base_env)
             if d is None:
                 bad("std file from cwd %s" % cwd, "no publishDiagnostics")
             elif d:
@@ -147,18 +200,28 @@ def main():
 
         # The control: the configuration that passed before the fix must still
         # pass, or this gate is measuring the wrong thing.
-        d = diagnostics(ROOT, std_file)
+        d = diagnostics(ROOT, std_file, env_overrides=base_env)
         if d:
             bad("std file from the repo root",
                 "%d diagnostic(s): %s" % (len(d), messages(d)))
         else:
             ok("a std file is std when the server runs from the checkout")
 
+        if IS_NATIVE:
+            # Verify --std reaches run_lsp directly even with DAWN_STD unset.
+            d = diagnostics(elsewhere, std_file, args=["--std", std_dir])
+            if d is None or d:
+                bad("--std resolves std with DAWN_STD unset",
+                    "expected 0 diagnostics, got: %s" % messages(d))
+            else:
+                ok("--std resolves std with DAWN_STD unset")
+
         # The escape hatch reaches run_lsp. Pointing --std at a directory that
         # is not a std makes load_std fall back to the embedded copy, and the
         # checkout's own std/cursor.dawn stops being recognised -- which is only
         # observable if the flag was parsed and passed through at all.
-        d = diagnostics(elsewhere, std_file, args=["--std", os.path.join(work, "no-std-here")])
+        d = diagnostics(elsewhere, std_file, args=["--std", os.path.join(work, "no-std-here")],
+                        env_overrides=base_env)
         if not d:
             bad("--std reaches the server",
                 "an explicit --std at a non-std directory changed nothing")
@@ -177,7 +240,7 @@ def main():
         user = os.path.join(work, "user.dawn")
         with open(user, "w") as f:
             f.write("pub fn probe(s: String) -> Int = cursor_start(s)\n")
-        d = diagnostics(elsewhere, user)
+        d = diagnostics(elsewhere, user, env_overrides=base_env)
         if not d or "cursor_start" not in messages(d):
             bad("user code may not call a std-only name",
                 "expected an undefined-function diagnostic, got: %s" % messages(d))
@@ -188,7 +251,7 @@ def main():
         os.makedirs(impostor_dir)
         impostor = os.path.join(impostor_dir, "cursor.dawn")
         shutil.copyfile(std_file, impostor)
-        d = diagnostics(elsewhere, impostor)
+        d = diagnostics(elsewhere, impostor, env_overrides=base_env)
         if not d:
             bad("a project file named src/std/cursor.dawn is not std",
                 "it was accepted as the bundled std/cursor")
@@ -200,9 +263,17 @@ def main():
     if failures:
         print("\nlsp-std-resolution: %d assertion(s) failed" % len(failures), file=sys.stderr)
         return 1
-    subprocess.run([sys.executable, "-B", os.path.join(ROOT, "scripts", "lsp-std-documents.py"), "--mutants", "--server", DAWN, "lsp"], check=True)
+    doc_cmd = [sys.executable, "-B", os.path.join(ROOT, "scripts", "lsp-std-documents.py")]
+    if IS_NATIVE:
+        doc_cmd += ["--server", DAWN, "lsp"]
+        subprocess.run(doc_cmd, check=True)
+        print("SKIP  bin/dawn launcher auto-DAWN_STD and lsp-std-documents --mutants (JVM-only build) under --dawnc")
+    else:
+        doc_cmd += ["--mutants", "--server", DAWN, "lsp"]
+        subprocess.run(doc_cmd, check=True)
     print("\nlsp-std-resolution: OK")
     return 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

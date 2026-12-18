@@ -6,8 +6,8 @@ succeeded. This gate owns the boundary before that: raw header limits,
 Content-Length grammar, fatal desynchronization, and pre-allocation rejection
 on both server backends.
 
-Usage: scripts/lsp-framing.py [server command...]  (default: ./bin/dawn lsp)
-       scripts/lsp-framing.py --self-test
+Usage: scripts/lsp-framing.py [--dawnc PATH | server command...]  (default: ./bin/dawn lsp)
+       scripts/lsp-framing.py --self-test [--dawnc PATH]
 """
 
 import json
@@ -26,6 +26,11 @@ import tempfile
 import termios
 import threading
 import time
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from native_driver_contract import verify_native_dawnc
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -667,7 +672,7 @@ def self_test_histogram():
         raise AssertionError("invalid live histogram was accepted: " + text)
 
 
-def harness_self_tests():
+def harness_self_tests(skip_jvm_fixture=False):
     results = []
     run_check(results, "kernel CPU allowance", lambda: subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parents[1] / "scripts/cpu-limit-test.py")],
@@ -686,16 +691,19 @@ def harness_self_tests():
             run_check(results, "resident memory fixture " + mode, lambda mode=mode, failure=failure:
                       self_test_memory([sys.executable, str(fixture_dir / "memory_fixture.py"), mode],
                                        failure))
-        # Use the launcher's selected JDK, including on a native framing leg.
-        env = dict(os.environ, DAWN_LAUNCHER_PRINT_JAVA="1", DAWN_SEED_CHAIN="jar")
-        for name in ("DAWN_NATIVE_SEED", "DAWN_NATIVE_SEED_LOCK", "DAWN_NATIVE_SEED_TREE"):
-            env.pop(name, None)
-        java = subprocess.check_output([str(ROOT / "bin" / "dawn")],
-                                       env=env, text=True).strip()
-        for mode, failure in (("transient", None), ("retain", "retained memory")):
-            run_check(results, "JVM memory fixture " + mode, lambda mode=mode, failure=failure:
-                      self_test_memory([java, "-Xmx512m", "-XX:+UseParallelGC",
-                                        str(fixture_dir / "MemoryFixture.java"), mode], failure))
+        if skip_jvm_fixture:
+            print("SKIP JVM memory fixture (requires JDK; skipped under --dawnc)")
+        else:
+            # Use the launcher's selected JDK, including on a native framing leg.
+            env = dict(os.environ, DAWN_LAUNCHER_PRINT_JAVA="1", DAWN_SEED_CHAIN="jar")
+            for name in ("DAWN_NATIVE_SEED", "DAWN_NATIVE_SEED_LOCK", "DAWN_NATIVE_SEED_TREE"):
+                env.pop(name, None)
+            java = subprocess.check_output([str(ROOT / "bin" / "dawn")],
+                                           env=env, text=True).strip()
+            for mode, failure in (("transient", None), ("retain", "retained memory")):
+                run_check(results, "JVM memory fixture " + mode, lambda mode=mode, failure=failure:
+                          self_test_memory([java, "-Xmx512m", "-XX:+UseParallelGC",
+                                            str(fixture_dir / "MemoryFixture.java"), mode], failure))
     run_check(results, "cleanup kills child after launcher exits", self_test_orphan_cleanup)
     run_check(results, "response parser accepts exact 8192-byte header", lambda:
               expect_parsed_frames(padded_response(HEADER_MAX_BYTES), [{}]))
@@ -783,9 +791,57 @@ def report_results(results):
     return failures
 
 
+def parse_args(argv):
+    self_test_only = False
+    dawnc = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--self-test" and not rest:
+            self_test_only = True
+            i += 1
+            continue
+        if arg == "--dawnc" and not rest:
+            if i + 1 >= len(argv):
+                raise ValueError("--dawnc requires a path")
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--dawnc=") and not rest:
+            if dawnc is not None:
+                raise ValueError("--dawnc may be given only once")
+            dawnc = arg.split("=", 1)[1]
+            i += 1
+            continue
+        rest = argv[i:]
+        break
+    if dawnc is not None and rest:
+        raise ValueError("cannot combine --dawnc with a positional server command")
+    if self_test_only and rest:
+        raise ValueError("cannot combine --self-test with a positional server command")
+    if dawnc is None and not rest:
+        dawnc = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc is not None:
+        resolved, _banner = verify_native_dawnc(dawnc)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        std_dir = ROOT / "std"
+        if not os.environ.get("DAWN_STD") and std_dir.is_dir():
+            os.environ["DAWN_STD"] = str(std_dir)
+        return self_test_only, [resolved, "lsp"], True
+    return self_test_only, rest or ["./bin/dawn", "lsp"], False
+
+
 def main():
-    self_test_only = sys.argv[1:] == ["--self-test"]
-    harness_results = harness_self_tests()
+    try:
+        self_test_only, cmd, is_native = parse_args(sys.argv[1:])
+    except ValueError as exc:
+        print("lsp-framing: %s" % exc, file=sys.stderr)
+        return 2
+    harness_results = harness_self_tests(skip_jvm_fixture=is_native)
     harness_failures = report_results(harness_results)
     if harness_failures:
         print("FAIL: %d/%d LSP framing harness checks failed" % (
@@ -796,7 +852,6 @@ def main():
     if self_test_only:
         return 0
 
-    cmd = sys.argv[1:] or ["./bin/dawn", "lsp"]
     label = os.environ.get("LSP_FRAMING_LABEL", os.path.basename(cmd[0]))
     results = []
 
