@@ -42,6 +42,7 @@
 - 家族专属真机差分程序：`scripts/tile-gpu-diff/<family>_diff.dawn`
 - 家族专属执行脚本：`scripts/tile-gpu-diff/families/<k>.sh`
 - 家族专属变异体分片：`scripts/tile-golden/mutants/<k>.py`
+- 家族专属核工厂源码（可选 `kernel_source`，L0-b）：未来新家族可在 `families.json` 声明 `"kernel_source": "scripts/tile-golden/families/<k>/kernels.dawn"`（省略时默认历史共享文件 `scripts/tile-golden/kernels.dawn`）。独立核源码自动归属该家族的 `family_hash[k]` 而不进入 `shared_base_tile`，从而新增或修改新家族的核工厂时零触发 `shared_base_hash` 与全部既有家族失效。
 - 家族专属二进制 golden：`scripts/tile-golden/<stem>.tilebc`（以及未来家族目录 `scripts/tile-golden/families/<k>/**` 下除 `*.mlir`、`*.md` 外的全部文件）
 - 家族专属跨家族只读引用（`extra_inputs`）：例如 `f32gemm` 复用 `f16gemm` 的通用 GEMM 变异体（`scripts/tile-golden/mutants/f16gemm.py`），通过 `extra_inputs` 纳入 `family_hash("f32gemm")` 而不产生重复归属。修改 `mutants/f16gemm.py` 会同时使 `f16gemm` 与 `f32gemm` 失效，而修改 `mutants/f32gemm.py` 仅使 `f32gemm` 失效。
 
@@ -110,9 +111,16 @@ scripts/tile-gpu-diff/ledgers/<gpu_name>/<family>.txt
 
 `scripts/tile-gpu-diff/fold_verdict.sh` 与 `scripts/tileinterp-diff/build.py` 同步指向 `scripts/tile-gpu-diff/families/core.sh` 以读取传统 30 组核心家族的数组与 `verdict_families` 定义。
 
+### 4.3 按家族独立核源码分发（L0-b）
+
+为避免 N10 及后续算子向既有单体 `scripts/tile-golden/kernels.dawn` 追加代码而改写 `shared_base_hash`：
+
+- `scripts/tile-golden/run.sh` 通过 `families.json` 按 golden 名称查找所属 `kernel_source`：既有 9 家族仍零改动复用 `$work/clean`（`scripts/tile-golden/kernels.dawn`），声明独立 `scripts/tile-golden/families/<k>/kernels.dawn` 的家族则按需懒编译其独立暂存工程（连同同目录辅助 `.dawn` 模块），并在 `kernel_mutant_project` 中按 `mutate.py` 实际目标路径自动复制与回填变异文件。
+- `scripts/tile-gpu-diff/run.sh` 提供 `prepare_family_proj` 与 `mutate_family_proj` 辅助函数，按 `inputs.py --kernel-source <fam>` 为独立家族编译和变异其专属 `families/<k>/kernels.dawn`，不再复制编译历史万行单体。
+
 ## 5. 自测与失败闭环保证
 
-`python3 -B scripts/tile-gpu-diff/inputs.py --selftest` 在临时 git 仓库中独立验证 8 项必红负控：
+`python3 -B scripts/tile-gpu-diff/inputs.py --selftest` 在临时 git 仓库中独立验证 9 项必红/必绿控制：
 
 1. 篡改 `shared_base` 任一文件，全部家族摘要关联失效。
 2. 篡改单一家族文件，仅该家族摘要变化，其余家族保持不变。
@@ -122,6 +130,7 @@ scripts/tile-gpu-diff/ledgers/<gpu_name>/<family>.txt
 6. 删除某已注册家族的账本文件或最后记录行，`--check-ledgers` 必红。
 7. 篡改账本最后一行 `verdict` 为 `fail` 或非法词，`--check-ledgers` 必红。
 8. 对未声明更高 `arch_floor` 的家族伪造 `skipped:arch_floor@sm_90`，`--check-ledgers` 必红。
+9. 新增独立家族（含 `scripts/tile-golden/families/<k>/kernels.dawn`、`.tilebc`、`.sh` 与 `families.json` 新条目），`shared_base_hash`（三卡）与全部既有 `family_hash` 逐字节不变、`--audit-coverage` 零孤儿零重复、`--changed` 精准仅命中该新家族；随后修改该独立 `kernels.dawn` 亦仅使该新家族失效。
 
 ## 6. H200（`sm_90`）真机增量录账实测验证
 

@@ -249,6 +249,76 @@ TOML
   shared_runtime_ready=1
 }
 
+# Build or refresh a per-family recording project for families declaring their
+# own `kernel_source` under `scripts/tile-golden/families/<k>/kernels.dawn`.
+# Sets `fam_ksrc` and `fam_proj` (for monolithic families, reuses `$asm_proj`).
+prepare_family_proj() { # family
+  local fam="$1"
+  fam_ksrc="$(python3 -B "$here/inputs.py" --kernel-source "$fam" HEAD)"
+  if [ "$fam_ksrc" = "scripts/tile-golden/kernels.dawn" ]; then
+    fam_proj="$asm_proj"
+    cp "$golden/kernels.dawn" "$fam_proj/src/main.dawn"
+    return 0
+  fi
+  fam_proj="$work/proj-fam-$fam"
+  rm -rf "$fam_proj"
+  mkdir -p "$fam_proj/src"
+  cp "$root/$fam_ksrc" "$fam_proj/src/main.dawn"
+  local fdir sib
+  fdir="$(dirname "$root/$fam_ksrc")"
+  for sib in "$fdir"/*.dawn; do
+    [ -f "$sib" ] || continue
+    [ "$(basename "$sib")" = "kernels.dawn" ] && continue
+    cp "$sib" "$fam_proj/src/$(basename "$sib")"
+  done
+  cat > "$fam_proj/dawn.toml" <<TOML
+schema = 1
+name = "tile_family_${fam}"
+
+[deps]
+tileir = "$root/packages/tileir"
+tileref = "$root/packages/tileref"
+TOML
+}
+
+# Apply one kernel mutant to `fam_proj` for family <fam>, supporting both
+# `scripts/tile-golden/kernels.dawn` and `scripts/tile-golden/families/<k>/*.dawn`.
+mutate_family_proj() { # family, mutant, variant-dir
+  local fam="$1" m="$2" variant="$3"
+  prepare_family_proj "$fam"
+  rm -rf "$variant"
+  local rels rel
+  rels="$(python3 -B - "$golden/mutate.py" "$m" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("_tg_mut", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+edits = mod.MUTATIONS.get(sys.argv[2])
+if not edits:
+    raise SystemExit(f"unknown mutation: {sys.argv[2]}")
+seen = []
+for rel, _old, _new in edits:
+    if rel not in seen:
+        seen.append(rel)
+print("\n".join(seen))
+PY
+)" || fail "$fam: failed to resolve mutant $m target paths"
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    mkdir -p "$variant/$(dirname "$rel")"
+    cp "$root/$rel" "$variant/$rel"
+  done <<< "$rels"
+  python3 "$golden/mutate.py" "$m" "$variant"
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if [ "$rel" = "$fam_ksrc" ]; then
+      cp "$variant/$rel" "$fam_proj/src/main.dawn"
+    else
+      cp "$variant/$rel" "$fam_proj/src/$(basename "$rel")"
+    fi
+  done <<< "$rels"
+}
+
 build_native() { # std-dir, bin, program (default vadd_diff.dawn)
   local program="${3:-$here/vadd_diff.dawn}"
   local proj="$2.proj"

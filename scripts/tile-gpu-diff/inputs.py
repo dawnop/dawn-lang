@@ -18,7 +18,7 @@ Run with `--audit-coverage` to prove every tracked file under
 `scripts/tile-golden/` and `scripts/tile-gpu-diff/` has a unique owner,
 `--check-ledgers` to verify per-family ledger files under
 `scripts/tile-gpu-diff/ledgers/<gpu>/`, `--changed` to list stale families,
-or `--selftest` to execute all eight fail-closed negative controls.
+or `--selftest` to execute all nine fail-closed negative controls.
 """
 
 from __future__ import annotations
@@ -197,6 +197,23 @@ def shared_base_hash(
     return h.hexdigest()[:12]
 
 
+DEFAULT_KERNEL_SOURCE = "scripts/tile-golden/kernels.dawn"
+
+
+def family_kernel_source(manifest: dict, family_id: str) -> str:
+    families = manifest["families"]
+    if family_id not in families:
+        raise RuntimeError(f"unknown family {family_id!r}")
+    return families[family_id].get("kernel_source", DEFAULT_KERNEL_SOURCE)
+
+
+def kernel_source_for_stem(manifest: dict, stem: str) -> str:
+    for fam, entry in manifest["families"].items():
+        if stem in entry.get("tilebc_stems", []):
+            return family_kernel_source(manifest, fam)
+    return DEFAULT_KERNEL_SOURCE
+
+
 def _family_file_paths(
     manifest: dict,
     family_id: str,
@@ -207,6 +224,9 @@ def _family_file_paths(
         raise RuntimeError(f"unknown family {family_id!r}")
     entry = families[family_id]
     owned: set[str] = set(entry.get("owns", []))
+    ksrc = entry.get("kernel_source", DEFAULT_KERNEL_SOURCE)
+    if ksrc != DEFAULT_KERNEL_SOURCE:
+        owned.add(ksrc)
     for stem in entry.get("tilebc_stems", []):
         owned.add(f"scripts/tile-golden/{stem}.tilebc")
     for prefix in entry.get("dir_prefixes", []):
@@ -290,6 +310,16 @@ def audit_coverage(rev: str = "HEAD", repo: pathlib.Path = ROOT) -> list[str]:
             if p not in tracked:
                 problems.append(f"family {fam}: owned file missing from git tree: {p}")
             claim(p, f"family:{fam}")
+        ksrc = entry.get("kernel_source", DEFAULT_KERNEL_SOURCE)
+        if ksrc != DEFAULT_KERNEL_SOURCE:
+            if ksrc not in tracked:
+                problems.append(f"family {fam}: kernel_source missing from git tree: {ksrc}")
+            if ksrc in manifest["shared_base_tile"]:
+                problems.append(f"family {fam}: kernel_source {ksrc} must not be in shared_base_tile")
+            in_owns = ksrc in entry.get("owns", [])
+            in_dirs = any(ksrc.startswith(pref) for pref in entry.get("dir_prefixes", []) if pref.endswith("/"))
+            if not in_owns and not in_dirs:
+                claim(ksrc, f"family:{fam}")
         for stem in entry.get("tilebc_stems", []):
             tb = f"scripts/tile-golden/{stem}.tilebc"
             if tb not in tracked:
@@ -790,8 +820,60 @@ def selftest() -> None:
         probs, _ = check_ledgers("HEAD", ["toolchain-sm90.txt"], repo=repo)
         assert any("undeclared skip" in p for p in probs), probs
         print("PASS  selftest-8: undeclared lower-arch skip fails ledger check")
+        reset_base(base_rev)
 
-    print("OK: inputs.py --selftest passed (8/8 fail-closed controls)")
+        # 9. L0-b: add a new standalone family with its own families/<k>/kernels.dawn
+        #    -> shared_base_hash and existing family hashes stay byte-identical,
+        #    coverage has 0 orphans / 0 duplicates, and --changed returns only ["gamma"].
+        gamma_ksrc = "scripts/tile-golden/families/gamma/kernels.dawn"
+        (repo / gamma_ksrc).parent.mkdir(parents=True, exist_ok=True)
+        (repo / gamma_ksrc).write_text("// standalone gamma kernels\n", encoding="utf-8")
+        (repo / "scripts/tile-golden/gamma.tilebc").write_text("bc-gamma", encoding="utf-8")
+        (repo / "scripts/tile-golden/gamma.mlir").write_text("mlir-gamma", encoding="utf-8")
+        (repo / "scripts/tile-gpu-diff/families").mkdir(parents=True, exist_ok=True)
+        (repo / "scripts/tile-gpu-diff/families/gamma.sh").write_text("# gamma\n", encoding="utf-8")
+        (repo / "scripts/tile-gpu-diff/gamma_diff.dawn").write_text("// gamma diff\n", encoding="utf-8")
+        m = load_manifest("HEAD", repo=repo)
+        m["families"]["gamma"] = {
+            "arch_floor": "sm_86",
+            "kernel_source": gamma_ksrc,
+            "owns": [
+                "scripts/tile-gpu-diff/families/gamma.sh",
+                "scripts/tile-gpu-diff/gamma_diff.dawn",
+            ],
+            "tilebc_stems": ["gamma"],
+            "dir_prefixes": [],
+            "extra_inputs": [],
+        }
+        (repo / MANIFEST_REL).write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+        commit_all("add standalone gamma family with own kernel_source")
+        assert shared_base_hash("HEAD", "toolchain.txt", repo=repo) == base_86_0
+        assert shared_base_hash("HEAD", "toolchain-sm90.txt", repo=repo) == base_90_0
+        assert shared_base_hash("HEAD", "toolchain-sm100.txt", repo=repo) == base_100_0
+        assert family_hash("HEAD", "core", repo=repo) == fam_core_0
+        assert family_hash("HEAD", "alpha", repo=repo) == fam_alpha_0
+        assert family_hash("HEAD", "beta", repo=repo) == fam_beta_0
+        assert family_kernel_source(load_manifest("HEAD", repo=repo), "gamma") == gamma_ksrc
+        assert kernel_source_for_stem(load_manifest("HEAD", repo=repo), "gamma") == gamma_ksrc
+        assert kernel_source_for_stem(load_manifest("HEAD", repo=repo), "alpha") == DEFAULT_KERNEL_SOURCE
+        probs = audit_coverage("HEAD", repo=repo)
+        assert not probs, f"selftest-9 coverage failed: {probs}"
+        stale = changed_families("HEAD", "toolchain.txt", repo=repo)
+        assert stale == ["gamma"], f"expected only ['gamma'] stale, got {stale}"
+        # Editing gamma's own kernels.dawn invalidates only gamma, never shared_base or alpha.
+        _write_clean_ledgers(repo)
+        assert changed_families("HEAD", "toolchain.txt", repo=repo) == []
+        fam_gamma_0 = family_hash("HEAD", "gamma", repo=repo)
+        (repo / gamma_ksrc).write_text("// standalone gamma kernels v2\n", encoding="utf-8")
+        commit_all("edit gamma standalone kernels.dawn")
+        assert shared_base_hash("HEAD", "toolchain.txt", repo=repo) == base_86_0
+        assert family_hash("HEAD", "alpha", repo=repo) == fam_alpha_0
+        assert family_hash("HEAD", "gamma", repo=repo) != fam_gamma_0
+        stale2 = changed_families("HEAD", "toolchain.txt", repo=repo)
+        assert stale2 == ["gamma"], f"expected only ['gamma'] stale after edit, got {stale2}"
+        print("PASS  selftest-9: standalone families/<k>/kernels.dawn isolates shared_base and existing families")
+
+    print("OK: inputs.py --selftest passed (9/9 fail-closed controls)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -802,6 +884,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--family", default="")
     parser.add_argument("--list-families", action="store_true")
     parser.add_argument("--arch-floor", default="")
+    parser.add_argument("--kernel-source", default="")
+    parser.add_argument("--kernel-source-for-stem", default="")
     parser.add_argument("--audit-coverage", action="store_true")
     parser.add_argument("--check-ledgers", action="store_true")
     parser.add_argument("--all-cards", action="store_true")
@@ -822,6 +906,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.arch_floor not in manifest["families"]:
             raise SystemExit(f"unknown family: {args.arch_floor}")
         print(manifest["families"][args.arch_floor].get("arch_floor", "sm_86"))
+        return 0
+    if args.kernel_source:
+        manifest = load_manifest(args.rev)
+        print(family_kernel_source(manifest, args.kernel_source))
+        return 0
+    if args.kernel_source_for_stem:
+        manifest = load_manifest(args.rev)
+        print(kernel_source_for_stem(manifest, args.kernel_source_for_stem))
         return 0
     if args.dirty_for:
         dirty = dirty_paths_for(args.dirty_for, toolchain=args.toolchain)
