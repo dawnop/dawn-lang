@@ -1,0 +1,369 @@
+# Streaming Safetensors v1 file reader and writer over std/io !Fs.
+#
+# Model checkpoints frequently span hundreds of megabytes to tens of gigabytes.
+# `open_file` reads only the 8-byte header length prefix and JSON header via
+# `io.file_size` and `io.read_range`, keeping memory overhead proportional to
+# the metadata rather than the weights. Callers then pull full tensors or
+# bounded chunks directly as raw little-endian `Bytes`, ready for zero-boxing
+# upload to a GPU buffer or host processing.
+#
+# Because every host interaction goes through the named `!Fs` effect, this
+# module has zero Python, zero C FFI, and zero `!Gpu` coupling, and can be
+# verified identically on JVM, native, sanitizer builds, and in-memory fake
+# filesystem handlers.
+
+use std/bytes
+use std/io
+use std/io.{Fs, with_fs_real}
+use std/map
+use dtype
+use format.{
+  DEFAULT_MAX_HEADER_BYTES,
+  HEADER_SIZE_BYTES,
+  SafeError,
+  IoFailure,
+  FileTooSmall,
+  TensorNotFound,
+  ChunkOutOfRange,
+  TruncatedRead,
+  TensorInfo,
+  TensorData,
+  SafeHeader,
+  SafeView,
+  error_text,
+  make_error,
+  tensor_byte_len,
+  validate_header_limit,
+  decode_header_len,
+  parse_header_bytes,
+  parse_bytes as format_parse_bytes,
+  parse_bytes_with_limit as format_parse_bytes_with_limit,
+  encode as format_encode
+}
+
+const MAX_SINGLE_READ_BYTES: Int = 2147483647
+
+## Streaming handle to a validated Safetensors v1 file on disk.
+## Holds only the file path, observed file size, and parsed header metadata;
+## tensor payloads remain on disk until requested via `read_tensor_bytes` or
+## `read_tensor_chunk`.
+pub type SafeFile = {
+  path: String,
+  file_size: Int,
+  header: SafeHeader,
+}
+
+fn io_err(fe: ForeignError) -> SafeError =
+  make_error(IoFailure(fe.kind), fe.kind ++ ": " ++ fe.message)
+
+## Open and validate a Safetensors v1 file at `path` with an explicit maximum
+## header byte limit (1 ..= 64 MiB). Reads only the 8-byte prefix and JSON
+## header; never reads tensor payload bytes into memory.
+pub fn open_file_with_limit(
+  path: String,
+  max_header_bytes: Int
+) -> Result[SafeFile, SafeError] !Fs = {
+  match validate_header_limit(max_header_bytes) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  let total_size = match io.file_size(path) {
+    Ok(n) -> n
+    Err(fe) -> { return Err(io_err(fe)) }
+  }
+  if total_size < HEADER_SIZE_BYTES {
+    return Err(make_error(
+      FileTooSmall(total_size),
+      "safetensors file '${path}' is ${total_size} bytes, minimum is 8"
+    ))
+  }
+  let prefix = match io.read_range(path, 0, HEADER_SIZE_BYTES) {
+    Ok(b) -> b
+    Err(fe) -> { return Err(io_err(fe)) }
+  }
+  let hlen = match decode_header_len(prefix, total_size, max_header_bytes) {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  let header_bytes = match io.read_range(path, HEADER_SIZE_BYTES, hlen) {
+    Ok(b) -> b
+    Err(fe) -> { return Err(io_err(fe)) }
+  }
+  if len(header_bytes) != hlen {
+    return Err(make_error(
+      TruncatedRead(hlen, len(header_bytes)),
+      "truncated header read on '${path}': expected ${hlen} bytes, got ${len(header_bytes)}"
+    ))
+  }
+  let data_len = total_size - HEADER_SIZE_BYTES - hlen
+  match parse_header_bytes(header_bytes, data_len) {
+    Ok(header) -> Ok(SafeFile {
+      path = path,
+      file_size = total_size,
+      header = header
+    })
+    Err(e) -> Err(e)
+  }
+}
+
+## Open and validate a Safetensors v1 file at `path` using the default 64 MiB
+## header limit.
+pub fn open_file(path: String) -> Result[SafeFile, SafeError] !Fs =
+  open_file_with_limit(path, DEFAULT_MAX_HEADER_BYTES)
+
+## Parse a complete Safetensors v1 byte buffer in memory with the default
+## 64 MiB header limit.
+pub fn parse_bytes(raw: Bytes) -> Result[SafeView, SafeError] =
+  format_parse_bytes(raw)
+
+## Parse a complete Safetensors v1 byte buffer in memory with an explicit
+## header limit (1 ..= 64 MiB).
+pub fn parse_bytes_with_limit(raw: Bytes, max_header_bytes: Int) -> Result[SafeView, SafeError] =
+  format_parse_bytes_with_limit(raw, max_header_bytes)
+
+## Names of all tensors in `sf`, in header order.
+pub fn tensor_names(sf: SafeFile) -> List[String] = sf.header.names
+
+## Look up validated metadata for tensor `name` in `sf`, or `None`.
+pub fn tensor_info(sf: SafeFile, name: String) -> Option[TensorInfo] =
+  map.get(sf.header.tensors, name)
+
+## The `__metadata__` string map of `sf` (empty if absent in the header).
+pub fn metadata(sf: SafeFile) -> Map[String, String] = sf.header.metadata
+
+## Byte offset where the raw tensor data section starts (`8 + header_len`).
+pub fn data_offset(sf: SafeFile) -> Int = sf.header.data_offset
+
+## Stream a checked byte slice `[byte_offset, byte_offset + byte_len)` of tensor
+## `name` from `sf` via a single `io.read_range` call. Fails closed on unknown
+## tensor names, out-of-range slices, integer overflow, or truncated reads.
+pub fn read_tensor_chunk(
+  sf: SafeFile,
+  name: String,
+  byte_offset: Int,
+  byte_len: Int
+) -> Result[Bytes, SafeError] !Fs =
+  match map.get(sf.header.tensors, name) {
+    None -> Err(make_error(TensorNotFound(name), "tensor '${name}' not found"))
+    Some(info) -> {
+      let tlen = tensor_byte_len(info)
+      if byte_offset < 0 ||
+        byte_len < 0 ||
+        byte_len > MAX_SINGLE_READ_BYTES ||
+        byte_offset > tlen ||
+        byte_len > tlen - byte_offset {
+        Err(make_error(
+          ChunkOutOfRange(name, byte_offset, byte_len, tlen),
+          "chunk [${byte_offset}, +${byte_len}) out of range for tensor '${name}' (${tlen} bytes)"
+        ))
+      } else if byte_len == 0 {
+        Ok(bytes.utf8(""))
+      } else {
+        let abs_off = sf.header.data_offset + info.data_start + byte_offset
+        match io.read_range(sf.path, abs_off, byte_len) {
+          Err(fe) -> Err(io_err(fe))
+          Ok(chunk) ->
+            if len(chunk) != byte_len {
+              Err(make_error(
+                TruncatedRead(byte_len, len(chunk)),
+                "truncated tensor read on '${name}': expected ${byte_len} bytes, got ${len(chunk)}"
+              ))
+            } else {
+              Ok(chunk)
+            }
+        }
+      }
+    }
+  }
+
+## Read the entire raw little-endian payload of tensor `name` from `sf`.
+pub fn read_tensor_bytes(sf: SafeFile, name: String) -> Result[Bytes, SafeError] !Fs =
+  match map.get(sf.header.tensors, name) {
+    None -> Err(make_error(TensorNotFound(name), "tensor '${name}' not found"))
+    Some(info) -> read_tensor_chunk(sf, name, 0, tensor_byte_len(info))
+  }
+
+## Deterministically encode `tensors` and `meta` into Safetensors v1 bytes.
+pub fn encode(
+  tensors: List[TensorData],
+  meta: Map[String, String]
+) -> Result[Bytes, SafeError] =
+  format_encode(tensors, meta)
+
+## Deterministically encode and write a Safetensors v1 file to `path`.
+pub fn write_file(
+  path: String,
+  tensors: List[TensorData],
+  meta: Map[String, String]
+) -> Result[Unit, SafeError] !Fs =
+  match format_encode(tensors, meta) {
+    Err(e) -> Err(e)
+    Ok(raw) ->
+      match io.write_bytes(path, raw) {
+        Ok(_) -> Ok(())
+        Err(fe) -> Err(io_err(fe))
+      }
+  }
+
+# ---- streaming and filesystem tests ----
+
+fn must_safe[T](r: Result[T, SafeError]) -> T =
+  match r {
+    Ok(v) -> v
+    Err(e) -> panic("unexpected SafeError: " ++ error_text(e))
+  }
+
+fn must_io[T](r: Result[T, ForeignError]) -> T =
+  match r {
+    Ok(v) -> v
+    Err(e) -> panic("unexpected ForeignError: " ++ e.kind ++ ": " ++ e.message)
+  }
+
+fn sample_bytes(n: Int, seed: Int) -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < n {
+    b = bytes.put(b, (seed + i * 29) & 0xFF)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn mem_fs_err(msg: String) -> ForeignError =
+  ForeignError { kind = "memfs.error", message = msg, cause = None }
+
+fn with_mem_fs[T](
+  file_path: String,
+  backing: Bytes,
+  reported_size: Int,
+  max_read_end: Int,
+  body: fn() -> T !Fs
+) -> T = {
+  with handle Fs {
+    fs_is_dir(_p) => false
+    fs_exists(p) => p == file_path
+    fs_is_symlink(_p) => false
+    fs_mkdirs(_p) => Ok(())
+    fs_read_file(_p) => Err(mem_fs_err("unused"))
+    fs_write_file(_p, _c) => Err(mem_fs_err("unused"))
+    fs_read_bytes(_p) => Err(mem_fs_err("open_file must not call read_bytes"))
+    fs_write_bytes(_p, _c) => Ok(())
+    fs_delete(_p) => Ok(true)
+    fs_rename(_s, _d) => Ok(())
+    fs_temp_dir(_p, _pre) => Err(mem_fs_err("unused"))
+    fs_temp_file(_p, _pre) => Err(mem_fs_err("unused"))
+    fs_copy_permissions(_s, _d) => Ok(())
+    fs_list_names(_p) => Err(mem_fs_err("unused"))
+    fs_real_path(p) => Ok(p)
+    fs_append_bytes(_p, _c) => Err(mem_fs_err("unused"))
+    fs_read_range(p, off, n) =>
+      if p != file_path {
+        Err(mem_fs_err("missing: " ++ p))
+      } else if off + n > max_read_end {
+        Err(mem_fs_err("read past allowed boundary ${max_read_end}"))
+      } else {
+        Ok(bytes.slice(backing, off, off + n))
+      }
+    fs_size(p) =>
+      if p != file_path {
+        Err(mem_fs_err("missing: " ++ p))
+      } else {
+        Ok(reported_size)
+      }
+    fs_disk_total(_p) => Ok(0)
+    fs_disk_free(_p) => Ok(0)
+  }
+  body()
+}
+
+test "streaming open_file and read_tensor_chunk over in-memory fake Fs handler" {
+  let w_data = sample_bytes(64, 7)
+  let b_data = sample_bytes(16, 41)
+  var meta: Map[String, String] = map.empty()
+  meta = map.insert(meta, "source", "memfs")
+  let encoded = must_safe(encode([
+    TensorData { name = "layer.weight", dtype = dtype.BF16, shape = [4, 8], data = w_data },
+    TensorData { name = "layer.bias", dtype = dtype.F32, shape = [4], data = b_data },
+    TensorData { name = "layer.empty", dtype = dtype.F16, shape = [0, 8], data = bytes.utf8("") }
+  ], meta))
+  let view = must_safe(parse_bytes(encoded))
+  let header_end = view.header.data_offset
+
+  # 1. open_file must never read past data_offset (enforced by max_read_end == header_end),
+  # and reading a zero-length tensor must also issue zero payload reads.
+  let sf = with_mem_fs("/mem/model.safetensors", encoded, len(encoded), header_end, () => {
+    let opened = must_safe(open_file("/mem/model.safetensors"))
+    assert data_offset(opened) == header_end
+    assert data_offset(opened) % 8 == 0
+    assert len(tensor_names(opened)) == 3
+    assert map.get(metadata(opened), "source") == Some("memfs")
+    let empty_b = must_safe(read_tensor_bytes(opened, "layer.empty"))
+    assert len(empty_b) == 0
+    # Out-of-range chunk and missing tensor fail closed before any I/O
+    match read_tensor_chunk(opened, "layer.weight", 60, 8) {
+      Err(e) -> { assert e.kind == ChunkOutOfRange("layer.weight", 60, 8, 64) }
+      Ok(_) -> panic("accepted chunk past end")
+    }
+    match read_tensor_bytes(opened, "no.such.tensor") {
+      Err(e) -> { assert e.kind == TensorNotFound("no.such.tensor") }
+      Ok(_) -> panic("accepted missing tensor")
+    }
+    # Missing file reports IoFailure
+    match open_file("/mem/does-not-exist.safetensors") {
+      Err(e) -> { assert e.kind == IoFailure("memfs.error") }
+      Ok(_) -> panic("opened missing file")
+    }
+    opened
+  })
+
+  # 2. Chunked streaming read reassembles identically to full tensor
+  with_mem_fs("/mem/model.safetensors", encoded, len(encoded), len(encoded), () => {
+    let c0 = must_safe(read_tensor_chunk(sf, "layer.weight", 0, 20))
+    let c1 = must_safe(read_tensor_chunk(sf, "layer.weight", 20, 24))
+    let c2 = must_safe(read_tensor_chunk(sf, "layer.weight", 44, 20))
+    assert c0 ++ c1 ++ c2 == w_data
+    assert must_safe(read_tensor_bytes(sf, "layer.bias")) == b_data
+  })
+
+  # 3. Concurrent truncation during read_tensor_bytes reports TruncatedRead
+  let short_backing = bytes.slice(encoded, 0, header_end + 4)
+  with_mem_fs("/mem/model.safetensors", short_backing, len(encoded), len(encoded), () => {
+    match read_tensor_bytes(sf, "layer.bias") {
+      Err(e) -> { assert e.kind == TruncatedRead(16, 4) }
+      Ok(_) -> panic("accepted truncated read")
+    }
+  })
+}
+
+test "real filesystem write_file, open_file, chunked read, and cleanup" {
+  with_fs_real(() => {
+    let tmp = must_io(io.temp_file("", "dawn-safetensors-"))
+    let w = sample_bytes(128, 13)
+    let s = sample_bytes(8, 55)
+    var meta: Map[String, String] = map.empty()
+    meta = map.insert(meta, "arch", "qwen2")
+    let wrote = write_file(tmp, [
+      TensorData { name = "embed.weight", dtype = dtype.BF16, shape = [8, 8], data = w },
+      TensorData { name = "step", dtype = dtype.I64, shape = [], data = s }
+    ], meta)
+    match wrote {
+      Ok(_) -> ()
+      Err(e) -> {
+        let _ = io.delete(tmp)
+        panic("write_file failed: " ++ error_text(e))
+      }
+    }
+    let sf = must_safe(open_file(tmp))
+    assert data_offset(sf) % 8 == 0
+    assert tensor_names(sf) == ["embed.weight", "step"]
+    assert map.get(metadata(sf), "arch") == Some("qwen2")
+    let info = tensor_info(sf, "embed.weight").expect("embed info")
+    assert info.dtype == dtype.BF16
+    assert info.shape == [8, 8]
+    assert must_safe(read_tensor_bytes(sf, "step")) == s
+    let p0 = must_safe(read_tensor_chunk(sf, "embed.weight", 0, 50))
+    let p1 = must_safe(read_tensor_chunk(sf, "embed.weight", 50, 78))
+    assert p0 ++ p1 == w
+    let _ = io.delete(tmp)
+  })
+}

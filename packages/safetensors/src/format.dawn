@@ -1,0 +1,1001 @@
+# Safetensors v1 binary header parsing, validation, and encoding (pure, zero !Fs).
+#
+# Keeping the wire format parser, validator, and encoder completely pure lets
+# callers validate buffers in memory, share identical fail-closed logic across
+# parse_bytes and streaming open_file, and test every malformed-input edge case
+# without touching the filesystem.
+#
+# Validation strictly follows the official HuggingFace Rust safetensors
+# contract: u64 header length bounded by a hard 64 MiB ceiling, strict UTF-8,
+# duplicate-key-rejecting JSON parsing, overflow-checked shape byte counts,
+# and contiguous non-overlapping data offsets covering [0, data_len) with zero
+# holes or trailing slack.
+
+use std/bytes
+use std/list
+use std/map
+use json/value.{Json, JInt, JStr, JArr, JObj, Duplicate, error_text as json_error_text}
+use json/parser.{parse as json_parse, Reject}
+use json/render.{render as json_render}
+use dtype
+use dtype.{Dtype, dtype_byte_size, dtype_to_wire, dtype_from_wire}
+
+## Hard ceiling on JSON header length (64 MiB), matching the default safety limit.
+pub const DEFAULT_MAX_HEADER_BYTES: Int = 67108864
+
+## Byte width of the leading little-endian u64 header length prefix.
+pub const HEADER_SIZE_BYTES: Int = 8
+
+const MAX_INT: Int = 9223372036854775807
+
+## Structured reason why a Safetensors parse, read, or encode operation failed.
+pub type SafeErrorKind =
+  | IoFailure(kind: String)
+  | FileTooSmall(size: Int)
+  | HeaderTooLarge(size: Int, limit: Int)
+  | InvalidHeaderLength
+  | InvalidUtf8(offset: Int)
+  | InvalidJson(message: String)
+  | DuplicateKey(name: String)
+  | InvalidHeaderStructure(message: String)
+  | InvalidMetadata(key: String)
+  | InvalidDtype(name: String, wire: String)
+  | InvalidShape(name: String)
+  | ShapeOverflow(name: String)
+  | InvalidOffsets(name: String)
+  | OverlappingOffsets(prev: String, next: String)
+  | IncompleteDataCoverage(expected: Int, actual: Int)
+  | TensorByteLengthMismatch(name: String, expected: Int, actual: Int)
+  | TensorNotFound(name: String)
+  | DuplicateTensor(name: String)
+  | ChunkOutOfRange(name: String, byte_offset: Int, byte_len: Int, tensor_bytes: Int)
+  | TruncatedRead(expected: Int, actual: Int)
+  | InvalidHeaderLimit(limit: Int)
+derive Show
+
+## Error returned by every fallible Safetensors operation.
+pub type SafeError = {
+  kind: SafeErrorKind,
+  message: String,
+} derive Show
+
+## Human-readable error message for a `SafeError`.
+pub fn error_text(e: SafeError) -> String = e.message
+
+## Construct a `SafeError` from a structured kind and diagnostic message.
+pub fn make_error(kind: SafeErrorKind, message: String) -> SafeError =
+  SafeError { kind = kind, message = message }
+
+## Metadata for a single tensor entry inside a validated Safetensors header.
+## `data_start` and `data_end` are byte offsets relative to `data_offset`.
+pub type TensorInfo = {
+  name: String,
+  dtype: Dtype,
+  shape: List[Int],
+  data_start: Int,
+  data_end: Int,
+} derive Show
+
+## Number of raw payload bytes occupied by `info`.
+pub fn tensor_byte_len(info: TensorInfo) -> Int = info.data_end - info.data_start
+
+## Owned tensor descriptor and raw little-endian payload used as input to `encode`
+## and `write_file`.
+pub type TensorData = {
+  name: String,
+  dtype: Dtype,
+  shape: List[Int],
+  data: Bytes,
+}
+
+## Validated header metadata shared by both streaming `SafeFile` and in-memory
+## `SafeView`.
+pub type SafeHeader = {
+  header_len: Int,
+  data_offset: Int,
+  data_len: Int,
+  tensors: Map[String, TensorInfo],
+  names: List[String],
+  metadata: Map[String, String],
+}
+
+## Pure in-memory validated Safetensors container backed by a `Bytes` buffer.
+pub type SafeView = {
+  header: SafeHeader,
+  raw: Bytes,
+}
+
+fn checked_mul(a: Int, b: Int) -> Option[Int] =
+  if a < 0 || b < 0 {
+    None
+  } else if a == 0 || b == 0 {
+    Some(0)
+  } else if a > MAX_INT / b {
+    None
+  } else {
+    Some(a * b)
+  }
+
+fn compute_expected_bytes(name: String, dt: Dtype, shape: List[Int]) -> Result[Int, SafeError] = {
+  var elems = 1
+  for dim in shape {
+    if dim < 0 {
+      return Err(make_error(
+        InvalidShape(name),
+        "tensor '${name}' has negative shape dimension ${dim}"
+      ))
+    }
+    match checked_mul(elems, dim) {
+      Some(next) -> { elems = next }
+      None -> {
+        return Err(make_error(
+          ShapeOverflow(name),
+          "tensor '${name}' shape element count overflows signed 64-bit integer"
+        ))
+      }
+    }
+  }
+  match checked_mul(elems, dtype_byte_size(dt)) {
+    Some(nbytes) -> Ok(nbytes)
+    None -> Err(make_error(
+      ShapeOverflow(name),
+      "tensor '${name}' byte size overflows signed 64-bit integer"
+    ))
+  }
+}
+
+## Validate a caller-supplied maximum header size limit (1 ..= 64 MiB).
+pub fn validate_header_limit(max_header_bytes: Int) -> Result[Int, SafeError] =
+  if max_header_bytes <= 0 || max_header_bytes > DEFAULT_MAX_HEADER_BYTES {
+    Err(make_error(
+      InvalidHeaderLimit(max_header_bytes),
+      "max_header_bytes ${max_header_bytes} must be in 1..=${DEFAULT_MAX_HEADER_BYTES}"
+    ))
+  } else {
+    Ok(max_header_bytes)
+  }
+
+## Decode and validate the 8-byte little-endian header length prefix against
+## `total_size` and `max_header_bytes` without 64-bit overflow.
+pub fn decode_header_len(
+  prefix: Bytes,
+  total_size: Int,
+  max_header_bytes: Int
+) -> Result[Int, SafeError] = {
+  match validate_header_limit(max_header_bytes) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  if total_size < HEADER_SIZE_BYTES {
+    return Err(make_error(
+      FileTooSmall(total_size),
+      "safetensors input is ${total_size} bytes, minimum is 8"
+    ))
+  }
+  if len(prefix) != HEADER_SIZE_BYTES {
+    return Err(make_error(
+      TruncatedRead(HEADER_SIZE_BYTES, len(prefix)),
+      "expected 8 header length bytes, got ${len(prefix)}"
+    ))
+  }
+  let b7 = bytes.at(prefix, 7)
+  if b7 >= 128 {
+    return Err(make_error(
+      InvalidHeaderLength,
+      "safetensors header length exceeds signed 64-bit range"
+    ))
+  }
+  let b0 = bytes.at(prefix, 0)
+  let b1 = bytes.at(prefix, 1)
+  let b2 = bytes.at(prefix, 2)
+  let b3 = bytes.at(prefix, 3)
+  let b4 = bytes.at(prefix, 4)
+  let b5 = bytes.at(prefix, 5)
+  let b6 = bytes.at(prefix, 6)
+  let hlen = b0 |
+    (b1 << 8) |
+    (b2 << 16) |
+    (b3 << 24) |
+    (b4 << 32) |
+    (b5 << 40) |
+    (b6 << 48) |
+    (b7 << 56)
+  if hlen <= 0 {
+    return Err(make_error(
+      InvalidHeaderLength,
+      "safetensors header length must be positive"
+    ))
+  }
+  if hlen > max_header_bytes {
+    return Err(make_error(
+      HeaderTooLarge(hlen, max_header_bytes),
+      "safetensors header length ${hlen} exceeds limit ${max_header_bytes}"
+    ))
+  }
+  if hlen > total_size - HEADER_SIZE_BYTES {
+    return Err(make_error(
+      InvalidHeaderLength,
+      "safetensors header length ${hlen} exceeds available payload ${total_size - HEADER_SIZE_BYTES}"
+    ))
+  }
+  Ok(hlen)
+}
+
+fn encode_u64_le(v: Int) -> Bytes = {
+  var b = bytes.buf()
+  b = bytes.put(b, v & 0xFF)
+  b = bytes.put(b, (v >> 8) & 0xFF)
+  b = bytes.put(b, (v >> 16) & 0xFF)
+  b = bytes.put(b, (v >> 24) & 0xFF)
+  b = bytes.put(b, (v >> 32) & 0xFF)
+  b = bytes.put(b, (v >> 40) & 0xFF)
+  b = bytes.put(b, (v >> 48) & 0xFF)
+  b = bytes.put(b, (v >> 56) & 0xFF)
+  bytes.freeze(b)
+}
+
+fn parse_metadata_obj(node: Json) -> Result[Map[String, String], SafeError] =
+  match node {
+    JObj(entries) -> {
+      var meta: Map[String, String] = map.empty()
+      for pair in map.entries(entries) {
+        let (k, v) = pair
+        match v {
+          JStr(s) -> { meta = map.insert(meta, k, s) }
+          _ -> {
+            return Err(make_error(
+              InvalidMetadata(k),
+              "__metadata__ entry '${k}' must be a JSON string"
+            ))
+          }
+        }
+      }
+      Ok(meta)
+    }
+    _ -> Err(make_error(
+      InvalidMetadata("__metadata__"),
+      "__metadata__ must be a JSON object of string values"
+    ))
+  }
+
+fn parse_shape_arr(name: String, node: Json) -> Result[List[Int], SafeError] =
+  match node {
+    JArr(items) -> {
+      var dims: List[Int] = []
+      for item in items {
+        match item {
+          JInt(d) -> {
+            if d < 0 {
+              return Err(make_error(
+                InvalidShape(name),
+                "tensor '${name}' has negative shape dimension ${d}"
+              ))
+            }
+            dims = dims ++ [d]
+          }
+          _ -> {
+            return Err(make_error(
+              InvalidShape(name),
+              "tensor '${name}' shape must contain only non-negative integers"
+            ))
+          }
+        }
+      }
+      Ok(dims)
+    }
+    _ -> Err(make_error(
+      InvalidShape(name),
+      "tensor '${name}' shape must be a JSON array"
+    ))
+  }
+
+fn parse_offsets_arr(name: String, node: Json, data_len: Int) -> Result[(Int, Int), SafeError] =
+  match node {
+    JArr(items) -> {
+      if len(items) != 2 {
+        return Err(make_error(
+          InvalidOffsets(name),
+          "tensor '${name}' data_offsets must have exactly 2 integers"
+        ))
+      }
+      match (items[0], items[1]) {
+        (JInt(lo), JInt(hi)) -> {
+          if lo < 0 || hi < lo || hi > data_len {
+            Err(make_error(
+              InvalidOffsets(name),
+              "tensor '${name}' data_offsets [${lo}, ${hi}] out of bounds for data_len ${data_len}"
+            ))
+          } else {
+            Ok((lo, hi))
+          }
+        }
+        _ -> Err(make_error(
+          InvalidOffsets(name),
+          "tensor '${name}' data_offsets must contain two integers"
+        ))
+      }
+    }
+    _ -> Err(make_error(
+      InvalidOffsets(name),
+      "tensor '${name}' data_offsets must be a 2-element JSON array"
+    ))
+  }
+
+fn parse_tensor_entry(name: String, node: Json, data_len: Int) -> Result[TensorInfo, SafeError] =
+  match node {
+    JObj(fields) -> {
+      if len(fields) != 3 {
+        return Err(make_error(
+          InvalidHeaderStructure("tensor '${name}' must contain exactly dtype, shape, and data_offsets"),
+          "tensor '${name}' has ${len(fields)} fields, expected 3 (dtype, shape, data_offsets)"
+        ))
+      }
+      let dt = match map.get(fields, "dtype") {
+        Some(JStr(wire)) ->
+          match dtype_from_wire(wire) {
+            Some(parsed) -> parsed
+            None -> {
+              return Err(make_error(
+                InvalidDtype(name, wire),
+                "tensor '${name}' has unsupported dtype '${wire}'"
+              ))
+            }
+          }
+        _ -> {
+          return Err(make_error(
+            InvalidDtype(name, "<non-string>"),
+            "tensor '${name}' missing string dtype field"
+          ))
+        }
+      }
+      let shape = match map.get(fields, "shape") {
+        Some(shape_node) ->
+          match parse_shape_arr(name, shape_node) {
+            Ok(dims) -> dims
+            Err(e) -> { return Err(e) }
+          }
+        None -> {
+          return Err(make_error(
+            InvalidShape(name),
+            "tensor '${name}' missing shape field"
+          ))
+        }
+      }
+      let expected = match compute_expected_bytes(name, dt, shape) {
+        Ok(n) -> n
+        Err(e) -> { return Err(e) }
+      }
+      let (lo, hi) = match map.get(fields, "data_offsets") {
+        Some(off_node) ->
+          match parse_offsets_arr(name, off_node, data_len) {
+            Ok(pair) -> pair
+            Err(e) -> { return Err(e) }
+          }
+        None -> {
+          return Err(make_error(
+            InvalidOffsets(name),
+            "tensor '${name}' missing data_offsets field"
+          ))
+        }
+      }
+      let actual = hi - lo
+      if actual != expected {
+        return Err(make_error(
+          TensorByteLengthMismatch(name, expected, actual),
+          "tensor '${name}' spans ${actual} bytes, expected ${expected}"
+        ))
+      }
+      Ok(TensorInfo {
+        name = name,
+        dtype = dt,
+        shape = shape,
+        data_start = lo,
+        data_end = hi
+      })
+    }
+    _ -> Err(make_error(
+      InvalidHeaderStructure("tensor '${name}' entry must be a JSON object"),
+      "tensor '${name}' entry must be a JSON object"
+    ))
+  }
+
+fn cmp_tensor_span(a: TensorInfo, b: TensorInfo) -> Int = {
+  let c0 = cmp(a.data_start, b.data_start)
+  if c0 != 0 {
+    c0
+  } else {
+    let c1 = cmp(a.data_end, b.data_end)
+    if c1 != 0 { c1 } else { cmp(a.name, b.name) }
+  }
+}
+
+fn validate_contiguous_spans(infos: List[TensorInfo], data_len: Int) -> Result[Unit, SafeError] = {
+  let ordered = sort_by(infos, (a, b) => cmp_tensor_span(a, b))
+  var cur = 0
+  var prev_name = ""
+  for info in ordered {
+    if info.data_start < cur {
+      return Err(make_error(
+        OverlappingOffsets(prev_name, info.name),
+        "tensor '${info.name}' starts at ${info.data_start}, overlapping '${prev_name}' ending at ${cur}"
+      ))
+    }
+    if info.data_start > cur {
+      return Err(make_error(
+        IncompleteDataCoverage(cur, info.data_start),
+        "data gap before tensor '${info.name}': expected offset ${cur}, found ${info.data_start}"
+      ))
+    }
+    cur = info.data_end
+    prev_name = info.name
+  }
+  if cur != data_len {
+    return Err(make_error(
+      IncompleteDataCoverage(cur, data_len),
+      "data section size mismatch: tensor spans end at ${cur}, data_len is ${data_len}"
+    ))
+  }
+  Ok(())
+}
+
+## Parse and strictly validate the UTF-8 JSON header bytes against a known total
+## `data_len`. Used by both `parse_bytes` and streaming `open_file`.
+pub fn parse_header_bytes(header_bytes: Bytes, data_len: Int) -> Result[SafeHeader, SafeError] = {
+  let header_len = len(header_bytes)
+  let header_str = match bytes.decode_utf8_checked(header_bytes) {
+    Ok(s) -> s
+    Err(u) -> {
+      return Err(make_error(
+        InvalidUtf8(u.offset),
+        "invalid UTF-8 in safetensors header at byte offset ${u.offset}"
+      ))
+    }
+  }
+  let doc = match json_parse(header_str, duplicates = Reject) {
+    Ok(j) -> j
+    Err(je) ->
+      match je.kind {
+        Duplicate(dup_name) -> {
+          return Err(make_error(
+            DuplicateKey(dup_name),
+            "duplicate key '${dup_name}' in safetensors JSON header"
+          ))
+        }
+        _ -> {
+          return Err(make_error(
+            InvalidJson(json_error_text(je)),
+            "invalid JSON in safetensors header: " ++ json_error_text(je)
+          ))
+        }
+      }
+  }
+  let root_entries = match doc {
+    JObj(m) -> m
+    _ -> {
+      return Err(make_error(
+        InvalidHeaderStructure("top-level header must be a JSON object"),
+        "safetensors header must be a top-level JSON object"
+      ))
+    }
+  }
+  var meta: Map[String, String] = map.empty()
+  var tensors: Map[String, TensorInfo] = map.empty()
+  var info_list: List[TensorInfo] = []
+  var names: List[String] = []
+  for pair in map.entries(root_entries) {
+    let (k, v) = pair
+    if k == "__metadata__" {
+      match parse_metadata_obj(v) {
+        Ok(m) -> { meta = m }
+        Err(e) -> { return Err(e) }
+      }
+    } else {
+      match parse_tensor_entry(k, v, data_len) {
+        Ok(info) -> {
+          tensors = map.insert(tensors, k, info)
+          info_list = info_list ++ [info]
+          names = names ++ [k]
+        }
+        Err(e) -> { return Err(e) }
+      }
+    }
+  }
+  match validate_contiguous_spans(info_list, data_len) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  Ok(SafeHeader {
+    header_len = header_len,
+    data_offset = HEADER_SIZE_BYTES + header_len,
+    data_len = data_len,
+    tensors = tensors,
+    names = names,
+    metadata = meta
+  })
+}
+
+## Parse a complete Safetensors v1 buffer in memory with an explicit header limit
+## (capped at `DEFAULT_MAX_HEADER_BYTES`).
+pub fn parse_bytes_with_limit(raw: Bytes, max_header_bytes: Int) -> Result[SafeView, SafeError] = {
+  let total = len(raw)
+  let hlen = match decode_header_len(bytes.slice(raw, 0, HEADER_SIZE_BYTES), total, max_header_bytes) {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  let header_bytes = bytes.slice(raw, HEADER_SIZE_BYTES, HEADER_SIZE_BYTES + hlen)
+  let data_len = total - HEADER_SIZE_BYTES - hlen
+  match parse_header_bytes(header_bytes, data_len) {
+    Ok(header) -> Ok(SafeView { header = header, raw = raw })
+    Err(e) -> Err(e)
+  }
+}
+
+## Parse a complete Safetensors v1 buffer in memory with the default 64 MiB
+## header limit.
+pub fn parse_bytes(raw: Bytes) -> Result[SafeView, SafeError] =
+  parse_bytes_with_limit(raw, DEFAULT_MAX_HEADER_BYTES)
+
+## Names of all tensors in `view`, in header order.
+pub fn view_tensor_names(view: SafeView) -> List[String] = view.header.names
+
+## Look up validated metadata for tensor `name` in `view`, or `None`.
+pub fn view_tensor_info(view: SafeView, name: String) -> Option[TensorInfo] =
+  map.get(view.header.tensors, name)
+
+## The `__metadata__` string map of `view` (empty if absent in the header).
+pub fn view_metadata(view: SafeView) -> Map[String, String] = view.header.metadata
+
+## Byte offset where the raw tensor data section begins (`8 + header_len`).
+pub fn view_data_offset(view: SafeView) -> Int = view.header.data_offset
+
+## Slice a checked byte range `[byte_offset, byte_offset + byte_len)` from tensor
+## `name` inside an in-memory `SafeView`.
+pub fn view_tensor_chunk(
+  view: SafeView,
+  name: String,
+  byte_offset: Int,
+  byte_len: Int
+) -> Result[Bytes, SafeError] =
+  match map.get(view.header.tensors, name) {
+    None -> Err(make_error(TensorNotFound(name), "tensor '${name}' not found"))
+    Some(info) -> {
+      let tlen = tensor_byte_len(info)
+      if byte_offset < 0 || byte_len < 0 || byte_offset > tlen || byte_len > tlen - byte_offset {
+        Err(make_error(
+          ChunkOutOfRange(name, byte_offset, byte_len, tlen),
+          "chunk [${byte_offset}, +${byte_len}) out of range for tensor '${name}' (${tlen} bytes)"
+        ))
+      } else if byte_len == 0 {
+        Ok(bytes.utf8(""))
+      } else {
+        let abs_start = view.header.data_offset + info.data_start + byte_offset
+        Ok(bytes.slice(view.raw, abs_start, abs_start + byte_len))
+      }
+    }
+  }
+
+## Return the full raw payload bytes of tensor `name` inside `view`.
+pub fn view_tensor_bytes(view: SafeView, name: String) -> Result[Bytes, SafeError] =
+  match map.get(view.header.tensors, name) {
+    None -> Err(make_error(TensorNotFound(name), "tensor '${name}' not found"))
+    Some(info) -> view_tensor_chunk(view, name, 0, tensor_byte_len(info))
+  }
+
+## Deterministically encode `tensors` and optional `meta` into Safetensors v1
+## bytes. Tensor names and metadata keys are sorted in ascending lexicographic
+## order, and the JSON header is right-padded with ASCII spaces so the tensor
+## data section begins on an 8-byte boundary.
+pub fn encode(
+  tensors: List[TensorData],
+  meta: Map[String, String]
+) -> Result[Bytes, SafeError] = {
+  var seen: Map[String, Bool] = map.empty()
+  for t in tensors {
+    if t.name == "__metadata__" {
+      return Err(make_error(
+        InvalidHeaderStructure("tensor name '__metadata__' is reserved"),
+        "tensor name '__metadata__' is reserved by the safetensors specification"
+      ))
+    }
+    if map.has(seen, t.name) {
+      return Err(make_error(
+        DuplicateTensor(t.name),
+        "duplicate tensor name '${t.name}'"
+      ))
+    }
+    seen = map.insert(seen, t.name, true)
+    let expected = match compute_expected_bytes(t.name, t.dtype, t.shape) {
+      Ok(n) -> n
+      Err(e) -> { return Err(e) }
+    }
+    let actual = len(t.data)
+    if actual != expected {
+      return Err(make_error(
+        TensorByteLengthMismatch(t.name, expected, actual),
+        "tensor '${t.name}' has ${actual} payload bytes, expected ${expected}"
+      ))
+    }
+  }
+  let sorted_tensors = sort_by(tensors, (a, b) => cmp(a.name, b.name))
+  var root: Map[String, Json] = map.empty()
+  if not map.is_empty(meta) {
+    let sorted_meta_keys = list.sort(map.keys(meta))
+    var meta_obj: Map[String, Json] = map.empty()
+    for mk in sorted_meta_keys {
+      match map.get(meta, mk) {
+        Some(mv) -> { meta_obj = map.insert(meta_obj, mk, JStr(mv)) }
+        None -> ()
+      }
+    }
+    root = map.insert(root, "__metadata__", JObj(meta_obj))
+  }
+  var cur = 0
+  for t in sorted_tensors {
+    let nbytes = len(t.data)
+    let lo = cur
+    let hi = cur + nbytes
+    cur = hi
+    var shape_items: List[Json] = []
+    for dim in t.shape {
+      shape_items = shape_items ++ [JInt(dim)]
+    }
+    var entry: Map[String, Json] = map.empty()
+    entry = map.insert(entry, "dtype", JStr(dtype_to_wire(t.dtype)))
+    entry = map.insert(entry, "shape", JArr(shape_items))
+    entry = map.insert(entry, "data_offsets", JArr([JInt(lo), JInt(hi)]))
+    root = map.insert(root, t.name, JObj(entry))
+  }
+  let raw_header = bytes.utf8(json_render(JObj(root)))
+  let pad = (8 - (len(raw_header) % 8)) % 8
+  let padded_len = len(raw_header) + pad
+  if padded_len > DEFAULT_MAX_HEADER_BYTES {
+    return Err(make_error(
+      HeaderTooLarge(padded_len, DEFAULT_MAX_HEADER_BYTES),
+      "encoded header length ${padded_len} exceeds limit ${DEFAULT_MAX_HEADER_BYTES}"
+    ))
+  }
+  var out = bytes.buf()
+  out = bytes.put_bytes(out, encode_u64_le(padded_len))
+  out = bytes.put_bytes(out, raw_header)
+  var p = 0
+  while p < pad {
+    out = bytes.put(out, 0x20)
+    p = p + 1
+  }
+  for t in sorted_tensors {
+    out = bytes.put_bytes(out, t.data)
+  }
+  Ok(bytes.freeze(out))
+}
+
+# ---- pure unit tests ----
+
+fn must_ok[T](r: Result[T, SafeError]) -> T =
+  match r {
+    Ok(v) -> v
+    Err(e) -> panic("unexpected SafeError: " ++ error_text(e))
+  }
+
+fn make_seq_bytes(n: Int, seed: Int) -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < n {
+    b = bytes.put(b, (seed + i * 37) & 0xFF)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn raw_with_header(header_json: String, payload: Bytes) -> Bytes = {
+  let hb = bytes.utf8(header_json)
+  var b = bytes.buf()
+  b = bytes.put_bytes(b, encode_u64_le(len(hb)))
+  b = bytes.put_bytes(b, hb)
+  b = bytes.put_bytes(b, payload)
+  bytes.freeze(b)
+}
+
+test "encode and parse_bytes round-trip all 15 dtypes, scalar, zero-length, and metadata" {
+  let dtypes_list: List[(String, Dtype)] = [
+    ("t_01_bool", dtype.BOOL),
+    ("t_02_u8", dtype.U8),
+    ("t_03_i8", dtype.I8),
+    ("t_04_f8e5m2", dtype.F8_E5M2),
+    ("t_05_f8e4m3", dtype.F8_E4M3),
+    ("t_06_i16", dtype.I16),
+    ("t_07_u16", dtype.U16),
+    ("t_08_f16", dtype.F16),
+    ("t_09_bf16", dtype.BF16),
+    ("t_10_i32", dtype.I32),
+    ("t_11_u32", dtype.U32),
+    ("t_12_f32", dtype.F32),
+    ("t_13_f64", dtype.F64),
+    ("t_14_i64", dtype.I64),
+    ("t_15_u64", dtype.U64)
+  ]
+  var inputs: List[TensorData] = []
+  var idx = 0
+  for pair in dtypes_list {
+    let (name, dt) = pair
+    let nbytes = 6 * dtype_byte_size(dt)
+    inputs = inputs ++ [TensorData {
+      name = name,
+      dtype = dt,
+      shape = [2, 3],
+      data = make_seq_bytes(nbytes, idx + 1)
+    }]
+    idx = idx + 1
+  }
+  # Add scalar tensor [] (F32 -> 4 bytes) and zero-element tensor [0, 64] (BF16 -> 0 bytes)
+  inputs = inputs ++ [
+    TensorData {
+      name = "a_scalar",
+      dtype = dtype.F32,
+      shape = [],
+      data = make_seq_bytes(4, 99)
+    },
+    TensorData {
+      name = "z_empty",
+      dtype = dtype.BF16,
+      shape = [0, 64],
+      data = bytes.utf8("")
+    }
+  ]
+  var meta: Map[String, String] = map.empty()
+  meta = map.insert(meta, "format", "pt")
+  meta = map.insert(meta, "model", "qwen2.5")
+
+  let encoded = must_ok(encode(inputs, meta))
+  let view = must_ok(parse_bytes(encoded))
+  # Header must be 8-byte aligned
+  assert view_data_offset(view) % 8 == 0
+  assert len(view_tensor_names(view)) == 17
+  # Sorted order: a_scalar first, z_empty last
+  assert view_tensor_names(view)[0] == "a_scalar"
+  assert view_tensor_names(view)[16] == "z_empty"
+  assert map.get(view_metadata(view), "format") == Some("pt")
+  assert map.get(view_metadata(view), "model") == Some("qwen2.5")
+
+  for t in inputs {
+    let info = view_tensor_info(view, t.name).expect("tensor present")
+    assert info.dtype == t.dtype
+    assert info.shape == t.shape
+    let got = must_ok(view_tensor_bytes(view, t.name))
+    assert got == t.data
+  }
+  # Chunked read reassembly on F64 tensor (48 bytes)
+  let c0 = must_ok(view_tensor_chunk(view, "t_13_f64", 0, 17))
+  let c1 = must_ok(view_tensor_chunk(view, "t_13_f64", 17, 19))
+  let c2 = must_ok(view_tensor_chunk(view, "t_13_f64", 36, 12))
+  let c_empty = must_ok(view_tensor_chunk(view, "t_13_f64", 48, 0))
+  assert len(c_empty) == 0
+  assert c0 ++ c1 ++ c2 == must_ok(view_tensor_bytes(view, "t_13_f64"))
+}
+
+test "fail-closed negative controls reject every malformed safetensors input" {
+  # 1. File < 8 bytes
+  match parse_bytes(bytes.utf8("1234567")) {
+    Err(e) -> { assert e.kind == FileTooSmall(7) }
+    Ok(_) -> panic("accepted < 8 bytes")
+  }
+  # 2. Header length == 0
+  match parse_bytes(encode_u64_le(0)) {
+    Err(e) -> { assert e.kind == InvalidHeaderLength }
+    Ok(_) -> panic("accepted zero header length")
+  }
+  # 3. Header length with high bit set (>= 2^63)
+  var neg_len = bytes.buf()
+  neg_len = bytes.put(neg_len, 0x01)
+  neg_len = bytes.put(neg_len, 0x00)
+  neg_len = bytes.put(neg_len, 0x00)
+  neg_len = bytes.put(neg_len, 0x00)
+  neg_len = bytes.put(neg_len, 0x00)
+  neg_len = bytes.put(neg_len, 0x00)
+  neg_len = bytes.put(neg_len, 0x00)
+  neg_len = bytes.put(neg_len, 0x80)
+  match parse_bytes(bytes.freeze(neg_len)) {
+    Err(e) -> { assert e.kind == InvalidHeaderLength }
+    Ok(_) -> panic("accepted high-bit header length")
+  }
+  # 4. Header length > 64 MiB
+  match parse_bytes(encode_u64_le(DEFAULT_MAX_HEADER_BYTES + 1)) {
+    Err(e) -> { assert e.kind == HeaderTooLarge(DEFAULT_MAX_HEADER_BYTES + 1, DEFAULT_MAX_HEADER_BYTES) }
+    Ok(_) -> panic("accepted > 64 MiB header")
+  }
+  # 5. Header length exceeds file size
+  match parse_bytes(encode_u64_le(100) ++ bytes.utf8("{}")) {
+    Err(e) -> { assert e.kind == InvalidHeaderLength }
+    Ok(_) -> panic("accepted header past EOF")
+  }
+  # 6. Invalid custom max_header_bytes (> 64 MiB or <= 0)
+  match parse_bytes_with_limit(raw_with_header("{}", bytes.utf8("")), DEFAULT_MAX_HEADER_BYTES + 1) {
+    Err(e) -> { assert e.kind == InvalidHeaderLimit(DEFAULT_MAX_HEADER_BYTES + 1) }
+    Ok(_) -> panic("accepted limit > 64 MiB")
+  }
+  match parse_bytes_with_limit(raw_with_header("{}", bytes.utf8("")), 0) {
+    Err(e) -> { assert e.kind == InvalidHeaderLimit(0) }
+    Ok(_) -> panic("accepted limit == 0")
+  }
+  # 7. Invalid UTF-8 in header
+  var bad_utf8 = bytes.buf()
+  bad_utf8 = bytes.put_bytes(bad_utf8, encode_u64_le(2))
+  bad_utf8 = bytes.put(bad_utf8, 0xFF)
+  bad_utf8 = bytes.put(bad_utf8, 0xFE)
+  match parse_bytes(bytes.freeze(bad_utf8)) {
+    Err(e) -> { assert e.kind == InvalidUtf8(0) }
+    Ok(_) -> panic("accepted invalid UTF-8")
+  }
+  # 8. Invalid JSON
+  match parse_bytes(raw_with_header("{bad", bytes.utf8(""))) {
+    Err(e) ->
+      match e.kind {
+        InvalidJson(_) -> ()
+        _ -> panic("expected InvalidJson")
+      }
+    Ok(_) -> panic("accepted invalid JSON")
+  }
+  # 9. Duplicate JSON key
+  let dup_hdr = "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}"
+  match parse_bytes(raw_with_header(dup_hdr, make_seq_bytes(1, 0))) {
+    Err(e) -> { assert e.kind == DuplicateKey("a") }
+    Ok(_) -> panic("accepted duplicate JSON key")
+  }
+  # 10. Non-object top-level JSON
+  match parse_bytes(raw_with_header("[]", bytes.utf8(""))) {
+    Err(e) ->
+      match e.kind {
+        InvalidHeaderStructure(_) -> ()
+        _ -> panic("expected InvalidHeaderStructure")
+      }
+    Ok(_) -> panic("accepted top-level array")
+  }
+  # 11. Invalid __metadata__ value (non-string)
+  match parse_bytes(raw_with_header("{\"__metadata__\":{\"v\":123}}", bytes.utf8(""))) {
+    Err(e) -> { assert e.kind == InvalidMetadata("v") }
+    Ok(_) -> panic("accepted non-string metadata")
+  }
+  # 12. Unknown dtype
+  let bad_dt = "{\"a\":{\"dtype\":\"F4\",\"shape\":[2],\"data_offsets\":[0,1]}}"
+  match parse_bytes(raw_with_header(bad_dt, make_seq_bytes(1, 0))) {
+    Err(e) -> { assert e.kind == InvalidDtype("a", "F4") }
+    Ok(_) -> panic("accepted unsupported dtype")
+  }
+  # 13. Negative shape dimension
+  let neg_shape = "{\"a\":{\"dtype\":\"U8\",\"shape\":[-1],\"data_offsets\":[0,0]}}"
+  match parse_bytes(raw_with_header(neg_shape, bytes.utf8(""))) {
+    Err(e) -> { assert e.kind == InvalidShape("a") }
+    Ok(_) -> panic("accepted negative shape")
+  }
+  # 14. Shape product overflow
+  let ovf_shape = "{\"a\":{\"dtype\":\"F64\",\"shape\":[10000000000,10000000000],\"data_offsets\":[0,0]}}"
+  match parse_bytes(raw_with_header(ovf_shape, bytes.utf8(""))) {
+    Err(e) -> { assert e.kind == ShapeOverflow("a") }
+    Ok(_) -> panic("accepted shape overflow")
+  }
+  # 15. Tensor byte length mismatch
+  let bad_len = "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}"
+  match parse_bytes(raw_with_header(bad_len, make_seq_bytes(4, 0))) {
+    Err(e) -> { assert e.kind == TensorByteLengthMismatch("a", 8, 4) }
+    Ok(_) -> panic("accepted byte length mismatch")
+  }
+  # 16. Overlapping offsets
+  let ovl = "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[2,6]}}"
+  match parse_bytes(raw_with_header(ovl, make_seq_bytes(6, 0))) {
+    Err(e) -> { assert e.kind == OverlappingOffsets("a", "b") }
+    Ok(_) -> panic("accepted overlapping offsets")
+  }
+  # 17. Hole / gap between tensors
+  let hole = "{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},\"b\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[4,6]}}"
+  match parse_bytes(raw_with_header(hole, make_seq_bytes(6, 0))) {
+    Err(e) -> { assert e.kind == IncompleteDataCoverage(2, 4) }
+    Ok(_) -> panic("accepted data gap")
+  }
+  # 18. Trailing uncovered bytes
+  let trailing = "{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]}}"
+  match parse_bytes(raw_with_header(trailing, make_seq_bytes(5, 0))) {
+    Err(e) -> { assert e.kind == IncompleteDataCoverage(2, 5) }
+    Ok(_) -> panic("accepted trailing uncovered bytes")
+  }
+  # 19. Truncated payload (data_offsets past EOF)
+  let trunc = "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}"
+  match parse_bytes(raw_with_header(trunc, make_seq_bytes(3, 0))) {
+    Err(e) -> { assert e.kind == InvalidOffsets("a") }
+    Ok(_) -> panic("accepted truncated payload")
+  }
+  # 20. Extra unexpected field on tensor entry
+  let extra = "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],\"extra\":true}}"
+  match parse_bytes(raw_with_header(extra, make_seq_bytes(1, 0))) {
+    Err(e) ->
+      match e.kind {
+        InvalidHeaderStructure(_) -> ()
+        _ -> panic("expected InvalidHeaderStructure")
+      }
+    Ok(_) -> panic("accepted extra tensor field")
+  }
+  # 21. Encode duplicate tensor name & byte length mismatch
+  let dup_enc = encode([
+    TensorData { name = "w", dtype = dtype.U8, shape = [1], data = make_seq_bytes(1, 0) },
+    TensorData { name = "w", dtype = dtype.U8, shape = [1], data = make_seq_bytes(1, 1) }
+  ], map.empty())
+  match dup_enc {
+    Err(e) -> { assert e.kind == DuplicateTensor("w") }
+    Ok(_) -> panic("encoded duplicate tensor")
+  }
+  let bad_enc = encode([
+    TensorData { name = "w", dtype = dtype.F16, shape = [4], data = make_seq_bytes(6, 0) }
+  ], map.empty())
+  match bad_enc {
+    Err(e) -> { assert e.kind == TensorByteLengthMismatch("w", 8, 6) }
+    Ok(_) -> panic("encoded mismatched byte length")
+  }
+  # 22. Unknown tensor name & chunk out of range on valid view (including MAX_INT overflow)
+  let good = must_ok(encode([
+    TensorData { name = "w", dtype = dtype.F32, shape = [2], data = make_seq_bytes(8, 3) }
+  ], map.empty()))
+  let v = must_ok(parse_bytes(good))
+  match view_tensor_bytes(v, "missing") {
+    Err(e) -> { assert e.kind == TensorNotFound("missing") }
+    Ok(_) -> panic("accepted missing tensor")
+  }
+  match view_tensor_chunk(v, "w", 6, 4) {
+    Err(e) -> { assert e.kind == ChunkOutOfRange("w", 6, 4, 8) }
+    Ok(_) -> panic("accepted chunk past end")
+  }
+  match view_tensor_chunk(v, "w", 1, MAX_INT) {
+    Err(e) -> { assert e.kind == ChunkOutOfRange("w", 1, MAX_INT, 8) }
+    Ok(_) -> panic("accepted MAX_INT chunk length")
+  }
+  match view_tensor_chunk(v, "w", -1, 2) {
+    Err(e) -> { assert e.kind == ChunkOutOfRange("w", -1, 2, 8) }
+    Ok(_) -> panic("accepted negative chunk offset")
+  }
+  match view_tensor_chunk(v, "w", 0, -1) {
+    Err(e) -> { assert e.kind == ChunkOutOfRange("w", 0, -1, 8) }
+    Ok(_) -> panic("accepted negative chunk length")
+  }
+  # 23. Zero-length tensor inside another tensor's span is rejected as overlap;
+  # zero-length tensor at an adjacent boundary [8, 8] is accepted.
+  let z_overlap = "{\"a\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[0,8]},\"z\":{\"dtype\":\"U8\",\"shape\":[0,4],\"data_offsets\":[4,4]}}"
+  match parse_bytes(raw_with_header(z_overlap, make_seq_bytes(8, 0))) {
+    Err(e) -> { assert e.kind == OverlappingOffsets("a", "z") }
+    Ok(_) -> panic("accepted zero-length tensor overlapping interior")
+  }
+  let z_adj = "{\"a\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[0,8]},\"z\":{\"dtype\":\"U8\",\"shape\":[0,4],\"data_offsets\":[8,8]},\"b\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[8,12]}}"
+  let zv = must_ok(parse_bytes(raw_with_header(z_adj, make_seq_bytes(12, 1))))
+  assert len(must_ok(view_tensor_bytes(zv, "z"))) == 0
+  # 24. Empty safetensors container (0 tensors, 0 payload bytes, 8-byte aligned header)
+  let empty_enc = must_ok(encode([], map.empty()))
+  let empty_view = must_ok(parse_bytes(empty_enc))
+  assert len(view_tensor_names(empty_view)) == 0
+  assert view_data_offset(empty_view) == 16
+  assert len(empty_enc) == 16
+  # 25. Reserved tensor name __metadata__, non-object __metadata__, float shape, reversed offsets, tight custom limit
+  match encode([TensorData { name = "__metadata__", dtype = dtype.U8, shape = [1], data = make_seq_bytes(1, 0) }], map.empty()) {
+    Err(e) ->
+      match e.kind {
+        InvalidHeaderStructure(_) -> ()
+        _ -> panic("expected InvalidHeaderStructure for __metadata__ tensor name")
+      }
+    Ok(_) -> panic("encoded reserved tensor name __metadata__")
+  }
+  match parse_bytes(raw_with_header("{\"__metadata__\":[1,2]}", bytes.utf8(""))) {
+    Err(e) -> { assert e.kind == InvalidMetadata("__metadata__") }
+    Ok(_) -> panic("accepted array __metadata__")
+  }
+  match parse_bytes(raw_with_header("{\"a\":{\"dtype\":\"U8\",\"shape\":[2.0],\"data_offsets\":[0,2]}}", make_seq_bytes(2, 0))) {
+    Err(e) -> { assert e.kind == InvalidShape("a") }
+    Ok(_) -> panic("accepted float shape")
+  }
+  match parse_bytes(raw_with_header("{\"a\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[4,2]}}", make_seq_bytes(4, 0))) {
+    Err(e) -> { assert e.kind == InvalidOffsets("a") }
+    Ok(_) -> panic("accepted reversed offsets")
+  }
+  match parse_bytes_with_limit(good, 16) {
+    Err(e) ->
+      match e.kind {
+        HeaderTooLarge(_, lim) -> { assert lim == 16 }
+        _ -> panic("expected HeaderTooLarge for tight limit")
+      }
+    Ok(_) -> panic("accepted header exceeding tight limit")
+  }
+}

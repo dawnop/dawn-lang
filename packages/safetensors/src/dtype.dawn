@@ -1,0 +1,119 @@
+# Element data types of the Safetensors v1 binary wire format.
+#
+# All fifteen fixed-byte-width standard types from the official HuggingFace
+# Safetensors specification are modeled as an algebraic sum type so callers
+# get exhaustive matching and exact byte widths without stringly-typed lookups.
+# Sub-byte experimental formats (F4, F6_E2M3, F6_E3M2) are deliberately
+# excluded so every accepted tensor has an unambiguous byte count equal to
+# product(shape) * dtype_byte_size(dt).
+
+## Element data type of a Safetensors v1 tensor.
+pub type Dtype =
+  | BOOL
+  | U8
+  | I8
+  | F8_E5M2
+  | F8_E4M3
+  | I16
+  | U16
+  | F16
+  | BF16
+  | I32
+  | U32
+  | F32
+  | F64
+  | I64
+  | U64
+derive Show
+
+## Width in bytes of a single scalar element of `dt`.
+pub fn dtype_byte_size(dt: Dtype) -> Int =
+  match dt {
+    BOOL -> 1
+    U8 -> 1
+    I8 -> 1
+    F8_E5M2 -> 1
+    F8_E4M3 -> 1
+    I16 -> 2
+    U16 -> 2
+    F16 -> 2
+    BF16 -> 2
+    I32 -> 4
+    U32 -> 4
+    F32 -> 4
+    F64 -> 8
+    I64 -> 8
+    U64 -> 8
+  }
+
+## Canonical Safetensors v1 JSON wire spelling of `dt`.
+pub fn dtype_to_wire(dt: Dtype) -> String =
+  match dt {
+    BOOL -> "BOOL"
+    U8 -> "U8"
+    I8 -> "I8"
+    F8_E5M2 -> "F8_E5M2"
+    F8_E4M3 -> "F8_E4M3"
+    I16 -> "I16"
+    U16 -> "U16"
+    F16 -> "F16"
+    BF16 -> "BF16"
+    I32 -> "I32"
+    U32 -> "U32"
+    F32 -> "F32"
+    F64 -> "F64"
+    I64 -> "I64"
+    U64 -> "U64"
+  }
+
+## Parse a canonical Safetensors v1 JSON dtype string, or `None` if unknown.
+pub fn dtype_from_wire(wire: String) -> Option[Dtype] =
+  match wire {
+    "BOOL" -> Some(BOOL)
+    "U8" -> Some(U8)
+    "I8" -> Some(I8)
+    "F8_E5M2" -> Some(F8_E5M2)
+    "F8_E4M3" -> Some(F8_E4M3)
+    "I16" -> Some(I16)
+    "U16" -> Some(U16)
+    "F16" -> Some(F16)
+    "BF16" -> Some(BF16)
+    "I32" -> Some(I32)
+    "U32" -> Some(U32)
+    "F32" -> Some(F32)
+    "F64" -> Some(F64)
+    "I64" -> Some(I64)
+    "U64" -> Some(U64)
+    _ -> None
+  }
+
+test "all 15 safetensors dtypes round-trip with exact byte sizes" {
+  let cases: List[(Dtype, String, Int)] = [
+    (BOOL, "BOOL", 1),
+    (U8, "U8", 1),
+    (I8, "I8", 1),
+    (F8_E5M2, "F8_E5M2", 1),
+    (F8_E4M3, "F8_E4M3", 1),
+    (I16, "I16", 2),
+    (U16, "U16", 2),
+    (F16, "F16", 2),
+    (BF16, "BF16", 2),
+    (I32, "I32", 4),
+    (U32, "U32", 4),
+    (F32, "F32", 4),
+    (F64, "F64", 8),
+    (I64, "I64", 8),
+    (U64, "U64", 8)
+  ]
+  assert len(cases) == 15
+  for item in cases {
+    let (dt, wire, width) = item
+    assert dtype_to_wire(dt) == wire
+    assert dtype_from_wire(wire) == Some(dt)
+    assert dtype_byte_size(dt) == width
+  }
+  assert dtype_from_wire("bf16") == None
+  assert dtype_from_wire("F4") == None
+  assert dtype_from_wire("F6_E2M3") == None
+  assert dtype_from_wire("") == None
+}

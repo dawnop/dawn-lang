@@ -22,9 +22,9 @@ from prepare import prepare
 from semantic import source_cases
 from doc_metadata_test import verify_oracle
 
-PACKAGES = ('fspath', 'inflate', 'json', 'sha2', 'sqlite', 'tea-core',
-            'tea-dom', 'tea-term', 'tileauto', 'tileinterp', 'tileir',
-            'tileref', 'web', 'web-jvm', 'xmap')
+PACKAGES = ('fspath', 'inflate', 'json', 'safetensors', 'sha2', 'sqlite',
+            'tea-core', 'tea-dom', 'tea-term', 'tileauto', 'tileinterp',
+            'tileir', 'tileref', 'web', 'web-jvm', 'xmap')
 
 
 def detect_jobs():
