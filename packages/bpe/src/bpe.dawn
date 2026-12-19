@@ -1,0 +1,1098 @@
+# Pure-Dawn HuggingFace `tokenizer.json` byte-level BPE tokenizer.
+#
+# Why this module keeps every stage pure except `load_file`:
+# 1. Separating JSON parsing (`from_json`), encoding (`encode`), decoding
+#    (`decode`, `decode_bytes`), and incremental UTF-8 streaming (`push_token`,
+#    `flush`) from filesystem I/O lets callers embed or stream vocabularies on
+#    both JVM and native backends without touching Java or C FFI.
+# 2. Strict `json/parser.parse(..., duplicates = Reject)` plus explicit schema
+#    checks reject corrupt vocabularies, conflicting IDs, and unsupported
+#    pre-tokenizers fail-closed instead of silently producing wrong token IDs.
+
+use std/bytes
+use std/char
+use std/cursor
+use std/cursor.{Cursor}
+use std/io
+use std/io.{Fs}
+use std/map
+use std/str
+use json/parser.{parse, Reject}
+use json/value.{Json, JNull, JBool, JInt, JStr, JArr, JObj, error_text}
+use byte_level
+use pretok
+use pretok.{PreTokenizerKind, PreTokQwen2, PreTokQwen2CI, PreTokLlama3, PreTokGpt2, PreTokByteLevelOnly}
+use stream
+use stream.{StreamDecoder}
+
+## Errors returned by `packages/bpe` parsing, encoding, and decoding operations.
+pub type BpeError =
+  | InvalidJson(message: String)
+  | InvalidSchema(message: String)
+  | UnsupportedPreTokenizer(message: String)
+  | IoFailure(message: String)
+  | UnknownToken(token: String)
+  | UnknownTokenId(id: Int)
+  | InvalidByteLevel(message: String)
+derive Show
+
+## An entry from the `added_tokens` section of HuggingFace `tokenizer.json`.
+pub type AddedToken = {
+  id: Int,
+  content: String,
+  single_word: Bool,
+  lstrip: Bool,
+  rstrip: Bool,
+  normalized: Bool,
+  special: Bool,
+} derive Show
+
+## Loaded byte-level BPE tokenizer ready for pure encoding and decoding.
+pub type Tokenizer = {
+  vocab: Map[String, Int],
+  id_to_tok: Map[Int, String],
+  merges: Map[(String, String), Int],
+  added_tokens: List[AddedToken],
+  added_by_id: Map[Int, AddedToken],
+  special_ids: Map[Int, Bool],
+  pre_tok: PreTokenizerKind,
+  add_prefix_space: Bool,
+  unk_token: Option[String],
+  byte_fallback: Bool,
+}
+
+## Total number of token entries in the tokenizer vocabulary (base plus added tokens).
+pub fn vocab_size(tok: Tokenizer) -> Int = len(tok.vocab)
+
+## Look up the token ID for an exact vocabulary string.
+pub fn token_to_id(tok: Tokenizer, s: String) -> Option[Int] = map.get(tok.vocab, s)
+
+## Look up the vocabulary string for a token ID.
+pub fn id_to_token(tok: Tokenizer, id: Int) -> Option[String] = map.get(tok.id_to_tok, id)
+
+## Whether `id` is registered as a special added token.
+pub fn is_special_id(tok: Tokenizer, id: Int) -> Bool = map.has(tok.special_ids, id)
+
+## Return the active pre-tokenizer rule family.
+pub fn pre_tokenizer_kind(tok: Tokenizer) -> PreTokenizerKind = tok.pre_tok
+
+## Create an empty streaming UTF-8 decoder.
+pub fn stream_decoder(skip_special: Bool = false) -> StreamDecoder =
+  stream.stream_decoder(skip_special = skip_special)
+
+## Flush any remaining incomplete UTF-8 prefix bytes at end-of-stream.
+pub fn flush(dec: StreamDecoder) -> String = stream.flush(dec)
+
+# ---- JSON helpers ----
+
+fn expect_obj(v: Json, ctx: String) -> Result[Map[String, Json], BpeError] =
+  match v {
+    JObj(m) -> Ok(m)
+    _ -> Err(InvalidSchema("${ctx}: expected JSON object"))
+  }
+
+fn req_field(m: Map[String, Json], key: String, ctx: String) -> Result[Json, BpeError] =
+  match map.get(m, key) {
+    Some(v) -> Ok(v)
+    None -> Err(InvalidSchema("${ctx}: missing required field '${key}'"))
+  }
+
+fn expect_str(v: Json, ctx: String) -> Result[String, BpeError] =
+  match v {
+    JStr(s) -> Ok(s)
+    _ -> Err(InvalidSchema("${ctx}: expected string"))
+  }
+
+fn expect_nonneg_int(v: Json, ctx: String) -> Result[Int, BpeError] =
+  match v {
+    JInt(n) -> if n < 0 { Err(InvalidSchema("${ctx}: negative id ${n}")) } else { Ok(n) }
+    _ -> Err(InvalidSchema("${ctx}: expected integer"))
+  }
+
+fn opt_bool(m: Map[String, Json], key: String, default_val: Bool, ctx: String) -> Result[Bool, BpeError] =
+  match map.get(m, key) {
+    None -> Ok(default_val)
+    Some(JNull) -> Ok(default_val)
+    Some(JBool(b)) -> Ok(b)
+    Some(_) -> Err(InvalidSchema("${ctx}.${key}: expected boolean"))
+  }
+
+fn opt_str(m: Map[String, Json], key: String, ctx: String) -> Result[Option[String], BpeError] =
+  match map.get(m, key) {
+    None -> Ok(None)
+    Some(JNull) -> Ok(None)
+    Some(JStr(s)) -> Ok(Some(s))
+    Some(_) -> Err(InvalidSchema("${ctx}.${key}: expected string or null"))
+  }
+
+fn parse_vocab(v: Json) -> Result[(Map[String, Int], Map[Int, String]), BpeError] = {
+  let obj = expect_obj(v, "model.vocab")?
+  let pairs = map.entries(obj)
+  var vocab: Map[String, Int] = map.empty()
+  var rev: Map[Int, String] = map.empty()
+  var i = 0
+  let n = len(pairs)
+  while i < n {
+    let (tok_str, raw_id) = get(pairs, i).expect("vocab entry")
+    let id = expect_nonneg_int(raw_id, "model.vocab['${tok_str}']")?
+    match map.get(rev, id) {
+      Some(prev) ->
+        if prev != tok_str {
+          return Err(InvalidSchema("model.vocab: duplicate token id ${id} for '${prev}' and '${tok_str}'"))
+        } else {
+          ()
+        }
+      None -> ()
+    }
+    vocab = map.insert(vocab, tok_str, id)
+    rev = map.insert(rev, id, tok_str)
+    i = i + 1
+  }
+  Ok((vocab, rev))
+}
+
+fn parse_merge_entry(v: Json, idx: Int) -> Result[(String, String), BpeError] =
+  match v {
+    JStr(s) ->
+      match str.split_once(s, " ") {
+        None -> Err(InvalidSchema("model.merges[${idx}]: expected 'left right' pair"))
+        Some((a, b)) ->
+          if str.is_empty(a) || str.is_empty(b) || str.contains(b, " ") {
+            Err(InvalidSchema("model.merges[${idx}]: malformed string merge '${s}'"))
+          } else {
+            Ok((a, b))
+          }
+      }
+    JArr(items) ->
+      if len(items) != 2 {
+        Err(InvalidSchema("model.merges[${idx}]: expected 2-element string array"))
+      } else {
+        let a = expect_str(get(items, 0).expect("merge[0]"), "model.merges[${idx}][0]")?
+        let b = expect_str(get(items, 1).expect("merge[1]"), "model.merges[${idx}][1]")?
+        if str.is_empty(a) || str.is_empty(b) {
+          Err(InvalidSchema("model.merges[${idx}]: empty symbol in array merge"))
+        } else {
+          Ok((a, b))
+        }
+      }
+    _ -> Err(InvalidSchema("model.merges[${idx}]: expected string or 2-element string array"))
+  }
+
+fn parse_merges(v: Json) -> Result[Map[(String, String), Int], BpeError] =
+  match v {
+    JArr(items) -> {
+      var merges: Map[(String, String), Int] = map.empty()
+      var i = 0
+      let n = len(items)
+      while i < n {
+        let pair = parse_merge_entry(get(items, i).expect("merge item"), i)?
+        if not map.has(merges, pair) {
+          merges = map.insert(merges, pair, i)
+        } else {
+          ()
+        }
+        i = i + 1
+      }
+      Ok(merges)
+    }
+    _ -> Err(InvalidSchema("model.merges: expected array"))
+  }
+
+fn insert_added_sorted(xs: List[AddedToken], item: AddedToken) -> List[AddedToken] = {
+  let item_len = len(code_points(item.content))
+  var out: List[AddedToken] = []
+  var inserted = false
+  var i = 0
+  let n = len(xs)
+  while i < n {
+    let cur = get(xs, i).expect("added item")
+    let cur_len = len(code_points(cur.content))
+    if not inserted && (item_len > cur_len || (item_len == cur_len && item.id < cur.id)) {
+      out = out ++ [item]
+      inserted = true
+    } else {
+      ()
+    }
+    out = out ++ [cur]
+    i = i + 1
+  }
+  if not inserted {
+    out ++ [item]
+  } else {
+    out
+  }
+}
+
+fn parse_added_tokens(
+  root: Map[String, Json],
+  base_vocab: Map[String, Int],
+  base_rev: Map[Int, String],
+) -> Result[(Map[String, Int], Map[Int, String], List[AddedToken], Map[Int, AddedToken], Map[Int, Bool]), BpeError] = {
+  var vocab = base_vocab
+  var rev = base_rev
+  var sorted_list: List[AddedToken] = []
+  var by_id: Map[Int, AddedToken] = map.empty()
+  var specials: Map[Int, Bool] = map.empty()
+  match map.get(root, "added_tokens") {
+    None -> Ok((vocab, rev, sorted_list, by_id, specials))
+    Some(JNull) -> Ok((vocab, rev, sorted_list, by_id, specials))
+    Some(JArr(items)) -> {
+      var i = 0
+      let n = len(items)
+      while i < n {
+        let ctx = "added_tokens[${i}]"
+        let obj = expect_obj(get(items, i).expect("added token"), ctx)?
+        let id = expect_nonneg_int(req_field(obj, "id", ctx)?, "${ctx}.id")?
+        let content = expect_str(req_field(obj, "content", ctx)?, "${ctx}.content")?
+        if str.is_empty(content) {
+          return Err(InvalidSchema("${ctx}.content: added token must be non-empty"))
+        }
+        let single_word = opt_bool(obj, "single_word", false, ctx)?
+        let lstrip = opt_bool(obj, "lstrip", false, ctx)?
+        let rstrip = opt_bool(obj, "rstrip", false, ctx)?
+        let normalized = opt_bool(obj, "normalized", false, ctx)?
+        let special = opt_bool(obj, "special", false, ctx)?
+        match map.get(vocab, content) {
+          Some(prev_id) ->
+            if prev_id != id {
+              return Err(InvalidSchema("${ctx}: content '${content}' id ${id} conflicts with existing id ${prev_id}"))
+            } else {
+              ()
+            }
+          None -> ()
+        }
+        match map.get(rev, id) {
+          Some(prev_tok) ->
+            if prev_tok != content {
+              return Err(InvalidSchema("${ctx}: id ${id} for '${content}' conflicts with existing token '${prev_tok}'"))
+            } else {
+              ()
+            }
+          None -> ()
+        }
+        match map.get(by_id, id) {
+          Some(_) -> { return Err(InvalidSchema("${ctx}: duplicate added_token id ${id}")) }
+          None -> ()
+        }
+        let entry = AddedToken {
+          id = id,
+          content = content,
+          single_word = single_word,
+          lstrip = lstrip,
+          rstrip = rstrip,
+          normalized = normalized,
+          special = special,
+        }
+        vocab = map.insert(vocab, content, id)
+        rev = map.insert(rev, id, content)
+        by_id = map.insert(by_id, id, entry)
+        if special {
+          specials = map.insert(specials, id, true)
+        } else {
+          ()
+        }
+        sorted_list = insert_added_sorted(sorted_list, entry)
+        i = i + 1
+      }
+      Ok((vocab, rev, sorted_list, by_id, specials))
+    }
+    Some(_) -> Err(InvalidSchema("added_tokens: expected array"))
+  }
+}
+
+fn parse_split_pretok(obj: Map[String, Json], ctx: String) -> Result[PreTokenizerKind, BpeError] = {
+  let pat_obj = expect_obj(req_field(obj, "pattern", ctx)?, "${ctx}.pattern")?
+  let regex_str = expect_str(req_field(pat_obj, "Regex", "${ctx}.pattern")?, "${ctx}.pattern.Regex")?
+  let invert = opt_bool(obj, "invert", false, ctx)?
+  if invert {
+    return Err(UnsupportedPreTokenizer("${ctx}: invert=true is not supported"))
+  }
+  match pretok.detect_pre_tokenizer(regex_str) {
+    Ok(k) -> Ok(k)
+    Err(msg) -> Err(UnsupportedPreTokenizer("${ctx}: ${msg}"))
+  }
+}
+
+fn parse_bytelevel_pretok(obj: Map[String, Json], ctx: String) -> Result[(PreTokenizerKind, Bool), BpeError] = {
+  let add_prefix = opt_bool(obj, "add_prefix_space", false, ctx)?
+  let use_regex = opt_bool(obj, "use_regex", true, ctx)?
+  let kind = if use_regex { PreTokGpt2 } else { PreTokByteLevelOnly }
+  Ok((kind, add_prefix))
+}
+
+fn parse_pre_tokenizer_node(v: Json, ctx: String) -> Result[(PreTokenizerKind, Bool), BpeError] = {
+  let obj = expect_obj(v, ctx)?
+  let kind_name = expect_str(req_field(obj, "type", ctx)?, "${ctx}.type")?
+  if kind_name == "ByteLevel" {
+    parse_bytelevel_pretok(obj, ctx)
+  } else if kind_name == "Split" {
+    let k = parse_split_pretok(obj, ctx)?
+    Ok((k, false))
+  } else if kind_name == "Sequence" {
+    let list_val = req_field(obj, "pretokenizers", ctx)?
+    match list_val {
+      JArr(items) -> {
+        var split_kind: Option[PreTokenizerKind] = None
+        var bl_kind: Option[PreTokenizerKind] = None
+        var add_prefix = false
+        var i = 0
+        let n = len(items)
+        while i < n {
+          let sub_ctx = "${ctx}.pretokenizers[${i}]"
+          let sub_obj = expect_obj(get(items, i).expect("sub pretok"), sub_ctx)?
+          let sub_name = expect_str(req_field(sub_obj, "type", sub_ctx)?, "${sub_ctx}.type")?
+          if sub_name == "Split" {
+            let k = parse_split_pretok(sub_obj, sub_ctx)?
+            split_kind = Some(k)
+          } else if sub_name == "ByteLevel" {
+            let (bk, ap) = parse_bytelevel_pretok(sub_obj, sub_ctx)?
+            bl_kind = Some(bk)
+            add_prefix = ap
+          } else {
+            return Err(UnsupportedPreTokenizer("${sub_ctx}: unsupported pre-tokenizer type '${sub_name}'"))
+          }
+          i = i + 1
+        }
+        match split_kind {
+          Some(sk) -> Ok((sk, add_prefix))
+          None ->
+            match bl_kind {
+              Some(bk) -> Ok((bk, add_prefix))
+              None -> Err(UnsupportedPreTokenizer("${ctx}: empty pretokenizers sequence"))
+            }
+        }
+      }
+      _ -> Err(InvalidSchema("${ctx}.pretokenizers: expected array"))
+    }
+  } else {
+    Err(UnsupportedPreTokenizer("${ctx}: unsupported pre-tokenizer type '${kind_name}'"))
+  }
+}
+
+fn parse_pre_tokenizer(root: Map[String, Json]) -> Result[(PreTokenizerKind, Bool), BpeError] =
+  match map.get(root, "pre_tokenizer") {
+    None -> Ok((PreTokByteLevelOnly, false))
+    Some(JNull) -> Ok((PreTokByteLevelOnly, false))
+    Some(v) -> parse_pre_tokenizer_node(v, "pre_tokenizer")
+  }
+
+fn parse_tokenizer_core(
+  raw: String,
+  override_pretok: Option[(PreTokenizerKind, Bool)],
+) -> Result[Tokenizer, BpeError] = {
+  let root_json =
+    match parse(raw, duplicates = Reject) {
+      Ok(j) -> j
+      Err(e) -> { return Err(InvalidJson(error_text(e))) }
+    }
+  let root = expect_obj(root_json, "root")?
+  let model_obj = expect_obj(req_field(root, "model", "root")?, "model")?
+  let model_kind = expect_str(req_field(model_obj, "type", "model")?, "model.type")?
+  if model_kind != "BPE" {
+    return Err(InvalidSchema("model.type: expected 'BPE', got '${model_kind}'"))
+  }
+  let (base_vocab, base_rev) = parse_vocab(req_field(model_obj, "vocab", "model")?)?
+  let merges = parse_merges(req_field(model_obj, "merges", "model")?)?
+  let unk_token = opt_str(model_obj, "unk_token", "model")?
+  let byte_fallback = opt_bool(model_obj, "byte_fallback", false, "model")?
+  let (vocab, id_to_tok, added_tokens, added_by_id, special_ids) =
+    parse_added_tokens(root, base_vocab, base_rev)?
+  let (pt_kind, add_prefix_space) =
+    match override_pretok {
+      Some(pair) -> pair
+      None -> parse_pre_tokenizer(root)?
+    }
+  Ok(
+    Tokenizer {
+      vocab = vocab,
+      id_to_tok = id_to_tok,
+      merges = merges,
+      added_tokens = added_tokens,
+      added_by_id = added_by_id,
+      special_ids = special_ids,
+      pre_tok = pt_kind,
+      add_prefix_space = add_prefix_space,
+      unk_token = unk_token,
+      byte_fallback = byte_fallback,
+    },
+  )
+}
+
+## Parse a HuggingFace `tokenizer.json` string into a `Tokenizer`, automatically
+## detecting the pre-tokenizer rule family (Qwen2.5, Llama-3, GPT-2, or ByteLevel).
+pub fn from_json(raw: String) -> Result[Tokenizer, BpeError] =
+  parse_tokenizer_core(raw, None)
+
+## Parse a HuggingFace `tokenizer.json` string while explicitly overriding the
+## `PreTokenizerKind` and `add_prefix_space` setting.
+pub fn from_json_with_pretok(
+  raw: String,
+  pre_tok: PreTokenizerKind,
+  add_prefix_space: Bool = false,
+) -> Result[Tokenizer, BpeError] =
+  parse_tokenizer_core(raw, Some((pre_tok, add_prefix_space)))
+
+## Load a HuggingFace `tokenizer.json` file from disk using `!Fs`.
+pub fn load_file(path: String) -> Result[Tokenizer, BpeError] !Fs =
+  match io.read_file(path) {
+    Ok(raw) -> from_json(raw)
+    Err(e) -> Err(IoFailure("failed to read '${path}': ${e.message}"))
+  }
+
+# ---- BPE merge engine ----
+
+fn sym_at(xs: List[String], idx: Int) -> String =
+  get(xs, idx).expect("bpe symbol index within bounds")
+
+fn merge_at_idx(syms: List[String], best_idx: Int) -> List[String] = {
+  let n = len(syms)
+  var out: List[String] = []
+  var i = 0
+  while i < n {
+    if i == best_idx {
+      out = out ++ [sym_at(syms, i) ++ sym_at(syms, i + 1)]
+      i = i + 2
+    } else {
+      out = out ++ [sym_at(syms, i)]
+      i = i + 1
+    }
+  }
+  out
+}
+
+## Iteratively merge the lowest-rank adjacent symbol pair (ties broken leftmost),
+## matching HuggingFace `tokenizers`' `BinaryHeap<(rank, pos)>` merge order.
+fn bpe_merge(merges: Map[(String, String), Int], init_syms: List[String]) -> List[String] = {
+  var syms = init_syms
+  var keep_going = len(syms) >= 2
+  while keep_going {
+    let n = len(syms)
+    var best_idx = -1
+    var best_rank = 0
+    var i = 0
+    while i + 1 < n {
+      let pair = (sym_at(syms, i), sym_at(syms, i + 1))
+      match map.get(merges, pair) {
+        Some(rank) ->
+          if best_idx < 0 || rank < best_rank {
+            best_idx = i
+            best_rank = rank
+          } else {
+            ()
+          }
+        None -> ()
+      }
+      i = i + 1
+    }
+    if best_idx < 0 {
+      keep_going = false
+    } else {
+      syms = merge_at_idx(syms, best_idx)
+      keep_going = len(syms) >= 2
+    }
+  }
+  syms
+}
+
+fn hex_nibble(n: Int) -> String =
+  if n < 10 {
+    str.from_char(char.of(48 + n).expect("digit"))
+  } else {
+    str.from_char(char.of(55 + n).expect("hex"))
+  }
+
+fn byte_fallback_token(b: Int) -> String =
+  "<0x" ++ hex_nibble(b / 16) ++ hex_nibble(b % 16) ++ ">"
+
+fn resolve_symbols(tok: Tokenizer, syms: List[String]) -> Result[List[Int], BpeError] = {
+  var ids: List[Int] = []
+  var i = 0
+  let n = len(syms)
+  while i < n {
+    let sym = sym_at(syms, i)
+    match map.get(tok.vocab, sym) {
+      Some(id) -> { ids = ids ++ [id] }
+      None ->
+        if tok.byte_fallback {
+          let raw =
+            match byte_level.decode_to_bytes(sym) {
+              Ok(bs) -> bs
+              Err(_) -> bytes.utf8(sym)
+            }
+          var j = 0
+          let m = len(raw)
+          while j < m {
+            let fb = byte_fallback_token(bytes.at(raw, j))
+            match map.get(tok.vocab, fb) {
+              Some(fb_id) -> { ids = ids ++ [fb_id] }
+              None -> { return Err(UnknownToken(fb)) }
+            }
+            j = j + 1
+          }
+        } else {
+          match tok.unk_token {
+            Some(unk) ->
+              match map.get(tok.vocab, unk) {
+                Some(unk_id) -> { ids = ids ++ [unk_id] }
+                None -> { return Err(UnknownToken(sym)) }
+              }
+            None -> { return Err(UnknownToken(sym)) }
+          }
+        }
+    }
+    i = i + 1
+  }
+  Ok(ids)
+}
+
+fn encode_piece(
+  tok: Tokenizer,
+  piece: String,
+  memo: Map[String, List[Int]],
+) -> Result[(List[Int], Map[String, List[Int]]), BpeError] =
+  match map.get(memo, piece) {
+    Some(cached) -> Ok((cached, memo))
+    None -> {
+      let syms = byte_level.encode_symbols(bytes.utf8(piece))
+      let merged = bpe_merge(tok.merges, syms)
+      let ids = resolve_symbols(tok, merged)?
+      Ok((ids, map.insert(memo, piece, ids)))
+    }
+  }
+
+fn encode_ordinary_segment(
+  tok: Tokenizer,
+  seg: String,
+  memo: Map[String, List[Int]],
+) -> Result[(List[Int], Map[String, List[Int]]), BpeError] = {
+  if str.is_empty(seg) {
+    return Ok(([], memo))
+  }
+  let pieces = pretok.pre_tokenize(tok.pre_tok, seg, add_prefix_space = tok.add_prefix_space)
+  var out: List[Int] = []
+  var cur_memo = memo
+  var i = 0
+  let n = len(pieces)
+  while i < n {
+    let piece = get(pieces, i).expect("pretok piece")
+    let (ids, next_memo) = encode_piece(tok, piece, cur_memo)?
+    out = out ++ ids
+    cur_memo = next_memo
+    i = i + 1
+  }
+  Ok((out, cur_memo))
+}
+
+# ---- Special token matching ----
+
+fn cp_at(cps: List[Char], idx: Int) -> Char =
+  get(cps, idx).expect("cp index within bounds")
+
+fn cur_at(curs: List[Cursor], idx: Int) -> Cursor =
+  get(curs, idx).expect("cur index within bounds")
+
+fn is_word_char(c: Char) -> Bool = char.is_alnum(c) || char.code(c) == 95
+
+fn cps_match_at(cps: List[Char], pos: Int, n: Int, pat: List[Char]) -> Bool = {
+  let m = len(pat)
+  if pos + m > n {
+    return false
+  }
+  var j = 0
+  while j < m {
+    if cp_at(cps, pos + j) != cp_at(pat, j) {
+      return false
+    }
+    j = j + 1
+  }
+  true
+}
+
+fn find_added_match(
+  cps: List[Char],
+  pos: Int,
+  n: Int,
+  active: List[(AddedToken, List[Char])],
+) -> Option[(AddedToken, Int)] = {
+  var i = 0
+  let k = len(active)
+  while i < k {
+    let (tok_entry, pat) = get(active, i).expect("active added token")
+    let m = len(pat)
+    if cps_match_at(cps, pos, n, pat) {
+      let left_ok =
+        if tok_entry.single_word && pos > 0 {
+          not is_word_char(cp_at(cps, pos - 1))
+        } else {
+          true
+        }
+      let right_ok =
+        if tok_entry.single_word && pos + m < n {
+          not is_word_char(cp_at(cps, pos + m))
+        } else {
+          true
+        }
+      if left_ok && right_ok {
+        return Some((tok_entry, m))
+      } else {
+        ()
+      }
+    } else {
+      ()
+    }
+    i = i + 1
+  }
+  None
+}
+
+fn trim_trailing_space_idx(cps: List[Char], start: Int, end_idx: Int) -> Int = {
+  var k = end_idx
+  while k > start && pretok.is_unicode_space(char.code(cp_at(cps, k - 1))) {
+    k = k - 1
+  }
+  k
+}
+
+fn skip_leading_space_idx(cps: List[Char], start: Int, n: Int) -> Int = {
+  var k = start
+  while k < n && pretok.is_unicode_space(char.code(cp_at(cps, k))) {
+    k = k + 1
+  }
+  k
+}
+
+fn filter_active_added(added: List[AddedToken], allow_special: Bool) -> List[(AddedToken, List[Char])] = {
+  var out: List[(AddedToken, List[Char])] = []
+  var i = 0
+  let n = len(added)
+  while i < n {
+    let item = get(added, i).expect("added item")
+    if allow_special || not item.special {
+      out = out ++ [(item, code_points(item.content))]
+    } else {
+      ()
+    }
+    i = i + 1
+  }
+  out
+}
+
+## Encode `text` into BPE token IDs.
+## When `allow_special` is `true` (default), special `added_tokens` are matched
+## atomically (longest match first) before pre-tokenization. When `false`,
+## special tokens are treated as ordinary text.
+pub fn encode(tok: Tokenizer, text: String, allow_special: Bool = true) -> Result[List[Int], BpeError] = {
+  if str.is_empty(text) {
+    return Ok([])
+  }
+  let active = filter_active_added(tok.added_tokens, allow_special)
+  if len(active) == 0 {
+    let (ids, _) = encode_ordinary_segment(tok, text, map.empty())?
+    return Ok(ids)
+  }
+  var cps: List[Char] = []
+  var curs: List[Cursor] = []
+  var cur = cursor.start(text)
+  while not cursor.done(text, cur) {
+    let cp = cursor.char(text, cur)
+    cps = cps ++ [char.of(cp).expect("valid string code point")]
+    curs = curs ++ [cur]
+    cur = cursor.next(text, cur)
+  }
+  curs = curs ++ [cur]
+  let n = len(cps)
+  var out: List[Int] = []
+  var memo: Map[String, List[Int]] = map.empty()
+  var seg_start = 0
+  var pos = 0
+  while pos < n {
+    match find_added_match(cps, pos, n, active) {
+      Some((matched, mlen)) -> {
+        let seg_end =
+          if matched.lstrip {
+            trim_trailing_space_idx(cps, seg_start, pos)
+          } else {
+            pos
+          }
+        if seg_end > seg_start {
+          let seg = cursor.slice(text, cur_at(curs, seg_start), cur_at(curs, seg_end))
+          let (ids, next_memo) = encode_ordinary_segment(tok, seg, memo)?
+          out = out ++ ids
+          memo = next_memo
+        } else {
+          ()
+        }
+        out = out ++ [matched.id]
+        let after = pos + mlen
+        let next_pos =
+          if matched.rstrip {
+            skip_leading_space_idx(cps, after, n)
+          } else {
+            after
+          }
+        pos = next_pos
+        seg_start = next_pos
+      }
+      None -> { pos = pos + 1 }
+    }
+  }
+  if seg_start < n {
+    let seg = cursor.slice(text, cur_at(curs, seg_start), cur_at(curs, n))
+    let (ids, _) = encode_ordinary_segment(tok, seg, memo)?
+    out = out ++ ids
+  } else {
+    ()
+  }
+  Ok(out)
+}
+
+## Encode `text` while treating all special tokens as ordinary text.
+pub fn encode_ordinary(tok: Tokenizer, text: String) -> Result[List[Int], BpeError] =
+  encode(tok, text, allow_special = false)
+
+# ---- Decoding ----
+
+fn parse_hex_digit(cp: Int) -> Option[Int] =
+  if cp >= 48 && cp <= 57 {
+    Some(cp - 48)
+  } else if cp >= 65 && cp <= 70 {
+    Some(10 + (cp - 65))
+  } else if cp >= 97 && cp <= 102 {
+    Some(10 + (cp - 97))
+  } else {
+    None
+  }
+
+fn parse_byte_fallback_token(s: String) -> Option[Int] = {
+  let cps = code_points(s)
+  if len(cps) != 6 {
+    return None
+  }
+  if char.code(cp_at(cps, 0)) != 60 ||
+    char.code(cp_at(cps, 1)) != 48 ||
+    char.code(cp_at(cps, 2)) != 120 ||
+    char.code(cp_at(cps, 5)) != 62 {
+    return None
+  }
+  match (parse_hex_digit(char.code(cp_at(cps, 3))), parse_hex_digit(char.code(cp_at(cps, 4)))) {
+    (Some(hi), Some(lo)) -> Some(hi * 16 + lo)
+    _ -> None
+  }
+}
+
+## Decode a single token ID into its raw UTF-8 byte sequence.
+## Added tokens decode directly as UTF-8 (bypassing ByteLevel inversion).
+pub fn decode_token_bytes(
+  tok: Tokenizer,
+  id: Int,
+  skip_special: Bool = false,
+) -> Result[Bytes, BpeError] = {
+  if skip_special && map.has(tok.special_ids, id) {
+    return Ok(bytes.freeze(bytes.buf()))
+  }
+  match map.get(tok.added_by_id, id) {
+    Some(added) -> Ok(bytes.utf8(added.content))
+    None ->
+      match map.get(tok.id_to_tok, id) {
+        None -> Err(UnknownTokenId(id))
+        Some(piece) ->
+          if tok.byte_fallback {
+            match parse_byte_fallback_token(piece) {
+              Some(b) -> Ok(bytes.freeze(bytes.put(bytes.buf(), b)))
+              None ->
+                match byte_level.decode_to_bytes(piece) {
+                  Ok(bs) -> Ok(bs)
+                  Err(msg) -> Err(InvalidByteLevel("token id ${id}: ${msg}"))
+                }
+            }
+          } else {
+            match byte_level.decode_to_bytes(piece) {
+              Ok(bs) -> Ok(bs)
+              Err(msg) -> Err(InvalidByteLevel("token id ${id}: ${msg}"))
+            }
+          }
+      }
+  }
+}
+
+## Decode a list of token IDs into raw bytes.
+pub fn decode_bytes(
+  tok: Tokenizer,
+  ids: List[Int],
+  skip_special: Bool = false,
+) -> Result[Bytes, BpeError] = {
+  var out = bytes.buf()
+  var i = 0
+  let n = len(ids)
+  while i < n {
+    let id = get(ids, i).expect("id index")
+    let chunk = decode_token_bytes(tok, id, skip_special = skip_special)?
+    out = bytes.put_bytes(out, chunk)
+    i = i + 1
+  }
+  Ok(bytes.freeze(out))
+}
+
+## Decode a list of token IDs into a UTF-8 string.
+pub fn decode(
+  tok: Tokenizer,
+  ids: List[Int],
+  skip_special: Bool = false,
+) -> Result[String, BpeError] = {
+  let raw = decode_bytes(tok, ids, skip_special = skip_special)?
+  Ok(bytes.decode_utf8_lossy(raw))
+}
+
+## Feed one token ID into `StreamDecoder`, returning the updated decoder and
+## any newly completed UTF-8 text without emitting spurious U+FFFD on split
+## multi-byte UTF-8 sequences.
+pub fn push_token(
+  dec: StreamDecoder,
+  tok: Tokenizer,
+  id: Int,
+) -> Result[(StreamDecoder, String), BpeError] = {
+  let chunk = decode_token_bytes(tok, id, skip_special = dec.skip_special)?
+  Ok(stream.push_bytes(dec, chunk))
+}
+
+# ---- Inline tests ----
+
+fn make_base_vocab_json_entries() -> String = {
+  var parts: List[String] = []
+  var b = 0
+  while b < 256 {
+    let ch = byte_level.byte_to_char(b).expect("byte")
+    let s = str.from_char(ch)
+    let escaped =
+      if s == "\\" {
+        "\\\\"
+      } else if s == "\"" {
+        "\\\""
+      } else {
+        s
+      }
+    parts = parts ++ ["\"${escaped}\": ${b}"]
+    b = b + 1
+  }
+  join(parts, ", ")
+}
+
+fn sample_qwen_json() -> String = {
+  let base = make_base_vocab_json_entries()
+  let sp = str.from_char(byte_level.byte_to_char(32).expect("sp"))
+  # Multi-byte UTF-8 for U+4E2D = E4 B8 AD; merge only first 2 bytes to test split streaming
+  let zh_bytes = bytes.utf8("中")
+  let z0 = str.from_char(byte_level.byte_to_char(bytes.at(zh_bytes, 0)).expect("z0"))
+  let z1 = str.from_char(byte_level.byte_to_char(bytes.at(zh_bytes, 1)).expect("z1"))
+  let extra =
+    ", \"he\": 256, \"ll\": 257, \"hell\": 258, \"hello\": 259, " ++
+    "\"${sp}w\": 260, \"${sp}wo\": 261, \"${z0}${z1}\": 262"
+  let merges =
+    "[\"h e\", \"l l\", \"he ll\", \"hell o\", \"${sp} w\", \"${sp}w o\", \"${z0} ${z1}\"]"
+  let qwen_regex =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+"
+  "{" ++
+    "\"version\": \"1.0\", " ++
+    "\"added_tokens\": [" ++
+    "  {\"id\": 300, \"content\": \"<|im_start|>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true}, " ++
+    "  {\"id\": 301, \"content\": \"<|im_end|>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true}, " ++
+    "  {\"id\": 302, \"content\": \"<|endoftext|>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true}" ++
+    "], " ++
+    "\"pre_tokenizer\": {\"type\": \"Sequence\", \"pretokenizers\": [" ++
+    "  {\"type\": \"Split\", \"pattern\": {\"Regex\": \"${qwen_regex}\"}, \"behavior\": \"Isolated\", \"invert\": false}, " ++
+    "  {\"type\": \"ByteLevel\", \"add_prefix_space\": false, \"trim_offsets\": true, \"use_regex\": false}" ++
+    "]}, " ++
+    "\"model\": {\"type\": \"BPE\", \"unk_token\": null, \"byte_fallback\": false, " ++
+    "  \"vocab\": {${base}${extra}}, " ++
+    "  \"merges\": ${merges}" ++
+    "}" ++
+    "}"
+}
+
+fn sample_llama3_json() -> String = {
+  let base = make_base_vocab_json_entries()
+  let extra = ", \"12\": 256, \"123\": 257, \"'S\": 258"
+  # Llama-3 pair-array merges format: [["a", "b"], ...]
+  let merges = "[[\"1\", \"2\"], [\"12\", \"3\"], [\"'\", \"S\"]]"
+  let llama_regex =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}{1,3}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+"
+  "{" ++
+    "\"version\": \"1.0\", " ++
+    "\"added_tokens\": [" ++
+    "  {\"id\": 400, \"content\": \"<|begin_of_text|>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true}, " ++
+    "  {\"id\": 401, \"content\": \"<|eot_id|>\", \"single_word\": false, \"lstrip\": false, \"rstrip\": false, \"normalized\": false, \"special\": true}, " ++
+    "  {\"id\": 402, \"content\": \"<|strip|>\", \"single_word\": false, \"lstrip\": true, \"rstrip\": true, \"normalized\": false, \"special\": true}" ++
+    "], " ++
+    "\"pre_tokenizer\": {\"type\": \"Sequence\", \"pretokenizers\": [" ++
+    "  {\"type\": \"Split\", \"pattern\": {\"Regex\": \"${llama_regex}\"}, \"behavior\": \"Isolated\", \"invert\": false}, " ++
+    "  {\"type\": \"ByteLevel\", \"add_prefix_space\": false, \"trim_offsets\": true, \"use_regex\": false}" ++
+    "]}, " ++
+    "\"model\": {\"type\": \"BPE\", \"unk_token\": null, \"byte_fallback\": false, " ++
+    "  \"vocab\": {${base}${extra}}, " ++
+    "  \"merges\": ${merges}" ++
+    "}" ++
+    "}"
+}
+
+fn must_ok[T, E: Show](r: Result[T, E]) -> T =
+  match r {
+    Ok(v) -> v
+    Err(e) -> panic("unexpected Err: ${show(e)}")
+  }
+
+test "Qwen2.5 string merges, special tokens, encode_ordinary, and skip_special round-trip" {
+  let tok = must_ok(from_json(sample_qwen_json()))
+  assert pre_tokenizer_kind(tok) == PreTokQwen2CI
+  assert vocab_size(tok) == 266
+  assert token_to_id(tok, "<|im_start|>") == Some(300)
+  assert id_to_token(tok, 300) == Some("<|im_start|>")
+  assert is_special_id(tok, 300)
+  assert not is_special_id(tok, 256)
+
+  let prompt = "<|im_start|>hello 2026中<|im_end|>"
+  let ids = must_ok(encode(tok, prompt))
+  # First token <|im_start|> = 300, second token "hello" = 259, last token <|im_end|> = 301
+  assert get(ids, 0) == Some(300)
+  assert get(ids, 1) == Some(259)
+  assert get(ids, len(ids) - 1) == Some(301)
+  # Decode with and without special tokens
+  assert must_ok(decode(tok, ids)) == prompt
+  assert must_ok(decode(tok, ids, skip_special = true)) == "hello 2026中"
+
+  # encode_ordinary treats <|im_start|> as plain characters (never emits id 300)
+  let ord_ids = must_ok(encode_ordinary(tok, "<|im_start|>"))
+  assert len(ord_ids) > 1
+  assert get(ord_ids, 0) != Some(300)
+  assert must_ok(decode(tok, ord_ids)) == "<|im_start|>"
+
+  # Explicit PreTokenizerKind override works cleanly
+  let cs_tok = must_ok(from_json_with_pretok(sample_qwen_json(), PreTokQwen2))
+  assert pre_tokenizer_kind(cs_tok) == PreTokQwen2
+  assert must_ok(decode(cs_tok, must_ok(encode(cs_tok, "IT'S")))) == "IT'S"
+}
+
+test "Llama-3 pair-array merges, 1-to-3 digit chunking, lstrip/rstrip, and 4-byte emoji round-trip" {
+  let tok = must_ok(from_json(sample_llama3_json()))
+  assert pre_tokenizer_kind(tok) == PreTokLlama3
+
+  # 1234 -> "123" (merged to 257) + "4" (byte 52)
+  let digit_ids = must_ok(encode(tok, "1234"))
+  assert digit_ids == [257, 52]
+  assert must_ok(decode(tok, digit_ids)) == "1234"
+
+  # Case-insensitive contraction `'S` merges via ["'", "S"] -> 258
+  let contr_ids = must_ok(encode(tok, "IT'S"))
+  assert get(contr_ids, len(contr_ids) - 1) == Some(258)
+  assert must_ok(decode(tok, contr_ids)) == "IT'S"
+
+  # lstrip/rstrip on <|strip|> consumes surrounding spaces
+  let strip_ids = must_ok(encode(tok, "a   <|strip|>   b"))
+  assert strip_ids == [97, 402, 98]
+  assert must_ok(decode(tok, strip_ids, skip_special = true)) == "ab"
+
+  # 4-byte emoji round-trips cleanly
+  let emoji_text = "<|begin_of_text|>Hi 🚀!<|eot_id|>"
+  let emoji_ids = must_ok(encode(tok, emoji_text))
+  assert must_ok(decode(tok, emoji_ids)) == emoji_text
+}
+
+test "StreamDecoder push_token reassembles split multi-byte CJK and Emoji tokens with zero U+FFFD" {
+  let tok = must_ok(from_json(sample_qwen_json()))
+  # U+4E2D is merged into [262 (2 bytes: E4 B8), z2 (1 byte: AD)] and U+1F680 into 4 single-byte tokens
+  let text = "<|im_start|>中🚀!<|im_end|>"
+  let ids = must_ok(encode(tok, text))
+  var dec = stream_decoder(skip_special = true)
+  var acc = ""
+  var i = 0
+  while i < len(ids) {
+    let id = get(ids, i).expect("id")
+    let (next_dec, piece) = must_ok(push_token(dec, tok, id))
+    assert not str.contains(piece, "\u{FFFD}")
+    dec = next_dec
+    acc = acc ++ piece
+    i = i + 1
+  }
+  acc = acc ++ flush(dec)
+  assert acc == "中🚀!"
+
+  # Unknown token id fails closed in decode and push_token
+  match decode(tok, [999999]) {
+    Ok(_) -> { assert false }
+    Err(UnknownTokenId(bad_id)) -> { assert bad_id == 999999 }
+    Err(_) -> { assert false }
+  }
+  match push_token(stream_decoder(), tok, 999999) {
+    Ok(_) -> { assert false }
+    Err(UnknownTokenId(bad_id)) -> { assert bad_id == 999999 }
+    Err(_) -> { assert false }
+  }
+}
+
+test "from_json rejects duplicate keys, bad model type, bad IDs, conflicting added_tokens, and unknown regexes" {
+  # Duplicate JSON keys refused
+  match from_json("{\"a\": 1, \"a\": 2}") {
+    Err(InvalidJson(msg)) -> { assert str.contains(msg, "duplicate") }
+    _ -> { assert false }
+  }
+  # Non-BPE model refused
+  match from_json("{\"model\": {\"type\": \"WordPiece\", \"vocab\": {}, \"merges\": []}}") {
+    Err(InvalidSchema(msg)) -> { assert str.contains(msg, "BPE") }
+    _ -> { assert false }
+  }
+  # Negative vocab id refused
+  match from_json("{\"model\": {\"type\": \"BPE\", \"vocab\": {\"a\": -1}, \"merges\": []}}") {
+    Err(InvalidSchema(msg)) -> { assert str.contains(msg, "negative") }
+    _ -> { assert false }
+  }
+  # Duplicate vocab id refused
+  match from_json("{\"model\": {\"type\": \"BPE\", \"vocab\": {\"a\": 1, \"b\": 1}, \"merges\": []}}") {
+    Err(InvalidSchema(msg)) -> { assert str.contains(msg, "duplicate token id") }
+    _ -> { assert false }
+  }
+  # Conflicting added_tokens id refused
+  let conflict_json =
+    "{\"added_tokens\": [{\"id\": 5, \"content\": \"a\", \"special\": true}], " ++
+    "\"model\": {\"type\": \"BPE\", \"vocab\": {\"a\": 1}, \"merges\": []}}"
+  match from_json(conflict_json) {
+    Err(InvalidSchema(msg)) -> { assert str.contains(msg, "conflicts") }
+    _ -> { assert false }
+  }
+  # Unsupported pre_tokenizer regex refused fail-closed
+  let bad_pt =
+    "{\"pre_tokenizer\": {\"type\": \"Split\", \"pattern\": {\"Regex\": \"[a-z]+\"}}, " ++
+    "\"model\": {\"type\": \"BPE\", \"vocab\": {}, \"merges\": []}}"
+  match from_json(bad_pt) {
+    Err(UnsupportedPreTokenizer(msg)) -> { assert str.contains(msg, "unsupported") }
+    _ -> { assert false }
+  }
+  # Bad merge entry refused
+  let bad_merge =
+    "{\"model\": {\"type\": \"BPE\", \"vocab\": {}, \"merges\": [[\"only_one\"]]}}"
+  match from_json(bad_merge) {
+    Err(InvalidSchema(msg)) -> { assert str.contains(msg, "2-element") }
+    _ -> { assert false }
+  }
+}
+
+test "load_file loads tokenizer.json over !Fs and surfaces IoFailure on missing path" {
+  io.with_fs_real(() => {
+    let tmp_dir =
+      match io.temp_dir("", "dawn-bpe-test-") {
+        Ok(d) -> d
+        Err(e) -> panic("temp_dir: " ++ e.message)
+      }
+    let path = "${tmp_dir}/tokenizer.json"
+    match io.write_file(path, sample_llama3_json()) {
+      Ok(_) -> ()
+      Err(e) -> panic("write_file: " ++ e.message)
+    }
+    let tok = must_ok(load_file(path))
+    assert must_ok(encode(tok, "1234")) == [257, 52]
+    match load_file("${tmp_dir}/does-not-exist.json") {
+      Err(IoFailure(_)) -> ()
+      _ -> { assert false }
+    }
+    let _ = io.delete(path)
+    let _ = io.delete(tmp_dir)
+  })
+}
