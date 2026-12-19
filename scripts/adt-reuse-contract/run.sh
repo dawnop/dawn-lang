@@ -114,6 +114,10 @@ stat() {
 if [ -n "$dawnc" ]; then
   emitc_subcmd="emitc"
   compiler_cli="$dawnc"
+  mkdir -p "$work/mutant-o0-cache"
+  CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+    --opt O0 --runtime "$root/runtime/c" \
+    --compile-rt-obj "$work/dawn_rt_o0.o"
 else
   emitc_subcmd="__emitc"
   # Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
@@ -250,21 +254,21 @@ run_compiler_mutant_task() { # mutation
   local m="$1" mdir="$work/$1/compiler"
   mkdir -p "$mdir" "$work/$m/task"
   if [ -n "$dawnc" ]; then
-    local native_entry avail_cpus cc_per_worker
+    local native_entry
     native_entry="$(python3 -B "$root/scripts/native-source-tree.py" "$mdir/src")"
     python3 "$here/mutate.py" "$m" "$mdir/src"
     mkdir -p "$mdir/c"
-    avail_cpus="$(python3 -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))' 2>/dev/null || echo 1)"
-    cc_per_worker=$((avail_cpus / jobs))
-    [ "$cc_per_worker" -lt 1 ] && cc_per_worker=1
-    [ "$cc_per_worker" -gt 8 ] && cc_per_worker=8
     if ! "$dawnc" emitc "$native_entry" --split "$mdir/c" > "$mdir/build.out" 2>&1 ||
-        ! CC="$cc_bin" CC_JOBS="$cc_per_worker" "$root/scripts/cc-units.sh" -o "$mdir/dawn" "$mdir/c" \
-        >> "$mdir/build.out" 2>&1; then
+        ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+          --opt O0 --cache-dir "$work/mutant-o0-cache" \
+          --rt-obj "$work/dawn_rt_o0.o" --jobs 1 \
+          --runtime "$root/runtime/c" -o "$mdir/dawn" "$mdir/c" \
+          >> "$mdir/build.out" 2>&1; then
       cat "$mdir/build.out" >&2
       echo "FAIL: $m did not compile" >&2
       return 1
     fi
+    rm -rf "$mdir/c" "$mdir/src"
   else
     cp -R "$root/selfhost" "$mdir/selfhost"
     cp -R "$root/compiler-plan" "$mdir/compiler-plan"
