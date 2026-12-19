@@ -644,6 +644,48 @@ fn io_spawn_wait_any(handles: List[Int]) -> Result[Int, ForeignError] !io # comp
 ## request termination of an active spawned child without reaping its handle
 fn io_spawn_kill(handle: Int) -> Result[Unit, ForeignError] !io # comptime: rejected
 
+## create a non-blocking epoll instance and return its generational handle
+fn io_net_poll_create() -> Result[Int, ForeignError] !io # comptime: rejected
+
+## register, modify, or remove a socket handle on an epoll instance (op 1=add, 2=mod, 3=del)
+fn io_net_poll_ctl(poll: Int, op: Int, handle: Int, events: Int) -> Result[Unit, ForeignError] !io # comptime: rejected
+
+## wait for ready socket events on an epoll instance, returning interleaved [handle, revents, ...]
+fn io_net_poll_wait(poll: Int, max_events: Int, timeout_ms: Int) -> Result[Array[Int], ForeignError] !io # comptime: rejected
+
+## bind and listen on a non-blocking TCP socket, returning its generational handle
+fn io_net_tcp_listen(host: String, port: Int, reuse_port: Bool) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## query the local port bound to an active TCP listener handle
+fn io_net_tcp_local_port(listener: Int) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## initiate a non-blocking TCP connection (positive handle if connected, negative handle if EINPROGRESS)
+fn io_net_tcp_connect(host: String, port: Int) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## bind and listen on a non-blocking Unix domain stream socket
+fn io_net_unix_listen(path: String) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## initiate a non-blocking Unix domain stream connection (positive if connected, negative if in progress)
+fn io_net_unix_connect(path: String) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## check SO_ERROR after a non-blocking connect becomes writable
+fn io_net_connect_finish(handle: Int) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## accept one pending connection from a non-blocking listener (0 means EAGAIN)
+fn io_net_accept(listener: Int) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## read up to max_bytes from a non-blocking stream (None means EAGAIN, Some(empty) means EOF)
+fn io_net_read(stream: Int, max_bytes: Int) -> Result[Option[Bytes], ForeignError] !io # comptime: rejected
+
+## write data[offset..] to a non-blocking stream (-1 means EAGAIN, >= 0 means bytes written)
+fn io_net_write(stream: Int, data: Bytes, offset: Int) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## half-close the write side of a stream socket
+fn io_net_shutdown_write(stream: Int) -> Result[Unit, ForeignError] !io # comptime: rejected
+
+## close a network or epoll handle and invalidate its generational slot
+fn io_net_close(handle: Int) -> Result[Unit, ForeignError] !io # comptime: rejected
+
 # ---- interop -- the one escape from the type system ----
 
 ## reclaim an erased Java Object as a concrete reference type T, taken from the expected type at the call site (interop escape; a runtime CHECKCAST guards it, and a miss is an Err rather than a throw)
