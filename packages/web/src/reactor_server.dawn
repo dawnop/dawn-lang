@@ -1,0 +1,1911 @@
+# Native HTTP/1.1 Keep-Alive reactor server built on std/net and Phase 1A
+# user-space ctl fibers.
+#
+# Why this lives in packages/web alongside web/exchange instead of a separate
+# package: it reuses web/exchange's RFC 9110 head parser, body framing rules,
+# dot-segment refusal, route guard ordering, middleware chain, and streaming
+# BodySource semantics via pub(pkg) helpers so the stdio single-exchange server,
+# the JVM server, and this native Keep-Alive server cannot drift. Existing
+# Route, Middleware, Guard, Request, and Response definitions work unchanged
+# with zero async/await function coloring.
+#
+# Why buffered reads and combined small-response writes: unlike stdio
+# single-exchange (which reads one byte at a time to avoid over-reading), a
+# resident Keep-Alive server amortizes syscalls by reading 8 KiB chunks into a
+# per-connection ConnBuf that carries pipelined leftovers into the next request,
+# and coalesces headers with small Text/Binary bodies into one socket write to
+# avoid Nagle/Delayed-ACK latency cliffs.
+#
+# Why an internal loopback token stream enforces max_connections: std/net
+# exposes cooperative fibers without cross-fiber mutable cells. Having one
+# accept fiber track in_flight counts and wait on a 1-byte token stream written
+# inside each connection fiber's bracket cleanup avoids thundering-herd wakes
+# across idle acceptors, requires zero polling, guarantees the client fd closes
+# before its slot is returned, and falls back to ordered fiber_join under fake
+# Net handlers that do not open loopback sockets.
+use std/str
+use std/bytes
+use std/map
+use std/io.{eprintln, with_fs_real, with_env_real, getenv, temp_file, temp_dir, delete}
+use std/net.{
+  TcpListener,
+  TcpStream,
+  UnixListener,
+  UnixStream,
+  FiberId,
+  Fiber,
+  Timer,
+  Net,
+  fiber_spawn,
+  fiber_cancel,
+  fiber_join,
+  with_tcp_listener,
+  with_unix_listener,
+  with_timeout,
+  with_reactor,
+  write_all,
+  unix_write_all,
+  net_tcp_listen,
+  net_tcp_local_port,
+  net_tcp_accept,
+  net_tcp_connect,
+  net_unix_listen,
+  net_unix_accept,
+  net_unix_connect,
+  net_read,
+  net_write,
+  net_close_stream,
+  net_close_listener,
+  net_unix_read,
+  net_close_unix_stream,
+  net_close_unix_listener,
+}
+use types.{
+  Request,
+  Response,
+  response_status,
+  response_content_type,
+  response_headers,
+  response_body,
+  BodySource,
+  Empty,
+  Text,
+  Binary,
+  Stream,
+  HttpError,
+  ErrorFormat,
+  Middleware,
+  http_error,
+  error_response,
+  default_errors,
+  log_request,
+  escape_field,
+  DEFAULT_MAX_BODY,
+  text,
+  binary,
+  streaming,
+  with_header,
+  param,
+  body_text,
+}
+use wire.{raw_segs, decode_path_seg, has_dot_segment}
+use router.{Route, Dispatch, dispatch_segs, validate_routes, route_get, route_post, guarded, body_limit}
+use exchange.{
+  MAX_HEAD,
+  MAX_CHUNK_LINE,
+  MAX_TRAILER,
+  READ_CHUNK,
+  SPILL_CHUNK,
+  Head,
+  BodyKind,
+  NoBody,
+  Counted,
+  ChunkedBody,
+  Framing,
+  Withheld,
+  Sized,
+  Chunked,
+  PumpOutcome,
+  Pumped,
+  Truncated,
+  TransferFailed,
+  PumpPanicked,
+  meta_has_tag,
+  meta_of,
+  guard_of,
+  run_guard,
+  body_ceiling,
+  run_dispatch,
+  serve_through,
+  framing,
+  drop_body,
+  close_source,
+  pump_report,
+  bad,
+  bad_body,
+  parse_head,
+  body_kind,
+  chunk_size,
+  append_piece,
+  delete_quietly,
+  drop_body_file,
+  bodyless_request,
+  reason,
+  chunk_frame,
+}
+use source.{bytes_source}
+
+# Bodies up to this byte size are coalesced with the response head into a
+# single socket write to avoid extra syscalls and TCP Delayed-ACK stalls.
+const INLINE_WRITE_LIMIT: Int = 65536
+
+# Maximum semaphore completion bytes drained in one read when backpressured.
+const SEM_DRAIN_CHUNK: Int = 4096
+
+# ---- public configuration and lifecycle handle ----
+
+## Configuration for the native HTTP/1.1 Keep-Alive reactor server.
+##
+## Every numeric bound must be strictly positive; startup entry points panic
+## immediately on invalid bounds or an invalid route table, matching
+## `web/exchange.serve_exchange`.
+pub type ServerConfig = {
+  max_body: Int,
+  errors: ErrorFormat,
+  max_requests_per_conn: Int,
+  idle_timeout_ms: Int,
+  header_timeout_ms: Int,
+  max_connections: Int,
+  reuse_port: Bool,
+}
+
+## Default reactor server configuration: `DEFAULT_MAX_BODY` in-memory body
+## ceiling, `default_errors()`, 1,000 requests per Keep-Alive connection,
+## 30 s idle timeout, 10 s header timeout, 1,024 concurrent connection cap,
+## and `SO_REUSEPORT` enabled.
+pub fn default_server_config() -> ServerConfig =
+  ServerConfig {
+    max_body = DEFAULT_MAX_BODY,
+    errors = default_errors(),
+    max_requests_per_conn = 1000,
+    idle_timeout_ms = 30000,
+    header_timeout_ms = 10000,
+    max_connections = 1024,
+    reuse_port = true,
+  }
+
+type ServerHandleRep = {
+  accept_fiber: FiberId,
+  bound_port: Int,
+  tcp_listener: Option[TcpListener],
+  unix_listener: Option[UnixListener],
+}
+
+## Handle to a running background reactor server started by `start_tcp` or
+## `start_unix`. Read its bound port with `server_port` and shut down its
+## accept loop and listening socket with `stop_server`.
+pub opaque type ServerHandle = ServerHandleRep
+
+fn handle_rep(h: ServerHandle) -> ServerHandleRep = h
+
+## Return the local TCP port bound by `handle` (the OS-assigned ephemeral port
+## when `start_tcp` was called with port `0`), or `0` for a Unix socket server.
+pub fn server_port(handle: ServerHandle) -> Int = handle_rep(handle).bound_port
+
+## Stop the server's accept loop, join the accept fiber, and close its
+## listening socket idempotently. Safe to call immediately after startup.
+pub fn stop_server(handle: ServerHandle) -> Unit !Fiber !Net = {
+  let rep = handle_rep(handle)
+  let _ = fiber_cancel(rep.accept_fiber)
+  fiber_join(rep.accept_fiber)
+  match rep.tcp_listener {
+    Some(l) -> net_close_listener(l)
+    None -> ()
+  }
+  match rep.unix_listener {
+    Some(l) -> net_close_unix_listener(l)
+    None -> ()
+  }
+}
+
+fn validate_server_config(cfg: ServerConfig) -> Unit = {
+  if cfg.max_body <= 0 {
+    panic("server config: max_body must be a positive byte count, got ${cfg.max_body}")
+  }
+  if cfg.max_requests_per_conn <= 0 {
+    panic("server config: max_requests_per_conn must be positive, got ${cfg.max_requests_per_conn}")
+  }
+  if cfg.idle_timeout_ms <= 0 {
+    panic("server config: idle_timeout_ms must be positive, got ${cfg.idle_timeout_ms}")
+  }
+  if cfg.header_timeout_ms <= 0 {
+    panic("server config: header_timeout_ms must be positive, got ${cfg.header_timeout_ms}")
+  }
+  if cfg.max_connections <= 0 {
+    panic("server config: max_connections must be positive, got ${cfg.max_connections}")
+  }
+}
+
+fn validate_startup(cfg: ServerConfig, routes: List[Route]) -> Unit = {
+  match validate_routes(routes) {
+    Err(e) -> panic("route table: " ++ e)
+    Ok(_) -> ()
+  }
+  validate_server_config(cfg)
+}
+
+# ---- RFC 9112 Keep-Alive negotiation ----
+
+fn value_has_token(value: String, target: String) -> Bool = {
+  for part in str.split(value, ",") {
+    if str.to_lower(str.trim(part)) == target {
+      return true
+    }
+  }
+  false
+}
+
+fn header_values_have_token(values: List[String], target: String) -> Bool = {
+  for v in values {
+    if value_has_token(v, target) {
+      return true
+    }
+  }
+  false
+}
+
+fn req_connection_values(headers: Map[String, List[String]]) -> List[String] =
+  match map.get(headers, "connection") {
+    Some(vs) -> vs
+    None -> []
+  }
+
+fn resp_connection_values(headers: List[(String, String)]) -> List[String] = {
+  var out: List[String] = []
+  for h in headers {
+    let (k, v) = h
+    if str.to_lower(k) == "connection" {
+      out = out ++ [v]
+    }
+  }
+  out
+}
+
+## Decide whether a connection may stay open for another request after serving
+## request number `req_count` (1-based) under RFC 9112 section 9.3.
+##
+## HTTP/1.1 defaults to keep-alive unless `Connection: close` is requested;
+## HTTP/1.0 defaults to close unless `Connection: keep-alive` is requested
+## without `close`. A response header containing `Connection: close`, an
+## HTTP/1.0 unframed stream (`Chunked`), or reaching `max_requests` always
+## closes the connection.
+pub fn should_keep_alive(
+  http10: Bool,
+  req_headers: Map[String, List[String]],
+  resp_headers: List[(String, String)],
+  framing_kind: Framing,
+  req_count: Int,
+  max_requests: Int,
+) -> Bool = {
+  if req_count >= max_requests {
+    return false
+  }
+  if http10 {
+    match framing_kind {
+      Chunked -> return false
+      _ -> ()
+    }
+  }
+  let req_conn = req_connection_values(req_headers)
+  if header_values_have_token(req_conn, "close") {
+    return false
+  }
+  if http10 && not header_values_have_token(req_conn, "keep-alive") {
+    return false
+  }
+  let resp_conn = resp_connection_values(resp_headers)
+  if header_values_have_token(resp_conn, "close") {
+    return false
+  }
+  true
+}
+
+# ---- buffered connection reader ----
+
+type ConnBuf = {
+  data: Bytes,
+  off: Int,
+}
+
+type ConnOps = {
+  read_chunk: fn(Int) -> Result[Bytes, ForeignError] !Fiber !Timer !Net !io,
+  send_all: fn(Bytes) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io,
+}
+
+type HeadRead =
+  | HeadOk(raw: Bytes, rest: ConnBuf)
+  | HeadEof
+  | HeadIdleTimeout
+  | HeadIoError
+  | HeadFail(err: HttpError)
+
+type BodyReadErr =
+  | BodyHttp(err: HttpError)
+  | BodyIoError
+
+fn empty_buf() -> ConnBuf = ConnBuf { data = bytes.utf8(""), off = 0 }
+
+fn buf_avail(b: ConnBuf) -> Int = len(b.data) - b.off
+
+fn buf_compact(b: ConnBuf) -> Bytes =
+  if b.off == 0 {
+    b.data
+  } else if b.off >= len(b.data) {
+    bytes.utf8("")
+  } else {
+    bytes.slice(b.data, b.off, len(b.data))
+  }
+
+fn buf_append(b: ConnBuf, chunk: Bytes) -> ConnBuf =
+  if buf_avail(b) == 0 {
+    ConnBuf { data = chunk, off = 0 }
+  } else {
+    let cur = buf_compact(b)
+    ConnBuf {
+      data = bytes.freeze(bytes.put_bytes(bytes.put_bytes(bytes.buf(), cur), chunk)),
+      off = 0,
+    }
+  }
+
+fn buf_advance(b: ConnBuf, end: Int) -> ConnBuf =
+  if end >= len(b.data) {
+    empty_buf()
+  } else {
+    ConnBuf { data = b.data, off = end }
+  }
+
+# Find the index immediately after the first "\r\n\r\n" at or after `start`
+# within `limit` bytes of `start`. Returns `Some(end)` if found.
+fn find_crlfcrlf(data: Bytes, start: Int, max_len: Int) -> Option[Int] = {
+  let stop = if start + max_len < len(data) { start + max_len } else { len(data) }
+  var i = start
+  while i + 3 < stop {
+    if bytes.at(data, i) == 13 && bytes.at(data, i + 1) == 10 && bytes.at(data, i + 2) == 13 && bytes.at(data, i + 3) == 10 {
+      return Some(i + 4)
+    }
+    i = i + 1
+  }
+  None
+}
+
+# Find the index of the LF ending the next CRLF line within `max_len` bytes
+# (excluding CRLF). Returns `Ok(Some(lf_idx))` when found, `Ok(None)` when more
+# bytes are needed, or `Err(bad_body())` on bare LF or line exceeding `max_len`.
+fn find_crlf_line(data: Bytes, start: Int, max_len: Int) -> Result[Option[Int], HttpError] = {
+  let n = len(data)
+  var i = start
+  while i < n {
+    let rel = i - start
+    if rel > max_len + 1 {
+      return Err(bad_body())
+    }
+    if bytes.at(data, i) == 10 {
+      if i == start || bytes.at(data, i - 1) != 13 {
+        return Err(bad_body())
+      }
+      if i - 1 - start > max_len {
+        return Err(bad_body())
+      }
+      return Ok(Some(i))
+    }
+    i = i + 1
+  }
+  if n - start > max_len + 1 {
+    return Err(bad_body())
+  }
+  Ok(None)
+}
+
+fn read_head_rest(ops: ConnOps, initial: ConnBuf) -> HeadRead !Fiber !Timer !Net !io = {
+  var b = initial
+  while true {
+    match find_crlfcrlf(b.data, b.off, MAX_HEAD) {
+      Some(end) -> {
+        let raw = bytes.slice(b.data, b.off, end)
+        return HeadOk(raw, buf_advance(b, end))
+      }
+      None -> ()
+    }
+    if buf_avail(b) >= MAX_HEAD {
+      return HeadFail(http_error(431, "request head exceeds ${MAX_HEAD} bytes"))
+    }
+    match ops.read_chunk(READ_CHUNK) {
+      Err(_) -> return HeadIoError
+      Ok(chunk) ->
+        if len(chunk) == 0 {
+          return HeadFail(bad("request ended before the end of the head"))
+        } else {
+          b = buf_append(b, chunk)
+        }
+    }
+  }
+  HeadIoError
+}
+
+fn read_head_buf(ops: ConnOps, initial: ConnBuf, cfg: ServerConfig) -> HeadRead !Fiber !Timer !Net !io = {
+  var b = initial
+  if buf_avail(b) == 0 {
+    match with_timeout(cfg.idle_timeout_ms, () => ops.read_chunk(READ_CHUNK)) {
+      None -> return HeadIdleTimeout
+      Some(Err(_)) -> return HeadIoError
+      Some(Ok(chunk)) ->
+        if len(chunk) == 0 {
+          return HeadEof
+        } else {
+          b = ConnBuf { data = chunk, off = 0 }
+        }
+    }
+  }
+  # Fast path: complete head already in buffer, skip pushing a header deadline.
+  match find_crlfcrlf(b.data, b.off, MAX_HEAD) {
+    Some(end) -> {
+      let raw = bytes.slice(b.data, b.off, end)
+      return HeadOk(raw, buf_advance(b, end))
+    }
+    None -> ()
+  }
+  if buf_avail(b) >= MAX_HEAD {
+    return HeadFail(http_error(431, "request head exceeds ${MAX_HEAD} bytes"))
+  }
+  let b0 = b
+  match with_timeout(cfg.header_timeout_ms, () => read_head_rest(ops, b0)) {
+    Some(r) -> r
+    None -> HeadFail(http_error(408, "request head timed out"))
+  }
+}
+
+fn read_chunk_timed(ops: ConnOps, timeout_ms: Int) -> Result[Option[Bytes], BodyReadErr] !Fiber !Timer !Net !io =
+  match with_timeout(timeout_ms, () => ops.read_chunk(READ_CHUNK)) {
+    None -> Err(BodyHttp(http_error(408, "request body timed out")))
+    Some(Err(_)) -> Err(BodyIoError)
+    Some(Ok(chunk)) ->
+      if len(chunk) == 0 {
+        Ok(None)
+      } else {
+        Ok(Some(chunk))
+      }
+  }
+
+fn read_exact_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  n: Int,
+  timeout_ms: Int,
+) -> (Result[Bytes, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io = {
+  if n == 0 {
+    return (Ok(bytes.utf8("")), initial)
+  }
+  let avail = buf_avail(initial)
+  if avail >= n {
+    let out = bytes.slice(initial.data, initial.off, initial.off + n)
+    return (Ok(out), buf_advance(initial, initial.off + n))
+  }
+  var out = bytes.buf()
+  var got = 0
+  if avail > 0 {
+    out = bytes.put_bytes(out, buf_compact(initial))
+    got = avail
+  }
+  var rest = empty_buf()
+  while got < n {
+    match read_chunk_timed(ops, timeout_ms) {
+      Err(e) -> return (Err(e), empty_buf())
+      Ok(None) -> return (Err(BodyHttp(bad_body())), empty_buf())
+      Ok(Some(chunk)) -> {
+        let need = n - got
+        if len(chunk) <= need {
+          out = bytes.put_bytes(out, chunk)
+          got = got + len(chunk)
+        } else {
+          out = bytes.put_bytes(out, bytes.slice(chunk, 0, need))
+          rest = ConnBuf { data = chunk, off = need }
+          got = n
+        }
+      }
+    }
+  }
+  (Ok(bytes.freeze(out)), rest)
+}
+
+fn read_crlf_line_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  max_len: Int,
+  timeout_ms: Int,
+) -> (Result[String, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io = {
+  var b = initial
+  while true {
+    match find_crlf_line(b.data, b.off, max_len) {
+      Err(e) -> return (Err(BodyHttp(e)), empty_buf())
+      Ok(Some(lf_idx)) -> {
+        let line_bytes = bytes.slice(b.data, b.off, lf_idx - 1)
+        return (Ok(bytes.decode_latin1(line_bytes)), buf_advance(b, lf_idx + 1))
+      }
+      Ok(None) -> ()
+    }
+    match read_chunk_timed(ops, timeout_ms) {
+      Err(e) -> return (Err(e), empty_buf())
+      Ok(None) -> return (Err(BodyHttp(bad_body())), empty_buf())
+      Ok(Some(chunk)) -> {
+        b = buf_append(b, chunk)
+      }
+    }
+  }
+  (Err(BodyIoError), empty_buf())
+}
+
+fn skip_trailers_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  timeout_ms: Int,
+) -> (Result[Unit, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io = {
+  var b = initial
+  var spent = 0
+  while true {
+    let (lr, b1) = read_crlf_line_buf(ops, b, MAX_TRAILER, timeout_ms)
+    match lr {
+      Err(e) -> return (Err(e), empty_buf())
+      Ok(line) -> {
+        b = b1
+        spent = spent + len(line) + 2
+        if line == "" {
+          return (Ok(()), b)
+        }
+        if spent > MAX_TRAILER {
+          return (Err(BodyHttp(bad_body())), empty_buf())
+        }
+      }
+    }
+  }
+  (Ok(()), b)
+}
+
+fn consume_chunk_crlf_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  timeout_ms: Int,
+) -> (Result[Unit, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io = {
+  let (r, b1) = read_exact_buf(ops, initial, 2, timeout_ms)
+  match r {
+    Err(e) -> (Err(e), empty_buf())
+    Ok(crlf) ->
+      if crlf != bytes.utf8("\r\n") {
+        (Err(BodyHttp(bad_body())), empty_buf())
+      } else {
+        (Ok(()), b1)
+      }
+  }
+}
+
+fn read_chunked_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  limit: Option[Int],
+  fmt: ErrorFormat,
+  timeout_ms: Int,
+) -> (Result[Bytes, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io = {
+  var b = initial
+  var out = bytes.buf()
+  var total = 0
+  while true {
+    let (lr, b1) = read_crlf_line_buf(ops, b, MAX_CHUNK_LINE, timeout_ms)
+    let line = match lr {
+      Ok(s) -> s
+      Err(e) -> return (Err(e), empty_buf())
+    }
+    b = b1
+    let size = match chunk_size(line) {
+      Ok(n) -> n
+      Err(e) -> return (Err(BodyHttp(e)), empty_buf())
+    }
+    if size == 0 {
+      let (tr, b2) = skip_trailers_buf(ops, b, timeout_ms)
+      match tr {
+        Ok(_) -> return (Ok(bytes.freeze(out)), b2)
+        Err(e) -> return (Err(e), empty_buf())
+      }
+    }
+    match limit {
+      Some(m) ->
+        if total + size > m {
+          return (Err(BodyHttp(http_error(413, fmt.body_too_large(m)))), empty_buf())
+        }
+      None -> ()
+    }
+    let (dr, b2) = read_exact_buf(ops, b, size, timeout_ms)
+    let data = match dr {
+      Ok(d) -> d
+      Err(e) -> return (Err(e), empty_buf())
+    }
+    let (cr, b3) = consume_chunk_crlf_buf(ops, b2, timeout_ms)
+    match cr {
+      Ok(_) -> {
+        b = b3
+        total = total + size
+        out = bytes.put_bytes(out, data)
+      }
+      Err(e) -> return (Err(e), empty_buf())
+    }
+  }
+  (Ok(bytes.freeze(out)), b)
+}
+
+fn read_body_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  kind: BodyKind,
+  limit: Option[Int],
+  fmt: ErrorFormat,
+  timeout_ms: Int,
+) -> (Result[Bytes, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io =
+  match kind {
+    NoBody -> (Ok(bytes.utf8("")), initial)
+    Counted(n) ->
+      match limit {
+        Some(m) ->
+          if n > m {
+            (Err(BodyHttp(http_error(413, fmt.body_too_large(m)))), empty_buf())
+          } else {
+            read_exact_buf(ops, initial, n, timeout_ms)
+          }
+        None -> read_exact_buf(ops, initial, n, timeout_ms)
+      }
+    ChunkedBody -> read_chunked_buf(ops, initial, limit, fmt, timeout_ms)
+  }
+
+fn copy_exact_spill_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  n: Int,
+  path: String,
+  fmt: ErrorFormat,
+  log: fn(String) -> Unit !io,
+  timeout_ms: Int,
+) -> (Result[Unit, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io = {
+  var b = initial
+  var got = 0
+  while got < n {
+    let want = if n - got < SPILL_CHUNK { n - got } else { SPILL_CHUNK }
+    let (pr, b1) = read_exact_buf(ops, b, want, timeout_ms)
+    match pr {
+      Err(e) -> return (Err(e), empty_buf())
+      Ok(piece) -> {
+        match append_piece(path, piece, fmt, log) {
+          Err(e) -> return (Err(BodyHttp(e)), empty_buf())
+          Ok(_) -> {
+            b = b1
+            got = got + len(piece)
+          }
+        }
+      }
+    }
+  }
+  (Ok(()), b)
+}
+
+fn copy_body_spill_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  kind: BodyKind,
+  limit: Option[Int],
+  path: String,
+  fmt: ErrorFormat,
+  log: fn(String) -> Unit !io,
+  timeout_ms: Int,
+) -> (Result[Unit, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io =
+  match kind {
+    NoBody -> (Ok(()), initial)
+    Counted(n) -> copy_exact_spill_buf(ops, initial, n, path, fmt, log, timeout_ms)
+    ChunkedBody -> {
+      var b = initial
+      var total = 0
+      while true {
+        let (lr, b1) = read_crlf_line_buf(ops, b, MAX_CHUNK_LINE, timeout_ms)
+        let line = match lr {
+          Ok(s) -> s
+          Err(e) -> return (Err(e), empty_buf())
+        }
+        b = b1
+        let size = match chunk_size(line) {
+          Ok(sz) -> sz
+          Err(e) -> return (Err(BodyHttp(e)), empty_buf())
+        }
+        if size == 0 {
+          return skip_trailers_buf(ops, b, timeout_ms)
+        }
+        match limit {
+          Some(m) ->
+            if total + size > m {
+              return (Err(BodyHttp(http_error(413, fmt.body_too_large(m)))), empty_buf())
+            }
+          None -> ()
+        }
+        let (cr, b2) = copy_exact_spill_buf(ops, b, size, path, fmt, log, timeout_ms)
+        match cr {
+          Err(e) -> return (Err(e), empty_buf())
+          Ok(_) -> ()
+        }
+        let (tr, b3) = consume_chunk_crlf_buf(ops, b2, timeout_ms)
+        match tr {
+          Err(e) -> return (Err(e), empty_buf())
+          Ok(_) -> {
+            b = b3
+            total = total + size
+          }
+        }
+      }
+      (Ok(()), b)
+    }
+  }
+
+fn spill_stream_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  kind: BodyKind,
+  limit: Option[Int],
+  fmt: ErrorFormat,
+  log: fn(String) -> Unit !io,
+  timeout_ms: Int,
+) -> (Result[String, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io = {
+  match kind {
+    Counted(n) ->
+      match limit {
+        Some(m) ->
+          if n > m {
+            return (Err(BodyHttp(http_error(413, fmt.body_too_large(m)))), empty_buf())
+          }
+        None -> ()
+      }
+    _ -> ()
+  }
+  let dir = with_env_real(() => unwrap_or(getenv("TMPDIR"), "/tmp"))
+  let made = with_fs_real(() => temp_file(dir, "dawn-put-"))
+  match made {
+    Err(m) -> {
+      log("request body spill failed: ${m.message}")
+      (Err(BodyHttp(http_error(500, fmt.internal_message))), empty_buf())
+    }
+    Ok(path) -> {
+      let (cr, b1) = copy_body_spill_buf(ops, initial, kind, limit, path, fmt, log, timeout_ms)
+      match cr {
+        Ok(_) -> (Ok(path), b1)
+        Err(e) -> {
+          delete_quietly(path, log)
+          (Err(e), empty_buf())
+        }
+      }
+    }
+  }
+}
+
+# ---- response serialization and streaming pump ----
+
+fn render_response_head(
+  status: Int,
+  content_type: String,
+  extra: List[(String, String)],
+  fr: Framing,
+  head_only: Bool,
+  http10: Bool,
+  keep_alive: Bool,
+) -> Bytes = {
+  var hdr = "HTTP/1.1 ${status} ${reason(status)}\r\nContent-Type: ${content_type}\r\n"
+  for h in extra {
+    let (k, v) = h
+    # Server owns the wire Connection header so it always matches keep_alive.
+    if str.to_lower(k) != "connection" {
+      hdr = hdr ++ k ++ ": " ++ v ++ "\r\n"
+    }
+  }
+  hdr = hdr ++ match fr {
+    Withheld -> ""
+    Sized(n) -> if head_only && n == 0 { "" } else { "Content-Length: ${n}\r\n" }
+    Chunked -> if head_only || http10 { "" } else { "Transfer-Encoding: chunked\r\n" }
+  }
+  let conn_val = if keep_alive { "keep-alive" } else { "close" }
+  bytes.utf8(hdr ++ "Connection: " ++ conn_val ++ "\r\n\r\n")
+}
+
+fn write_stream_pieces(
+  ops: ConnOps,
+  src: BodySource,
+  limit: Option[Int],
+  framed: Bool,
+) -> Result[Int, String] !Fiber !Timer !Net !io = {
+  var total = 0
+  var more = true
+  while more {
+    let piece = src.read(total, READ_CHUNK)
+    if len(piece) == 0 {
+      more = false
+    } else {
+      match limit {
+        Some(n) -> if total + len(piece) > n { panic("stream is longer than its stated length ${n}") }
+        None -> ()
+      }
+      let out = if framed { chunk_frame(piece) } else { piece }
+      match ops.send_all(out) {
+        Ok(_) -> { total = total + len(piece) }
+        Err(e) -> return Err(e.message)
+      }
+    }
+  }
+  if framed {
+    match ops.send_all(bytes.utf8("0\r\n\r\n")) {
+      Ok(_) -> ()
+      Err(e) -> return Err(e.message)
+    }
+  }
+  Ok(total)
+}
+
+fn pump_stream_conn(
+  ops: ConnOps,
+  s: BodySource,
+  expected: Option[Int],
+  framed: Bool,
+  log: fn(String) -> Unit !io,
+) -> Bool !Fiber !Timer !Net !io = {
+  let res = catch_panic(() => {
+    with up <- bracket(s, close_source)
+    catch_fault(() => write_stream_pieces(ops, up, expected, framed))
+  })
+  let outcome: PumpOutcome = match res {
+    Ok(Ok(Ok(sent))) ->
+      match expected {
+        Some(n) -> if sent < n { Truncated(sent, n) } else { Pumped }
+        None -> Pumped
+      }
+    Ok(Ok(Err(msg))) -> TransferFailed(msg)
+    Ok(Err(e)) -> TransferFailed(e.message)
+    Err(m) -> PumpPanicked(m.message)
+  }
+  match pump_report(outcome) {
+    Some(msg) -> {
+      log(msg)
+      false
+    }
+    None -> true
+  }
+}
+
+# Write `response` over `ops`. Returns `true` when the wire stayed clean and
+# synchronized (so Keep-Alive may continue if `keep_alive` is `true`).
+fn write_response_conn(
+  ops: ConnOps,
+  method: String,
+  http10: Bool,
+  response: Response,
+  keep_alive: Bool,
+  log: fn(String) -> Unit !io,
+) -> Bool !Fiber !Timer !Net !io = {
+  let status = response_status(response)
+  let body = response_body(response)
+  let fr = framing(status, body)
+  let head_only = method == "HEAD"
+  let head = render_response_head(
+    status,
+    response_content_type(response),
+    response_headers(response),
+    fr,
+    head_only,
+    http10,
+    keep_alive,
+  )
+  if head_only {
+    drop_body(body)
+    return match ops.send_all(head) {
+      Ok(_) -> keep_alive
+      Err(_) -> false
+    }
+  }
+  match fr {
+    Withheld -> {
+      drop_body(body)
+      match ops.send_all(head) {
+        Ok(_) -> keep_alive
+        Err(_) -> false
+      }
+    }
+    Sized(n) ->
+      match body {
+        Empty ->
+          match ops.send_all(head) {
+            Ok(_) -> keep_alive
+            Err(_) -> false
+          }
+        Text(s) -> write_head_and_bytes(ops, head, bytes.utf8(s), n, keep_alive)
+        Binary(b) -> write_head_and_bytes(ops, head, b, n, keep_alive)
+        Stream(s, _) ->
+          match ops.send_all(head) {
+            Err(_) -> {
+              close_source(s)
+              false
+            }
+            Ok(_) -> {
+              let clean = pump_stream_conn(ops, s, Some(n), false, log)
+              clean && keep_alive
+            }
+          }
+      }
+    Chunked ->
+      match body {
+        Stream(s, _) ->
+          match ops.send_all(head) {
+            Err(_) -> {
+              close_source(s)
+              false
+            }
+            Ok(_) -> {
+              let clean = pump_stream_conn(ops, s, None, not http10, log)
+              clean && keep_alive
+            }
+          }
+        _ ->
+          match ops.send_all(head) {
+            Ok(_) -> keep_alive
+            Err(_) -> false
+          }
+      }
+  }
+}
+
+fn write_head_and_bytes(
+  ops: ConnOps,
+  head: Bytes,
+  body: Bytes,
+  n: Int,
+  keep_alive: Bool,
+) -> Bool !Fiber !Timer !Net !io = {
+  if n == 0 {
+    return match ops.send_all(head) {
+      Ok(_) -> keep_alive
+      Err(_) -> false
+    }
+  }
+  if n <= INLINE_WRITE_LIMIT {
+    let frame = bytes.freeze(bytes.put_bytes(bytes.put_bytes(bytes.buf(), head), body))
+    return match ops.send_all(frame) {
+      Ok(_) -> keep_alive
+      Err(_) -> false
+    }
+  }
+  match ops.send_all(head) {
+    Err(_) -> false
+    Ok(_) ->
+      match ops.send_all(body) {
+        Ok(_) -> keep_alive
+        Err(_) -> false
+      }
+  }
+}
+
+fn refuse_and_close(
+  ops: ConnOps,
+  e: HttpError,
+  errors: ErrorFormat,
+  log: fn(String) -> Unit !io,
+) -> Unit !Fiber !Timer !Net !io = {
+  let _ = write_response_conn(ops, "GET", false, error_response(e, fmt = errors), false, log)
+  ()
+}
+
+# ---- per-connection Keep-Alive loop ----
+
+fn stderr_log(line: String) -> Unit !io = eprintln(line)
+
+fn build_request_buf(
+  ops: ConnOps,
+  initial: ConnBuf,
+  h: Head,
+  kind: BodyKind,
+  d: Dispatch,
+  cfg: ServerConfig,
+  log: fn(String) -> Unit !io,
+) -> (Result[Request, BodyReadErr], ConnBuf) !Fiber !Timer !Net !io = {
+  let meta = meta_of(d)
+  let base = bodyless_request(h, meta)
+  match run_guard(guard_of(d), base, cfg.errors, log) {
+    Err(e) -> return (Err(BodyHttp(e)), empty_buf())
+    Ok(_) -> ()
+  }
+  if meta_has_tag(meta, "stream-body") {
+    let own: Option[Int] = match meta {
+      Some(m) -> m.body_limit
+      None -> None
+    }
+    let (pr, b1) = spill_stream_buf(ops, initial, kind, own, cfg.errors, log, cfg.idle_timeout_ms)
+    match pr {
+      Ok(path) -> (Ok(Request { ..base, body_file = Some(path) }), b1)
+      Err(e) -> (Err(e), empty_buf())
+    }
+  } else {
+    let (br, b1) = read_body_buf(ops, initial, kind, body_ceiling(meta, cfg.max_body), cfg.errors, cfg.idle_timeout_ms)
+    match br {
+      Ok(body) -> (Ok(Request { ..base, body = body }), b1)
+      Err(e) -> (Err(e), empty_buf())
+    }
+  }
+}
+
+fn serve_one_request(
+  ops: ConnOps,
+  initial: ConnBuf,
+  h: Head,
+  kind: BodyKind,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+  req_count: Int,
+  log: fn(String) -> Unit !io,
+) -> (Bool, ConnBuf) !Fiber !Timer !Net !io = {
+  let errors = cfg.errors
+  let d = dispatch_segs(routes, h.method, map(raw_segs(h.raw_path), s => decode_path_seg(s)))
+  let meta = meta_of(d)
+  if has_dot_segment(h.raw_path) {
+    log("${log_request(h.method, h.raw_path)} -> 400 (dot segment)")
+    let resp = serve_through(middleware, errors, bodyless_request(h, meta), _rq => Err(http_error(400, errors.dot_segment)), log)
+    let _ = write_response_conn(ops, h.method, h.http10, resp, false, log)
+    return (false, empty_buf())
+  }
+  let (req_res, next_buf) = build_request_buf(ops, initial, h, kind, d, cfg, log)
+  match req_res {
+    Err(BodyIoError) -> (false, empty_buf())
+    Err(BodyHttp(e)) -> {
+      log("${log_request(h.method, h.raw_path)} -> ${e.status} (${escape_field(e.message)})")
+      let resp = serve_through(middleware, errors, bodyless_request(h, meta), _rq => Err(e), log)
+      # Body was not fully synchronized; always close after an early refusal.
+      let _ = write_response_conn(ops, h.method, h.http10, resp, false, log)
+      (false, empty_buf())
+    }
+    Ok(req) -> {
+      let outcome = catch_panic(() => {
+        with held <- bracket(req, r => drop_body_file(r, log))
+        serve_through(middleware, errors, held, (rq: Request) => run_dispatch(errors, d, rq), log)
+      })
+      let resp = match outcome {
+        Ok(r) -> r
+        Err(m) -> {
+          log("request panicked: ${m.message}")
+          error_response(http_error(500, errors.internal_message), fmt = errors)
+        }
+      }
+      let fr = framing(response_status(resp), response_body(resp))
+      let keep = should_keep_alive(
+        h.http10,
+        h.headers,
+        response_headers(resp),
+        fr,
+        req_count,
+        cfg.max_requests_per_conn,
+      )
+      let cont = write_response_conn(ops, h.method, h.http10, resp, keep, log)
+      (cont, next_buf)
+    }
+  }
+}
+
+fn serve_connection(
+  ops: ConnOps,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+  log: fn(String) -> Unit !io,
+) -> Unit !Fiber !Timer !Net !io = {
+  var buf = empty_buf()
+  var req_count = 0
+  var active = true
+  while active && req_count < cfg.max_requests_per_conn {
+    match read_head_buf(ops, buf, cfg) {
+      HeadEof -> { active = false }
+      HeadIdleTimeout -> { active = false }
+      HeadIoError -> { active = false }
+      HeadFail(e) -> {
+        refuse_and_close(ops, e, cfg.errors, log)
+        active = false
+      }
+      HeadOk(raw, rest) ->
+        match parse_head(raw) {
+          Err(e) -> {
+            refuse_and_close(ops, e, cfg.errors, log)
+            active = false
+          }
+          Ok(h) ->
+            match body_kind(h) {
+              Err(e) -> {
+                refuse_and_close(ops, e, cfg.errors, log)
+                active = false
+              }
+              Ok(kind) -> {
+                req_count = req_count + 1
+                let (cont, next_buf) = serve_one_request(ops, rest, h, kind, cfg, routes, middleware, req_count, log)
+                buf = next_buf
+                active = cont
+              }
+            }
+        }
+    }
+  }
+}
+
+fn tcp_ops(stream: TcpStream) -> ConnOps =
+  ConnOps {
+    read_chunk = n => net_read(stream, n),
+    send_all = data => write_all(stream, data),
+  }
+
+fn unix_ops(stream: UnixStream) -> ConnOps =
+  ConnOps {
+    read_chunk = n => net_unix_read(stream, n),
+    send_all = data => unix_write_all(stream, data),
+  }
+
+## Serve the full HTTP/1.1 Keep-Alive request loop on an already-accepted
+## `TcpStream`. The caller owns closing `stream` (or wrap it with `bracket`).
+pub fn serve_tcp_stream(
+  stream: TcpStream,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Unit !Fiber !Timer !Net !io = {
+  validate_startup(cfg, routes)
+  serve_connection(tcp_ops(stream), cfg, routes, middleware, stderr_log)
+}
+
+## Serve the full HTTP/1.1 Keep-Alive request loop on an already-accepted
+## `UnixStream`. The caller owns closing `stream` (or wrap it with `bracket`).
+pub fn serve_unix_stream(
+  stream: UnixStream,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Unit !Fiber !Timer !Net !io = {
+  validate_startup(cfg, routes)
+  serve_connection(unix_ops(stream), cfg, routes, middleware, stderr_log)
+}
+
+# ---- bounded accept loops with loopback token backpressure ----
+
+fn open_sem_pair() -> Option[(TcpStream, TcpStream)] !Fiber !Timer !Net !io =
+  match net_tcp_listen("127.0.0.1", 0, false) {
+    Err(_) -> None
+    Ok(l) -> {
+      with listener <- bracket(l, x => net_close_listener(x))
+      match net_tcp_local_port(listener) {
+        Err(_) -> None
+        Ok(port) ->
+          match net_tcp_connect("127.0.0.1", port) {
+            Err(_) -> None
+            Ok(w) ->
+              match net_tcp_accept(listener) {
+                Ok(r) -> Some((r, w))
+                Err(_) -> {
+                  net_close_stream(w)
+                  None
+                }
+              }
+          }
+      }
+    }
+  }
+
+fn drain_sem(sem_r: TcpStream, in_flight: Int, max_conns: Int) -> Option[Int] !Net = {
+  var cur = in_flight
+  while cur >= max_conns {
+    match net_read(sem_r, SEM_DRAIN_CHUNK) {
+      Ok(toks) ->
+        if len(toks) == 0 {
+          return None
+        } else {
+          cur = cur - len(toks)
+          if cur < 0 { cur = 0 }
+        }
+      Err(_) -> return None
+    }
+  }
+  Some(cur)
+}
+
+fn serve_tcp_listener_with_sem(
+  listener: TcpListener,
+  sem_r: TcpStream,
+  sem_w: TcpStream,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Unit !Fiber !Timer !Net !io = {
+  let token = bytes.utf8("x")
+  var in_flight = 0
+  while true {
+    match drain_sem(sem_r, in_flight, cfg.max_connections) {
+      None -> break
+      Some(cur) -> { in_flight = cur }
+    }
+    match net_tcp_accept(listener) {
+      Err(_) -> break
+      Ok(conn) -> {
+        in_flight = in_flight + 1
+        let _ = fiber_spawn(() => {
+          with _tok <- bracket(sem_w, w => {
+            let _ = net_write(w, token)
+            ()
+          })
+          with s <- bracket(conn, c => net_close_stream(c))
+          serve_connection(tcp_ops(s), cfg, routes, middleware, stderr_log)
+        })
+      }
+    }
+  }
+}
+
+fn serve_tcp_listener_fallback(
+  listener: TcpListener,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Unit !Fiber !Timer !Net !io = {
+  var active: List[FiberId] = []
+  while true {
+    if len(active) >= cfg.max_connections {
+      match active {
+        [oldest, ..rest] -> {
+          fiber_join(oldest)
+          active = rest
+        }
+        [] -> ()
+      }
+    }
+    match net_tcp_accept(listener) {
+      Err(_) -> break
+      Ok(conn) -> {
+        let fid = fiber_spawn(() => {
+          with s <- bracket(conn, c => net_close_stream(c))
+          serve_connection(tcp_ops(s), cfg, routes, middleware, stderr_log)
+        })
+        active = active ++ [fid]
+      }
+    }
+  }
+}
+
+## Accept TCP connections on `listener` and serve each on its own cooperative
+## fiber with HTTP/1.1 Keep-Alive, bounded by `cfg.max_connections`.
+##
+## Returns when `listener` closes or the accept fiber is cancelled. Pass a
+## listener bound on port `0` to run deterministic port-conflict-free tests.
+pub fn serve_tcp_listener(
+  listener: TcpListener,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Unit !Fiber !Timer !Net !io = {
+  validate_startup(cfg, routes)
+  match open_sem_pair() {
+    Some((sem_r, sem_w)) -> {
+      with r <- bracket(sem_r, x => net_close_stream(x))
+      with w <- bracket(sem_w, x => net_close_stream(x))
+      serve_tcp_listener_with_sem(listener, r, w, cfg, routes, middleware)
+    }
+    None -> serve_tcp_listener_fallback(listener, cfg, routes, middleware)
+  }
+}
+
+fn serve_unix_listener_with_sem(
+  listener: UnixListener,
+  sem_r: TcpStream,
+  sem_w: TcpStream,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Unit !Fiber !Timer !Net !io = {
+  let token = bytes.utf8("x")
+  var in_flight = 0
+  while true {
+    match drain_sem(sem_r, in_flight, cfg.max_connections) {
+      None -> break
+      Some(cur) -> { in_flight = cur }
+    }
+    match net_unix_accept(listener) {
+      Err(_) -> break
+      Ok(conn) -> {
+        in_flight = in_flight + 1
+        let _ = fiber_spawn(() => {
+          with _tok <- bracket(sem_w, w => {
+            let _ = net_write(w, token)
+            ()
+          })
+          with s <- bracket(conn, c => net_close_unix_stream(c))
+          serve_connection(unix_ops(s), cfg, routes, middleware, stderr_log)
+        })
+      }
+    }
+  }
+}
+
+fn serve_unix_listener_fallback(
+  listener: UnixListener,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Unit !Fiber !Timer !Net !io = {
+  var active: List[FiberId] = []
+  while true {
+    if len(active) >= cfg.max_connections {
+      match active {
+        [oldest, ..rest] -> {
+          fiber_join(oldest)
+          active = rest
+        }
+        [] -> ()
+      }
+    }
+    match net_unix_accept(listener) {
+      Err(_) -> break
+      Ok(conn) -> {
+        let fid = fiber_spawn(() => {
+          with s <- bracket(conn, c => net_close_unix_stream(c))
+          serve_connection(unix_ops(s), cfg, routes, middleware, stderr_log)
+        })
+        active = active ++ [fid]
+      }
+    }
+  }
+}
+
+## Accept Unix domain stream connections on `listener` and serve each on its own
+## cooperative fiber with HTTP/1.1 Keep-Alive, bounded by `cfg.max_connections`.
+pub fn serve_unix_listener(
+  listener: UnixListener,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Unit !Fiber !Timer !Net !io = {
+  validate_startup(cfg, routes)
+  match open_sem_pair() {
+    Some((sem_r, sem_w)) -> {
+      with r <- bracket(sem_r, x => net_close_stream(x))
+      with w <- bracket(sem_w, x => net_close_stream(x))
+      serve_unix_listener_with_sem(listener, r, w, cfg, routes, middleware)
+    }
+    None -> serve_unix_listener_fallback(listener, cfg, routes, middleware)
+  }
+}
+
+# ---- high-level entry points ----
+
+## Bind a TCP listener on `host:port`, serve HTTP/1.1 Keep-Alive connections
+## inside an active `std/net.with_reactor`, and always close the listener on
+## exit, panic, or cancellation.
+pub fn serve_tcp(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  validate_startup(cfg, routes)
+  with_tcp_listener(host, port, cfg.reuse_port, l => serve_tcp_listener(l, cfg, routes, middleware))
+}
+
+## Bind a Unix domain socket listener at `path`, serve HTTP/1.1 Keep-Alive
+## connections inside an active `std/net.with_reactor`, and always close the
+## listener on exit, panic, or cancellation.
+pub fn serve_unix(
+  path: String,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Result[Unit, ForeignError] !Fiber !Timer !Net !io = {
+  validate_startup(cfg, routes)
+  with_unix_listener(path, l => serve_unix_listener(l, cfg, routes, middleware))
+}
+
+## Bind a TCP listener on `host:port` (pass `0` for an OS-assigned ephemeral
+## port), spawn the accept loop as a background fiber inside `with_reactor`,
+## and return a `ServerHandle` for querying `server_port` and calling
+## `stop_server`.
+pub fn start_tcp(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Result[ServerHandle, ForeignError] !Fiber !Timer !Net !io = {
+  validate_startup(cfg, routes)
+  match net_tcp_listen(host, port, cfg.reuse_port) {
+    Err(e) -> Err(e)
+    Ok(listener) ->
+      match net_tcp_local_port(listener) {
+        Err(e) -> {
+          net_close_listener(listener)
+          Err(e)
+        }
+        Ok(bound_port) -> {
+          let fid = fiber_spawn(() => {
+            with l <- bracket(listener, x => net_close_listener(x))
+            serve_tcp_listener(l, cfg, routes, middleware)
+          })
+          Ok(ServerHandleRep {
+            accept_fiber = fid,
+            bound_port = bound_port,
+            tcp_listener = Some(listener),
+            unix_listener = None,
+          })
+        }
+      }
+  }
+}
+
+## Bind a Unix domain socket listener at `path`, spawn the accept loop as a
+## background fiber inside `with_reactor`, and return a `ServerHandle` for
+## shutting it down via `stop_server`.
+pub fn start_unix(
+  path: String,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Result[ServerHandle, ForeignError] !Fiber !Timer !Net !io = {
+  validate_startup(cfg, routes)
+  match net_unix_listen(path) {
+    Err(e) -> Err(e)
+    Ok(listener) -> {
+      let fid = fiber_spawn(() => {
+        with l <- bracket(listener, x => net_close_unix_listener(x))
+        serve_unix_listener(l, cfg, routes, middleware)
+      })
+      Ok(ServerHandleRep {
+        accept_fiber = fid,
+        bound_port = 0,
+        tcp_listener = None,
+        unix_listener = Some(listener),
+      })
+    }
+  }
+}
+
+## Run a standalone single-threaded epoll HTTP/1.1 Keep-Alive TCP server from
+## top-level code without manually installing `with_reactor`.
+pub fn run_tcp(
+  host: String,
+  port: Int,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Result[Unit, ForeignError] !io = {
+  validate_startup(cfg, routes)
+  match with_reactor(() => serve_tcp(host, port, cfg, routes, middleware)) {
+    Ok(inner) -> inner
+    Err(e) -> Err(e)
+  }
+}
+
+## Run a standalone single-threaded epoll HTTP/1.1 Keep-Alive Unix domain
+## socket server from top-level code without manually installing `with_reactor`.
+pub fn run_unix(
+  path: String,
+  cfg: ServerConfig,
+  routes: List[Route],
+  middleware: List[Middleware],
+) -> Result[Unit, ForeignError] !io = {
+  validate_startup(cfg, routes)
+  match with_reactor(() => serve_unix(path, cfg, routes, middleware)) {
+    Ok(inner) -> inner
+    Err(e) -> Err(e)
+  }
+}
+
+# ---- tests ----
+
+fn empty_hdrs() -> Map[String, List[String]] = map.empty()
+
+fn conn_hdrs(vs: List[String]) -> Map[String, List[String]] =
+  map.insert(map.empty(), "connection", vs)
+
+test "should_keep_alive follows RFC 9112 for HTTP/1.1, HTTP/1.0, response headers, and request cap" {
+  # HTTP/1.1 defaults to keep-alive
+  assert should_keep_alive(false, empty_hdrs(), [], Sized(5), 1, 10)
+  # HTTP/1.1 Connection: close (including multi-token and mixed case) closes
+  assert not should_keep_alive(false, conn_hdrs(["close"]), [], Sized(5), 1, 10)
+  assert not should_keep_alive(false, conn_hdrs(["keep-alive, CLOSE"]), [], Sized(5), 1, 10)
+  # HTTP/1.0 defaults to close unless Connection: keep-alive is present without close
+  assert not should_keep_alive(true, empty_hdrs(), [], Sized(5), 1, 10)
+  assert should_keep_alive(true, conn_hdrs(["Keep-Alive"]), [], Sized(5), 1, 10)
+  assert not should_keep_alive(true, conn_hdrs(["keep-alive", "close"]), [], Sized(5), 1, 10)
+  # HTTP/1.0 unframed stream forces close
+  assert not should_keep_alive(true, conn_hdrs(["keep-alive"]), [], Chunked, 1, 10)
+  # Response header Connection: close forces close
+  assert not should_keep_alive(false, empty_hdrs(), [("Connection", "close")], Sized(5), 1, 10)
+  # Reaching max_requests_per_conn closes on the final request
+  assert should_keep_alive(false, empty_hdrs(), [], Sized(5), 2, 3)
+  assert not should_keep_alive(false, empty_hdrs(), [], Sized(5), 3, 3)
+}
+
+test "render_response_head emits wire Connection header matching keep_alive and strips duplicates" {
+  let ka = bytes.decode_utf8_lossy(
+    render_response_head(200, "text/plain; charset=utf-8", [("X-App", "1"), ("Connection", "close")], Sized(2), false, false, true),
+  )
+  assert str.contains(ka, "HTTP/1.1 200 OK\r\n")
+  assert str.contains(ka, "X-App: 1\r\n")
+  assert str.contains(ka, "Content-Length: 2\r\n")
+  assert str.contains(ka, "Connection: keep-alive\r\n\r\n")
+  assert not str.contains(ka, "Connection: close")
+
+  let cl = bytes.decode_utf8_lossy(
+    render_response_head(200, "text/plain; charset=utf-8", [("Connection", "keep-alive")], Sized(2), false, false, false),
+  )
+  assert str.contains(cl, "Connection: close\r\n\r\n")
+  assert not str.contains(cl, "Connection: keep-alive")
+}
+
+test "find_crlfcrlf and find_crlf_line locate boundaries and reject bare LF" {
+  let raw = bytes.utf8("GET / HTTP/1.1\r\nHost: a\r\n\r\nNEXT")
+  assert find_crlfcrlf(raw, 0, MAX_HEAD) == Some(27)
+  assert find_crlfcrlf(bytes.utf8("GET / HTTP/1.1\r\nHost: a\r\n"), 0, MAX_HEAD) == None
+  assert find_crlf_line(bytes.utf8("5\r\nhello"), 0, MAX_CHUNK_LINE) == Ok(Some(2))
+  assert find_crlf_line(bytes.utf8("5\nhello"), 0, MAX_CHUNK_LINE) == Err(bad_body())
+  assert find_crlf_line(bytes.utf8("abc"), 0, MAX_CHUNK_LINE) == Ok(None)
+}
+
+test "validate_server_config rejects non-positive limits" {
+  let base = default_server_config()
+  validate_server_config(base)
+  assert match catch_panic(() => validate_server_config(ServerConfig { ..base, max_body = 0 })) {
+    Err(_) -> true
+    Ok(_) -> false
+  }
+  assert match catch_panic(() => validate_server_config(ServerConfig { ..base, max_requests_per_conn = 0 })) {
+    Err(_) -> true
+    Ok(_) -> false
+  }
+  assert match catch_panic(() => validate_server_config(ServerConfig { ..base, idle_timeout_ms = 0 })) {
+    Err(_) -> true
+    Ok(_) -> false
+  }
+  assert match catch_panic(() => validate_server_config(ServerConfig { ..base, header_timeout_ms = 0 })) {
+    Err(_) -> true
+    Ok(_) -> false
+  }
+  assert match catch_panic(() => validate_server_config(ServerConfig { ..base, max_connections = 0 })) {
+    Err(_) -> true
+    Ok(_) -> false
+  }
+}
+
+fn read_until_eof(s: TcpStream) -> String !Net = {
+  var buf = bytes.buf()
+  while true {
+    match net_read(s, 4096) {
+      Ok(chunk) ->
+        if len(chunk) == 0 {
+          break
+        } else {
+          buf = bytes.put_bytes(buf, chunk)
+        }
+      Err(_) -> break
+    }
+  }
+  bytes.decode_utf8_lossy(bytes.freeze(buf))
+}
+
+fn read_one_response_tcp(s: TcpStream, initial: ConnBuf) -> (String, ConnBuf) !Net = {
+  var b = initial
+  var end = -1
+  while end < 0 {
+    match find_crlfcrlf(b.data, b.off, MAX_HEAD) {
+      Some(e) -> { end = e }
+      None ->
+        match net_read(s, 4096) {
+          Ok(chunk) ->
+            if len(chunk) == 0 {
+              return (bytes.decode_utf8_lossy(buf_compact(b)), empty_buf())
+            } else {
+              b = buf_append(b, chunk)
+            }
+          Err(_) -> return ("", empty_buf())
+        }
+    }
+  }
+  let head_text = bytes.decode_utf8_lossy(bytes.slice(b.data, b.off, end))
+  var cl = 0
+  for line in str.split(head_text, "\r\n") {
+    match str.split_once(line, ":") {
+      Some((k, v)) ->
+        if str.to_lower(k) == "content-length" {
+          match parse_int(str.trim(v)) {
+            Some(n) -> { cl = n }
+            None -> ()
+          }
+        }
+      None -> ()
+    }
+  }
+  b = buf_advance(b, end)
+  while buf_avail(b) < cl {
+    match net_read(s, 4096) {
+      Ok(chunk) ->
+        if len(chunk) == 0 { break } else { b = buf_append(b, chunk) }
+      Err(_) -> break
+    }
+  }
+  let body_len = if buf_avail(b) < cl { buf_avail(b) } else { cl }
+  let body_text = bytes.decode_utf8_lossy(bytes.slice(b.data, b.off, b.off + body_len))
+  (head_text ++ body_text, buf_advance(b, b.off + body_len))
+}
+
+fn demo_routes() -> List[Route] = [
+  route_get("/health", _req => Ok(text(200, "ok"))),
+  route_get("/users/{id}", req => {
+    let id = param(req, "id")?
+    Ok(text(200, "user:" ++ id))
+  }),
+  route_post("/echo", req => {
+    let s = body_text(req)?
+    Ok(text(200, s))
+  }),
+  route_get("/stream-fixed", _req => Ok(streaming(200, "text/plain; charset=utf-8", bytes_source(bytes.utf8("stream-fixed-ok")), length = Some(15)))),
+  route_get("/stream-chunked", _req => Ok(streaming(200, "text/plain; charset=utf-8", bytes_source(bytes.utf8("chunked-ok"))))),
+  body_limit(route_post("/tiny", req => Ok(binary(200, "application/octet-stream", req.body))), 4),
+  guarded(route_post("/secret", _req => Ok(text(200, "top-secret"))), _req => Err(http_error(401, "nope"))),
+]
+
+fn add_server_hdr(next: fn(Request) -> Result[Response, HttpError] !io) -> fn(Request) -> Result[Response, HttpError] !io =
+  req =>
+  match next(req) {
+    Ok(r) -> Ok(with_header(r, "X-Reactor", "dawn"))
+    Err(e) -> Err(e)
+  }
+
+test "reactor server TCP Keep-Alive, routing, chunked, streaming, timeouts, and backpressure" {
+  match with_reactor(() => {
+    let base = default_server_config()
+    let cfg = ServerConfig {
+      ..base,
+      max_requests_per_conn = 3,
+      idle_timeout_ms = 120,
+      header_timeout_ms = 120,
+      max_connections = 2,
+    }
+    let handle = match start_tcp("127.0.0.1", 0, cfg, demo_routes(), [add_server_hdr]) {
+      Ok(h) -> h
+      Err(e) -> panic("start_tcp failed: ${e.kind}: ${e.message}")
+    }
+    let port = server_port(handle)
+    assert port > 0
+
+    # 1. Single TCP connection reusing Keep-Alive for 3 requests (cap closes on 3rd)
+    let ka_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        with s <- bracket(conn, x => net_close_stream(x))
+        let _ = write_all(s, bytes.utf8("GET /health HTTP/1.1\r\nHost: local\r\n\r\n"))
+        let (r1, b1) = read_one_response_tcp(s, empty_buf())
+        assert str.contains(r1, "200 OK")
+        assert str.contains(r1, "X-Reactor: dawn")
+        assert str.contains(r1, "Connection: keep-alive")
+        assert str.ends_with(r1, "\r\n\r\nok")
+
+        let _ = write_all(s, bytes.utf8("POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"))
+        let (r2, b2) = read_one_response_tcp(s, b1)
+        assert str.contains(r2, "200 OK")
+        assert str.contains(r2, "Connection: keep-alive")
+        assert str.ends_with(r2, "\r\n\r\nhello")
+
+        # 3rd request hits max_requests_per_conn = 3 and must send Connection: close
+        let _ = write_all(s, bytes.utf8("GET /users/42 HTTP/1.1\r\nHost: local\r\n\r\n"))
+        let (r3, _b3) = read_one_response_tcp(s, b2)
+        assert str.contains(r3, "200 OK")
+        assert str.contains(r3, "Connection: close")
+        assert str.ends_with(r3, "\r\n\r\nuser:42")
+        # Server closes socket right after 3rd response
+        match net_read(s, 64) {
+          Ok(eof_b) -> len(eof_b) == 0
+          Err(_) -> true
+        }
+      }
+    }
+    assert ka_ok
+
+    # 2. Streaming fixed-length, streaming chunked, and Connection: close
+    let stream_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        with s <- bracket(conn, x => net_close_stream(x))
+        let _ = write_all(s, bytes.utf8("GET /stream-fixed HTTP/1.1\r\nHost: local\r\n\r\n"))
+        let (r1, _b1) = read_one_response_tcp(s, empty_buf())
+        assert str.contains(r1, "200 OK")
+        assert str.ends_with(r1, "stream-fixed-ok")
+        let _ = write_all(s, bytes.utf8("GET /stream-chunked HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"))
+        let r2 = read_until_eof(s)
+        str.contains(r2, "Transfer-Encoding: chunked") && str.contains(r2, "chunked-ok") && str.contains(r2, "0\r\n\r\n")
+      }
+    }
+    assert stream_ok
+
+    # 3. Early refusal (413, 401 guard, 400 dot segment) forces Connection: close
+    let early_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        with s <- bracket(conn, x => net_close_stream(x))
+        let _ = write_all(s, bytes.utf8("POST /tiny HTTP/1.1\r\nHost: local\r\nContent-Length: 100\r\n\r\n"))
+        let r = read_until_eof(s)
+        str.contains(r, "413 ") && str.contains(r, "Connection: close")
+      }
+    }
+    assert early_ok
+
+    let guard_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        with s <- bracket(conn, x => net_close_stream(x))
+        let _ = write_all(s, bytes.utf8("POST /secret HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\nhello"))
+        let r = read_until_eof(s)
+        str.contains(r, "401 ") && str.contains(r, "Connection: close")
+      }
+    }
+    assert guard_ok
+
+    let dot_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        with s <- bracket(conn, x => net_close_stream(x))
+        let _ = write_all(s, bytes.utf8("GET /a/../b HTTP/1.1\r\nHost: local\r\n\r\n"))
+        let r = read_until_eof(s)
+        str.contains(r, "400 ") && str.contains(r, "Connection: close")
+      }
+    }
+    assert dot_ok
+
+    # 3b. HEAD omits body and preserves Keep-Alive framing; HTTP/1.0 default closes
+    let head_h10_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        with s <- bracket(conn, x => net_close_stream(x))
+        let _ = write_all(s, bytes.utf8("HEAD /health HTTP/1.1\r\nHost: local\r\n\r\n"))
+        var hb = empty_buf()
+        var hend = -1
+        while hend < 0 {
+          match find_crlfcrlf(hb.data, hb.off, MAX_HEAD) {
+            Some(e) -> { hend = e }
+            None ->
+              match net_read(s, 4096) {
+                Ok(ch) -> if len(ch) == 0 { break } else { hb = buf_append(hb, ch) }
+                Err(_) -> break
+              }
+          }
+        }
+        assert hend > 0
+        let hr = bytes.decode_utf8_lossy(bytes.slice(hb.data, hb.off, hend))
+        assert str.contains(hr, "200 OK") && str.contains(hr, "Content-Length: 2") && str.contains(hr, "Connection: keep-alive")
+        let _ = write_all(s, bytes.utf8("GET /health HTTP/1.0\r\nHost: local\r\n\r\n"))
+        let r10 = read_until_eof(s)
+        str.contains(r10, "200 OK") && str.contains(r10, "Connection: close") && str.ends_with(r10, "\r\n\r\nok")
+      }
+    }
+    assert head_h10_ok
+
+    # 3c. Abrupt client close mid-body does not crash server or leak slot
+    let rst_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        let _ = write_all(conn, bytes.utf8("POST /echo HTTP/1.1\r\nHost: local\r\nContent-Length: 100\r\n\r\npart"))
+        net_close_stream(conn)
+        match net_tcp_connect("127.0.0.1", port) {
+          Err(_) -> false
+          Ok(c2) -> {
+            with s2 <- bracket(c2, x => net_close_stream(x))
+            let _ = write_all(s2, bytes.utf8("GET /health HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"))
+            let r = read_until_eof(s2)
+            str.contains(r, "200 OK") && str.ends_with(r, "ok")
+          }
+        }
+      }
+    }
+    assert rst_ok
+
+    # 4. Idle timeout silently closes an idle Keep-Alive connection
+    let idle_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        with s <- bracket(conn, x => net_close_stream(x))
+        match net_read(s, 64) {
+          Ok(b) -> len(b) == 0
+          Err(_) -> true
+        }
+      }
+    }
+    assert idle_ok
+
+    # 5. Slowloris partial header triggers 408 Request Timeout and closes
+    let slow_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(conn) -> {
+        with s <- bracket(conn, x => net_close_stream(x))
+        let _ = write_all(s, bytes.utf8("GET /health HTTP/1.1\r\nHost: slow"))
+        let r = read_until_eof(s)
+        str.contains(r, "408 ") && str.contains(r, "Connection: close")
+      }
+    }
+    assert slow_ok
+
+    # 6. max_connections = 2 backpressure: 2 idle holders + 1 waiting client served once slot frees
+    let bp_ok = match net_tcp_connect("127.0.0.1", port) {
+      Err(_) -> false
+      Ok(c1) -> {
+        with s1 <- bracket(c1, x => net_close_stream(x))
+        match net_tcp_connect("127.0.0.1", port) {
+          Err(_) -> false
+          Ok(c2) -> {
+            with s2 <- bracket(c2, x => net_close_stream(x))
+            let _ = write_all(s1, bytes.utf8("GET /health HTTP/1.1\r\nHost: local\r\n\r\n"))
+            let _ = write_all(s2, bytes.utf8("GET /health HTTP/1.1\r\nHost: local\r\n\r\n"))
+            let (r1, _) = read_one_response_tcp(s1, empty_buf())
+            let (r2, _) = read_one_response_tcp(s2, empty_buf())
+            assert str.contains(r1, "200 OK") && str.contains(r2, "200 OK")
+            # 3rd client connects while s1 and s2 still hold the 2 slots; s1/s2
+            # expire at idle_timeout_ms = 120 ms, freeing a slot for c3 cleanly.
+            match net_tcp_connect("127.0.0.1", port) {
+              Err(_) -> false
+              Ok(c3) -> {
+                with s3 <- bracket(c3, x => net_close_stream(x))
+                let _ = write_all(s3, bytes.utf8("GET /health HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"))
+                let r3 = read_until_eof(s3)
+                str.contains(r3, "200 OK") && str.ends_with(r3, "ok")
+              }
+            }
+          }
+        }
+      }
+    }
+    assert bp_ok
+
+    # 7. Unix domain socket Keep-Alive server (keep sun_path <= 107 bytes)
+    let utmp = match with_fs_real(() => temp_dir("/tmp", "dw-")) {
+      Ok(d) -> d
+      Err(_) -> "/tmp"
+    }
+    let sock_path = "${utmp}/s"
+    let uhandle = match start_unix(sock_path, cfg, demo_routes(), [add_server_hdr]) {
+      Ok(h) -> h
+      Err(e) -> panic("start_unix failed: ${e.kind}: ${e.message}")
+    }
+    let unix_ok = match net_unix_connect(sock_path) {
+      Err(_) -> false
+      Ok(uc) -> {
+        with us <- bracket(uc, x => net_close_unix_stream(x))
+        let _ = unix_write_all(us, bytes.utf8("GET /users/unix HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n"))
+        var ubuf = bytes.buf()
+        while true {
+          match net_unix_read(us, 4096) {
+            Ok(ch) -> if len(ch) == 0 { break } else { ubuf = bytes.put_bytes(ubuf, ch) }
+            Err(_) -> break
+          }
+        }
+        let ur = bytes.decode_utf8_lossy(bytes.freeze(ubuf))
+        str.contains(ur, "200 OK") && str.contains(ur, "user:unix") && str.contains(ur, "X-Reactor: dawn")
+      }
+    }
+    stop_server(uhandle)
+    let _ = with_fs_real(() => delete(sock_path))
+    let _ = with_fs_real(() => delete(utmp))
+    assert unix_ok
+
+    stop_server(handle)
+    99
+  }) {
+    Ok(v) -> { assert v == 99 }
+    Err(e) -> {
+      # JVM, non-Linux native, and wasm32-wasi honestly report io.unsupported_backend.
+      assert e.kind == "io.unsupported_backend"
+    }
+  }
+}

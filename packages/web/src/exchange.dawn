@@ -55,16 +55,16 @@ use router.{Route, Dispatch, Found, NoPath, WrongMethod, dispatch_segs, route_me
 # The head (request line and header lines) may not exceed this many bytes, and
 # may carry this many header lines. They bound memory, not policy: the process
 # is reached through a proxy that has its own, smaller limits.
-const MAX_HEAD: Int = 16384
-const MAX_HEADERS: Int = 200
+pub(pkg) const MAX_HEAD: Int = 16384
+pub(pkg) const MAX_HEADERS: Int = 200
 # A chunk-size line, extensions included, and the whole trailer section.
-const MAX_CHUNK_LINE: Int = 1024
-const MAX_TRAILER: Int = 8192
+pub(pkg) const MAX_CHUNK_LINE: Int = 1024
+pub(pkg) const MAX_TRAILER: Int = 8192
 # How much one read asks for, on the request side and on a streaming response.
-const READ_CHUNK: Int = 8192
+pub(pkg) const READ_CHUNK: Int = 8192
 # How much one piece of a spilled request body is: read, appended to the file,
 # dropped. The resident set of an upload is a few of these and not the body.
-const SPILL_CHUNK: Int = 65536
+pub(pkg) const SPILL_CHUNK: Int = 65536
 # How much one drain read asks for, and nanoseconds per millisecond for
 # monotonic deadline accounting in `finish_stdio_exchange`.
 const DRAIN_CHUNK: Int = 8192
@@ -357,7 +357,7 @@ pub fn exchange_config() -> ExchangeConfig =
 
 # ---- parsing the head ----
 
-type Head = {
+pub(pkg) type Head = {
   method: String,
   raw_path: String,
   raw_query: Option[String],
@@ -365,7 +365,7 @@ type Head = {
   headers: Map[String, List[String]],
 }
 
-fn bad(message: String) -> HttpError = http_error(400, message)
+pub(pkg) fn bad(message: String) -> HttpError = http_error(400, message)
 
 # Every way a request body can be malformed (a chunk size that is not hex, a
 # chunk not followed by CRLF, a bare LF, a body that ends before its declared
@@ -373,7 +373,7 @@ fn bad(message: String) -> HttpError = http_error(400, message)
 # answers the same words for the same failures (its reads raise, and
 # web_jvm/server turns that into this). The words are not an ErrorFormat field:
 # adding one would break every record literal of that public type.
-fn bad_body() -> HttpError = bad("malformed request body")
+pub(pkg) fn bad_body() -> HttpError = bad("malformed request body")
 
 fn is_digit_byte(c: Int) -> Bool = c >= 48 && c <= 57
 
@@ -541,7 +541,7 @@ fn parse_request_line(line: String) -> Result[(String, String, Option[String], B
 # Parse a head: the request line and header lines, as the bytes up to and
 # including the blank line. Bytes are read as ISO-8859-1, so a non-ASCII byte is
 # carried through as one character instead of being rejected here.
-fn parse_head(raw: Bytes) -> Result[Head, HttpError] = {
+pub(pkg) fn parse_head(raw: Bytes) -> Result[Head, HttpError] = {
   let text = bytes.decode_latin1(raw)
   if not str.ends_with(text, "\r\n\r\n") {
     return Err(bad("request head is not terminated"))
@@ -565,7 +565,7 @@ fn parse_head(raw: Bytes) -> Result[Head, HttpError] = {
 
 # ---- the request body ----
 
-type BodyKind =
+pub(pkg) type BodyKind =
   | NoBody
   | Counted(length: Int)
   | ChunkedBody
@@ -581,7 +581,7 @@ fn values_of(h: Head, name: String) -> List[String] =
 # parsers disagreeing about which one wins is how requests get smuggled), and so
 # is a Content-Length next to Transfer-Encoding; a coding other than exactly
 # `chunked` is a 501.
-fn body_kind(h: Head) -> Result[BodyKind, HttpError] = {
+pub(pkg) fn body_kind(h: Head) -> Result[BodyKind, HttpError] = {
   let te = values_of(h, "transfer-encoding")
   let cl = values_of(h, "content-length")
   if len(te) > 0 && len(cl) > 0 {
@@ -668,7 +668,7 @@ fn hex_value(c: Int) -> Int =
 
 # The size on a chunk-size line: 1 to 15 hex digits, optionally followed by
 # `;extensions`, which are read and ignored. Fifteen digits cannot overflow.
-fn chunk_size(line: String) -> Result[Int, HttpError] = {
+pub(pkg) fn chunk_size(line: String) -> Result[Int, HttpError] = {
   let (digits, _) = split_at_first(line, ";")
   let b = bytes.utf8(str.trim(digits))
   if len(b) == 0 || len(b) > 15 {
@@ -807,7 +807,7 @@ fn spill_stream(t: Transport, pos: Int, kind: BodyKind, limit: Option[Int], fmt:
 }
 
 # One piece to the end of the spill file; a refusal is logged and a 500.
-fn append_piece(path: String, piece: Bytes, fmt: ErrorFormat, log: fn(String) -> Unit !io) -> Result[Unit, HttpError] !io =
+pub(pkg) fn append_piece(path: String, piece: Bytes, fmt: ErrorFormat, log: fn(String) -> Unit !io) -> Result[Unit, HttpError] !io =
   with_fs_real(() => match append_bytes(path, piece) {
     Ok(_) -> Ok(())
     Err(m) -> {
@@ -852,14 +852,14 @@ fn copy_body(t: Transport, pos0: Int, kind: BodyKind, limit: Option[Int], path: 
     }
   }
 
-fn delete_quietly(path: String, log: fn(String) -> Unit !io) -> Unit !io =
+pub(pkg) fn delete_quietly(path: String, log: fn(String) -> Unit !io) -> Unit !io =
   with_fs_real(() => match delete(path) {
     Ok(Deleted) -> ()
     Ok(NotFound) -> log("temp body file was already absent: ${path}")
     Err(m) -> log("temp body file not deleted: ${path} (${m.message})")
   })
 
-fn drop_body_file(req: Request, log: fn(String) -> Unit !io) -> Unit !io =
+pub(pkg) fn drop_body_file(req: Request, log: fn(String) -> Unit !io) -> Unit !io =
   match req.body_file {
     Some(p) -> delete_quietly(p, log)
     None -> ()
@@ -871,7 +871,7 @@ fn drop_body_file(req: Request, log: fn(String) -> Unit !io) -> Unit !io =
 # which is everything except the body. Reading it cannot fail and leaves nothing
 # on disk, which is what makes it usable on the paths where the body is
 # deliberately never read.
-fn bodyless_request(h: Head, meta: Option[RouteMeta]) -> Request = {
+pub(pkg) fn bodyless_request(h: Head, meta: Option[RouteMeta]) -> Request = {
   let no_params: Map[String, List[String]] = map.empty()
   let no_query: Map[String, List[String]] = map.empty()
   # the split into parameters sees the encoded form, or a client could put an
@@ -924,7 +924,7 @@ fn build_request(
 
 # ---- writing the response ----
 
-fn reason(status: Int) -> String =
+pub(pkg) fn reason(status: Int) -> String =
   match status {
     100 -> "Continue"
     101 -> "Switching Protocols"
@@ -996,12 +996,12 @@ fn head_bytes(status: Int, content_type: String, extra: List[(String, String)], 
   bytes.utf8(text ++ "Connection: close\r\n\r\n")
 }
 
-fn hex_of(n: Int) -> String = {
+pub(pkg) fn hex_of(n: Int) -> String = {
   let digit = str.slice("0123456789abcdef", n % 16, n % 16 + 1)
   if n < 16 { digit } else { hex_of(n / 16) ++ digit }
 }
 
-fn chunk_frame(piece: Bytes) -> Bytes =
+pub(pkg) fn chunk_frame(piece: Bytes) -> Bytes =
   bytes.freeze(bytes.put_bytes(bytes.put_bytes(bytes.put_bytes(bytes.buf(), bytes.utf8(hex_of(len(piece)) ++ "\r\n")), piece), bytes.utf8("\r\n")))
 
 # Move a source to the wire a piece at a time and say how many bytes moved,
