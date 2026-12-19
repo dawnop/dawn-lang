@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #ifndef __wasi__
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
@@ -2130,11 +2131,33 @@ typedef struct dawn_handler {
  * there are no threads at all, so the qualifier is empty there. */
 #ifdef __wasi__
 #define DAWN_STACK_LOCAL
+#undef DAWN_CTL_FIBER
+#define DAWN_CTL_FIBER 0
+#elif defined(__x86_64__) && (defined(__linux__) || defined(__unix__))
+#ifndef DAWN_CTL_FIBER
+#define DAWN_CTL_FIBER 1
+#endif
+#if DAWN_CTL_FIBER
+#define DAWN_STACK_LOCAL
 #else
 #define DAWN_STACK_LOCAL _Thread_local
 #endif
+#else
+#define DAWN_STACK_LOCAL _Thread_local
+#undef DAWN_CTL_FIBER
+#define DAWN_CTL_FIBER 0
+#endif
 
-static DAWN_STACK_LOCAL dawn_handler *dawn_handlers;
+#if defined(__SANITIZE_ADDRESS__)
+#define DAWN_FIBER_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define DAWN_FIBER_ASAN 1
+#endif
+#endif
+#ifndef DAWN_FIBER_ASAN
+#define DAWN_FIBER_ASAN 0
+#endif
 
 /* One failure, as a value: what a raise hands to the handler that takes it.
  *
@@ -2160,17 +2183,37 @@ typedef struct dawn_failure {
   bool is_panic;
 } dawn_failure;
 
-/* The failure in flight, between a raise and the `setjmp` return it lands
- * on. This is global, and may be: no user code ever runs while it is
- * occupied. `dawn_raise` fills it and longjmps in the same breath, and every
- * `setjmp` branch *moves* it into the frame's own locals before doing
- * anything else. That move is the ARC-04 fix -- the old arrangement kept the
- * payload global across a bracket's `release`, which is arbitrary user code,
- * and a failure raised and caught inside the release overwrote the one
- * crossing the bracket: message, kind, and the routing bit, so `catch_fault`
- * could end up taking a panic. Now the crossing failure sits in the
- * bracket's frame, where a nested handler cannot reach it. */
+#if DAWN_CTL_FIBER
+/* Per-stack failure and discard state for user-space fibers. Switching
+ * `dawn_stack_cur` on every fiber switch gives each suspended stack the exact
+ * same isolation `_Thread_local` previously gave each carrier thread, with
+ * zero OS thread creation and zero impact on Perceus RC hot paths. */
+typedef struct dawn_stack_state {
+  dawn_handler *handlers;
+  dawn_failure inflight;
+  struct _Unwind_Exception uexc;
+  dawn_handler *unwind_target;
+  bool ctl_discard_walking;
+  bool ctl_discarding;
+  dawn_failure ctl_discard_owed;
+  dawn_handler *ctl_discard_target;
+} dawn_stack_state;
+
+static dawn_stack_state dawn_root_stack_state;
+static dawn_stack_state *dawn_stack_cur = &dawn_root_stack_state;
+
+#define dawn_handlers            (dawn_stack_cur->handlers)
+#define dawn_inflight            (dawn_stack_cur->inflight)
+#define dawn_uexc                (dawn_stack_cur->uexc)
+#define dawn_unwind_target       (dawn_stack_cur->unwind_target)
+#define dawn_ctl_discard_walking (dawn_stack_cur->ctl_discard_walking)
+#define dawn_ctl_discarding      (dawn_stack_cur->ctl_discarding)
+#define dawn_ctl_discard_owed    (dawn_stack_cur->ctl_discard_owed)
+#define dawn_ctl_discard_target  (dawn_stack_cur->ctl_discard_target)
+#else
+static DAWN_STACK_LOCAL dawn_handler *dawn_handlers;
 static DAWN_STACK_LOCAL dawn_failure dawn_inflight;
+#endif
 
 /* A cleanup for a frame-held payload (DAWN_CLEANUP), same NULL discipline as
  * dawn_unwind_drop: a slot whose message was handed onward is cleared by the
@@ -2232,6 +2275,7 @@ static dawn_handler *dawn_find_handler(bool is_panic) {
  * This is Itanium-ABI machinery (glibc and friends); macOS and musl are
  * recorded as unverified in the design and route A1 (a shadow cleanup
  * stack) is the fallback if one of them turns out not to carry it. */
+#if !DAWN_CTL_FIBER
 static DAWN_STACK_LOCAL struct _Unwind_Exception dawn_uexc;
 
 static DAWN_STACK_LOCAL dawn_handler *dawn_unwind_target;
@@ -2259,6 +2303,7 @@ static DAWN_STACK_LOCAL dawn_failure dawn_ctl_discard_owed;
  * Kept apart from `dawn_unwind_target`, which a failure raised by a release
  * overwrites and then clears at its own landing. */
 static DAWN_STACK_LOCAL dawn_handler *dawn_ctl_discard_target;
+#endif
 
 static void dawn_uexc_cleanup(_Unwind_Reason_Code r, struct _Unwind_Exception *e) {
   (void)r;
@@ -2887,6 +2932,126 @@ typedef struct dawn_ctl {
   dawn_failure fail;
 } dawn_ctl;
 
+#if DAWN_CTL_FIBER
+
+#if DAWN_FIBER_ASAN
+extern void __sanitizer_start_switch_fiber(void **fake_stack_save,
+                                           const void *bottom, size_t size);
+extern void __sanitizer_finish_switch_fiber(void *fake_stack_save,
+                                            const void **bottom_old,
+                                            size_t *size_old);
+#endif
+
+/* Saved SysV AMD64 ABI callee-saved context for user-space fiber switches. */
+typedef struct dawn_fiber_ctx {
+  uint64_t rbx;   /* 0 */
+  uint64_t rbp;   /* 8 */
+  uint64_t r12;   /* 16 */
+  uint64_t r13;   /* 24 */
+  uint64_t r14;   /* 32 */
+  uint64_t r15;   /* 40 */
+  uint64_t rsp;   /* 48 */
+  uint64_t rip;   /* 56 */
+  uint32_t mxcsr; /* 64 */
+  uint16_t fcw;   /* 68 */
+  uint16_t pad;   /* 70 */
+} dawn_fiber_ctx;
+
+extern void dawn_fiber_swap(dawn_fiber_ctx *from, const dawn_fiber_ctx *to)
+    __attribute__((visibility("hidden")));
+extern void dawn_fiber_trampoline(void) __attribute__((visibility("hidden")));
+
+__extension__ __asm__(
+  ".pushsection .text\n"
+  ".globl dawn_fiber_swap\n"
+  ".hidden dawn_fiber_swap\n"
+  ".type dawn_fiber_swap, @function\n"
+  ".p2align 4\n"
+  "dawn_fiber_swap:\n"
+  "  .cfi_startproc\n"
+  "  movq %rbx,  0(%rdi)\n"
+  "  movq %rbp,  8(%rdi)\n"
+  "  movq %r12, 16(%rdi)\n"
+  "  movq %r13, 24(%rdi)\n"
+  "  movq %r14, 32(%rdi)\n"
+  "  movq %r15, 40(%rdi)\n"
+  "  movq (%rsp), %rax\n"
+  "  movq %rax, 56(%rdi)\n"
+  "  leaq 8(%rsp), %rax\n"
+  "  movq %rax, 48(%rdi)\n"
+  "  stmxcsr 64(%rdi)\n"
+  "  fnstcw  68(%rdi)\n"
+  "  ldmxcsr 64(%rsi)\n"
+  "  fldcw   68(%rsi)\n"
+  "  movq  0(%rsi), %rbx\n"
+  "  movq  8(%rsi), %rbp\n"
+  "  movq 16(%rsi), %r12\n"
+  "  movq 24(%rsi), %r13\n"
+  "  movq 32(%rsi), %r14\n"
+  "  movq 40(%rsi), %r15\n"
+  "  movq 48(%rsi), %rsp\n"
+  "  jmpq *56(%rsi)\n"
+  "  .cfi_endproc\n"
+  ".size dawn_fiber_swap, .-dawn_fiber_swap\n"
+  ".globl dawn_fiber_trampoline\n"
+  ".hidden dawn_fiber_trampoline\n"
+  ".type dawn_fiber_trampoline, @function\n"
+  ".p2align 4\n"
+  "dawn_fiber_trampoline:\n"
+  "  .cfi_startproc\n"
+  "  .cfi_undefined rip\n"
+  "  xorl %ebp, %ebp\n"
+  "  movq %r12, %rdi\n"
+  "  callq *%r13\n"
+  "  ud2\n"
+  "  .cfi_endproc\n"
+  ".size dawn_fiber_trampoline, .-dawn_fiber_trampoline\n"
+  ".popsection\n"
+);
+
+struct dawn_carrier {
+  dawn_fiber_ctx ctx;
+  dawn_carrier *caller;
+  dawn_carrier *live_prev;
+  dawn_carrier *live_next;
+  void *stack_map;
+  size_t stack_map_size;
+  const void *stack_bottom;
+  size_t stack_size;
+  void *asan_fake_stack;
+  dawn_stack_state st;
+  bool finished;
+  bool die;
+  /* `die` says the stack is going away; this says whether the brackets on it
+   * get to release what they hold. False for a bare drop, true for `discard`. */
+  bool run_releases;
+  dawn_ctl *act;
+};
+
+static dawn_carrier dawn_root_carrier;
+static dawn_carrier *dawn_ctl_live_head;
+
+#if !DAWN_FIBER_ASAN
+#define DAWN_FIBER_POOL_MAX 64
+typedef struct {
+  void *map;
+  size_t map_size;
+} dawn_fiber_pool_slot;
+
+static dawn_fiber_pool_slot dawn_fiber_pool[DAWN_FIBER_POOL_MAX];
+static size_t dawn_fiber_pool_len;
+
+static void dawn_fiber_pool_drain(void) {
+  while (dawn_fiber_pool_len > 0) {
+    dawn_fiber_pool_len--;
+    munmap(dawn_fiber_pool[dawn_fiber_pool_len].map,
+           dawn_fiber_pool[dawn_fiber_pool_len].map_size);
+  }
+}
+#endif
+
+#else /* !DAWN_CTL_FIBER: portable POSIX pthread carrier fallback */
+
 struct dawn_carrier {
   pthread_t th;
   pthread_mutex_t m;
@@ -2902,6 +3067,8 @@ struct dawn_carrier {
   bool run_releases;
   dawn_ctl *act;
 };
+
+#endif
 
 /* The prompt chain. A plain global and not `DAWN_STACK_LOCAL`, and that is
  * the difference from the handler chain next door: the failure chain
@@ -2939,7 +3106,30 @@ static int64_t dawn_ctl_live;
 static int64_t dawn_ctl_discard_depth;
 
 static void dawn_ctl_report(void) {
-  if (dawn_ctl_dying || dawn_ctl_live == 0) return;
+  if (dawn_ctl_dying || dawn_ctl_live == 0) {
+#if DAWN_CTL_FIBER && DAWN_ASAN
+    if (dawn_ctl_dying) {
+      /* Deliberate process exit (io.exit or uncaught panic/fault) while one
+       * or more fibers are still suspended: register each live fiber's active
+       * stack slice as an LSan root region, matching the root visibility a
+       * parked pthread stack had under LSan. Never runs on normal exits. */
+      for (dawn_carrier *c = dawn_ctl_live_head; c != NULL; c = c->live_next) {
+        if (!c->finished && c->stack_bottom != NULL && c->ctx.rsp != 0) {
+          uintptr_t lo = (uintptr_t)c->stack_bottom;
+          uintptr_t hi = lo + c->stack_size;
+          uintptr_t sp = (uintptr_t)c->ctx.rsp;
+          if (sp >= lo && sp < hi) {
+            __lsan_register_root_region((const void *)sp, hi - sp);
+          }
+        }
+      }
+    }
+#endif
+#if DAWN_CTL_FIBER && !DAWN_FIBER_ASAN
+    dawn_fiber_pool_drain();
+#endif
+    return;
+  }
   fflush(stdout);
   fprintf(stderr, "dawn: %lld suspended continuation(s) still live at exit\n",
           (long long)dawn_ctl_live);
@@ -2947,30 +3137,6 @@ static void dawn_ctl_report(void) {
 }
 
 static bool dawn_ctl_report_registered;
-
-/* One baton, two waits. `switch_to` is what a driver calls; `hand_back` is
- * what the carrier calls, and it returns when someone resumes it -- or never,
- * because a reclaim answers `die` by unwinding instead. */
-static void dawn_ctl_switch_to(dawn_carrier *c) {
-  dawn_carrier *saved = dawn_ctl_cur;
-  /* Nothing hands the baton to a carrier that has run out: the one-shot token
-   * on the continuation is what stops a second resumption, and every other
-   * caller here tests `finished` first. So this is the same kind of assertion
-   * `dawn_unwind_stop` makes about the handler chain, and it is worth having
-   * for the same reason: without it the failure is a wait nobody will ever
-   * answer, which reads as a hang rather than as a bug. */
-  if (c->finished) {
-    fflush(stdout);
-    fputs("dawn: a continuation was resumed after its stack ran out\n", stderr);
-    abort();
-  }
-  pthread_mutex_lock(&c->m);
-  c->turn = 1;
-  pthread_cond_broadcast(&c->cv);
-  while (c->turn == 1) pthread_cond_wait(&c->cv, &c->m);
-  pthread_mutex_unlock(&c->m);
-  dawn_ctl_cur = saved;
-}
 
 /* Abandon this carrier's stack: force an unwind of every frame down to the
  * base handler this carrier planted. `run_releases` is the difference between
@@ -2991,6 +3157,236 @@ static _Noreturn void dawn_ctl_discard(bool run_releases) {
   dawn_ctl_discard_target = h;
   dawn_ctl_discard_walking = run_releases;
   dawn_unwind_to(h);
+}
+
+/* Every stack that runs Dawn code is the same size, DAWN_STACK_BYTES, for the
+ * reason dawn_rt.h gives there: general tail calls are not implemented and a
+ * big stack is the substitute, matching the JVM's -Xss512m. A remainder is
+ * not "a block's tail" in general: the compiler wraps its whole run in
+ * `io.with_exit_real`, so the native compiler and its LSP live entirely on a
+ * carrier, and on the JVM a Continuation mounts on a platform thread whose
+ * stack is the same -Xss.
+ *
+ * It is address space, not memory: pages are touched only as the stack
+ * grows, so resident size is 4 KiB per touched page. Under RLIMIT_AS
+ * (`ulimit -v`), running out is refused by name below. */
+#define DAWN_CTL_STACK_BYTES DAWN_STACK_BYTES
+
+/* The process ends here on purpose, so it is "dying" in the sense the
+ * report at exit reads: without the flag, exit(1) runs dawn_ctl_report, which
+ * adds a second line about the continuations still held and turns the status
+ * into 70. */
+static _Noreturn void dawn_ctl_carrier_refused(const char *why) {
+  dawn_ctl_dying = true;
+  fflush(stdout);
+  fprintf(stderr, "dawn: cannot make a continuation carrier%s\n", why);
+  exit(1);
+}
+
+#if DAWN_CTL_FIBER
+
+static void dawn_ctl_switch_to(dawn_carrier *c) {
+  dawn_carrier *saved = dawn_ctl_cur;
+  dawn_carrier *caller = saved != NULL ? saved : &dawn_root_carrier;
+  dawn_stack_state *saved_st = dawn_stack_cur;
+  if (c->finished) {
+    fflush(stdout);
+    fputs("dawn: a continuation was resumed after its stack ran out\n", stderr);
+    abort();
+  }
+  c->caller = caller;
+  dawn_stack_cur = &c->st;
+  dawn_ctl_cur = c;
+#if DAWN_FIBER_ASAN
+  __sanitizer_start_switch_fiber(&caller->asan_fake_stack,
+                                 c->stack_bottom, c->stack_size);
+#endif
+  dawn_fiber_swap(&caller->ctx, &c->ctx);
+#if DAWN_FIBER_ASAN
+  __sanitizer_finish_switch_fiber(caller->asan_fake_stack, NULL, NULL);
+#endif
+  dawn_stack_cur = saved_st;
+  dawn_ctl_cur = saved;
+}
+
+static void dawn_ctl_hand_back(dawn_carrier *c) {
+  dawn_carrier *ret_to = c->caller;
+#if DAWN_FIBER_ASAN
+  __sanitizer_start_switch_fiber(&c->asan_fake_stack,
+                                 ret_to->stack_bottom, ret_to->stack_size);
+#endif
+  dawn_fiber_swap(&c->ctx, &ret_to->ctx);
+#if DAWN_FIBER_ASAN
+  if (c->caller->stack_bottom == NULL) {
+    __sanitizer_finish_switch_fiber(c->asan_fake_stack,
+                                    &c->caller->stack_bottom,
+                                    &c->caller->stack_size);
+  } else {
+    __sanitizer_finish_switch_fiber(c->asan_fake_stack, NULL, NULL);
+  }
+#endif
+  dawn_ctl_cur = c;
+  if (c->die) dawn_ctl_discard(c->run_releases);
+}
+
+static _Noreturn void dawn_ctl_hand_back_final(dawn_carrier *c) {
+  dawn_carrier *ret_to = c->caller;
+  c->finished = true;
+#if DAWN_FIBER_ASAN
+  __sanitizer_start_switch_fiber(NULL, ret_to->stack_bottom, ret_to->stack_size);
+#endif
+  dawn_fiber_swap(&c->ctx, &ret_to->ctx);
+  abort();
+}
+
+static void dawn_ctl_fiber_entry(dawn_carrier *c) {
+  dawn_ctl *f = c->act;
+#if DAWN_FIBER_ASAN
+  if (c->caller->stack_bottom == NULL) {
+    __sanitizer_finish_switch_fiber(NULL, &c->caller->stack_bottom,
+                                    &c->caller->stack_size);
+  } else {
+    __sanitizer_finish_switch_fiber(NULL, NULL, NULL);
+  }
+#endif
+  dawn_ctl_cur = c;
+  if (!c->die) {
+    dawn_handler base DAWN_CLEANUP(dawn_handler_landing) = {
+      .prev = NULL, .catches_panic = true
+    };
+    dawn_handlers = &base;
+    if (setjmp(base.jb) == 0) {
+      dawn_clo *r = (dawn_clo *)f->rest;
+      f->result = ((void *(*)(dawn_clo *, void *))r->fn)(r, dawn_dup(f->evs));
+    } else if (dawn_ctl_discarding) {
+      dawn_ctl_discarding = false;
+      dawn_ctl_discard_walking = false;
+      dawn_ctl_discard_target = NULL;
+      if (dawn_ctl_discard_owed.msg != NULL) {
+        f->fail = dawn_ctl_discard_owed;
+        f->failed = true;
+        dawn_ctl_discard_owed.msg = NULL;
+      }
+    } else {
+      f->fail = dawn_inflight;
+      f->failed = true;
+    }
+    dawn_handlers = NULL;
+  }
+  dawn_ctl_hand_back_final(c);
+}
+
+static size_t dawn_fiber_page_size(void) {
+  static size_t cached;
+  if (cached == 0) {
+    long ps = sysconf(_SC_PAGESIZE);
+    cached = ps > 0 ? (size_t)ps : 4096u;
+  }
+  return cached;
+}
+
+static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
+  size_t page = dawn_fiber_page_size();
+  size_t usable = DAWN_CTL_STACK_BYTES;
+  size_t total = usable + page;
+  void *map = NULL;
+  dawn_carrier *c = (dawn_carrier *)dawn_alloc(sizeof *c);
+  memset(c, 0, sizeof *c);
+  c->act = f;
+  if (!dawn_ctl_report_registered) {
+    atexit(dawn_ctl_report);
+    dawn_ctl_report_registered = true;
+  }
+#if !DAWN_FIBER_ASAN
+  if (dawn_fiber_pool_len > 0 &&
+      dawn_fiber_pool[dawn_fiber_pool_len - 1].map_size == total) {
+    dawn_fiber_pool_len--;
+    map = dawn_fiber_pool[dawn_fiber_pool_len].map;
+  }
+#endif
+  if (map == NULL) {
+    map = mmap(NULL, total, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (map == MAP_FAILED) {
+      free(c);
+      dawn_ctl_carrier_refused(
+          ": each live continuation reserves 512 MiB of address space "
+          "(is `ulimit -v` set?)");
+    }
+    if (mprotect(map, page, PROT_NONE) != 0) {
+      munmap(map, total);
+      free(c);
+      dawn_ctl_carrier_refused("");
+    }
+  }
+  c->stack_map = map;
+  c->stack_map_size = total;
+  c->stack_bottom = (const char *)map + page;
+  c->stack_size = usable;
+  {
+    uintptr_t top = ((uintptr_t)map + total) & ~(uintptr_t)15;
+    void (*tramp)(void) = dawn_fiber_trampoline;
+    void (*entry)(dawn_carrier *) = dawn_ctl_fiber_entry;
+    c->ctx.rsp = (uint64_t)top;
+    c->ctx.r12 = (uint64_t)(uintptr_t)c;
+    memcpy(&c->ctx.rip, &tramp, sizeof tramp);
+    memcpy(&c->ctx.r13, &entry, sizeof entry);
+    c->ctx.mxcsr = 0x1F80u;
+    c->ctx.fcw = 0x037Fu;
+  }
+  c->live_prev = NULL;
+  c->live_next = dawn_ctl_live_head;
+  if (dawn_ctl_live_head != NULL) dawn_ctl_live_head->live_prev = c;
+  dawn_ctl_live_head = c;
+  dawn_ctl_live++;
+  return c;
+}
+
+static void dawn_ctl_carrier_free_resources(dawn_carrier *c) {
+  if (c->live_prev != NULL) {
+    c->live_prev->live_next = c->live_next;
+  } else if (dawn_ctl_live_head == c) {
+    dawn_ctl_live_head = c->live_next;
+  }
+  if (c->live_next != NULL) {
+    c->live_next->live_prev = c->live_prev;
+  }
+  c->live_prev = NULL;
+  c->live_next = NULL;
+  if (c->stack_map != NULL) {
+#if !DAWN_FIBER_ASAN
+    if (dawn_fiber_pool_len < DAWN_FIBER_POOL_MAX) {
+      dawn_fiber_pool[dawn_fiber_pool_len].map = c->stack_map;
+      dawn_fiber_pool[dawn_fiber_pool_len].map_size = c->stack_map_size;
+      dawn_fiber_pool_len++;
+    } else {
+      munmap(c->stack_map, c->stack_map_size);
+    }
+#else
+    munmap(c->stack_map, c->stack_map_size);
+#endif
+    c->stack_map = NULL;
+  }
+}
+
+#else /* !DAWN_CTL_FIBER: portable POSIX pthread carrier fallback */
+
+/* One baton, two waits. `switch_to` is what a driver calls; `hand_back` is
+ * what the carrier calls, and it returns when someone resumes it -- or never,
+ * because a reclaim answers `die` by unwinding instead. */
+static void dawn_ctl_switch_to(dawn_carrier *c) {
+  dawn_carrier *saved = dawn_ctl_cur;
+  if (c->finished) {
+    fflush(stdout);
+    fputs("dawn: a continuation was resumed after its stack ran out\n", stderr);
+    abort();
+  }
+  pthread_mutex_lock(&c->m);
+  c->turn = 1;
+  pthread_cond_broadcast(&c->cv);
+  while (c->turn == 1) pthread_cond_wait(&c->cv, &c->m);
+  pthread_mutex_unlock(&c->m);
+  dawn_ctl_cur = saved;
 }
 
 static void dawn_ctl_hand_back(dawn_carrier *c) {
@@ -3020,11 +3416,6 @@ static void *dawn_ctl_carrier_main(void *arg) {
   pthread_mutex_unlock(&c->m);
   dawn_ctl_cur = c;
   if (!c->die) {
-    /* The base of this stack. It takes every kind, and it is the only thing
-     * on the chain that this carrier's own frames can unwind to -- see
-     * "failures cross by relay" in the heading. Designated init so the
-     * jmp_buf is zeroed before the landing cleanup can ever read it, the same
-     * discipline `dawn_run_caught` writes for the same reason. */
     dawn_handler base DAWN_CLEANUP(dawn_handler_landing) = {
       .prev = NULL, .catches_panic = true
     };
@@ -3036,17 +3427,12 @@ static void *dawn_ctl_carrier_main(void *arg) {
       dawn_ctl_discarding = false;
       dawn_ctl_discard_walking = false;
       dawn_ctl_discard_target = NULL;
-      /* A release that failed during the walk owes its failure to whoever
-       * asked for the discard. It travels the way every other failure out of
-       * a carrier travels -- by relay, in the activation -- and `discard`
-       * re-raises it once the stack it came from is gone. */
       if (dawn_ctl_discard_owed.msg != NULL) {
         f->fail = dawn_ctl_discard_owed;
         f->failed = true;
         dawn_ctl_discard_owed.msg = NULL;
       }
     } else {
-      /* first thing on landing, exactly as every other setjmp branch here */
       f->fail = dawn_inflight;
       f->failed = true;
     }
@@ -3054,35 +3440,6 @@ static void *dawn_ctl_carrier_main(void *arg) {
   }
   dawn_ctl_hand_back_final(c);
   return NULL;
-}
-
-/* Every stack that runs Dawn code is the same size, DAWN_STACK_BYTES, for the
- * reason dawn_rt.h gives there: general tail calls are not implemented and a
- * big stack is the substitute, matching the JVM's -Xss512m. A remainder is
- * not "a block's tail" in general: the compiler wraps its whole run in
- * `io.with_exit_real`, so the native compiler and its LSP live entirely on a
- * carrier, and on the JVM a Continuation mounts on a platform thread whose
- * stack is the same -Xss. The earlier 64 MiB was an unmeasured guess; it let
- * a ~62 KB right-nested input crash `dawnc lsp` with SIGSEGV, and gave a
- * deep recursion inside a `ctl` block an eighth of the depth the same program
- * has on the JVM.
- *
- * It is address space, not memory: pages are touched only as the stack
- * grows, so resident size does not change with this number (measured equal
- * at 64 and 512 MiB). The price is under RLIMIT_AS (`ulimit -v`), where the
- * number of live continuations is the headroom divided by 512 MiB: 4 under a
- * 4,000,000 KB limit, measured. Running out is refused by name below. */
-#define DAWN_CTL_STACK_BYTES DAWN_STACK_BYTES
-
-/* The process ends here on purpose, so it is "dying" in the sense the
- * report at exit reads: without the flag, exit(1) runs dawn_ctl_report, which
- * adds a second line about the continuations still held and turns the status
- * into 70. */
-static _Noreturn void dawn_ctl_carrier_refused(const char *why) {
-  dawn_ctl_dying = true;
-  fflush(stdout);
-  fprintf(stderr, "dawn: cannot make a continuation carrier%s\n", why);
-  exit(1);
 }
 
 static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
@@ -3113,18 +3470,18 @@ static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
   return c;
 }
 
-/* Give the carrier back, whether it ran out or is being abandoned. An
- * abandoned one is told to `die` and handed the baton: it unwinds its whole
- * stack to the base handler, running every frame's cleanup, and finishes.
- * `run_releases` also lands the walk at every bracket on the way; see
- * `dawn_ctl_discard`. */
+static void dawn_ctl_carrier_free_resources(dawn_carrier *c) {
+  if (!c->joined) {
+    pthread_join(c->th, NULL);
+    c->joined = true;
+  }
+  pthread_mutex_destroy(&c->m);
+  pthread_cond_destroy(&c->cv);
+}
+
+#endif
+
 static void dawn_ctl_carrier_reclaim(dawn_carrier *c, bool run_releases) {
-  /* A stack cannot discard itself: the discard is an unwind of the carrier's
-   * frames, and the frame that asked for it is one of them. Reachable, barely
-   * -- a remainder that ends up holding the last reference to a continuation
-   * over its own activation, which takes an operation whose result type
-   * contains the continuation. Refusing by name beats waiting for a baton
-   * nobody will pass, which is the same trade the test above makes. */
   if (c == dawn_ctl_cur) {
     fflush(stdout);
     fputs("dawn: a suspended computation dropped the last reference to its "
@@ -3136,12 +3493,7 @@ static void dawn_ctl_carrier_reclaim(dawn_carrier *c, bool run_releases) {
     c->run_releases = run_releases;
     dawn_ctl_switch_to(c);
   }
-  if (!c->joined) {
-    pthread_join(c->th, NULL);
-    c->joined = true;
-  }
-  pthread_mutex_destroy(&c->m);
-  pthread_cond_destroy(&c->cv);
+  dawn_ctl_carrier_free_resources(c);
   dawn_ctl_live--;
   free(c);
 }
