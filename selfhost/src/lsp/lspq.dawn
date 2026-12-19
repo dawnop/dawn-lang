@@ -16,7 +16,7 @@ use check/capture
 use std/list
 use std/map
 use std/str
-use front/ast.{ScopeSyntax, CaptureArg, t_lo, trait_header, capture_arg_show, TScoped, TCaptured, TKindArg,
+use front/ast.{ScopeSyntax, CaptureArg, t_lo, trait_header_with_supers, capture_arg_show, TScoped, TCaptured, TKindArg,
   Module, Decl, Expr, Pattern, Stmt, TypeRef, FnDecl, TypeParamDecl,
   Arg, arg_exprs, PatArg, LambdaParam, Param, TypeDeclR, ImportName,
   HandlerCell, HandlerArm, EffectDeclR, ExampleOf,
@@ -284,7 +284,7 @@ pub(pkg) fn decl_span(d: Decl) -> (Int, Int) =
     DEffect(e) -> (e.lo, e.hi)
     DType(t) -> (t.lo, t.hi)
     DConst(_, _, _, _, lo, hi, _, _) -> (lo, hi)
-    DTrait(_, _, _, _, _, _, _, _, lo, hi, _, _, _) -> (lo, hi)
+    DTrait(_, _, _, _, _, _, _, _, _, lo, hi, _, _, _) -> (lo, hi)
     DImpl(_, _, _, _, _, _, _, _, lo, hi, _, _) -> (lo, hi)
     DUseJava(_, lo, hi, _, _) -> (lo, hi)
     DUseModule(_, _, _, lo, hi, _, _) -> (lo, hi)
@@ -333,7 +333,7 @@ fn decl_bounds(d: Decl) -> Option[(Int, Int)] =
     DTest(_, _, lo, hi, _, _, _) -> Some((lo, hi))
     DConst(_, _, _, _, lo, hi, _, _) -> Some((lo, hi))
     DComptimeAssert(_, _, _, lo, hi) -> Some((lo, hi))
-    DTrait(_, _, _, _, _, _, _, _, lo, hi, _, _, _) -> Some((lo, hi))
+    DTrait(_, _, _, _, _, _, _, _, _, lo, hi, _, _, _) -> Some((lo, hi))
     DImpl(_, _, _, _, _, _, _, _, lo, hi, _, _) -> Some((lo, hi))
     _ -> None
   }
@@ -1137,7 +1137,7 @@ fn site_of_trait_method(qc: QCx, tid: Int, mname: String) -> Site = {
     Some(h) -> {
       for d in h.m.decls {
         match d {
-          DTrait(name, _, _, _, methods, _, _, _, _, _, _, _, _) ->
+          DTrait(name, _, _, _, methods, _, _, _, _, _, _, _, _, _) ->
             if name == tr.name {
               for tm in methods {
                 if tm.name == mname { return site_in(h, tm.nlo, tm.nhi, tm.lo) }
@@ -1289,7 +1289,7 @@ pub(pkg) fn decl_lo_named(m: Module, name: String) -> Option[Int] = {
       DFn(f) -> if f.name == name { return Some(f.lo) }
       DType(t) -> if t.name == name { return Some(t.lo) }
       DConst(n, _, _, _, lo, _, _, _) -> if n == name { return Some(lo) }
-      DTrait(n, _, _, _, _, _, _, _, lo, _, _, _, _) -> if n == name { return Some(lo) }
+      DTrait(n, _, _, _, _, _, _, _, _, lo, _, _, _, _) -> if n == name { return Some(lo) }
       DEffect(e) -> if e.name == name { return Some(e.lo) }
       _ -> ()
     }
@@ -1630,8 +1630,8 @@ fn trait_ref(qc: QCx, tid: Int) -> Option[(String, Site)] = {
     Some(h) -> {
       for d in h.m.decls {
         match d {
-          DTrait(n, tp, _, _, _, _, _, _, lo, _, nlo, nhi, scope) ->
-            if n == tr.name { return Some((trait_header(n, tp, scope), site_in(h, nlo, nhi, lo))) }
+          DTrait(n, tp, _, _, _, _, _, _, supers, lo, _, nlo, nhi, scope) ->
+            if n == tr.name { return Some((trait_header_with_supers(n, tp, scope, supers), site_in(h, nlo, nhi, lo))) }
           _ -> ()
         }
       }
@@ -2168,10 +2168,14 @@ fn visit_decl(qc: QCx, q0: Q, d: Decl) -> Q = {
         None -> ()
       }
     }
-    DTrait(name, tp, _, _, methods, assoc, _, _, lo, _, nlo, nhi, scope) -> {
-      q = offer_at(q, nlo, nhi, trait_header(name, tp, scope), here(nlo, nhi, lo))
+    DTrait(name, tp, _, _, methods, assoc, _, _, supers, lo, _, nlo, nhi, scope) -> {
+      q = offer_at(q, nlo, nhi, trait_header_with_supers(name, tp, scope, supers), here(nlo, nhi, lo))
       let (qb, bs) = bracket_binders(qc, q, nhi, [tp])
       q = visit_capture_parameters(qc, Q { ..qb, tps = bs }, scope)
+      for sb in supers {
+        q = offer_trait_name(qc, q, sb.name, sb.nlo, sb.nhi)
+        q = visit_trait_capture_args(qc, q, sb.args)
+      }
       for member in assoc { match member.bound {
         Some(names) -> { q = visit_capture_names(qc, q, names, member.nhi, member.hi) }
         None -> ()
@@ -2498,8 +2502,8 @@ fn offer_example(qc: QCx, q0: Q, of: ExampleOf, nlo: Int) -> Q = {
       DConst(n, _, _, _, lo, _, dnlo, dnhi) -> if n == of.name && of.ctor == None {
         q = offer_at(q, nlo, nhi, "const " ++ n, here(dnlo, dnhi, lo))
       }
-      DTrait(n, tp, _, _, _, _, _, _, lo, _, dnlo, dnhi, scope) -> if n == of.name && of.ctor == None {
-        q = offer_at(q, nlo, nhi, trait_header(n, tp, scope), here(dnlo, dnhi, lo))
+      DTrait(n, tp, _, _, _, _, _, _, supers, lo, _, dnlo, dnhi, scope) -> if n == of.name && of.ctor == None {
+        q = offer_at(q, nlo, nhi, trait_header_with_supers(n, tp, scope, supers), here(dnlo, dnhi, lo))
       }
       DEffect(e) -> if e.name == of.name && of.ctor == None {
         q = offer_at(q, nlo, nhi, "effect " ++ e.name, here(e.nlo, e.nhi, e.lo))
@@ -2616,8 +2620,8 @@ fn visit_selective_at(qc: QCx, q0: Q, exp: ModExports, imp: ImportName) -> Q = {
       Some(h) -> {
         for d in h.m.decls {
           match d {
-            DTrait(n, tp, _, _, _, _, _, _, lo, _, nlo, nhi, scope) -> if n == imp.name {
-              q = offer_at(q, imp.lo, imp.hi, trait_header(n, tp, scope), site_in(h, nlo, nhi, lo))
+            DTrait(n, tp, _, _, _, _, _, _, supers, lo, _, nlo, nhi, scope) -> if n == imp.name {
+              q = offer_at(q, imp.lo, imp.hi, trait_header_with_supers(n, tp, scope, supers), site_in(h, nlo, nhi, lo))
             }
             DEffect(e) -> if e.name == imp.name {
               q = offer_at(q, imp.lo, imp.hi, "effect ${e.name}", site_in(h, e.nlo, e.nhi, e.lo))

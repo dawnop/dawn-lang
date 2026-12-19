@@ -1,0 +1,72 @@
+# checker: supertrait declaration validation (cycles, unknown, duplicates,
+# subject mismatch, capture upper bound, visibility leak, and assoc ambiguity)
+
+trait Base[T] {
+  fn base_fn(x: T) -> Int
+}
+
+# 1. Wrong subject type parameter name
+trait BadSubj[T]: Base[U] {
+  fn bad_subj(x: T) -> Int
+}
+
+# 2. Unknown supertrait
+trait BadUnknown[T]: NoSuchTrait[T] {
+  fn bad_unknown(x: T) -> Int
+}
+
+# 3. Duplicate direct supertrait
+trait BadDup[T]: Base[T] + Base[T] {
+  fn bad_dup(x: T) -> Int
+}
+
+# 4. Direct self-cycle
+trait SelfLoop[T]: SelfLoop[T] {
+  fn self_loop(x: T) -> Int
+}
+
+# 5. Indirect 3-node cycle
+trait CycA[T]: CycB[T] {
+  fn cyc_a(x: T) -> Int
+}
+
+trait CycB[T]: CycC[T] {
+  fn cyc_b(x: T) -> Int
+}
+
+trait CycC[T]: CycA[T] {
+  fn cyc_c(x: T) -> Int
+}
+
+# 6. Subject capture upper bound exceeded
+trait CapClosed[T: ^{}] {
+  fn cap_closed(x: T) -> Int
+}
+
+trait CapWide[T: ^{c}, ^c]: CapClosed[T] {
+  fn cap_wide(x: T) -> Int
+}
+
+# 7. Visibility leak: public trait extending private supertrait
+trait PrivSuper[T] {
+  fn priv_m(x: T) -> Int
+}
+
+pub trait PubLeaking[T]: PrivSuper[T] {
+  fn pub_m(x: T) -> Int
+}
+
+# 8. Ambiguous inherited associated type
+trait LeftItem[T] {
+  type Item
+  fn left_item(x: T) -> T.Item
+}
+
+trait RightItem[T] {
+  type Item
+  fn right_item(x: T) -> T.Item
+}
+
+trait BothItem[T]: LeftItem[T] + RightItem[T] { }
+
+fn ambig_item[T: BothItem](x: T) -> T.Item = left_item(x)

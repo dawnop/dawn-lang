@@ -1902,8 +1902,9 @@ fn dict_line(d: CDictDef) -> String = {
   # initialisation: the C backend builds with -Werror=missing-field-initializers
   # external linkage, like the constant builders: one unit defines it, every
   # unit sees the `extern` declaration in the shared head
+  let slots_init = if len(parts) == 0 { "0" } else { join(parts, ", ") }
   "dawn_dict " ++ dict_symbol(d.key) ++ " = { " ++
-    to_string(len(parts)) ++ ", { " ++ join(parts, ", ") ++ " }, 0, { 0 } };"
+    to_string(len(parts)) ++ ", { " ++ slots_init ++ " }, 0, { 0 } };"
 }
 
 ## The runtime entry point of a prelude relation over one scalar. Spelled out

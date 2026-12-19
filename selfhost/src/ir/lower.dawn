@@ -27,7 +27,7 @@ use check/types.{ty_adt, ty_list, ty_tuple, ty_fn, signature_scope_inert, ev_rec
   reduce_eff_via_bindings, reduce_ty_effs_via_bindings, erased_ev_ty, erased_cell_ty, erased_ctl_ty,
   EV_PACK_ID, key_is_label, key_effect_id, label_key, var_key, assoc_key,
   VariableSlot, AssociatedSlot,
-  Adts, adt_of, trait_of, prelude_adts, prelude_traits, prelude_impls, insert_impl,
+  Adts, adt_of, trait_of, supertrait_closure, prelude_adts, prelude_traits, prelude_impls, insert_impl,
   OPTION_ID, RESULT_ID, HNIL_ID, HCONS_ID, PRODUCT_ID, hnil_ty, hcons_ty, product_repr_ty,
   ORD_ID, EQ_ID, HASH_ID, SHOW_ID, ITER_ID, INDEX_ID,
   DISPLAY_ID, ADD_ID, SUB_ID, MUL_ID, DIV_ID, REM_ID, NEG_ID, is_arith_trait,
@@ -1649,9 +1649,14 @@ fn dict_def(
   }
   let tr = trait_contract.applied(trait_of(st.traits, app.id), app)
   # reserve the key first: a slot body may itself reference this same
-  # dictionary, and without the reservation that would recurse forever
+  # dictionary, and without the reservation that would recurse forever.
+  # Clear `dict_env` while building slots because each slot is an independent
+  # top-level lifted function and must never capture locals from the caller
+  # that triggered dictionary creation.
+  let saved_dict_env = st.dict_env
   var st1 = LSt {
     ..st,
+    dict_env = map.empty(),
     dicts = st.dicts ++
       [CDictDef {
         key = key,
@@ -1676,7 +1681,7 @@ fn dict_def(
       out = out ++ [d]
     }
   }
-  (LSt { ..st1, dicts = out }, key)
+  (LSt { ..st1, dicts = out, dict_env = saved_dict_env }, key)
 }
 
 ## One slot: the impl's own method, the trait's default, or -- where there is
@@ -1710,6 +1715,11 @@ fn dict_slot(
     }
   }
   if ms.has_default {
+    if len(supertrait_closure(st.traits, app)) > 0 {
+      let (st1, bridge) =
+        make_default_bridge(st, tr, app, tid, subject, key, goals, param, mn)
+      return (st1, CSlotFn(st1.owner, bridge))
+    }
     return (st, CSlotDefault(owner_or(tr.owner, st.owner), mn))
   }
   let (st1, name) = make_prim_slot(st, tr, app, tid, subject, key, goals, param, mn)
@@ -1934,6 +1944,124 @@ fn make_bridge(
     }
     (LSt { ..st1, lifted = st1.lifted ++ [f] }, name)
   }
+}
+
+## One-dictionary slot bridge for a trait default method on a trait with
+## supertraits. A dictionary slot always receives a single dictionary (`dsym`),
+## while the default method body takes `[dsym] ++ super_dicts` in canonical
+## closure order. This bridge builds or selects each supertrait dictionary from
+## `dsym`'s arguments (or static singletons for ground subjects) and forwards
+## to `CDefault`, keeping `dawn_dict` and JVM trait interfaces unchanged.
+fn make_default_bridge(
+  st: LSt,
+  tr: TraitI,
+  app: capture.TraitApplication,
+  tid: Int,
+  subject: Ty,
+  key: String,
+  goals: List[(capture.TraitApplication, Ty)],
+  param: Bool,
+  method: String
+) -> (LSt, String) = {
+  let sg = trait_method_sig(tr, method)
+  let name = "dbridge$" ++ dict_key(app, subject) ++ "$" ++ method ++
+    dict_shape_suffix((if param { len(goals) } else { 0 }) + len(dict_scopes(app, subject)))
+  if list.any(st.lifted, f => f.name == name) {
+    return (st, name)
+  }
+  var st1 = st
+  var ps: List[CParam] = []
+  var pvals: List[CExpr] = []
+  for gt in sg.param_tys {
+    let (st2, sym) = fresh_sym(st1)
+    st1 = st2
+    ps = ps ++ [CParam { sym = sym, ty = gt, mode = COwned }]
+    pvals = pvals ++ [CLocal(sym, gt)]
+  }
+  let (st3, dsym) = fresh_sym(st1)
+  st1 = st3
+  let sabi = sig_abi_eff(sg)
+  var evps: List[CParam] = []
+  var evlocals: List[CExpr] = []
+  for l in evidence_labels(sabi) {
+    let label_type = evidence_label_type(l)
+    let (stv, esym) = fresh_sym(st1)
+    st1 = stv
+    evps = evps ++ [CParam { sym = esym, ty = label_type, mode = COwned }]
+    evlocals = evlocals ++ [CLocal(esym, label_type)]
+  }
+  for _v in eff_vars(sabi) {
+    let (stv, esym) = fresh_sym(st1)
+    st1 = stv
+    evps = evps ++ [CParam { sym = esym, ty = erased_ev_ty(), mode = COwned }]
+    evlocals = evlocals ++ [CLocal(esym, erased_ev_ty())]
+  }
+  for _a in eff_assocs(sabi) {
+    let (stv, esym) = fresh_sym(st1)
+    st1 = stv
+    evps = evps ++ [CParam { sym = esym, ty = erased_ev_ty(), mode = COwned }]
+    evlocals = evlocals ++ [CLocal(esym, erased_ev_ty())]
+  }
+  let saved_dict_env = st1.dict_env
+  let saved_syms = st1.syms
+  var denv: Map[String, CExpr] = map.empty()
+  if param {
+    var gi = 0
+    for g in goals {
+      let (gt, gty) = g
+      denv = map.insert(denv, dict_key(gt, gty),
+        CDictArg(CLocal(dsym, dict_ty()), st1.owner, key, gi, dict_ty()))
+      gi = gi + 1
+    }
+  }
+  var scope_stmts: List[CStmt] = []
+  let regions = dict_scopes(app, subject)
+  var ri = 0
+  for region in regions {
+    let offset = (if param { len(goals) } else { 0 }) + ri
+    let boxed = CDictArg(CLocal(dsym, dict_ty()), st1.owner, key, offset, erased_ev_ty())
+    let (st_k, ksym) = fresh_sym(st1)
+    let ksym_rec = Sym {
+      name = scope_key_name(region.id),
+      ty = TyInt,
+      mutable = false,
+      dlo = 0,
+      dhi = 0,
+      dict_of = None,
+      ev_of = None,
+      cell_of = None
+    }
+    st1 = LSt { ..st_k, syms = map.insert(st_k.syms, ksym, ksym_rec) }
+    scope_stmts = scope_stmts ++ [CSLet(ksym, TyInt, adapt_out(boxed, erased_ev_ty(), TyInt))]
+    ri = ri + 1
+  }
+  st1 = LSt { ..st1, dict_env = denv }
+  var super_ds: List[CExpr] = []
+  for sup in supertrait_closure(st1.traits, app) {
+    let (stG, d) = dict_expr(st1, sup, subject)
+    st1 = stG
+    super_ds = super_ds ++ [d]
+  }
+  st1 = LSt { ..st1, dict_env = saved_dict_env, syms = saved_syms }
+  let call = CCall(CDefault(owner_or(tr.owner, st1.owner), tid, method),
+    pvals ++ [CLocal(dsym, dict_ty())] ++ super_ds ++ evlocals, sg.ret, CNoSite)
+  let body = if len(scope_stmts) == 0 { call } else { CBlock(scope_stmts, Some(call), sg.ret) }
+  let f = CFun {
+    definition = synthetic_definition("trait-default-bridge"),
+    name = name,
+    owner = st1.owner,
+    captures = [],
+    params = ps,
+    dicts = [CParam { sym = dsym, ty = ty_adt(-1, [], capture.empty_arguments()), mode = COwned }],
+    evs = evps,
+    ret = sg.ret,
+    body = body,
+    is_test = false,
+    impl_of = None,
+    default_of = None,
+    origin = ""
+  }
+  (LSt { ..st1, lifted = st1.lifted ++ [f] }, name)
 }
 
 ## The body of a relation the language defines rather than a program.
@@ -3337,10 +3465,10 @@ fn lower_trait_call(
         # other dictionary-passing function -- and the trait-shaped evidence
         # behind it, like any other effectful one
         let (st1, vs) = lower_args_to(st, args, sg.param_tys)
-        let (st2, d) = dict_ref(st1, app, subject)
+        let (st2, ds) = witness_values(st1, ws)
         let (st3, es) = lower_evidence(st2, evid)
         (st3, adapt_out(
-          CCall(CDefault(owner_or(tr.owner, st3.owner), tid, name), vs ++ [d] ++ es, sg.ret, site),
+          CCall(CDefault(owner_or(tr.owner, st3.owner), tid, name), vs ++ ds ++ es, sg.ret, site),
           sg.ret, ty))
       }
     }

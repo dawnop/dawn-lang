@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ ed176bf7aa2c4b00 -->
+<!-- doc-check: translation-of docs/spec.md @ a5368def7bbef8e3 -->
 
 # Dawn Language Specification
 
@@ -1052,8 +1052,19 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
 ```
 
 - A trait has exactly one Type subject and may declare Capture parameters, as in
-  `trait Measure[T: ^{c}, ^c]`. Subject bounds admit captures, without supertraits; all binders
-  are visible together. An impl writes the complete application `Measure[I64Buf@s, ^{s}]`;
+  `trait Measure[T: ^{c}, ^c]`. Inside brackets, subject bounds admit captures only and all binders
+  are visible together. After `]` and before `{`, a trait may declare one or more direct supertraits,
+  as in `trait Sub[T]: Super1[T] + Super2[T] { ... }` or `trait Sub[T: ^{c}, ^c]: Super[T, c] { ... }`
+  (full design in [supertrait-design.md](supertrait-design.md)).
+  The supertrait graph must be acyclic (direct self-cycles and transitive cycles are rejected at check time).
+  Implementing `Sub` on a concrete subject or in a conditional `impl` statically requires every transitive
+  supertrait to have a valid impl under the same subject and constraints. Generic bounds `[T: Sub]` and
+  subtrait default methods automatically entail all transitive supertraits (calling ancestor methods,
+  passing to `[U: Super]` functions, and projecting ancestor associated types and effects work without
+  repeating ancestor bounds), lowering to flat erased dictionary parameters with no dynamic upcasting or
+  nested vtables. A trait with supertraits may have an empty body (grouping/marker trait), and every
+  supertrait of a public trait must be visible to the same audience.
+  An impl writes the complete application `Measure[I64Buf@s, ^{s}]`;
   a parameter bound omits the subject: `T: Measure[c] + ^{c}`. Arguments must be explicit
   and are invariant. Different arguments for the same trait on one subject are rejected;
   coherence remains unique by trait and subject head. Its methods enter the module function namespace

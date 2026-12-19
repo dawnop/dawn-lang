@@ -2936,6 +2936,7 @@ pub type MethodSig = { sig: Sig, has_default: Bool }
 pub type TraitI = {
   scope_params: capture.Params,
   assoc_bounds: List[(String, capture.Capture)],
+  supers: List[capture.TraitApplication],
   id: Int,
   name: String,
   # the subject type parameter (a TyVar)
@@ -3187,6 +3188,75 @@ pub fn trait_of(traits: Traits, id: Int) -> TraitI =
 ## well, and an importer has no way to know the declarer's package.
 pub fn trait_audience(t: TraitI) -> Audience = t.audience
 
+fn trait_capture_subst(tr: TraitI, app: capture.TraitApplication) -> Map[Int, capture.Capture] = {
+  var cm: Map[Int, capture.Capture] = map.empty()
+  for i in 0..len(tr.scope_params.captures) {
+    if i < len(app.args) { cm = map.insert(cm, tr.scope_params.captures[i].id, app.args[i]) }
+  }
+  cm
+}
+
+fn supertrait_closure_walk(
+  traits: Traits,
+  cur: capture.TraitApplication,
+  seen0: Set[Int],
+  out0: List[capture.TraitApplication]
+) -> (Set[Int], List[capture.TraitApplication]) = {
+  let tr = match map.get(traits, cur.id) {
+    Some(t) -> t
+    None -> return (seen0, out0)
+  }
+  if len(tr.supers) == 0 { return (seen0, out0) }
+  let cm = trait_capture_subst(tr, cur)
+  var seen = seen0
+  var out = out0
+  for sup0 in tr.supers {
+    let sup = if len(cm) == 0 { sup0 } else { capture.trait_subst(sup0, map.empty(), cm) }
+    if not set.has(seen, sup.id) {
+      seen = set.insert(seen, sup.id)
+      out = out ++ [sup]
+      let (seen1, out1) = supertrait_closure_walk(traits, sup, seen, out)
+      seen = seen1
+      out = out1
+    }
+  }
+  (seen, out)
+}
+
+## Deterministic, cycle-safe transitive supertrait closure of `app` (strict
+## ancestors only, excluding `app` itself), in source DFS pre-order with
+## first-occurrence deduplication.
+pub fn supertrait_closure(traits: Traits, app: capture.TraitApplication) -> List[capture.TraitApplication] = {
+  let (_, out) = supertrait_closure_walk(traits, app, set.from([app.id]), [])
+  out
+}
+
+## Filter out bounds already strictly entailed by another bound in the same
+## list (matching Capture arguments), keeping user-facing renderings concise.
+pub fn minimal_bounds(traits: Traits, bs: List[capture.TraitApplication]) -> List[capture.TraitApplication] = {
+  if len(bs) <= 1 { return bs }
+  var any_supers = false
+  for b in bs {
+    match map.get(traits, b.id) {
+      Some(tr) -> if len(tr.supers) > 0 { any_supers = true }
+      None -> ()
+    }
+  }
+  if not any_supers { return bs }
+  var entailed: List[capture.TraitApplication] = []
+  for b in bs {
+    entailed = entailed ++ supertrait_closure(traits, b)
+  }
+  if len(entailed) == 0 { return bs }
+  var out: List[capture.TraitApplication] = []
+  for b in bs {
+    if not list.any(entailed, e => capture.trait_equal(e, b)) {
+      out = out ++ [b]
+    }
+  }
+  if len(out) == 0 { bs } else { out }
+}
+
 pub fn impl_display(adts: Adts, traits: Traits, i: ImplI) -> String =
   trait_of(traits, i.trait_id).name ++ "[" ++ ty_show(adts, i.subject) ++
   (if len(i.trait_args) == 0 { "" } else { ", " ++ join(map(i.trait_args, c => capture.show(c)), ", ") }) ++ "]"
@@ -3381,7 +3451,7 @@ fn sig_render_parts_at(adts: Adts, traits: Traits, s: Sig, java_fqn: Bool) -> (S
   var parts: List[String] = []
   var i = 0
   for v in s.tparams {
-    let bs = bounds_of(s, i)
+    let bs = minimal_bounds(traits, bounds_of(s, i))
     var captures: List[String] = []
     let id = match v { TyVar(_, vid) -> vid, _ -> -1 }
     for bound in s.scope_params.bounds { let (vid, c) = bound
@@ -3882,7 +3952,7 @@ fn prelude_method(tid: Int, tv: Ty, name: String, ptys: List[Ty], pnames: List[S
   }
 
 fn prelude_trait(tid: Int, name: String, tv: Ty, m: String, sig: Sig) -> TraitI =
-  TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = tid,
     name = name,
     tvar = tv,
@@ -3925,7 +3995,7 @@ fn prelude_trait_definitions() -> List[(Int, TraitI)] = {
       calls = None,
       scope_inert = signature_scope_inert(identity_scope_params, identity_constraints, identity_param_tys, identity_ret, identity_eff) }
   }
-  let ord = TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  let ord = TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = ORD_ID,
     name = "Ord",
     tvar = tv,
@@ -3959,7 +4029,7 @@ fn prelude_trait_definitions() -> List[(Int, TraitI)] = {
   let iv = TyVar("T", -17)
   let icur = TyAssoc(iv, capture.closed_trait(ITER_ID), "Cur", [])
   let iitem = TyAssoc(iv, capture.closed_trait(ITER_ID), "Item", [])
-  let iter = TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  let iter = TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = ITER_ID,
     name = "Iter",
     tvar = iv,
@@ -3999,7 +4069,7 @@ fn prelude_trait_definitions() -> List[(Int, TraitI)] = {
   let xv = TyVar("T", -18)
   let xidx = TyAssoc(xv, capture.closed_trait(INDEX_ID), "Idx", [])
   let xitem = TyAssoc(xv, capture.closed_trait(INDEX_ID), "Item", [])
-  let index = TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  let index = TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = INDEX_ID,
     name = "Index",
     tvar = xv,
@@ -4021,7 +4091,7 @@ fn prelude_trait_definitions() -> List[(Int, TraitI)] = {
   # reason Index has it -- `to_string` and `${...}` are the only consumers, so
   # `display` is written in an impl body and read in `dawn doc`, nowhere else.
   let dv = TyVar("T", -22)
-  let display = TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  let display = TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = DISPLAY_ID,
     name = "Display",
     tvar = dv,
@@ -4072,7 +4142,7 @@ fn prelude_trait_definitions() -> List[(Int, TraitI)] = {
 fn product_trait() -> TraitI = {
   let rv = TyVar("R", -52)
   let repr = TyAssoc(rv, capture.closed_trait(PRODUCT_ID), "Repr", [])
-  TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = PRODUCT_ID,
     name = "Product",
     tvar = rv,
@@ -4118,7 +4188,7 @@ fn staged_iter_trait() -> TraitI = {
       eff = identity_eff,
       scope_inert = signature_scope_inert(identity_base.scope_params, identity_base.constraints, identity_base.param_tys, identity_base.ret, identity_eff) }
   }
-  TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = STAGED_ITER_ID,
     name = "StagedIter",
     tvar = rv,
@@ -4169,7 +4239,7 @@ fn staged_result_trait() -> TraitI = {
         scope_inert = signature_scope_inert(identity_base.scope_params, identity_base.constraints, identity_base.param_tys, identity_base.ret, identity_eff) }
     },
       has_default = false })
-  TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = STAGED_RESULT_ID, name = "StagedResult", tvar = tv, audience = AWorld,
     owner = None, src_path = None,
     methods = [method("result_open", [], [], slot), method("result_set", [slot, tv], ["s", "v"], TyUnit),
@@ -4198,7 +4268,7 @@ fn staged_var_trait() -> TraitI = {
       },
       has_default = false
     })
-  TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = STAGED_VAR_ID,
     name = "StagedVar",
     tvar = tv,
@@ -4229,7 +4299,7 @@ fn lit_trait(tid: Int, name: String, m: String, pty: Ty, tvid: Int) -> TraitI = 
       eff = identity_eff,
       scope_inert = signature_scope_inert(identity_base.scope_params, identity_base.constraints, identity_base.param_tys, identity_base.ret, identity_eff) }
   }
-  TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = tid,
     name = name,
     tvar = tv,
@@ -4260,7 +4330,7 @@ fn arith_trait(tid: Int, name: String, m: String, tvid: Int, arity: Int) -> Trai
       eff = identity_eff,
       scope_inert = signature_scope_inert(identity_base.scope_params, identity_base.constraints, identity_base.param_tys, identity_base.ret, identity_eff) }
   }
-  TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+  TraitI { scope_params = capture.empty_params(), assoc_bounds = [], supers = [],
     id = tid,
     name = name,
     tvar = tv,

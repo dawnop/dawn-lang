@@ -29,7 +29,7 @@ use front/token.{
   keyword
 }
 use front/ast.{no_scope_syntax,
-  TypeRef, TNamed, TQual, TAssoc, TTuple, TFn, TScoped, TCaptured, TKindArg, ScopeSyntax, ScopeBinder, CaptureBound, Bound, TypeParamDecl, CaptureArg, EffParamDecl,
+  TypeRef, TNamed, TQual, TAssoc, TTuple, TFn, TScoped, TCaptured, TKindArg, ScopeSyntax, ScopeBinder, CaptureBound, Bound, SuperBound, TypeParamDecl, CaptureArg, EffParamDecl,
   EffArg,
   Param, LambdaParam,
   AssocDecl, EffAssocDecl, AssocBind, EffAssocBind,
@@ -1809,6 +1809,26 @@ fn tokens_source(p: P, from: Int, to: Int) -> Option[String] =
 
 # ---- trait and impl declarations ----
 
+fn super_bound(p: P, st: St, tp_name: String) -> PR[SuperBound] = {
+  let (st1, name) = want(p, st, TYPEIDENT, "a supertrait name (uppercase)")?
+  let (st2, _) = want(p, st1, LBRACKET,
+    "`[` (apply the supertrait to `" ++ tp_name ++ "`: " ++ name.text ++ "[" ++ tp_name ++ "])")?
+  let (st3, subj) = want(p, st2, TYPEIDENT, "the trait's type parameter `" ++ tp_name ++ "`")?
+  let (st4, args) = trait_capture_tail(p, st3)?
+  let (st5, close) = want(p, st4, RBRACKET, "`]`")?
+  Ok((st5, SuperBound {
+    name = name.text,
+    subject = subj.text,
+    args = args,
+    lo = name.lo,
+    hi = close.hi,
+    nlo = name.lo,
+    nhi = name.hi,
+    slo = subj.lo,
+    shi = subj.hi
+  }))
+}
+
 fn trait_decl(p: P, st: St, vis: Vis) -> PR[Decl] = {
   let (st1, kw) = want(p, st, TRAIT, "`trait`")?
   let (st2, name) = want(p, st1, TYPEIDENT, "a trait name (uppercase)")?
@@ -1822,7 +1842,7 @@ fn trait_decl(p: P, st: St, vis: Vis) -> PR[Decl] = {
     after = adv1(p, after)
     if not at_kind(p, after, CARET) {
       return Err((colon, perr_h(p, colon, "the trait's own type parameter cannot have bounds",
-        "supertraits are not supported")))
+        "write supertraits after `]`: `trait " ++ name.text ++ "[" ++ tp.text ++ "]: Super[" ++ tp.text ++ "]`")))
     }
     let (next, bound) = capture_bound(p, after)?
     scope = ScopeSyntax { ..scope, bounds = [CaptureBound { name = tp.text, members = bound,
@@ -1840,7 +1860,21 @@ fn trait_decl(p: P, st: St, vis: Vis) -> PR[Decl] = {
     after = next
   }
   let (st5, _) = want(p, after, RBRACKET, "`]`")?
-  let st6 = skip_nl(p, st5)
+  var supers: List[SuperBound] = []
+  var st_hdr = st5
+  if at_kind(p, st_hdr, COLON) {
+    st_hdr = skip_nl(p, adv1(p, st_hdr))
+    let (s1, first) = super_bound(p, st_hdr, tp.text)?
+    supers = [first]
+    st_hdr = s1
+    while at_kind(p, st_hdr, PLUS) {
+      let s_next = skip_nl(p, adv1(p, st_hdr))
+      let (s2, sb) = super_bound(p, s_next, tp.text)?
+      supers = supers ++ [sb]
+      st_hdr = s2
+    }
+  }
+  let st6 = skip_nl(p, st_hdr)
   let (st7, _) = want(p, st6, LBRACE, "`{` (the trait body)")?
   var st8 = skip_nl(p, st7)
   var methods: List[TraitMethod] = []
@@ -1862,10 +1896,10 @@ fn trait_decl(p: P, st: St, vis: Vis) -> PR[Decl] = {
     }
   }
   let (st10, close) = want(p, st8, RBRACE, "`}`")?
-  if len(methods) == 0 {
+  if len(methods) == 0 && len(supers) == 0 {
     return Err((st10, pd("a trait must declare at least one method", kw.lo, close.hi)))
   }
-  Ok((st10, DTrait(name.text, tp.text, tp.lo, tp.hi, methods, assoc, eff_assoc, vis,
+  Ok((st10, DTrait(name.text, tp.text, tp.lo, tp.hi, methods, assoc, eff_assoc, vis, supers,
     kw.lo, close.hi, name.lo, name.hi, scope)))
 }
 

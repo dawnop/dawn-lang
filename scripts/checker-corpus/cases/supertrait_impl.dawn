@@ -1,0 +1,80 @@
+# checker: supertrait impl completeness and entailment (positive and negative)
+
+# Forward-declared supertrait (Child before Base)
+trait Child[T]: Base[T] {
+  fn child_m(x: T) -> Int = base_m(x) + 1
+}
+
+trait Base[T] {
+  type Out
+  fn base_m(x: T) -> Int
+  fn base_out(x: T) -> T.Out
+}
+
+trait Mid[T]: Base[T] {
+  fn mid_m(x: T) -> Int = base_m(x) + 10
+}
+
+trait Top[T]: Child[T] + Mid[T] { }
+
+type Good = { v: Int }
+
+type MissingBase = { v: Int }
+
+type Box[A] = { inner: A }
+
+type Wrap[A] = { inner: A }
+
+trait Other[T] {
+  fn other_m(x: T) -> Int
+}
+
+# Valid: concrete impl declared BEFORE its supertrait impl in the same module
+impl Child[Good] { }
+
+impl Mid[Good] { }
+
+impl Top[Good] { }
+
+impl Base[Good] {
+  type Out = String
+  fn base_m(x: Good) -> Int = x.v
+  fn base_out(x: Good) -> String = "ok"
+}
+
+# Valid: conditional impl where T: Child entails Base[T] for Base[Box[T]]
+impl[T: Child] Child[Box[T]] { }
+
+impl[T: Base] Base[Box[T]] {
+  type Out = T.Out
+  fn base_m(x: Box[T]) -> Int = base_m(x.inner)
+  fn base_out(x: Box[T]) -> T.Out = base_out(x.inner)
+}
+
+# Valid: generic entailment, assoc type projection, and default call
+fn helper_base[T: Base](x: T) -> T.Out = base_out(x)
+
+fn use_top[T: Top](x: T) -> (Int, T.Out) = (child_m(x) + mid_m(x), helper_base(x))
+
+# Negative 1: concrete impl missing supertrait impl
+impl Child[MissingBase] { }
+
+# Negative 2: conditional impl with insufficient bound on type parameter
+impl[T: Base] Base[Wrap[T]] {
+  type Out = Int
+  fn base_m(x: Wrap[T]) -> Int = base_m(x.inner)
+  fn base_out(x: Wrap[T]) -> Int = 0
+}
+
+impl[T: Other] Child[Wrap[T]] { }
+
+# Negative 3: structural Eq supertrait rejected for function-bearing record
+trait Keyed[T]: Eq[T] {
+  fn key_id(x: T) -> Int
+}
+
+type FnRec = { f: fn(Int) -> Int }
+
+impl Keyed[FnRec] {
+  fn key_id(_x: FnRec) -> Int = 1
+}

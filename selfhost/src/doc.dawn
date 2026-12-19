@@ -27,7 +27,7 @@ use front/docs.{
   DocSrc, doc_src_of, doc_of, member_doc_of, module_doc_of, doc_first_line, doc_links,
   module_examples
 }
-use front/ast.{trait_header,
+use front/ast.{trait_header, super_bound_show,
   Module, module_fns, module_types, module_consts, module_traits, module_effects, VisPub
 }
 use driver/analyze.{
@@ -438,6 +438,14 @@ fn module_json(w: W, cm: CheckedMod, lk: Lk, ex: Map[String, List[String]]) -> W
       w1 = w_field(w1, "typeParam", td.tp)
       if len(td.scope.binders) > 0 || len(td.scope.bounds) > 0 {
         w1 = w_field(w1, "captureContract", trait_header(td.name, td.tp, td.scope))
+      }
+      if len(td.supers) > 0 {
+        w1 = w_key(w1, "supertraits")
+        w1 = open_arr(w1)
+        for sb in td.supers {
+          w1 = w_str(w1, super_bound_show(sb))
+        }
+        w1 = close_arr(w1, true)
       }
       w1 = w_key(w1, "assoc")
       w1 = open_arr(w1)
