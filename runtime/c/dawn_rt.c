@@ -7504,16 +7504,52 @@ typedef int dawn_cu_device;
 typedef void *dawn_cu_context;
 typedef void *dawn_cu_module;
 typedef void *dawn_cu_function;
+typedef void *dawn_cu_event;
 typedef unsigned long long dawn_cu_deviceptr;
+
+/* Stable CUDA Driver API attribute constants (cuda.h). */
+#define DAWN_CU_DEV_ATTR_MAX_SHARED_MEMORY_PER_BLOCK 8
+#define DAWN_CU_DEV_ATTR_MULTIPROCESSOR_COUNT 16
+#define DAWN_CU_DEV_ATTR_L2_CACHE_SIZE 38
+#define DAWN_CU_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR 75
+#define DAWN_CU_DEV_ATTR_COMPUTE_CAPABILITY_MINOR 76
+#define DAWN_CU_DEV_ATTR_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN 97
+
+#define DAWN_CU_FUNC_ATTR_MAX_THREADS_PER_BLOCK 0
+#define DAWN_CU_FUNC_ATTR_SHARED_SIZE_BYTES 1
+#define DAWN_CU_FUNC_ATTR_LOCAL_SIZE_BYTES 3
+#define DAWN_CU_FUNC_ATTR_NUM_REGS 4
+
+typedef struct {
+  int64_t id;
+  dawn_cu_event ev;
+} dawn_gpu_event_slot;
+
+typedef struct {
+  int64_t handle;
+  dawn_cu_deviceptr devptr;
+  int64_t nbytes;
+} dawn_gpu_buf_slot;
 
 static struct {
   void *lib;
+  dawn_cu_device dev;
   dawn_cu_context ctx;
   bool ready;
   int driver_version; /* cuDriverGetVersion: 12060 for 560.94, 13000 and up for r580 */
+  dawn_gpu_event_slot *events;
+  size_t events_len;
+  size_t events_cap;
+  int64_t next_event_id;
+  dawn_gpu_buf_slot *bufs;
+  size_t bufs_len;
+  size_t bufs_cap;
   dawn_cu_result (*init)(unsigned int);
   dawn_cu_result (*driver_get_version)(int *);
   dawn_cu_result (*device_get)(dawn_cu_device *, int);
+  dawn_cu_result (*device_get_name)(char *, int, dawn_cu_device);
+  dawn_cu_result (*device_get_attribute)(int *, int, dawn_cu_device);
+  dawn_cu_result (*device_total_mem)(size_t *, dawn_cu_device);
   dawn_cu_result (*ctx_create)(dawn_cu_context *, unsigned int, dawn_cu_device);
   dawn_cu_result (*ctx_destroy)(dawn_cu_context);
   dawn_cu_result (*ctx_synchronize)(void);
@@ -7522,11 +7558,18 @@ static struct {
   dawn_cu_result (*memcpy_htod)(dawn_cu_deviceptr, const void *, size_t);
   dawn_cu_result (*memcpy_dtoh)(void *, dawn_cu_deviceptr, size_t);
   dawn_cu_result (*module_load_data)(dawn_cu_module *, const void *);
+  dawn_cu_result (*module_unload)(dawn_cu_module);
   dawn_cu_result (*module_get_function)(dawn_cu_function *, dawn_cu_module, const char *);
   dawn_cu_result (*module_get_global)(dawn_cu_deviceptr *, size_t *, dawn_cu_module, const char *);
+  dawn_cu_result (*func_get_attribute)(int *, int, dawn_cu_function);
   dawn_cu_result (*launch_kernel)(dawn_cu_function, unsigned int, unsigned int, unsigned int,
                                   unsigned int, unsigned int, unsigned int, unsigned int,
                                   void *, void **, void **);
+  dawn_cu_result (*event_create)(dawn_cu_event *, unsigned int);
+  dawn_cu_result (*event_record)(dawn_cu_event, void *);
+  dawn_cu_result (*event_synchronize)(dawn_cu_event);
+  dawn_cu_result (*event_elapsed_time)(float *, dawn_cu_event, dawn_cu_event);
+  dawn_cu_result (*event_destroy)(dawn_cu_event);
   dawn_cu_result (*get_error_name)(dawn_cu_result, const char **);
 } dawn_gpu;
 
@@ -7554,6 +7597,8 @@ static dawn_adt *dawn_gpu_cu_error(const char *call, dawn_cu_result r) {
 }
 
 static void dawn_gpu_reset(void) {
+  free(dawn_gpu.events);
+  free(dawn_gpu.bufs);
   if (dawn_gpu.lib != NULL) dlclose(dawn_gpu.lib);
   memset(&dawn_gpu, 0, sizeof dawn_gpu);
 }
@@ -7590,6 +7635,9 @@ static dawn_adt *dawn_gpu_open(void) {
   DAWN_GPU_SYM(init, "cuInit");
   DAWN_GPU_SYM(driver_get_version, "cuDriverGetVersion");
   DAWN_GPU_SYM(device_get, "cuDeviceGet");
+  DAWN_GPU_SYM(device_get_name, "cuDeviceGetName");
+  DAWN_GPU_SYM(device_get_attribute, "cuDeviceGetAttribute");
+  DAWN_GPU_SYM(device_total_mem, "cuDeviceTotalMem_v2");
   DAWN_GPU_SYM(ctx_create, "cuCtxCreate_v2");
   DAWN_GPU_SYM(ctx_destroy, "cuCtxDestroy_v2");
   DAWN_GPU_SYM(ctx_synchronize, "cuCtxSynchronize");
@@ -7598,9 +7646,16 @@ static dawn_adt *dawn_gpu_open(void) {
   DAWN_GPU_SYM(memcpy_htod, "cuMemcpyHtoD_v2");
   DAWN_GPU_SYM(memcpy_dtoh, "cuMemcpyDtoH_v2");
   DAWN_GPU_SYM(module_load_data, "cuModuleLoadData");
+  DAWN_GPU_SYM(module_unload, "cuModuleUnload");
   DAWN_GPU_SYM(module_get_function, "cuModuleGetFunction");
   DAWN_GPU_SYM(module_get_global, "cuModuleGetGlobal_v2");
+  DAWN_GPU_SYM(func_get_attribute, "cuFuncGetAttribute");
   DAWN_GPU_SYM(launch_kernel, "cuLaunchKernel");
+  DAWN_GPU_SYM(event_create, "cuEventCreate");
+  DAWN_GPU_SYM(event_record, "cuEventRecord");
+  DAWN_GPU_SYM(event_synchronize, "cuEventSynchronize");
+  DAWN_GPU_SYM(event_elapsed_time, "cuEventElapsedTime");
+  DAWN_GPU_SYM(event_destroy, "cuEventDestroy_v2");
   dawn_cu_result r = dawn_gpu.init(0);
   if (r != 0) { dawn_adt *e = dawn_gpu_cu_error("cuInit", r); dawn_gpu_reset(); return e; }
   if (dawn_gpu.driver_get_version(&dawn_gpu.driver_version) != 0) dawn_gpu.driver_version = 0;
@@ -7609,6 +7664,8 @@ static dawn_adt *dawn_gpu_open(void) {
   if (r != 0) { dawn_adt *e = dawn_gpu_cu_error("cuDeviceGet", r); dawn_gpu_reset(); return e; }
   r = dawn_gpu.ctx_create(&dawn_gpu.ctx, 0, dev);
   if (r != 0) { dawn_adt *e = dawn_gpu_cu_error("cuCtxCreate_v2", r); dawn_gpu_reset(); return e; }
+  dawn_gpu.dev = dev;
+  if (dawn_gpu.next_event_id < 1) dawn_gpu.next_event_id = 1;
   dawn_gpu.ready = true;
   return NULL;
 }
@@ -7760,9 +7817,272 @@ dawn_adt *dawn_gpu_sync_host(void) {
 }
 
 dawn_unit dawn_gpu_close_host(void) {
+  if (dawn_gpu.ready && dawn_gpu.event_destroy != NULL) {
+    for (size_t i = 0; i < dawn_gpu.events_len; i++) {
+      dawn_gpu.event_destroy(dawn_gpu.events[i].ev);
+    }
+  }
   if (dawn_gpu.ready && dawn_gpu.ctx != NULL) dawn_gpu.ctx_destroy(dawn_gpu.ctx);
   dawn_gpu_reset();
   return DAWN_UNIT;
+}
+
+dawn_adt *dawn_gpu_device_name_host(void) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  char name[256];
+  memset(name, 0, sizeof name);
+  dawn_cu_result r = dawn_gpu.device_get_name(name, (int)(sizeof name - 1), dawn_gpu.dev);
+  if (r != 0) return dawn_gpu_cu_error("cuDeviceGetName", r);
+  name[sizeof name - 1] = '\0';
+  return dawn_ok(dawn_str_copy(name, (int64_t)strlen(name)));
+}
+
+dawn_adt *dawn_gpu_device_attrs_host(void) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  int cc_major = 0;
+  int cc_minor = 0;
+  int sm_count = 0;
+  int l2_bytes = 0;
+  int max_smem = 0;
+  size_t total_mem = 0;
+  dawn_cu_result r = dawn_gpu.device_get_attribute(&cc_major, DAWN_CU_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR, dawn_gpu.dev);
+  if (r != 0) return dawn_gpu_cu_error("cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)", r);
+  r = dawn_gpu.device_get_attribute(&cc_minor, DAWN_CU_DEV_ATTR_COMPUTE_CAPABILITY_MINOR, dawn_gpu.dev);
+  if (r != 0) return dawn_gpu_cu_error("cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR)", r);
+  r = dawn_gpu.device_get_attribute(&sm_count, DAWN_CU_DEV_ATTR_MULTIPROCESSOR_COUNT, dawn_gpu.dev);
+  if (r != 0) return dawn_gpu_cu_error("cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)", r);
+  r = dawn_gpu.device_get_attribute(&l2_bytes, DAWN_CU_DEV_ATTR_L2_CACHE_SIZE, dawn_gpu.dev);
+  if (r != 0) return dawn_gpu_cu_error("cuDeviceGetAttribute(L2_CACHE_SIZE)", r);
+  r = dawn_gpu.device_total_mem(&total_mem, dawn_gpu.dev);
+  if (r != 0) return dawn_gpu_cu_error("cuDeviceTotalMem_v2", r);
+  r = dawn_gpu.device_get_attribute(&max_smem, DAWN_CU_DEV_ATTR_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dawn_gpu.dev);
+  if (r != 0 || max_smem <= 0) {
+    r = dawn_gpu.device_get_attribute(&max_smem, DAWN_CU_DEV_ATTR_MAX_SHARED_MEMORY_PER_BLOCK, dawn_gpu.dev);
+    if (r != 0) return dawn_gpu_cu_error("cuDeviceGetAttribute(MAX_SHARED_MEMORY_PER_BLOCK)", r);
+  }
+  dawn_array *a = dawn_array_new();
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)cc_major));
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)cc_minor));
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)sm_count));
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)l2_bytes));
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)total_mem));
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)max_smem));
+  return dawn_ok(a);
+}
+
+dawn_adt *dawn_gpu_kernel_attrs_host(const dawn_bytes *cubin, dawn_str *kernel) {
+  if (dawn_has_nul(kernel)) {
+    return dawn_gpu_refuse("gpu.bad_kernel_name", "gpu_kernel_attrs_host: kernel name contains NUL");
+  }
+  if (cubin->len <= 0) {
+    return dawn_gpu_refuse("gpu.bad_image", "gpu_kernel_attrs_host: empty cubin");
+  }
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  e = dawn_gpu_image_needs_newer_driver(cubin);
+  if (e != NULL) return e;
+  dawn_cu_module mod = NULL;
+  dawn_cu_result r = dawn_gpu.module_load_data(&mod, cubin->p);
+  if (r != 0) return dawn_gpu_cu_error("cuModuleLoadData", r);
+  char *name = (char *)dawn_alloc((size_t)kernel->len + 1);
+  if (kernel->len > 0) memcpy(name, kernel->p, (size_t)kernel->len);
+  name[kernel->len] = '\0';
+  dawn_cu_function fn = NULL;
+  r = dawn_gpu.module_get_function(&fn, mod, name);
+  free(name);
+  if (r != 0) {
+    dawn_gpu.module_unload(mod);
+    return dawn_gpu_cu_error("cuModuleGetFunction", r);
+  }
+  int local_bytes = 0;
+  int num_regs = 0;
+  int shared_bytes = 0;
+  int max_threads = 0;
+  r = dawn_gpu.func_get_attribute(&local_bytes, DAWN_CU_FUNC_ATTR_LOCAL_SIZE_BYTES, fn);
+  if (r == 0) r = dawn_gpu.func_get_attribute(&num_regs, DAWN_CU_FUNC_ATTR_NUM_REGS, fn);
+  if (r == 0) r = dawn_gpu.func_get_attribute(&shared_bytes, DAWN_CU_FUNC_ATTR_SHARED_SIZE_BYTES, fn);
+  if (r == 0) r = dawn_gpu.func_get_attribute(&max_threads, DAWN_CU_FUNC_ATTR_MAX_THREADS_PER_BLOCK, fn);
+  dawn_gpu.module_unload(mod);
+  if (r != 0) return dawn_gpu_cu_error("cuFuncGetAttribute", r);
+  dawn_array *a = dawn_array_new();
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)local_bytes));
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)num_regs));
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)shared_bytes));
+  a = dawn_array_push_own(a, dawn_box_int((int64_t)max_threads));
+  return dawn_ok(a);
+}
+
+static size_t dawn_gpu_find_event_idx(int64_t id) {
+  for (size_t i = 0; i < dawn_gpu.events_len; i++) {
+    if (dawn_gpu.events[i].id == id) return i;
+  }
+  return dawn_gpu.events_len;
+}
+
+dawn_adt *dawn_gpu_event_create_host(void) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  dawn_cu_event ev = NULL;
+  dawn_cu_result r = dawn_gpu.event_create(&ev, 0);
+  if (r != 0) return dawn_gpu_cu_error("cuEventCreate", r);
+  if (dawn_gpu.events_len == dawn_gpu.events_cap) {
+    size_t ncap = dawn_gpu.events_cap == 0 ? 16 : dawn_gpu.events_cap * 2;
+    dawn_gpu_event_slot *grown =
+      (dawn_gpu_event_slot *)realloc(dawn_gpu.events, ncap * sizeof(dawn_gpu_event_slot));
+    if (grown == NULL) {
+      dawn_gpu.event_destroy(ev);
+      return dawn_gpu_refuse("gpu.out_of_memory", "gpu_event_create_host: host allocation failed");
+    }
+    dawn_gpu.events = grown;
+    dawn_gpu.events_cap = ncap;
+  }
+  int64_t id = dawn_gpu.next_event_id++;
+  dawn_gpu.events[dawn_gpu.events_len].id = id;
+  dawn_gpu.events[dawn_gpu.events_len].ev = ev;
+  dawn_gpu.events_len++;
+  return dawn_ok(dawn_box_int(id));
+}
+
+dawn_adt *dawn_gpu_event_record_host(int64_t ev_id) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  size_t idx = dawn_gpu_find_event_idx(ev_id);
+  if (idx == dawn_gpu.events_len) {
+    return dawn_gpu_refuse("gpu.no_such_event", "gpu_event_record_host: unknown or destroyed event handle");
+  }
+  dawn_cu_result r = dawn_gpu.event_record(dawn_gpu.events[idx].ev, NULL);
+  if (r != 0) return dawn_gpu_cu_error("cuEventRecord", r);
+  return dawn_ok(dawn_box_unit(DAWN_UNIT));
+}
+
+dawn_adt *dawn_gpu_event_sync_host(int64_t ev_id) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  size_t idx = dawn_gpu_find_event_idx(ev_id);
+  if (idx == dawn_gpu.events_len) {
+    return dawn_gpu_refuse("gpu.no_such_event", "gpu_event_sync_host: unknown or destroyed event handle");
+  }
+  dawn_cu_result r = dawn_gpu.event_synchronize(dawn_gpu.events[idx].ev);
+  if (r != 0) return dawn_gpu_cu_error("cuEventSynchronize", r);
+  return dawn_ok(dawn_box_unit(DAWN_UNIT));
+}
+
+dawn_adt *dawn_gpu_event_elapsed_ms_host(int64_t start_id, int64_t stop_id) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  size_t si = dawn_gpu_find_event_idx(start_id);
+  size_t ei = dawn_gpu_find_event_idx(stop_id);
+  if (si == dawn_gpu.events_len || ei == dawn_gpu.events_len) {
+    return dawn_gpu_refuse("gpu.no_such_event", "gpu_event_elapsed_ms_host: unknown or destroyed event handle");
+  }
+  float ms = 0.0f;
+  dawn_cu_result r = dawn_gpu.event_elapsed_time(&ms, dawn_gpu.events[si].ev, dawn_gpu.events[ei].ev);
+  if (r != 0) return dawn_gpu_cu_error("cuEventElapsedTime", r);
+  return dawn_ok(dawn_box_float((double)ms));
+}
+
+dawn_adt *dawn_gpu_event_destroy_host(int64_t ev_id) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  size_t idx = dawn_gpu_find_event_idx(ev_id);
+  if (idx == dawn_gpu.events_len) {
+    return dawn_gpu_refuse("gpu.no_such_event", "gpu_event_destroy_host: unknown or destroyed event handle");
+  }
+  dawn_cu_event ev = dawn_gpu.events[idx].ev;
+  dawn_gpu.events[idx] = dawn_gpu.events[dawn_gpu.events_len - 1];
+  dawn_gpu.events_len--;
+  dawn_cu_result r = dawn_gpu.event_destroy(ev);
+  if (r != 0) return dawn_gpu_cu_error("cuEventDestroy_v2", r);
+  return dawn_ok(dawn_box_unit(DAWN_UNIT));
+}
+
+static size_t dawn_gpu_find_buf_idx(int64_t handle) {
+  for (size_t i = 0; i < dawn_gpu.bufs_len; i++) {
+    if (dawn_gpu.bufs[i].handle == handle) return i;
+  }
+  return dawn_gpu.bufs_len;
+}
+
+dawn_unit dawn_gpu_track_buf_host(int64_t handle, int64_t devptr, int64_t nbytes) {
+  if (handle <= 0 || nbytes < 0) return DAWN_UNIT;
+  size_t idx = dawn_gpu_find_buf_idx(handle);
+  if (idx < dawn_gpu.bufs_len) {
+    dawn_gpu.bufs[idx].devptr = (dawn_cu_deviceptr)devptr;
+    dawn_gpu.bufs[idx].nbytes = nbytes;
+    return DAWN_UNIT;
+  }
+  if (dawn_gpu.bufs_len == dawn_gpu.bufs_cap) {
+    size_t ncap = dawn_gpu.bufs_cap == 0 ? 32 : dawn_gpu.bufs_cap * 2;
+    dawn_gpu_buf_slot *grown =
+      (dawn_gpu_buf_slot *)realloc(dawn_gpu.bufs, ncap * sizeof(dawn_gpu_buf_slot));
+    if (grown == NULL) return DAWN_UNIT;
+    dawn_gpu.bufs = grown;
+    dawn_gpu.bufs_cap = ncap;
+  }
+  dawn_gpu.bufs[dawn_gpu.bufs_len].handle = handle;
+  dawn_gpu.bufs[dawn_gpu.bufs_len].devptr = (dawn_cu_deviceptr)devptr;
+  dawn_gpu.bufs[dawn_gpu.bufs_len].nbytes = nbytes;
+  dawn_gpu.bufs_len++;
+  return DAWN_UNIT;
+}
+
+dawn_unit dawn_gpu_untrack_buf_host(int64_t handle) {
+  size_t idx = dawn_gpu_find_buf_idx(handle);
+  if (idx < dawn_gpu.bufs_len) {
+    dawn_gpu.bufs[idx] = dawn_gpu.bufs[dawn_gpu.bufs_len - 1];
+    dawn_gpu.bufs_len--;
+  }
+  return DAWN_UNIT;
+}
+
+dawn_adt *dawn_gpu_memcpy_htod_offset_host(int64_t handle, int64_t dst_byte_offset,
+                                           const dawn_bytes *data) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  if (dst_byte_offset < 0 || data->len < 0) {
+    return dawn_gpu_refuse("gpu.bad_range", "gpu_memcpy_htod_offset_host: negative offset or length");
+  }
+  size_t idx = dawn_gpu_find_buf_idx(handle);
+  if (idx == dawn_gpu.bufs_len) {
+    return dawn_gpu_refuse("gpu.no_such_buffer", "gpu_memcpy_htod_offset_host: unknown or freed buffer handle");
+  }
+  int64_t total = dawn_gpu.bufs[idx].nbytes;
+  if (dst_byte_offset > total || data->len > total - dst_byte_offset) {
+    return dawn_gpu_refuse("gpu.bad_range", "gpu_memcpy_htod_offset_host: byte range exceeds buffer size");
+  }
+  if (data->len == 0) return dawn_ok(dawn_box_unit(DAWN_UNIT));
+  dawn_cu_deviceptr dst = dawn_gpu.bufs[idx].devptr + (dawn_cu_deviceptr)(size_t)dst_byte_offset;
+  dawn_cu_result r = dawn_gpu.memcpy_htod(dst, data->p, (size_t)data->len);
+  if (r != 0) return dawn_gpu_cu_error("cuMemcpyHtoD_v2", r);
+  return dawn_ok(dawn_box_unit(DAWN_UNIT));
+}
+
+dawn_adt *dawn_gpu_memcpy_dtoh_offset_host(int64_t handle, int64_t src_byte_offset,
+                                           int64_t nbytes) {
+  dawn_adt *e = dawn_gpu_open();
+  if (e != NULL) return e;
+  if (src_byte_offset < 0 || nbytes < 0) {
+    return dawn_gpu_refuse("gpu.bad_range", "gpu_memcpy_dtoh_offset_host: negative offset or length");
+  }
+  size_t idx = dawn_gpu_find_buf_idx(handle);
+  if (idx == dawn_gpu.bufs_len) {
+    return dawn_gpu_refuse("gpu.no_such_buffer", "gpu_memcpy_dtoh_offset_host: unknown or freed buffer handle");
+  }
+  int64_t total = dawn_gpu.bufs[idx].nbytes;
+  if (src_byte_offset > total || nbytes > total - src_byte_offset) {
+    return dawn_gpu_refuse("gpu.bad_range", "gpu_memcpy_dtoh_offset_host: byte range exceeds buffer size");
+  }
+  unsigned char *buf = (unsigned char *)dawn_alloc((size_t)(nbytes > 0 ? nbytes : 1));
+  if (nbytes == 0) return dawn_ok(dawn_bytes_of(buf, 0));
+  dawn_cu_deviceptr src = dawn_gpu.bufs[idx].devptr + (dawn_cu_deviceptr)(size_t)src_byte_offset;
+  dawn_cu_result r = dawn_gpu.memcpy_dtoh(buf, src, (size_t)nbytes);
+  if (r != 0) {
+    free(buf);
+    return dawn_gpu_cu_error("cuMemcpyDtoH_v2", r);
+  }
+  return dawn_ok(dawn_bytes_of(buf, nbytes));
 }
 
 #else /* __wasi__: no dlopen, no driver, no device */
@@ -7816,6 +8136,55 @@ dawn_adt *dawn_gpu_free_host(int64_t devptr) {
 }
 dawn_adt *dawn_gpu_sync_host(void) { return dawn_gpu_refuse_wasi("gpu_sync_host"); }
 dawn_unit dawn_gpu_close_host(void) { return DAWN_UNIT; }
+dawn_adt *dawn_gpu_device_name_host(void) { return dawn_gpu_refuse_wasi("gpu_device_name_host"); }
+dawn_adt *dawn_gpu_device_attrs_host(void) { return dawn_gpu_refuse_wasi("gpu_device_attrs_host"); }
+dawn_adt *dawn_gpu_kernel_attrs_host(const dawn_bytes *cubin, dawn_str *kernel) {
+  (void)cubin;
+  (void)kernel;
+  return dawn_gpu_refuse_wasi("gpu_kernel_attrs_host");
+}
+dawn_adt *dawn_gpu_event_create_host(void) { return dawn_gpu_refuse_wasi("gpu_event_create_host"); }
+dawn_adt *dawn_gpu_event_record_host(int64_t ev) {
+  (void)ev;
+  return dawn_gpu_refuse_wasi("gpu_event_record_host");
+}
+dawn_adt *dawn_gpu_event_sync_host(int64_t ev) {
+  (void)ev;
+  return dawn_gpu_refuse_wasi("gpu_event_sync_host");
+}
+dawn_adt *dawn_gpu_event_elapsed_ms_host(int64_t start, int64_t stop) {
+  (void)start;
+  (void)stop;
+  return dawn_gpu_refuse_wasi("gpu_event_elapsed_ms_host");
+}
+dawn_adt *dawn_gpu_event_destroy_host(int64_t ev) {
+  (void)ev;
+  return dawn_gpu_refuse_wasi("gpu_event_destroy_host");
+}
+dawn_unit dawn_gpu_track_buf_host(int64_t handle, int64_t devptr, int64_t nbytes) {
+  (void)handle;
+  (void)devptr;
+  (void)nbytes;
+  return DAWN_UNIT;
+}
+dawn_unit dawn_gpu_untrack_buf_host(int64_t handle) {
+  (void)handle;
+  return DAWN_UNIT;
+}
+dawn_adt *dawn_gpu_memcpy_htod_offset_host(int64_t handle, int64_t dst_byte_offset,
+                                           const dawn_bytes *data) {
+  (void)handle;
+  (void)dst_byte_offset;
+  (void)data;
+  return dawn_gpu_refuse_wasi("gpu_memcpy_htod_offset_host");
+}
+dawn_adt *dawn_gpu_memcpy_dtoh_offset_host(int64_t handle, int64_t src_byte_offset,
+                                           int64_t nbytes) {
+  (void)handle;
+  (void)src_byte_offset;
+  (void)nbytes;
+  return dawn_gpu_refuse_wasi("gpu_memcpy_dtoh_offset_host");
+}
 #endif
 /* === DAWN_RT_GPU_END === */
 

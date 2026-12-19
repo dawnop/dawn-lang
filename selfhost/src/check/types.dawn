@@ -5507,6 +5507,34 @@ pub fn builtins() -> Map[String, Sig] = {
     eff1(bsig("gpu_free_host", [TyInt], ["devptr"], result_ty(TyUnit, foreign_error_ty())), EIo),
     eff1(bsig("gpu_sync_host", [], [], result_ty(TyUnit, foreign_error_ty())), EIo),
     eff1(bsig("gpu_close_host", [], [], TyUnit), EIo),
+    eff1(bsig("gpu_device_name_host", [], [], result_ty(TyString, foreign_error_ty())), EIo),
+    eff1(bsig("gpu_device_attrs_host", [], [], result_ty(ty_array(TyInt), foreign_error_ty())), EIo),
+    eff1(
+      bsig("gpu_kernel_attrs_host", [TyBytes, TyString], ["cubin", "kernel"],
+        result_ty(ty_array(TyInt), foreign_error_ty())),
+      EIo
+    ),
+    eff1(bsig("gpu_event_create_host", [], [], result_ty(TyInt, foreign_error_ty())), EIo),
+    eff1(bsig("gpu_event_record_host", [TyInt], ["ev"], result_ty(TyUnit, foreign_error_ty())), EIo),
+    eff1(bsig("gpu_event_sync_host", [TyInt], ["ev"], result_ty(TyUnit, foreign_error_ty())), EIo),
+    eff1(
+      bsig("gpu_event_elapsed_ms_host", [TyInt, TyInt], ["start", "stop"],
+        result_ty(TyFloat, foreign_error_ty())),
+      EIo
+    ),
+    eff1(bsig("gpu_event_destroy_host", [TyInt], ["ev"], result_ty(TyUnit, foreign_error_ty())), EIo),
+    eff1(bsig("gpu_track_buf_host", [TyInt, TyInt, TyInt], ["handle", "devptr", "nbytes"], TyUnit), EIo),
+    eff1(bsig("gpu_untrack_buf_host", [TyInt], ["handle"], TyUnit), EIo),
+    eff1(
+      bsig("gpu_memcpy_htod_offset_host", [TyInt, TyInt, TyBytes], ["handle", "dst_byte_offset", "data"],
+        result_ty(TyUnit, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("gpu_memcpy_dtoh_offset_host", [TyInt, TyInt, TyInt], ["handle", "src_byte_offset", "nbytes"],
+        result_ty(TyBytes, foreign_error_ty())),
+      EIo
+    ),
 
   ]
   sigs = sigs ++ map(collection_sigs(t, a, k, v, e), s => if len(s.tparams) > 0 { callback_captures(s) } else { s })
@@ -5666,7 +5694,9 @@ pub fn intrinsics() -> Map[String, Intr] = {
   # The GPU primitives: one runtime module, every one std-only. std/gpu is the
   # only caller, and the handler above them is where a device pointer becomes
   # a handle a program cannot forge.
-  for op in ["load_module", "alloc", "memcpy_htod", "memcpy_dtoh", "launch", "module_global", "free", "sync", "close"] {
+  for op in ["load_module", "alloc", "memcpy_htod", "memcpy_dtoh", "launch", "module_global", "free", "sync", "close",
+    "device_name", "device_attrs", "kernel_attrs", "event_create", "event_record", "event_sync",
+    "event_elapsed_ms", "event_destroy", "track_buf", "untrack_buf", "memcpy_htod_offset", "memcpy_dtoh_offset"] {
     rt_of = map.insert(rt_of, "gpu_" ++ op ++ "_host", RtGpu)
     internal = set.insert(internal, "gpu_" ++ op ++ "_host")
   }

@@ -533,6 +533,42 @@ fn gpu_sync_host() -> Result[Unit, ForeignError] !io # comptime: rejected
 ## release the context and the library the first operation opened
 fn gpu_close_host() -> Unit !io # comptime: rejected
 
+## query device 0 name string from the CUDA driver
+fn gpu_device_name_host() -> Result[String, ForeignError] !io # comptime: rejected
+
+## query device 0 integer attributes [cc_major, cc_minor, sm_count, l2_bytes, total_mem_bytes, max_smem_bytes]
+fn gpu_device_attrs_host() -> Result[Array[Int], ForeignError] !io # comptime: rejected
+
+## query cubin kernel attributes [local_size_bytes, num_regs, shared_size_bytes, max_threads_per_block] and unload module
+fn gpu_kernel_attrs_host(cubin: Bytes, kernel: String) -> Result[Array[Int], ForeignError] !io # comptime: rejected
+
+## create a CUDA event handle for GPU-side timing
+fn gpu_event_create_host() -> Result[Int, ForeignError] !io # comptime: rejected
+
+## record a CUDA event on the default stream
+fn gpu_event_record_host(ev: Int) -> Result[Unit, ForeignError] !io # comptime: rejected
+
+## block until a recorded CUDA event completes
+fn gpu_event_sync_host(ev: Int) -> Result[Unit, ForeignError] !io # comptime: rejected
+
+## elapsed milliseconds between two synchronized CUDA events
+fn gpu_event_elapsed_ms_host(start: Int, stop: Int) -> Result[Float, ForeignError] !io # comptime: rejected
+
+## destroy a CUDA event handle
+fn gpu_event_destroy_host(ev: Int) -> Result[Unit, ForeignError] !io # comptime: rejected
+
+## record an active buffer handle, device pointer, and byte length for offset copies
+fn gpu_track_buf_host(handle: Int, devptr: Int, nbytes: Int) -> Unit !io # comptime: rejected
+
+## remove an active buffer handle from the offset-copy table
+fn gpu_untrack_buf_host(handle: Int) -> Unit !io # comptime: rejected
+
+## copy raw bytes into a tracked device buffer at dst_byte_offset with bounds checks
+fn gpu_memcpy_htod_offset_host(handle: Int, dst_byte_offset: Int, data: Bytes) -> Result[Unit, ForeignError] !io # comptime: rejected
+
+## copy nbytes raw bytes from a tracked device buffer at src_byte_offset with bounds checks
+fn gpu_memcpy_dtoh_offset_host(handle: Int, src_byte_offset: Int, nbytes: Int) -> Result[Bytes, ForeignError] !io # comptime: rejected
+
 ## exactly n bytes of stdin, shorter only at end of input
 fn io_read_stdin(n: Int) -> Bytes !io # comptime: rejected
 

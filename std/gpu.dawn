@@ -522,6 +522,167 @@ pub fn copy_to_host[T: HasDtype + DeviceBits](b: DeviceBuffer[T]) -> Result[List
 ## Release `b`. Its handle answers nothing afterwards.
 pub fn free[D](b: DeviceBuffer[D]) -> Result[Unit, ForeignError] !Gpu = gpu_free(handle_of(b))
 
+# ---- hardware queries, GPU events, and raw byte range copies ----
+
+## Hardware topology of device 0 returned by [`device_info`].
+pub type DeviceInfo = {
+  name: String,
+  cc_major: Int,
+  cc_minor: Int,
+  sm_count: Int,
+  l2_bytes: Int,
+  total_mem_bytes: Int,
+  max_smem_bytes: Int,
+}
+derive Show
+
+## The CUDA architecture string for `info`, such as `"sm_86"`, `"sm_90"`, or `"sm_100"`.
+pub fn arch_name(info: DeviceInfo) -> String = "sm_${info.cc_major}${info.cc_minor}"
+
+## Query device 0 topology from the CUDA driver. Refuses with `gpu.no_driver`
+## when no CUDA driver is available, and `gpu.unsupported_backend` on backends
+## without the native GPU runtime.
+pub fn device_info() -> Result[DeviceInfo, ForeignError] !io = {
+  let name = gpu_device_name_host()?
+  let attrs = gpu_device_attrs_host()?
+  Ok(DeviceInfo {
+    name = name,
+    cc_major = array_get(attrs, 0),
+    cc_minor = array_get(attrs, 1),
+    sm_count = array_get(attrs, 2),
+    l2_bytes = array_get(attrs, 3),
+    total_mem_bytes = array_get(attrs, 4),
+    max_smem_bytes = array_get(attrs, 5),
+  })
+}
+
+## Driver-reported hardware resource usage of a compiled kernel entry,
+## returned by [`kernel_attrs`] without launching the kernel.
+pub type KernelAttrs = {
+  local_size_bytes: Int,
+  num_regs: Int,
+  shared_size_bytes: Int,
+  max_threads_per_block: Int,
+}
+derive Show
+
+## Inspect `fn_name` inside `cubin` through `cuModuleLoadData` and
+## `cuFuncGetAttribute`, then immediately unload the module. Refuses an empty
+## image (`gpu.bad_image`) or a name with an embedded NUL (`gpu.bad_kernel_name`)
+## before touching the driver.
+pub fn kernel_attrs(cubin: Bytes, fn_name: String) -> Result[KernelAttrs, ForeignError] !io =
+  if len(cubin) <= 0 {
+    Err(refuse("gpu.bad_image", "gpu.kernel_attrs: empty cubin"))
+  } else if str.contains(fn_name, "\u{0}") {
+    Err(refuse("gpu.bad_kernel_name", "gpu.kernel_attrs: kernel name contains NUL"))
+  } else {
+    let a = gpu_kernel_attrs_host(cubin, fn_name)?
+    Ok(KernelAttrs {
+      local_size_bytes = array_get(a, 0),
+      num_regs = array_get(a, 1),
+      shared_size_bytes = array_get(a, 2),
+      max_threads_per_block = array_get(a, 3),
+    })
+  }
+
+## Opaque handle to a CUDA hardware timing event created by [`event_create`].
+pub opaque type GpuEvent = Int
+
+fn event_id(ev: GpuEvent) -> Int = {
+  let id: Int = ev
+  id
+}
+
+## Create a CUDA timing event on the active device context.
+pub fn event_create() -> Result[GpuEvent, ForeignError] !io = {
+  let id = gpu_event_create_host()?
+  let ev: GpuEvent = id
+  Ok(ev)
+}
+
+## Record `ev` on the default CUDA stream.
+pub fn event_record(ev: GpuEvent) -> Result[Unit, ForeignError] !io =
+  gpu_event_record_host(event_id(ev))
+
+## Block the host thread until `ev` has completed on the device.
+pub fn event_sync(ev: GpuEvent) -> Result[Unit, ForeignError] !io =
+  gpu_event_sync_host(event_id(ev))
+
+## Elapsed GPU time in milliseconds between two synchronized events.
+pub fn event_elapsed_ms(start: GpuEvent, stop: GpuEvent) -> Result[Float, ForeignError] !io =
+  gpu_event_elapsed_ms_host(event_id(start), event_id(stop))
+
+## Destroy `ev` and release its handle. Reusing or double-destroying a handle
+## answers `gpu.no_such_event`.
+pub fn event_destroy(ev: GpuEvent) -> Result[Unit, ForeignError] !io =
+  gpu_event_destroy_host(event_id(ev))
+
+## Measure GPU-side execution time of `body` in milliseconds using two CUDA
+## hardware events guarded by `bracket`, guaranteeing both event handles are
+## destroyed even if `body` fails or faults.
+pub fn time_gpu_ms[T, !e](body: fn() -> T !e) -> Result[(T, Float), ForeignError] !io !e = {
+  let start = event_create()?
+  bracket(start, ev => { let _ = event_destroy(ev) }, s => {
+    let stop = event_create()?
+    bracket(stop, ev => { let _ = event_destroy(ev) }, e => {
+      event_record(s)?
+      let out = body()
+      event_record(e)?
+      event_sync(e)?
+      let ms = event_elapsed_ms(s, e)?
+      Ok((out, ms))
+    })
+  })
+}
+
+fn validate_byte_range(who: String, total_bytes: Int, offset: Int, nbytes: Int) -> Result[Unit, ForeignError] =
+  if offset < 0 || nbytes < 0 {
+    Err(refuse("gpu.bad_range", "${who}: offset ${offset} and length ${nbytes} must be non-negative"))
+  } else if offset > total_bytes || nbytes > total_bytes - offset {
+    Err(refuse("gpu.bad_range",
+      "${who}: byte range [${offset}, ${offset} + ${nbytes}) exceeds buffer size ${total_bytes}"))
+  } else {
+    Ok(())
+  }
+
+## Copy raw `src` bytes directly into `dst` at `dst_byte_offset` without boxing
+## elements. Validates `[dst_byte_offset, dst_byte_offset + len(src))` against
+## `dst`'s byte capacity (`gpu.bad_range`) before touching the driver.
+pub fn copy_bytes_from_host[D: HasDtype](
+  dst: DeviceBuffer[D],
+  dst_byte_offset: Int,
+  src: Bytes
+) -> Result[Unit, ForeignError] !io = {
+  let d: Dtype[D] = dtype_of()
+  match element_bytes(dtype_name(d)) {
+    None -> Err(refuse("gpu.unsupported_dtype", "gpu.copy_bytes_from_host: ${dtype_name(d)} is not a buffer format"))
+    Some(w) -> {
+      let total = len(dst) * w
+      validate_byte_range("gpu.copy_bytes_from_host", total, dst_byte_offset, len(src))?
+      gpu_memcpy_htod_offset_host(handle_of(dst), dst_byte_offset, src)
+    }
+  }
+}
+
+## Copy `byte_len` raw bytes from `src` starting at `src_byte_offset`.
+## Validates `[src_byte_offset, src_byte_offset + byte_len)` against `src`'s
+## byte capacity (`gpu.bad_range`) before touching the driver.
+pub fn copy_bytes_to_host[D: HasDtype](
+  src: DeviceBuffer[D],
+  src_byte_offset: Int,
+  byte_len: Int
+) -> Result[Bytes, ForeignError] !io = {
+  let d: Dtype[D] = dtype_of()
+  match element_bytes(dtype_name(d)) {
+    None -> Err(refuse("gpu.unsupported_dtype", "gpu.copy_bytes_to_host: ${dtype_name(d)} is not a buffer format"))
+    Some(w) -> {
+      let total = len(src) * w
+      validate_byte_range("gpu.copy_bytes_to_host", total, src_byte_offset, byte_len)?
+      gpu_memcpy_dtoh_offset_host(handle_of(src), src_byte_offset, byte_len)
+    }
+  }
+}
+
 # CUDA's launch limits: 2^31-1 blocks on x, 65535 on y and z. Checked here,
 # above the effect, so the real backend and the fake device refuse the same
 # grid with the same words instead of the driver's CUDA_ERROR_INVALID_VALUE.
@@ -1667,6 +1828,7 @@ pub fn with_gpu_real[T, !e](kernels: Map[String, Bytes], body: fn() -> T !Gpu !e
           let h = next
           next = next + 1
           bufs = map.insert(bufs, h, (p, len, dtype))
+          gpu_track_buf_host(h, p, len * w)
           Ok(h)
         }
         Err(e) -> Err(e)
@@ -1763,6 +1925,7 @@ pub fn with_gpu_real[T, !e](kernels: Map[String, Bytes], body: fn() -> T !Gpu !e
                         let h = next
                         next = next + 1
                         bufs = map.insert(bufs, h, (p, nbytes / w, dtype))
+                        gpu_track_buf_host(h, p, nbytes)
                         borrowed = map.insert(borrowed, h, true)
                         syms = map.insert(syms, kernel ++ "/" ++ name, h)
                         Ok((h, nbytes / w))
@@ -1787,6 +1950,7 @@ pub fn with_gpu_real[T, !e](kernels: Map[String, Bytes], body: fn() -> T !Gpu !e
         } else {
           let (p, _n, _dt) = b
           bufs = map.remove(bufs, handle)
+          gpu_untrack_buf_host(handle)
           gpu_free_host(p)
         }
       None -> Err(no_such_buffer("real device", handle))
@@ -3263,4 +3427,42 @@ test "launch plans refuse malformed geometry before resolving its factors" {
       _ -> { assert false }
     }
   }
+}
+
+test "arch_name formats compute capability across sm_86, sm_90, and sm_100" {
+  let mk = (maj: Int, min: Int) => DeviceInfo {
+    name = "GPU",
+    cc_major = maj,
+    cc_minor = min,
+    sm_count = 1,
+    l2_bytes = 1,
+    total_mem_bytes = 1,
+    max_smem_bytes = 1,
+  }
+  assert arch_name(mk(8, 6)) == "sm_86"
+  assert arch_name(mk(9, 0)) == "sm_90"
+  assert arch_name(mk(10, 0)) == "sm_100"
+}
+
+test "validate_byte_range refuses negative, overflowing, and out-of-bounds slices" {
+  assert validate_byte_range("test", 16, 0, 16) == Ok(())
+  assert validate_byte_range("test", 16, 16, 0) == Ok(())
+  assert validate_byte_range("test", 16, 4, 8) == Ok(())
+  assert kind_of(validate_byte_range("test", 16, 0 - 1, 4)) == "gpu.bad_range"
+  assert kind_of(validate_byte_range("test", 16, 0, 0 - 1)) == "gpu.bad_range"
+  assert kind_of(validate_byte_range("test", 16, 17, 0)) == "gpu.bad_range"
+  assert kind_of(validate_byte_range("test", 16, 12, 5)) == "gpu.bad_range"
+  assert kind_of(validate_byte_range("test", 16, MAX_HOST_SIZE, 1)) == "gpu.bad_range"
+}
+
+test "kernel_attrs and copy_bytes pre-driver refusals agree on every backend" {
+  assert kind_of(kernel_attrs(bytes.utf8(""), "k")) == "gpu.bad_image"
+  assert kind_of(kernel_attrs(bytes.utf8("abcd"), "bad\u{0}name")) == "gpu.bad_kernel_name"
+  let b: DeviceBuffer[BF16] = (1, 4)
+  assert kind_of(copy_bytes_from_host(b, 0 - 1, bytes.utf8("ab"))) == "gpu.bad_range"
+  assert kind_of(copy_bytes_from_host(b, 6, bytes.utf8("abcd"))) == "gpu.bad_range"
+  assert kind_of(copy_bytes_from_host(b, MAX_HOST_SIZE, bytes.utf8("a"))) == "gpu.bad_range"
+  assert kind_of(copy_bytes_to_host(b, 0 - 1, 2)) == "gpu.bad_range"
+  assert kind_of(copy_bytes_to_host(b, 0, 0 - 2)) == "gpu.bad_range"
+  assert kind_of(copy_bytes_to_host(b, 6, 4)) == "gpu.bad_range"
 }
