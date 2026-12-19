@@ -14,7 +14,7 @@
 
 ## 2. 公开 API 与录制期合法域
 
-工厂驻留 `scripts/tile-golden/kernels.dawn`：
+工厂驻留 `scripts/tile-golden/families/layernorm/kernels.dawn`（经 L0-b 按家族独立源码机制登记于 `scripts/tile-gpu-diff/families.json`，保持 `scripts/tile-golden/kernels.dawn` 零改动）：
 
 ```dawn
 pub type LayerNormShape = { rows: Int, dim: Int }
@@ -55,20 +55,20 @@ LayerNorm 若采用单趟 `E[x^2] - E[x]^2`，在典型大均值平移输入 `x_
 - **General 容差层（预登记包络）**：固定种子全尾数随机量化输入（含零均值与大平移分布），`F32` 输出使用预登记包络 `E_rel = 6 * (g_N + 8 * u)`（`u = 2^-24`，`g_N = N * u / (1 - N * u)`，`E = E_rel * |r| + 1e-6`），窄输出 `BF16`/`F16` 校验单调舍入区间 `[lo_d, hi_d]`。
 - **12 项先红负控（11 项设备变异 + 1 项静态类型/域拒绝）**：`ln-drop-mean`、`ln-naive-ex2-var`、`ln-drop-var-tail-mask`、`ln-drop-welford-cross-term`、`ln-div-padded-d`、`ln-drop-eps`、`ln-drop-gamma`、`ln-drop-beta`、`ln-drop-residual`、`ln-use-rsqrt`、`ln-out-roundup` 与 `ln-type-rejections`。
 
-## 5. 冷 L2 有效带宽对账口径与三卡台账占位
+## 5. 冷 L2 有效带宽对账口径与三卡实测台账
 
 `scripts/layernorm-bench/`（位于 `TILE_PATHS` 之外）采用与 N3 相同的有效带宽口径：
 
 - `B_eff = rows * dim * (sizeof(D) * (2 if fused else 1) + sizeof(O)) + dim * 4 * (2 if has_beta else 1)`，`eff_bw_gbs = B_eff / (median_sec * 1e9)`；
 - 每次采样前清空 `2 * L2_cache_size`，15 轮交错配对中位数对比 PyTorch `F.layer_norm` 与急切 `F.layer_norm(x + residual, ...)`，覆盖 `rows = 4096`、`dim in {768, 1024, 3072, 4096, 5120, 8192, 12288}` 及 `BF16 -> BF16` / `BF16 -> F32` 纯与融合双入口。
 
-三卡完整录账与锁频冷 L2 实测表待 N5 至 N9 依次合入主干、完成三机统一录账后回填：
+三卡按家族增量录账（`scripts/tile-gpu-diff/ledgers/<arch>/layernorm.txt`，`af653482832a`，`tileiras 13.5.37`，全 84 组跨卡配置 `LOCAL_SIZE_BYTES = 0`）与冷 L2 实测汇总如下：
 
-| 架构 | 设备台账状态 | `LOCAL_SIZE_BYTES = 0` | 纯 `BF16->BF16` 峰值有效带宽 | 融合 `BF16->BF16` 峰值有效带宽 | 融合 `BF16->F32` 峰值有效带宽 |
+| 架构 | 驱动 / 台账摘要 | `LOCAL_SIZE_BYTES = 0` | 纯 `BF16->BF16` 峰值有效带宽 | 融合 `BF16->BF16` 峰值有效带宽 | 融合 `BF16->F32` 峰值有效带宽（对比 PyTorch） |
 |---|---|---|---|---|---|
-| `sm_100` (B200) | 待合入后统一录账 | 预检通过 | 待锁频回填 | 待锁频回填 | 待锁频回填 |
-| `sm_90` (H200) | 待合入后统一录账 | 预检通过 | 待锁频回填 | 待锁频回填 | 待锁频回填 |
-| `sm_86` (RTX 3080) | 待合入后统一录账 | 预检通过 | 待锁频回填 | 待锁频回填 | 待锁频回填 |
+| `sm_100` (B200) | `580.159.04` / `pass` (`exact=48 tolerance=28`) | 28/28 全为 0 | `671.1 GB/s` (`dim=12288`) | `850.2 GB/s` (`dim=12288`) | `1087.6 GB/s` (`dim=8192`, `1.34x`) |
+| `sm_90` (H200) | `580.95.05` / `pass` (`exact=48 tolerance=28`) | 28/28 全为 0 | `599.1 GB/s` (`dim=12288`) | `761.6 GB/s` (`dim=8192`) | `976.0 GB/s` (`dim=8192`, `1.47x`) |
+| `sm_86` (RTX 3080) | `617.42` / `pass` (`exact=48 tolerance=28`) | 28/28 全为 0 | `614.7 GB/s` (`dim=768`, `1.25x`) | `407.2 GB/s` (`dim=8192`, `2.60x`) | `463.8 GB/s` (`dim=768`, `4.51x`；`dim=4096` 达 `7.06x`) |
 
 ## 6. 不做的事项与理由
 

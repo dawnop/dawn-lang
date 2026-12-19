@@ -6,7 +6,7 @@
 
 在 Hopper（`sm_90`）与 Blackwell（`sm_100`）GPU 上，FP8（`f8E4M3FN`）Tensor Core 峰值算力达到 BF16 的 2 倍，但直接使用单一全局张量缩放（per-tensor scaling）在 LLM 激活异常值下容易精度退化，且 Hopper FP8 WGMMA 硬件累加器仅保留 14 位尾数。
 
-N12 在**零修改 `packages/tileir/`、`std/gpu.dawn`、`std/narrow.dawn`、`runtime/c/` 与 `.github/workflows/*.yml`** 的前提下，采用双轨互补架构交付两个 5 参（`trace5`）生产核工厂：
+N12 在**零修改 `packages/tileir/`、`std/gpu.dawn`、`std/narrow.dawn`、`runtime/c/` 与 `.github/workflows/*.yml`** 的前提下，将工厂驻留于 `scripts/tile-golden/families/fp8_gemm/kernels.dawn`（经 L0-b 按家族独立源码机制登记于 `scripts/tile-gpu-diff/families.json`，保持 `scripts/tile-golden/kernels.dawn` 零改动），采用双轨互补架构交付两个 5 参（`trace5`）生产核工厂：
 
 - **主轨（`fp8_block_gemm_record`，`arch_floor = sm_90`，覆盖 H200 `sm_90` 与 B200 `sm_100`）**：采用 DeepSeek-V3 / DeepGEMM 的 `1x128` 激活缩放 + `128x128` 权重缩放方案；每个 `tk = 128` 内块用零初始化的 `mma(F8E4M3FN, F8E4M3FN, F32)` 计算局部点积 `tile_acc`，随即在 24 位 IEEE FP32 累加器中执行外积缩放提升 `acc = fma(tile_acc, mul(s_a, s_b), acc)`，从根源规避 Hopper 14 位尾数累积截断；
 - **附轨（`fp8_mxfp8_gemm_record`，`arch_floor = sm_100`，覆盖 B200 `sm_100`）**：采用 OCP Microscaling（MX v1.0）标准 MXFP8 硬件指令 `mma_scaled`（`F8E4M3FN` 配合每 32 元一个无符号纯指数 `F8E8M0FNU` 块缩放因子），以单 FP32 累加器直接推进内循环，释放 Blackwell 原生 MXFP8 硬件吞吐。
@@ -105,13 +105,15 @@ Out[i, j] = cast_out(
 11. `fp8-mxfp8-bad-block`（静态域拒绝）：非法 `tk` 或非 2 的幂 `ks_tile` 录制期拒绝；
 12. `fp8-invalid-plan-reject`（静态域拒绝）：非法 `tn`（不整除 128）、`tk != 128`（主轨）或非正维度录制期拒绝。
 
-## 5. 三卡台账与冷 L2 TFLOPS 占位
+## 5. 三卡实测台账与冷 L2 TFLOPS 汇总
 
-| 设备 | 架构 | 驱动 / `tileiras` | 主轨台账 | 附轨台账 | 冷 L2 峰值有效 TFLOPS（相对 BF16 / `torch._scaled_mm`） |
+三卡按家族增量录账（`scripts/tile-gpu-diff/ledgers/<arch>/fp8_gemm.txt`，`af653482832a`，`tileiras 13.5.37`）与冷 L2 TFLOPS 实测如下。主轨 `128x64x128` 在 `sm_90` 与 `sm_100` 全部 6 组 16 字节对齐形状上均为 `LOCAL_SIZE_BYTES = 0`（全三轴非对齐 `4097x4095x4093` 因非对齐 FP8 步幅触发 `tileiras` 标量回退，产生 `4832 B` / `5128 B` 局部栈）；附轨 MXFP8 在 `sm_100` 全 7 组形状（含非对齐 `4097x4095x4093`）均严格为 `LOCAL_SIZE_BYTES = 0`：
+
+| 设备 | 架构 | 驱动 / `tileiras` | 主轨台账 | 附轨台账 | 冷 L2 峰值有效 TFLOPS（对比 N2 BF16 / `torch._scaled_mm`） |
 | --- | --- | --- | --- | --- | --- |
-| NVIDIA RTX 3080 | `sm_86` | 待后半程合入回填 | `SKIP`（`rc=5` 拒收已证） | `SKIP`（`rc=5` 拒收已证） | 不适用（硬件无 FP8 Tensor Core） |
-| NVIDIA H200 | `sm_90` | 待后半程合入回填 | 待台账回填 | `SKIP`（`rc=5` 拒收已证） | 待三卡正式基线回填 |
-| NVIDIA B200 | `sm_100` | 待后半程合入回填 | 待台账回填 | 待台账回填 | 待三卡正式基线回填 |
+| NVIDIA RTX 3080 | `sm_86` | `617.42` / `13.5.37` | `skipped:arch_floor@sm_90`（`rc=5` 拒收已证） | `skipped:arch_floor@sm_90`（`rc=5` 拒收已证） | 不适用（硬件无 FP8 Tensor Core） |
+| NVIDIA H200 | `sm_90` | `580.95.05` / `13.5.37` | `pass`（`block:exact=8 tolerance=5`，6/6 负控硬红） | `SKIP`（`refused-rc5` 拒收已证） | 主轨峰值 `325.6 TFLOPS`（`llm_gate_4096x14336x4096`，`0.50x` BF16 / `0.23x` `pt_fp8`） |
+| NVIDIA B200 | `sm_100` | `580.159.04` / `13.5.37` | `pass`（`block+mxfp8:exact=12 tolerance=8`，8/8 负控硬红） | `pass`（同左，7/7 形状零溢出） | 主轨峰值 `898.3 TFLOPS`（`llm_down`，`0.88x` BF16）；附轨 MXFP8 峰值 `1932.9 TFLOPS`（`llm_gate`，`1.65x` BF16；`sq_8192` 达 `1920.9 TFLOPS` / `2.25x` BF16；非对齐尾块 `4.22x` BF16） |
 
 ## 6. 不做的（理由）
 
