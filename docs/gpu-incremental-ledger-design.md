@@ -28,7 +28,7 @@
   - `std/bytes.dawn`、`std/gpu.dawn`、`std/narrow.dawn`
   - `runtime/c/dawn_rt.c` 中 `=== DAWN_RT_GPU_BEGIN ===` 与 `=== DAWN_RT_GPU_END ===` 标记之间的精确切片（任一标记缺失即 fail-closed 报错退出）
 - 共享测试与录制基建：
-  - `scripts/tile-golden/kernels.dawn`（历史 `core` 与 N1 至 N8 共享录制入口；后续 N9 及以上新家族迁入 `scripts/tile-golden/families/<k>/`，不再触碰该文件）
+  - `scripts/tile-golden/kernels.dawn`（历史 `core` 与 N1 至 N9 共享录制入口；后续 N10 及以上新家族迁入 `scripts/tile-golden/families/<k>/`，不再触碰该文件）
   - `scripts/tile-golden/install-tileiras.sh`、`scripts/tile-golden/mutate.py`、`scripts/tile-golden/scaled-combinations.py`
   - `scripts/tile-gpu-diff/{families.json,inputs.py,run.sh,fold_verdict.sh,mutate.py,rounding.dawn,rounding_cases.py}`
 - 单机工具链隔离切片：
@@ -95,13 +95,13 @@ scripts/tile-gpu-diff/ledgers/<gpu_name>/<family>.txt
 
 ### 4.1 `scripts/tile-golden/mutate.py` 分片加载
 
-`scripts/tile-golden/mutate.py` 重构为轻量加载器，从 `scripts/tile-golden/mutants/{core,f16gemm,f32gemm,rmsnorm,softmax,rope,swiglu,gqafa,splitkv}.py` 合并字面量字典 `MUTATIONS`，并在加载期强制拒绝重复键。
+`scripts/tile-golden/mutate.py` 重构为轻量加载器，从 `scripts/tile-golden/mutants/{core,f16gemm,f32gemm,rmsnorm,softmax,rope,swiglu,gqafa,splitkv,crossentropy}.py` 合并字面量字典 `MUTATIONS`，并在加载期强制拒绝重复键。
 
-同步扩展 `scripts/mutation-anchor-preflight.py`，当 `mutate.py` 存在同级 `mutants/*.py` 目录时，对每个分片模块逐一做 AST 字面量字典检查并校验跨分片键唯一，随后通过 `mutate.py` 原入口在内存中演练全部 263 项变异体，零弱化保持 `mutation-anchor-preflight.py` 与 `anchor-guard.py` 完整覆盖。
+同步扩展 `scripts/mutation-anchor-preflight.py`，当 `mutate.py` 存在同级 `mutants/*.py` 目录时，对每个分片模块逐一做 AST 字面量字典检查并校验跨分片键唯一，随后通过 `mutate.py` 原入口在内存中演练全部 274 项变异体，零弱化保持 `mutation-anchor-preflight.py` 与 `anchor-guard.py` 完整覆盖。
 
 ### 4.2 `scripts/tile-gpu-diff/run.sh` 分发模式
 
-`run.sh` 保留原有环境准备辅助函数（`assemble_golden`、`build_native`、`verdict_of`、`device`、`asm_proj`、`rt_obj`），并将 9 个家族执行体拆入 `scripts/tile-gpu-diff/families/{core,f16gemm,f32gemm,rmsnorm,softmax,rope,swiglu,gqafa,splitkv}.sh`：
+`run.sh` 保留原有环境准备辅助函数（`assemble_golden`、`build_native`、`verdict_of`、`device`、`asm_proj`、`rt_obj`），并将 10 个家族执行体拆入 `scripts/tile-gpu-diff/families/{core,f16gemm,f32gemm,rmsnorm,softmax,rope,swiglu,gqafa,splitkv,crossentropy}.sh`：
 
 - `./scripts/tile-gpu-diff/run.sh --family <k> [--dry] [--toolchain <file>]`：仅编译并运行家族 `k` 的宿主差分程序、变异体与清洁运行，不装配无关的 354 个历史 `.tilebc` 与 `core` 变异体。
 - `./scripts/tile-gpu-diff/run.sh --changed [--dry] [--toolchain <file>]`：查询 `inputs.py --changed`，若全部家族的 `ledgers/<gpu_name>/<k>.txt` 均与 `HEAD` 的 `base` 与 `family` 摘要匹配，则 0 编译、0 装配直接退出；否则仅重跑失配家族。
@@ -115,7 +115,7 @@ scripts/tile-gpu-diff/ledgers/<gpu_name>/<family>.txt
 
 为避免 N10 及后续算子向既有单体 `scripts/tile-golden/kernels.dawn` 追加代码而改写 `shared_base_hash`：
 
-- `scripts/tile-golden/run.sh` 通过 `families.json` 按 golden 名称查找所属 `kernel_source`：既有 9 家族仍零改动复用 `$work/clean`（`scripts/tile-golden/kernels.dawn`），声明独立 `scripts/tile-golden/families/<k>/kernels.dawn` 的家族则按需懒编译其独立暂存工程（连同同目录辅助 `.dawn` 模块），并在 `kernel_mutant_project` 中按 `mutate.py` 实际目标路径自动复制与回填变异文件。
+- `scripts/tile-golden/run.sh` 通过 `families.json` 按 golden 名称查找所属 `kernel_source`：既有 10 家族仍零改动复用 `$work/clean`（`scripts/tile-golden/kernels.dawn`），声明独立 `scripts/tile-golden/families/<k>/kernels.dawn` 的家族则按需懒编译其独立暂存工程（连同同目录辅助 `.dawn` 模块），并在 `kernel_mutant_project` 中按 `mutate.py` 实际目标路径自动复制与回填变异文件。
 - `scripts/tile-gpu-diff/run.sh` 提供 `prepare_family_proj` 与 `mutate_family_proj` 辅助函数，按 `inputs.py --kernel-source <fam>` 为独立家族编译和变异其专属 `families/<k>/kernels.dawn`，不再复制编译历史万行单体。
 
 ## 5. 自测与失败闭环保证
@@ -148,6 +148,6 @@ scripts/tile-gpu-diff/ledgers/<gpu_name>/<family>.txt
 ## 7. 不做的（理由）
 
 - **不在 L0 改动 `.github/workflows/tile.yml` 或 `steps.lock.json`**：通过保留 `inputs.digest(rev)` 12 位 Merkle 根与 `./scripts/tile-gpu-diff/run.sh --check` 原有 CLI 入口，零风险兼容 20 个 `tile-golden` 分片与外部门禁步锁。
-- **不在 L0 拆分已有 `scripts/tile-golden/kernels.dawn`**：该文件承载 `core` 与 N1 至 N8 的 354 个已验 golden；先在 `inputs.py` 中将其归入 `shared_base` 保障绝对安全，并为未来 N9 及以上家族原生支持 `scripts/tile-golden/families/<k>/` 独立目录，避免大规模无收益搬迁。
+- **不在 L0 拆分已有 `scripts/tile-golden/kernels.dawn`**：该文件承载 `core` 与 N1 至 N9 的已验 golden；先在 `inputs.py` 中将其归入 `shared_base` 保障绝对安全，并为未来 N10 及以上家族原生支持 `scripts/tile-golden/families/<k>/` 独立目录，避免大规模无收益搬迁。
 - **不删除历史单文件账本 `ledger.txt`、`ledger-sm90.txt`、`ledger-sm100.txt`**：保留为只读历史审计轨迹，新记录写入 `ledgers/<gpu_name>/<family>.txt`。
 - **不引入外部依赖或后台守护进程**：全部哈希计算、覆盖审计与账本核验使用 Python 3 标准库加 `git` 子进程完成，确定性高且 `< 0.5 s` 可完成。
