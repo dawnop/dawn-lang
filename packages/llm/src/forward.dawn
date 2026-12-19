@@ -1,0 +1,982 @@
+# Pure Dawn reference Transformer forward engine for Qwen2 and Llama-3.
+#
+# This module streams `BF16`, `F16`, or `F32` weights directly from a validated
+# `safetensors.SafeFile` (or in-memory `Bytes`) and executes the exact causal
+# decoder forward pass in IEEE binary64 host precision (`Float`, using `std/math`
+# exact primitives) so JVM and native outputs agree bit for bit.
+#
+# Grouping query heads via `kv_h = q_h / (num_attention_heads / num_key_value_heads)`
+# handles arbitrary integer GQA ratios including non-power-of-two ratios such as
+# Qwen2.5-0.5B's 7:1 (`14 / 2`). Processing causal tokens sequentially through
+# `ForwardCache` guarantees bit-exact identity between batched prefill and
+# step-by-step incremental KV-cache decoding.
+
+use std/bytes
+use std/float
+use std/io.{Fs}
+use std/map
+use std/math
+use std/narrow.{bf16_of_bits, f16_of_bits, f32_of_bits, f64_bits}
+use safetensors/dtype.{Dtype, BF16, F16, F32}
+use safetensors/format.{SafeView, TensorData, encode, parse_bytes, view_data_offset, view_tensor_bytes, error_text as st_error_text}
+use safetensors/safetensors.{SafeFile, open_file, read_tensor_bytes}
+use config.{ModelConfig, Standard, Llama3, parse_config, load_config, gqa_group_size, kv_dim}
+use weights.{WeightPlan, plan_weights, plan_weights_from_header, error_text as weight_error_text}
+
+## Structured error categories returned during weight loading or forward execution.
+pub type ForwardErrorKind =
+  | WeightContractError(detail: String)
+  | SafetensorsReadError(detail: String)
+  | EmptyTokens
+  | TokenOutOfRange(token_id: Int, vocab_size: Int)
+  | ContextLengthExceeded(requested: Int, max_pos: Int)
+  | CacheLayerMismatch(expected: Int, actual: Int)
+derive Show
+
+## Forward-engine error carrying machine-readable kind and diagnostic text.
+pub type ForwardError = {
+  kind: ForwardErrorKind,
+  message: String,
+} derive Show
+
+## Render a human-readable one-line summary of a `ForwardError`.
+pub fn error_text(e: ForwardError) -> String = e.message
+
+fn mk_err(kind: ForwardErrorKind, message: String) -> ForwardError =
+  ForwardError { kind = kind, message = message }
+
+## Decoded host `Float` weights for a single Transformer decoder layer.
+pub type LayerWeights = {
+  input_norm: List[Float],
+  q_weight: List[Float],
+  k_weight: List[Float],
+  v_weight: List[Float],
+  q_bias: Option[List[Float]],
+  k_bias: Option[List[Float]],
+  v_bias: Option[List[Float]],
+  o_weight: List[Float],
+  post_norm: List[Float],
+  gate_weight: List[Float],
+  up_weight: List[Float],
+  down_weight: List[Float],
+}
+
+## Full decoded host `Float` model weights with precomputed RoPE inverse frequencies.
+pub type ModelWeights = {
+  config: ModelConfig,
+  inv_freq: List[Float],
+  embed_tokens: List[Float],
+  layers: List[LayerWeights],
+  final_norm: List[Float],
+  lm_head: List[Float],
+}
+
+## Cached post-RoPE key and value vectors for one Transformer layer.
+## Each outer entry corresponds to one token position and holds `kv_dim` floats.
+pub type LayerKv = {
+  k: List[List[Float]],
+  v: List[List[Float]],
+}
+
+## Incremental reference KV-cache spanning all decoder layers.
+pub type ForwardCache = {
+  seq_len: Int,
+  layers: List[LayerKv],
+}
+
+## Result of running `forward_tokens` or `forward_step`.
+## `layer_hiddens[l]` holds the last token's post-layer hidden state after layer `l`;
+## `final_hidden` holds the post-final-RMSNorm vector; `logits` holds the vocabulary
+## projection for the last token.
+pub type ForwardOutput = {
+  logits: List[Float],
+  layer_hiddens: List[List[Float]],
+  final_hidden: List[Float],
+  cache: ForwardCache,
+}
+
+## Create an empty `ForwardCache` sized for `cfg.num_hidden_layers`.
+pub fn empty_cache(cfg: ModelConfig) -> ForwardCache = {
+  var layers: List[LayerKv] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    layers = layers ++ [LayerKv { k = [], v = [] }]
+    l = l + 1
+  }
+  ForwardCache { seq_len = 0, layers = layers }
+}
+
+## Convert raw IEEE-754 binary32 bits (in the low 32 bits of `u32`) exactly to `Float`.
+pub fn f32_bits_to_float(u32: Int) -> Float = f32_of_bits(u32)
+
+## Convert raw bfloat16 bits (in the low 16 bits of `u16`) exactly to `Float`.
+pub fn bf16_bits_to_float(u16: Int) -> Float = bf16_of_bits(u16 & 0xFFFF)
+
+## Convert raw IEEE-754 binary16 bits (in the low 16 bits of `u16`) exactly to `Float`.
+pub fn f16_bits_to_float(u16: Int) -> Float = f16_of_bits(u16 & 0xFFFF)
+
+## Decode raw little-endian `BF16`, `F16`, or `F32` tensor bytes into `List[Float]`.
+pub fn decode_float_tensor(raw: Bytes, dt: Dtype) -> Result[List[Float], ForwardError] =
+  match dt {
+    F32 -> Ok(bytes.unpack_floats(raw, 4))
+    BF16 -> {
+      let u16s = bytes.unpack_ints(raw, 2, false)
+      var out: List[Float] = []
+      for bits in u16s {
+        out = out ++ [bf16_bits_to_float(bits)]
+      }
+      Ok(out)
+    }
+    F16 -> {
+      let u16s = bytes.unpack_ints(raw, 2, false)
+      var out: List[Float] = []
+      for bits in u16s {
+        out = out ++ [f16_bits_to_float(bits)]
+      }
+      Ok(out)
+    }
+    _ -> Err(mk_err(
+      WeightContractError("unsupported float tensor dtype"),
+      "unsupported float tensor dtype in decoder"
+    ))
+  }
+
+## Compute Half-Split RoPE inverse frequencies (length `head_dim / 2`),
+## applying Llama-3 smooth wavelength scaling when configured.
+pub fn compute_rope_inv_freq(cfg: ModelConfig) -> List[Float] = {
+  let half = cfg.head_dim / 2
+  let hd_f = to_float(cfg.head_dim)
+  var out: List[Float] = []
+  var i = 0
+  while i < half {
+    let base_inv = 1.0 / math.pow(cfg.rope_theta, to_float(2 * i) / hd_f)
+    let scaled = match cfg.rope_scaling {
+      Standard -> base_inv
+      Llama3(factor, low_f, high_f, orig_max) -> {
+        let orig_f = to_float(orig_max)
+        let low_wavelen = orig_f / low_f
+        let high_wavelen = orig_f / high_f
+        let wavelen = 2.0 * math.PI / base_inv
+        if wavelen > low_wavelen {
+          base_inv / factor
+        } else if wavelen < high_wavelen {
+          base_inv
+        } else {
+          let smooth = (orig_f / wavelen - low_f) / (high_f - low_f)
+          (1.0 - smooth) * base_inv / factor + smooth * base_inv
+        }
+      }
+    }
+    out = out ++ [scaled]
+    i = i + 1
+  }
+  out
+}
+
+fn read_planned_file_tensor(
+  sf: SafeFile,
+  plan: WeightPlan,
+  name: String
+) -> Result[List[Float], ForwardError] !Fs = {
+  let entry = match map.get(plan.by_name, name) {
+    Some(e) -> e
+    None -> {
+      return Err(mk_err(
+        WeightContractError(name),
+        "tensor '${name}' missing from weight plan"
+      ))
+    }
+  }
+  let raw = match read_tensor_bytes(sf, name) {
+    Ok(b) -> b
+    Err(e) -> {
+      let msg = st_error_text(e)
+      return Err(mk_err(SafetensorsReadError(msg), "failed reading '${name}': " ++ msg))
+    }
+  }
+  decode_float_tensor(raw, entry.dtype)
+}
+
+fn read_planned_view_tensor(
+  view: SafeView,
+  plan: WeightPlan,
+  name: String
+) -> Result[List[Float], ForwardError] = {
+  let entry = match map.get(plan.by_name, name) {
+    Some(e) -> e
+    None -> {
+      return Err(mk_err(
+        WeightContractError(name),
+        "tensor '${name}' missing from weight plan"
+      ))
+    }
+  }
+  let raw = match view_tensor_bytes(view, name) {
+    Ok(b) -> b
+    Err(e) -> {
+      let msg = st_error_text(e)
+      return Err(mk_err(SafetensorsReadError(msg), "failed reading '${name}': " ++ msg))
+    }
+  }
+  decode_float_tensor(raw, entry.dtype)
+}
+
+## Validate and stream-load all model weights from an opened `SafeFile` into
+## decoded host `Float` buffers.
+pub fn load_weights(cfg: ModelConfig, sf: SafeFile) -> Result[ModelWeights, ForwardError] !Fs = {
+  let plan = match plan_weights(cfg, sf) {
+    Ok(p) -> p
+    Err(e) -> {
+      let msg = weight_error_text(e)
+      return Err(mk_err(WeightContractError(msg), msg))
+    }
+  }
+  let embed = match read_planned_file_tensor(sf, plan, "model.embed_tokens.weight") {
+    Ok(v) -> v
+    Err(e) -> { return Err(e) }
+  }
+  var layers: List[LayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let p = "model.layers.${l}."
+    let in_norm = match read_planned_file_tensor(sf, plan, p ++ "input_layernorm.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let qw = match read_planned_file_tensor(sf, plan, p ++ "self_attn.q_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let kw = match read_planned_file_tensor(sf, plan, p ++ "self_attn.k_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let vw = match read_planned_file_tensor(sf, plan, p ++ "self_attn.v_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let qb: Option[List[Float]] = if cfg.qkv_bias {
+      match read_planned_file_tensor(sf, plan, p ++ "self_attn.q_proj.bias") {
+        Ok(v) -> Some(v)
+        Err(e) -> { return Err(e) }
+      }
+    } else {
+      None
+    }
+    let kb: Option[List[Float]] = if cfg.qkv_bias {
+      match read_planned_file_tensor(sf, plan, p ++ "self_attn.k_proj.bias") {
+        Ok(v) -> Some(v)
+        Err(e) -> { return Err(e) }
+      }
+    } else {
+      None
+    }
+    let vb: Option[List[Float]] = if cfg.qkv_bias {
+      match read_planned_file_tensor(sf, plan, p ++ "self_attn.v_proj.bias") {
+        Ok(v) -> Some(v)
+        Err(e) -> { return Err(e) }
+      }
+    } else {
+      None
+    }
+    let ow = match read_planned_file_tensor(sf, plan, p ++ "self_attn.o_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let post_norm = match read_planned_file_tensor(sf, plan, p ++ "post_attention_layernorm.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let gw = match read_planned_file_tensor(sf, plan, p ++ "mlp.gate_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let uw = match read_planned_file_tensor(sf, plan, p ++ "mlp.up_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let dw = match read_planned_file_tensor(sf, plan, p ++ "mlp.down_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    layers = layers ++ [LayerWeights {
+      input_norm = in_norm,
+      q_weight = qw,
+      k_weight = kw,
+      v_weight = vw,
+      q_bias = qb,
+      k_bias = kb,
+      v_bias = vb,
+      o_weight = ow,
+      post_norm = post_norm,
+      gate_weight = gw,
+      up_weight = uw,
+      down_weight = dw,
+    }]
+    l = l + 1
+  }
+  let fnorm = match read_planned_file_tensor(sf, plan, "model.norm.weight") {
+    Ok(v) -> v
+    Err(e) -> { return Err(e) }
+  }
+  let lm_head = if cfg.tie_word_embeddings {
+    embed
+  } else {
+    match read_planned_file_tensor(sf, plan, "lm_head.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+  }
+  Ok(ModelWeights {
+    config = cfg,
+    inv_freq = compute_rope_inv_freq(cfg),
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+  })
+}
+
+## Validate and decode all model weights from an in-memory Safetensors `Bytes` buffer.
+pub fn load_weights_from_bytes(cfg: ModelConfig, raw: Bytes) -> Result[ModelWeights, ForwardError] = {
+  let view = match parse_bytes(raw) {
+    Ok(v) -> v
+    Err(e) -> {
+      let msg = st_error_text(e)
+      return Err(mk_err(SafetensorsReadError(msg), msg))
+    }
+  }
+  let plan = match plan_weights_from_header(cfg, view.header, view_data_offset(view)) {
+    Ok(p) -> p
+    Err(e) -> {
+      let msg = weight_error_text(e)
+      return Err(mk_err(WeightContractError(msg), msg))
+    }
+  }
+  let embed = match read_planned_view_tensor(view, plan, "model.embed_tokens.weight") {
+    Ok(v) -> v
+    Err(e) -> { return Err(e) }
+  }
+  var layers: List[LayerWeights] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let p = "model.layers.${l}."
+    let in_norm = match read_planned_view_tensor(view, plan, p ++ "input_layernorm.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let qw = match read_planned_view_tensor(view, plan, p ++ "self_attn.q_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let kw = match read_planned_view_tensor(view, plan, p ++ "self_attn.k_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let vw = match read_planned_view_tensor(view, plan, p ++ "self_attn.v_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let qb: Option[List[Float]] = if cfg.qkv_bias {
+      match read_planned_view_tensor(view, plan, p ++ "self_attn.q_proj.bias") {
+        Ok(v) -> Some(v)
+        Err(e) -> { return Err(e) }
+      }
+    } else {
+      None
+    }
+    let kb: Option[List[Float]] = if cfg.qkv_bias {
+      match read_planned_view_tensor(view, plan, p ++ "self_attn.k_proj.bias") {
+        Ok(v) -> Some(v)
+        Err(e) -> { return Err(e) }
+      }
+    } else {
+      None
+    }
+    let vb: Option[List[Float]] = if cfg.qkv_bias {
+      match read_planned_view_tensor(view, plan, p ++ "self_attn.v_proj.bias") {
+        Ok(v) -> Some(v)
+        Err(e) -> { return Err(e) }
+      }
+    } else {
+      None
+    }
+    let ow = match read_planned_view_tensor(view, plan, p ++ "self_attn.o_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let post_norm = match read_planned_view_tensor(view, plan, p ++ "post_attention_layernorm.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let gw = match read_planned_view_tensor(view, plan, p ++ "mlp.gate_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let uw = match read_planned_view_tensor(view, plan, p ++ "mlp.up_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    let dw = match read_planned_view_tensor(view, plan, p ++ "mlp.down_proj.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+    layers = layers ++ [LayerWeights {
+      input_norm = in_norm,
+      q_weight = qw,
+      k_weight = kw,
+      v_weight = vw,
+      q_bias = qb,
+      k_bias = kb,
+      v_bias = vb,
+      o_weight = ow,
+      post_norm = post_norm,
+      gate_weight = gw,
+      up_weight = uw,
+      down_weight = dw,
+    }]
+    l = l + 1
+  }
+  let fnorm = match read_planned_view_tensor(view, plan, "model.norm.weight") {
+    Ok(v) -> v
+    Err(e) -> { return Err(e) }
+  }
+  let lm_head = if cfg.tie_word_embeddings {
+    embed
+  } else {
+    match read_planned_view_tensor(view, plan, "lm_head.weight") {
+      Ok(v) -> v
+      Err(e) -> { return Err(e) }
+    }
+  }
+  Ok(ModelWeights {
+    config = cfg,
+    inv_freq = compute_rope_inv_freq(cfg),
+    embed_tokens = embed,
+    layers = layers,
+    final_norm = fnorm,
+    lm_head = lm_head,
+  })
+}
+
+fn rms_norm(x: List[Float], weight: List[Float], eps: Float) -> List[Float] = {
+  let n = len(x)
+  var sum_sq = 0.0
+  var i = 0
+  while i < n {
+    let v = x[i]
+    sum_sq = sum_sq + v * v
+    i = i + 1
+  }
+  let inv_rms = 1.0 / math.sqrt(sum_sq / to_float(n) + eps)
+  var out: List[Float] = []
+  var j = 0
+  while j < n {
+    out = out ++ [x[j] * inv_rms * weight[j]]
+    j = j + 1
+  }
+  out
+}
+
+fn linear(x: List[Float], weight: List[Float], out_dim: Int, in_dim: Int, bias: Option[List[Float]]) -> List[Float] = {
+  var out: List[Float] = []
+  var r = 0
+  while r < out_dim {
+    let base = r * in_dim
+    var acc = match bias {
+      Some(b) -> b[r]
+      None -> 0.0
+    }
+    var c = 0
+    while c < in_dim {
+      acc = acc + weight[base + c] * x[c]
+      c = c + 1
+    }
+    out = out ++ [acc]
+    r = r + 1
+  }
+  out
+}
+
+fn apply_rope_heads(
+  vec: List[Float],
+  num_heads: Int,
+  head_dim: Int,
+  inv_freq: List[Float],
+  pos: Int
+) -> List[Float] = {
+  let half = head_dim / 2
+  let pos_f = to_float(pos)
+  var cos_t: List[Float] = []
+  var sin_t: List[Float] = []
+  var i = 0
+  while i < half {
+    let angle = pos_f * inv_freq[i]
+    cos_t = cos_t ++ [math.cos(angle)]
+    sin_t = sin_t ++ [math.sin(angle)]
+    i = i + 1
+  }
+  var out: List[Float] = []
+  var h = 0
+  while h < num_heads {
+    let base = h * head_dim
+    var lo: List[Float] = []
+    var hi: List[Float] = []
+    var j = 0
+    while j < half {
+      let x0 = vec[base + j]
+      let x1 = vec[base + half + j]
+      let c = cos_t[j]
+      let s = sin_t[j]
+      lo = lo ++ [x0 * c - x1 * s]
+      hi = hi ++ [x1 * c + x0 * s]
+      j = j + 1
+    }
+    for v in lo { out = out ++ [v] }
+    for v in hi { out = out ++ [v] }
+    h = h + 1
+  }
+  out
+}
+
+fn vec_add(a: List[Float], b: List[Float]) -> List[Float] = {
+  let n = len(a)
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    out = out ++ [a[i] + b[i]]
+    i = i + 1
+  }
+  out
+}
+
+fn swiglu(gate: List[Float], up: List[Float]) -> List[Float] = {
+  let n = len(gate)
+  var out: List[Float] = []
+  var i = 0
+  while i < n {
+    let g = gate[i]
+    let silu = g / (1.0 + math.exp(-g))
+    out = out ++ [silu * up[i]]
+    i = i + 1
+  }
+  out
+}
+
+fn forward_one_token(
+  weights: ModelWeights,
+  cache: ForwardCache,
+  token_id: Int
+) -> (List[List[Float]], List[Float], ForwardCache) = {
+  let cfg = weights.config
+  let h_dim = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let k_dim = kv_dim(cfg)
+  let hd = cfg.head_dim
+  let group = gqa_group_size(cfg)
+  let attn_scale = 1.0 / math.sqrt(to_float(hd))
+  let pos = cache.seq_len
+
+  var hidden: List[Float] = []
+  let emb_base = token_id * h_dim
+  var ei = 0
+  while ei < h_dim {
+    hidden = hidden ++ [weights.embed_tokens[emb_base + ei]]
+    ei = ei + 1
+  }
+
+  var next_layers: List[LayerKv] = []
+  var layer_hiddens: List[List[Float]] = []
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let lw = weights.layers[l]
+    let prev_kv = cache.layers[l]
+
+    let norm1 = rms_norm(hidden, lw.input_norm, cfg.rms_norm_eps)
+    let q_raw = linear(norm1, lw.q_weight, q_dim, h_dim, lw.q_bias)
+    let k_raw = linear(norm1, lw.k_weight, k_dim, h_dim, lw.k_bias)
+    let v_vec = linear(norm1, lw.v_weight, k_dim, h_dim, lw.v_bias)
+
+    let q_rot = apply_rope_heads(q_raw, cfg.num_attention_heads, hd, weights.inv_freq, pos)
+    let k_rot = apply_rope_heads(k_raw, cfg.num_key_value_heads, hd, weights.inv_freq, pos)
+
+    let new_k_list = prev_kv.k ++ [k_rot]
+    let new_v_list = prev_kv.v ++ [v_vec]
+    let total_t = len(new_k_list)
+
+    var attn_concat: List[Float] = []
+    var qh = 0
+    while qh < cfg.num_attention_heads {
+      let kv_h = qh / group
+      let q_off = qh * hd
+      let kv_off = kv_h * hd
+
+      var scores: List[Float] = []
+      var max_score = -float.INFINITY
+      var t = 0
+      while t < total_t {
+        let kt = new_k_list[t]
+        var dot = 0.0
+        var d = 0
+        while d < hd {
+          dot = dot + q_rot[q_off + d] * kt[kv_off + d]
+          d = d + 1
+        }
+        let sc = dot * attn_scale
+        if sc > max_score { max_score = sc }
+        scores = scores ++ [sc]
+        t = t + 1
+      }
+
+      var probs: List[Float] = []
+      var sum_p = 0.0
+      var t2 = 0
+      while t2 < total_t {
+        let e = math.exp(scores[t2] - max_score)
+        probs = probs ++ [e]
+        sum_p = sum_p + e
+        t2 = t2 + 1
+      }
+      let inv_sum = 1.0 / sum_p
+
+      var d2 = 0
+      while d2 < hd {
+        var acc = 0.0
+        var t3 = 0
+        while t3 < total_t {
+          let vt = new_v_list[t3]
+          acc = acc + (probs[t3] * inv_sum) * vt[kv_off + d2]
+          t3 = t3 + 1
+        }
+        attn_concat = attn_concat ++ [acc]
+        d2 = d2 + 1
+      }
+      qh = qh + 1
+    }
+
+    let attn_out = linear(attn_concat, lw.o_weight, h_dim, q_dim, None)
+    let h_mid = vec_add(hidden, attn_out)
+
+    let norm2 = rms_norm(h_mid, lw.post_norm, cfg.rms_norm_eps)
+    let gate = linear(norm2, lw.gate_weight, cfg.intermediate_size, h_dim, None)
+    let up = linear(norm2, lw.up_weight, cfg.intermediate_size, h_dim, None)
+    let act = swiglu(gate, up)
+    let down = linear(act, lw.down_weight, h_dim, cfg.intermediate_size, None)
+    hidden = vec_add(h_mid, down)
+
+    layer_hiddens = layer_hiddens ++ [hidden]
+    next_layers = next_layers ++ [LayerKv { k = new_k_list, v = new_v_list }]
+    l = l + 1
+  }
+
+  let next_cache = ForwardCache { seq_len = pos + 1, layers = next_layers }
+  (layer_hiddens, hidden, next_cache)
+}
+
+## Run causal Transformer forward pass for `tokens` starting from `cache`.
+## Processes every token through all decoder layers (updating KV cache) and
+## returns per-layer hidden states, final normalized hidden state, and logits
+## for the last token in `tokens`.
+pub fn forward_tokens(
+  weights: ModelWeights,
+  cache: ForwardCache,
+  tokens: List[Int]
+) -> Result[ForwardOutput, ForwardError] = {
+  let cfg = weights.config
+  if len(tokens) == 0 {
+    return Err(mk_err(EmptyTokens, "forward_tokens requires at least one token"))
+  }
+  if len(cache.layers) != cfg.num_hidden_layers {
+    return Err(mk_err(
+      CacheLayerMismatch(cfg.num_hidden_layers, len(cache.layers)),
+      "cache has ${len(cache.layers)} layer(s), expected ${cfg.num_hidden_layers}"
+    ))
+  }
+  let end_pos = cache.seq_len + len(tokens)
+  if end_pos > cfg.max_position_embeddings {
+    return Err(mk_err(
+      ContextLengthExceeded(end_pos, cfg.max_position_embeddings),
+      "sequence length ${end_pos} exceeds max_position_embeddings ${cfg.max_position_embeddings}"
+    ))
+  }
+  for tok in tokens {
+    if tok < 0 || tok >= cfg.vocab_size {
+      return Err(mk_err(
+        TokenOutOfRange(tok, cfg.vocab_size),
+        "token id ${tok} out of vocab range [0, ${cfg.vocab_size})"
+      ))
+    }
+  }
+
+  var cur_cache = cache
+  var last_layers: List[List[Float]] = []
+  var last_hidden: List[Float] = []
+  for tok in tokens {
+    let (lh, hid, nc) = forward_one_token(weights, cur_cache, tok)
+    last_layers = lh
+    last_hidden = hid
+    cur_cache = nc
+  }
+  let final_h = rms_norm(last_hidden, weights.final_norm, cfg.rms_norm_eps)
+  let logits = linear(final_h, weights.lm_head, cfg.vocab_size, cfg.hidden_size, None)
+  Ok(ForwardOutput {
+    logits = logits,
+    layer_hiddens = last_layers,
+    final_hidden = final_h,
+    cache = cur_cache,
+  })
+}
+
+## Convenience wrapper executing a single incremental decode step for `token_id`.
+pub fn forward_step(
+  weights: ModelWeights,
+  cache: ForwardCache,
+  token_id: Int
+) -> Result[ForwardOutput, ForwardError] =
+  forward_tokens(weights, cache, [token_id])
+
+fn synth_bf16_bytes(n: Int, seed: Int) -> Bytes = {
+  var u16s: List[Int] = []
+  var s = seed
+  var i = 0
+  while i < n {
+    s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+    let sign = if (s & 1) == 0 { 0 } else { 0x8000 }
+    # Small bounded bf16 magnitudes around 2^-4 .. 2^-2 so activations stay well-scaled
+    let exp = 122 + ((s >>> 1) % 4)
+    let mant = (s >>> 4) & 0x7F
+    u16s = u16s ++ [sign | (exp << 7) | mant]
+    i = i + 1
+  }
+  bytes.pack_ints(u16s, 2)
+}
+
+fn synth_ones_bf16(n: Int) -> Bytes = {
+  var u16s: List[Int] = []
+  var i = 0
+  while i < n {
+    u16s = u16s ++ [0x3F80]
+    i = i + 1
+  }
+  bytes.pack_ints(u16s, 2)
+}
+
+fn build_synth_model_bytes(cfg: ModelConfig) -> Bytes = {
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let k_dim = kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  var tensors: List[TensorData] = [
+    TensorData {
+      name = "model.embed_tokens.weight",
+      dtype = BF16,
+      shape = [cfg.vocab_size, h],
+      data = synth_bf16_bytes(cfg.vocab_size * h, 101),
+    }
+  ]
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let p = "model.layers.${l}."
+    let base = (l + 1) * 997
+    tensors = tensors ++ [TensorData { name = p ++ "input_layernorm.weight", dtype = BF16, shape = [h], data = synth_ones_bf16(h) }]
+    tensors = tensors ++ [TensorData { name = p ++ "self_attn.q_proj.weight", dtype = BF16, shape = [q_dim, h], data = synth_bf16_bytes(q_dim * h, base + 1) }]
+    tensors = tensors ++ [TensorData { name = p ++ "self_attn.k_proj.weight", dtype = BF16, shape = [k_dim, h], data = synth_bf16_bytes(k_dim * h, base + 2) }]
+    tensors = tensors ++ [TensorData { name = p ++ "self_attn.v_proj.weight", dtype = BF16, shape = [k_dim, h], data = synth_bf16_bytes(k_dim * h, base + 3) }]
+    if cfg.qkv_bias {
+      tensors = tensors ++ [TensorData { name = p ++ "self_attn.q_proj.bias", dtype = BF16, shape = [q_dim], data = synth_bf16_bytes(q_dim, base + 4) }]
+      tensors = tensors ++ [TensorData { name = p ++ "self_attn.k_proj.bias", dtype = BF16, shape = [k_dim], data = synth_bf16_bytes(k_dim, base + 5) }]
+      tensors = tensors ++ [TensorData { name = p ++ "self_attn.v_proj.bias", dtype = BF16, shape = [k_dim], data = synth_bf16_bytes(k_dim, base + 6) }]
+    }
+    tensors = tensors ++ [TensorData { name = p ++ "self_attn.o_proj.weight", dtype = BF16, shape = [h, q_dim], data = synth_bf16_bytes(h * q_dim, base + 7) }]
+    tensors = tensors ++ [TensorData { name = p ++ "post_attention_layernorm.weight", dtype = BF16, shape = [h], data = synth_ones_bf16(h) }]
+    tensors = tensors ++ [TensorData { name = p ++ "mlp.gate_proj.weight", dtype = BF16, shape = [ff, h], data = synth_bf16_bytes(ff * h, base + 8) }]
+    tensors = tensors ++ [TensorData { name = p ++ "mlp.up_proj.weight", dtype = BF16, shape = [ff, h], data = synth_bf16_bytes(ff * h, base + 9) }]
+    tensors = tensors ++ [TensorData { name = p ++ "mlp.down_proj.weight", dtype = BF16, shape = [h, ff], data = synth_bf16_bytes(h * ff, base + 10) }]
+    l = l + 1
+  }
+  tensors = tensors ++ [TensorData { name = "model.norm.weight", dtype = BF16, shape = [h], data = synth_ones_bf16(h) }]
+  if not cfg.tie_word_embeddings {
+    tensors = tensors ++ [TensorData { name = "lm_head.weight", dtype = BF16, shape = [cfg.vocab_size, h], data = synth_bf16_bytes(cfg.vocab_size * h, 777) }]
+  }
+  match encode(tensors, map.empty()) {
+    Ok(raw) -> raw
+    Err(e) -> panic(st_error_text(e))
+  }
+}
+
+test "bf16 and f16 bit decoders preserve exact values, signed zero, subnormals, and specials" {
+  assert bf16_bits_to_float(0x3F80) == 1.0
+  assert bf16_bits_to_float(0xBF80) == -1.0
+  assert bf16_bits_to_float(0x4040) == 3.0
+  assert f64_bits(bf16_bits_to_float(0x8000)) == (1 << 63)
+  assert bf16_bits_to_float(0x7F80) == float.INFINITY
+  assert float.is_nan(bf16_bits_to_float(0x7FC0))
+
+  assert f16_bits_to_float(0x3C00) == 1.0
+  assert f16_bits_to_float(0xBC00) == -1.0
+  assert f16_bits_to_float(0x4200) == 3.0
+  assert f16_bits_to_float(0x0001) == math.ldexp(1.0, -24)
+  assert f64_bits(f16_bits_to_float(0x8000)) == (1 << 63)
+  assert f16_bits_to_float(0x7C00) == float.INFINITY
+  assert float.is_nan(f16_bits_to_float(0x7E00))
+}
+
+test "forward prefill + incremental KV-cache decode matches full recompute bit-for-bit on 7:1 and 3:1 GQA" {
+  # 7:1 non-power-of-two GQA Qwen2 (hq=7, hkv=1, head_dim=4, hidden=28, tied lm_head, qkv_bias)
+  let qwen_cfg = match parse_config(
+    "{\"model_type\":\"qwen2\",\"hidden_size\":28,\"intermediate_size\":40,\"max_position_embeddings\":32,\"num_attention_heads\":7,\"num_key_value_heads\":1,\"num_hidden_layers\":2,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true,\"vocab_size\":24}"
+  ) {
+    Ok(c) -> c
+    Err(e) -> panic(e.message)
+  }
+  let qwen_w = match load_weights_from_bytes(qwen_cfg, build_synth_model_bytes(qwen_cfg)) {
+    Ok(w) -> w
+    Err(e) -> panic(error_text(e))
+  }
+  let seq = [3, 11, 5, 19, 2, 17, 8]
+  let full_out = match forward_tokens(qwen_w, empty_cache(qwen_cfg), seq) {
+    Ok(o) -> o
+    Err(e) -> panic(error_text(e))
+  }
+  # Prefill 3 tokens, then decode 4 tokens one by one
+  let pf = match forward_tokens(qwen_w, empty_cache(qwen_cfg), [3, 11, 5]) {
+    Ok(o) -> o
+    Err(e) -> panic(error_text(e))
+  }
+  var cur_cache = pf.cache
+  var step_out = pf
+  for tok in [19, 2, 17, 8] {
+    step_out = match forward_step(qwen_w, cur_cache, tok) {
+      Ok(o) -> o
+      Err(e) -> panic(error_text(e))
+    }
+    cur_cache = step_out.cache
+  }
+  assert cur_cache.seq_len == 7
+  assert len(step_out.layer_hiddens) == 2
+  assert step_out.layer_hiddens == full_out.layer_hiddens
+  assert step_out.final_hidden == full_out.final_hidden
+  assert step_out.logits == full_out.logits
+
+  # 3:1 non-power-of-two GQA Llama-3 with rope_scaling and untied lm_head
+  let llama_cfg = match parse_config(
+    "{\"model_type\":\"llama\",\"hidden_size\":24,\"intermediate_size\":36,\"max_position_embeddings\":32,\"num_attention_heads\":6,\"num_key_value_heads\":2,\"num_hidden_layers\":2,\"rms_norm_eps\":1e-5,\"rope_theta\":500000.0,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,\"low_freq_factor\":1.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":16},\"tie_word_embeddings\":false,\"vocab_size\":20}"
+  ) {
+    Ok(c) -> c
+    Err(e) -> panic(e.message)
+  }
+  let llama_w = match load_weights_from_bytes(llama_cfg, build_synth_model_bytes(llama_cfg)) {
+    Ok(w) -> w
+    Err(e) -> panic(error_text(e))
+  }
+  let l_full = match forward_tokens(llama_w, empty_cache(llama_cfg), [1, 4, 9, 12, 6]) {
+    Ok(o) -> o
+    Err(e) -> panic(error_text(e))
+  }
+  let l_pf = match forward_tokens(llama_w, empty_cache(llama_cfg), [1, 4]) {
+    Ok(o) -> o
+    Err(e) -> panic(error_text(e))
+  }
+  var l_cache = l_pf.cache
+  var l_step = l_pf
+  for tok in [9, 12, 6] {
+    l_step = match forward_step(llama_w, l_cache, tok) {
+      Ok(o) -> o
+      Err(e) -> panic(error_text(e))
+    }
+    l_cache = l_step.cache
+  }
+  assert l_step.logits == l_full.logits
+  assert l_step.layer_hiddens == l_full.layer_hiddens
+
+  # Fail-closed boundary checks
+  match forward_tokens(qwen_w, empty_cache(qwen_cfg), []) {
+    Err(ForwardError { kind = EmptyTokens, ..}) -> ()
+    _ -> { assert false }
+  }
+  match forward_tokens(qwen_w, empty_cache(qwen_cfg), [24]) {
+    Err(ForwardError { kind = TokenOutOfRange(24, 24), ..}) -> ()
+    _ -> { assert false }
+  }
+  match forward_tokens(qwen_w, empty_cache(qwen_cfg), [-1]) {
+    Err(ForwardError { kind = TokenOutOfRange(-1, 24), ..}) -> ()
+    _ -> { assert false }
+  }
+}
+
+test "streaming load_config + open_file + load_weights over in-memory Fs matches in-memory forward" {
+  let cfg_str = "{\"model_type\":\"qwen2\",\"hidden_size\":14,\"intermediate_size\":20,\"max_position_embeddings\":16,\"num_attention_heads\":7,\"num_key_value_heads\":1,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true,\"vocab_size\":12}"
+  let cfg_mem = match parse_config(cfg_str) {
+    Ok(c) -> c
+    Err(e) -> panic(e.message)
+  }
+  let raw_model = build_synth_model_bytes(cfg_mem)
+  let mem_w = match load_weights_from_bytes(cfg_mem, raw_model) {
+    Ok(w) -> w
+    Err(e) -> panic(error_text(e))
+  }
+  let mem_out = match forward_tokens(mem_w, empty_cache(cfg_mem), [0, 5, 3]) {
+    Ok(o) -> o
+    Err(e) -> panic(error_text(e))
+  }
+
+  let fs_err = (msg: String) => ForeignError { kind = "memfs.error", message = msg, cause = None }
+  let fs_out = {
+    with handle Fs {
+      fs_is_dir(_p) => false
+      fs_exists(p) => p == "config.json" || p == "model.safetensors"
+      fs_is_symlink(_p) => false
+      fs_mkdirs(_p) => Ok(())
+      fs_read_file(p) =>
+        if p == "config.json" {
+          Ok(cfg_str)
+        } else {
+          Err(fs_err("missing: " ++ p))
+        }
+      fs_write_file(_p, _c) => Err(fs_err("ro"))
+      fs_read_bytes(_p) => Err(fs_err("streaming must not read whole file"))
+      fs_write_bytes(_p, _c) => Err(fs_err("ro"))
+      fs_delete(_p) => Ok(false)
+      fs_rename(_s, _d) => Err(fs_err("ro"))
+      fs_temp_dir(_p, _pre) => Err(fs_err("ro"))
+      fs_temp_file(_p, _pre) => Err(fs_err("ro"))
+      fs_copy_permissions(_s, _d) => Ok(())
+      fs_list_names(_p) => Ok([])
+      fs_real_path(p) => Ok(p)
+      fs_append_bytes(_p, _c) => Err(fs_err("ro"))
+      fs_read_range(p, offset, length) =>
+        if p == "model.safetensors" {
+          let end = if offset + length > len(raw_model) { len(raw_model) } else { offset + length }
+          Ok(bytes.slice(raw_model, offset, end))
+        } else {
+          Err(fs_err("missing: " ++ p))
+        }
+      fs_size(p) =>
+        if p == "model.safetensors" {
+          Ok(len(raw_model))
+        } else {
+          Err(fs_err("missing: " ++ p))
+        }
+      fs_disk_total(_p) => Ok(0)
+      fs_disk_free(_p) => Ok(0)
+    }
+    let cfg = match load_config("config.json") {
+      Ok(c) -> c
+      Err(e) -> panic(e.message)
+    }
+    let sf = match open_file("model.safetensors") {
+      Ok(f) -> f
+      Err(e) -> panic(st_error_text(e))
+    }
+    let w = match load_weights(cfg, sf) {
+      Ok(mw) -> mw
+      Err(e) -> panic(error_text(e))
+    }
+    match forward_tokens(w, empty_cache(cfg), [0, 5, 3]) {
+      Ok(o) -> o
+      Err(e) -> panic(error_text(e))
+    }
+  }
+  assert fs_out.logits == mem_out.logits
+  assert fs_out.layer_hiddens == mem_out.layer_hiddens
+}

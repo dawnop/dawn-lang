@@ -1,0 +1,312 @@
+# Safetensors checkpoint contract validator and byte-budget planner.
+#
+# Given a validated `ModelConfig` and an opened `safetensors.SafeFile` (or
+# in-memory `SafeHeader`), this module checks every required tensor name, exact
+# shape, and floating-point storage dtype (`BF16`, `F16`, `F32`) in one pass
+# before any weight bytes are read from disk. The resulting `WeightPlan` carries
+# absolute file offsets and byte lengths for every tensor plus the non-duplicated
+# total byte budget, ready to feed streaming host or GPU uploaders.
+
+use std/bytes
+use std/map
+use safetensors/dtype.{Dtype, BF16, F16, F32, I64, dtype_byte_size, dtype_to_wire}
+use safetensors/format.{HEADER_SIZE_BYTES, SafeHeader, TensorData, tensor_byte_len, encode, parse_bytes}
+use safetensors/safetensors.{SafeFile, data_offset}
+use config.{ModelConfig, parse_config, kv_dim}
+
+## Expected name and exact shape of one checkpoint weight tensor.
+pub type TensorSpec = {
+  name: String,
+  shape: List[Int],
+} derive Show
+
+## Validated checkpoint weight entry with absolute file byte range.
+pub type WeightEntry = {
+  name: String,
+  shape: List[Int],
+  dtype: Dtype,
+  file_offset: Int,
+  byte_len: Int,
+} derive Show
+
+## Complete validated weight layout and non-duplicated byte budget.
+pub type WeightPlan = {
+  entries: List[WeightEntry],
+  by_name: Map[String, WeightEntry],
+  total_bytes: Int,
+  lm_head_tensor: String,
+  tied_lm_head: Bool,
+}
+
+## Structured error categories returned during weight contract validation.
+pub type WeightErrorKind =
+  | MissingTensor(name: String)
+  | ShapeMismatch(name: String, expected: List[Int], actual: List[Int])
+  | UnsupportedDtype(name: String, dtype: Dtype)
+  | ByteLengthMismatch(name: String, expected: Int, actual: Int)
+derive Show
+
+## Weight validation error carrying machine-readable kind and diagnostic text.
+pub type WeightError = {
+  kind: WeightErrorKind,
+  message: String,
+} derive Show
+
+## Render a human-readable one-line summary of a `WeightError`.
+pub fn error_text(e: WeightError) -> String = e.message
+
+fn mk_err(kind: WeightErrorKind, message: String) -> WeightError =
+  WeightError { kind = kind, message = message }
+
+## Whether `dt` is a supported floating-point weight storage dtype (`BF16`, `F16`, or `F32`).
+pub fn is_supported_weight_dtype(dt: Dtype) -> Bool =
+  match dt {
+    BF16 -> true
+    F16 -> true
+    F32 -> true
+    _ -> false
+  }
+
+fn shape_text(xs: List[Int]) -> String = {
+  var s = "["
+  var i = 0
+  for d in xs {
+    if i > 0 { s = s ++ ", " }
+    s = s ++ to_string(d)
+    i = i + 1
+  }
+  s ++ "]"
+}
+
+fn shape_elems(xs: List[Int]) -> Int = {
+  var prod = 1
+  for d in xs {
+    prod = prod * d
+  }
+  prod
+}
+
+## Produce the ordered list of all checkpoint tensors required by `cfg`.
+## When `cfg.tie_word_embeddings` is true, `lm_head.weight` is omitted because
+## the LM head shares `model.embed_tokens.weight`.
+pub fn expected_specs(cfg: ModelConfig) -> List[TensorSpec] = {
+  let h = cfg.hidden_size
+  let q_dim = cfg.num_attention_heads * cfg.head_dim
+  let k_dim = kv_dim(cfg)
+  let ff = cfg.intermediate_size
+  var out: List[TensorSpec] = [
+    TensorSpec { name = "model.embed_tokens.weight", shape = [cfg.vocab_size, h] }
+  ]
+  var l = 0
+  while l < cfg.num_hidden_layers {
+    let p = "model.layers.${l}."
+    out = out ++ [TensorSpec { name = p ++ "input_layernorm.weight", shape = [h] }]
+    out = out ++ [TensorSpec { name = p ++ "self_attn.q_proj.weight", shape = [q_dim, h] }]
+    out = out ++ [TensorSpec { name = p ++ "self_attn.k_proj.weight", shape = [k_dim, h] }]
+    out = out ++ [TensorSpec { name = p ++ "self_attn.v_proj.weight", shape = [k_dim, h] }]
+    if cfg.qkv_bias {
+      out = out ++ [TensorSpec { name = p ++ "self_attn.q_proj.bias", shape = [q_dim] }]
+      out = out ++ [TensorSpec { name = p ++ "self_attn.k_proj.bias", shape = [k_dim] }]
+      out = out ++ [TensorSpec { name = p ++ "self_attn.v_proj.bias", shape = [k_dim] }]
+    }
+    out = out ++ [TensorSpec { name = p ++ "self_attn.o_proj.weight", shape = [h, q_dim] }]
+    out = out ++ [TensorSpec { name = p ++ "post_attention_layernorm.weight", shape = [h] }]
+    out = out ++ [TensorSpec { name = p ++ "mlp.gate_proj.weight", shape = [ff, h] }]
+    out = out ++ [TensorSpec { name = p ++ "mlp.up_proj.weight", shape = [ff, h] }]
+    out = out ++ [TensorSpec { name = p ++ "mlp.down_proj.weight", shape = [h, ff] }]
+    l = l + 1
+  }
+  out = out ++ [TensorSpec { name = "model.norm.weight", shape = [h] }]
+  if not cfg.tie_word_embeddings {
+    out = out ++ [TensorSpec { name = "lm_head.weight", shape = [cfg.vocab_size, h] }]
+  }
+  out
+}
+
+## Validate every tensor required by `cfg` against a parsed `SafeHeader` whose
+## payload starts at `base_offset` bytes in the underlying stream or buffer.
+pub fn plan_weights_from_header(
+  cfg: ModelConfig,
+  header: SafeHeader,
+  base_offset: Int
+) -> Result[WeightPlan, WeightError] = {
+  let specs = expected_specs(cfg)
+  var entries: List[WeightEntry] = []
+  var by_name: Map[String, WeightEntry] = map.empty()
+  var total_bytes = 0
+  for spec in specs {
+    let info = match map.get(header.tensors, spec.name) {
+      Some(ti) -> ti
+      None -> {
+        return Err(mk_err(
+          MissingTensor(spec.name),
+          "checkpoint missing required tensor '${spec.name}'"
+        ))
+      }
+    }
+    if info.shape != spec.shape {
+      return Err(mk_err(
+        ShapeMismatch(spec.name, spec.shape, info.shape),
+        "tensor '${spec.name}' shape mismatch: expected ${shape_text(spec.shape)}, got ${shape_text(info.shape)}"
+      ))
+    }
+    if not is_supported_weight_dtype(info.dtype) {
+      return Err(mk_err(
+        UnsupportedDtype(spec.name, info.dtype),
+        "tensor '${spec.name}' has unsupported weight dtype ${dtype_to_wire(info.dtype)}"
+      ))
+    }
+    let expected_bytes = shape_elems(spec.shape) * dtype_byte_size(info.dtype)
+    let actual_bytes = tensor_byte_len(info)
+    if actual_bytes != expected_bytes {
+      return Err(mk_err(
+        ByteLengthMismatch(spec.name, expected_bytes, actual_bytes),
+        "tensor '${spec.name}' byte length mismatch: expected ${expected_bytes}, got ${actual_bytes}"
+      ))
+    }
+    let entry = WeightEntry {
+      name = spec.name,
+      shape = spec.shape,
+      dtype = info.dtype,
+      file_offset = base_offset + info.data_start,
+      byte_len = actual_bytes,
+    }
+    entries = entries ++ [entry]
+    by_name = map.insert(by_name, spec.name, entry)
+    total_bytes = total_bytes + actual_bytes
+  }
+  let lm_head_tensor = if cfg.tie_word_embeddings {
+    "model.embed_tokens.weight"
+  } else {
+    "lm_head.weight"
+  }
+  Ok(WeightPlan {
+    entries = entries,
+    by_name = by_name,
+    total_bytes = total_bytes,
+    lm_head_tensor = lm_head_tensor,
+    tied_lm_head = cfg.tie_word_embeddings,
+  })
+}
+
+## Validate every tensor required by `cfg` against an opened streaming `SafeFile`
+## without reading any tensor payloads from disk.
+pub fn plan_weights(cfg: ModelConfig, sf: SafeFile) -> Result[WeightPlan, WeightError] =
+  plan_weights_from_header(cfg, sf.header, data_offset(sf))
+
+fn zero_bytes(n: Int) -> Bytes = {
+  var b = bytes.buf()
+  var i = 0
+  while i < n {
+    b = bytes.put(b, 0)
+    i = i + 1
+  }
+  bytes.freeze(b)
+}
+
+fn build_dummy_checkpoint(cfg: ModelConfig, dt: Dtype) -> Bytes = {
+  let specs = expected_specs(cfg)
+  let elem_size = dtype_byte_size(dt)
+  var tensors: List[TensorData] = []
+  for spec in specs {
+    tensors = tensors ++ [TensorData {
+      name = spec.name,
+      dtype = dt,
+      shape = spec.shape,
+      data = zero_bytes(shape_elems(spec.shape) * elem_size),
+    }]
+  }
+  match encode(tensors, map.empty()) {
+    Ok(raw) -> raw
+    Err(e) -> panic(e.message)
+  }
+}
+
+test "plan_weights validates tied Qwen2 and untied Llama checkpoints and rejects mismatches" {
+  let qwen_cfg = match parse_config(
+    "{\"model_type\":\"qwen2\",\"hidden_size\":16,\"intermediate_size\":32,\"max_position_embeddings\":64,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"num_hidden_layers\":2,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true,\"vocab_size\":32}"
+  ) {
+    Ok(c) -> c
+    Err(e) -> panic(e.message)
+  }
+  let qwen_raw = build_dummy_checkpoint(qwen_cfg, BF16)
+  let qwen_view = match parse_bytes(qwen_raw) {
+    Ok(v) -> v
+    Err(e) -> panic(e.message)
+  }
+  let qwen_plan = match plan_weights_from_header(
+    qwen_cfg,
+    qwen_view.header,
+    HEADER_SIZE_BYTES + qwen_view.header.header_len
+  ) {
+    Ok(p) -> p
+    Err(e) -> panic(error_text(e))
+  }
+  # 1 embed + 2 layers * 12 tensors (with q/k/v bias) + 1 final norm = 26
+  assert len(qwen_plan.entries) == 26
+  assert qwen_plan.tied_lm_head
+  assert qwen_plan.lm_head_tensor == "model.embed_tokens.weight"
+  assert qwen_plan.total_bytes == len(qwen_raw) - HEADER_SIZE_BYTES - qwen_view.header.header_len
+
+  # Untied Llama requires lm_head.weight and no q/k/v bias
+  let llama_cfg = match parse_config(
+    "{\"model_type\":\"llama\",\"hidden_size\":16,\"intermediate_size\":32,\"max_position_embeddings\":64,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-5,\"tie_word_embeddings\":false,\"vocab_size\":32}"
+  ) {
+    Ok(c) -> c
+    Err(e) -> panic(e.message)
+  }
+  let llama_raw = build_dummy_checkpoint(llama_cfg, F32)
+  let llama_view = match parse_bytes(llama_raw) {
+    Ok(v) -> v
+    Err(e) -> panic(e.message)
+  }
+  let llama_plan = match plan_weights_from_header(
+    llama_cfg,
+    llama_view.header,
+    HEADER_SIZE_BYTES + llama_view.header.header_len
+  ) {
+    Ok(p) -> p
+    Err(e) -> panic(error_text(e))
+  }
+  # 1 embed + 1 layer * 9 tensors + 1 norm + 1 lm_head = 12
+  assert len(llama_plan.entries) == 12
+  assert not llama_plan.tied_lm_head
+  assert llama_plan.lm_head_tensor == "lm_head.weight"
+
+  # Negative control 1: Missing tensor (passing llama checkpoint to qwen_cfg misses q_proj.bias)
+  match plan_weights_from_header(qwen_cfg, llama_view.header, HEADER_SIZE_BYTES + llama_view.header.header_len) {
+    Err(WeightError { kind = MissingTensor("model.layers.0.self_attn.q_proj.bias"), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # Negative control 2: Unsupported dtype (I64)
+  let bad_dt_raw = build_dummy_checkpoint(llama_cfg, I64)
+  let bad_dt_view = match parse_bytes(bad_dt_raw) {
+    Ok(v) -> v
+    Err(e) -> panic(e.message)
+  }
+  match plan_weights_from_header(llama_cfg, bad_dt_view.header, HEADER_SIZE_BYTES + bad_dt_view.header.header_len) {
+    Err(WeightError { kind = UnsupportedDtype("model.embed_tokens.weight", I64), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # Negative control 3: Shape mismatch
+  let wrong_vocab_cfg = match parse_config(
+    "{\"model_type\":\"llama\",\"hidden_size\":16,\"intermediate_size\":32,\"max_position_embeddings\":64,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-5,\"tie_word_embeddings\":false,\"vocab_size\":64}"
+  ) {
+    Ok(c) -> c
+    Err(e) -> panic(e.message)
+  }
+  match plan_weights_from_header(wrong_vocab_cfg, llama_view.header, HEADER_SIZE_BYTES + llama_view.header.header_len) {
+    Err(WeightError { kind = ShapeMismatch("model.embed_tokens.weight", _, _), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # Negative control 4: Duplicate tensor key inside safetensors JSON header fails closed
+  let dup_hdr = bytes.utf8("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}")
+  let dup_raw = bytes.pack_ints([len(dup_hdr)], 8) ++ dup_hdr ++ zero_bytes(4)
+  match parse_bytes(dup_raw) {
+    Err(_) -> ()
+    Ok(_) -> { assert false }
+  }
+}
