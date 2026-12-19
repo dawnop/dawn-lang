@@ -8,10 +8,44 @@ cd "$root"
 source "$root/scripts/mutant-coverage/shard.sh"
 # shellcheck source=scripts/syntax-pool/pool.sh
 source "$root/scripts/syntax-pool/pool.sh"
-shard_parse "$@"
+
+dawnc="${DAWNC_BIN:-}"
+passthrough_args=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "syntax-pool: --dawnc requires a path" >&2; exit 2; }
+      dawnc="$2"
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "syntax-pool: --dawnc requires a path" >&2; exit 2; }
+      shift
+      ;;
+    *)
+      passthrough_args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -n "$dawnc" ]; then
+  if [ ! -f "$root/scripts/native_driver_contract.sh" ]; then
+    echo "syntax-pool: missing native_driver_contract.sh" >&2
+    exit 2
+  fi
+  # shellcheck source=scripts/native_driver_contract.sh
+  source "$root/scripts/native_driver_contract.sh"
+  dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+  unset DAWN_SEED_CHAIN DAWN_SEED
+  export DAWNC_BIN="$dawnc"
+fi
+
+shard_parse "${passthrough_args[@]}"
 if [ "$shard_total" != 4 ] || [ -n "$shard_plan" ] || [ "${#shard_rest[@]}" -ne 2 ] ||
     [ "${shard_rest[0]:-}" != --plan-id ] || [[ ! "${shard_rest[1]:-}" =~ ^[0-9a-f]{64}$ ]]; then
-  echo 'usage: syntax-pool/run.sh --shard I/4 --plan-id SHA256' >&2
+  echo 'usage: syntax-pool/run.sh [--dawnc PATH] --shard I/4 --plan-id SHA256' >&2
   exit 2
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/syntax-pool.XXXXXX")
@@ -32,9 +66,21 @@ trap 'syntax_pool_signal 143' TERM
 syntax_pool_prepare "$work" "${shard_rest[1]}"
 
 # Warm the host launcher once and share the resolved JDK + verified embedded
-# std state across all child harnesses (skipped in plan_test.py's mock tree,
-# which intentionally omits bin/dawn).
-if [ -z "${DAWN_BIN:-}" ] && [ -x "$root/bin/dawn" ]; then
+# std state across all child harnesses (skipped in native --dawnc mode and in
+# plan_test.py's mock tree, which intentionally omits bin/dawn).
+if [ -n "$dawnc" ]; then
+  cc_bin="${CC:-cc}"
+  shared_cc_cache="${SYNTAX_POOL_OBJ_CACHE:-${DAWN_MUTANT_CC_CACHE:-$work/mutant-cc-cache}}"
+  mkdir -p "$shared_cc_cache"
+  export SYNTAX_POOL_OBJ_CACHE="$shared_cc_cache"
+  export DAWN_MUTANT_CC_CACHE="$shared_cc_cache"
+  rt_obj_o0="$work/dawn_rt_o0.o"
+  rt_obj_o2="$work/dawn_rt_o2.o"
+  CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+    --opt O0 --runtime "$root/runtime/c" --compile-rt-obj "$rt_obj_o0"
+  CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+    --opt O2 --runtime "$root/runtime/c" --compile-rt-obj "$rt_obj_o2"
+elif [ -z "${DAWN_BIN:-}" ] && [ -x "$root/bin/dawn" ]; then
   DAWN_SEED_CHAIN=jar "$root/bin/dawn" --version > /dev/null
   DAWN_SYNTAX_POOL_JAVA="$(DAWN_SEED_CHAIN=jar DAWN_LAUNCHER_PRINT_JAVA=1 "$root/bin/dawn")"
   export DAWN_SYNTAX_POOL_JAVA
@@ -84,9 +130,27 @@ if [ "$shard_index" -le 3 ]; then
     (
       set +e
       case "$h" in
-        syntax-small-contract) "$root/scripts/syntax-small-contract/run.sh" --fixtures-only ;;
-        pattern-or-contract) "$root/scripts/pattern-or-contract/run.sh" --fixtures-only ;;
-        for-pattern-contract) "$root/scripts/for-pattern-contract/run.sh" --fixtures-only ;;
+        syntax-small-contract)
+          if [ -n "$dawnc" ]; then
+            "$root/scripts/syntax-small-contract/run.sh" --dawnc "$dawnc" --fixtures-only
+          else
+            "$root/scripts/syntax-small-contract/run.sh" --fixtures-only
+          fi
+          ;;
+        pattern-or-contract)
+          if [ -n "$dawnc" ]; then
+            "$root/scripts/pattern-or-contract/run.sh" --dawnc "$dawnc" --fixtures-only
+          else
+            "$root/scripts/pattern-or-contract/run.sh" --fixtures-only
+          fi
+          ;;
+        for-pattern-contract)
+          if [ -n "$dawnc" ]; then
+            "$root/scripts/for-pattern-contract/run.sh" --dawnc "$dawnc" --fixtures-only
+          else
+            "$root/scripts/for-pattern-contract/run.sh" --fixtures-only
+          fi
+          ;;
       esac > "$work/pub-$h.out" 2> "$work/pub-$h.err"
       printf '%s\n' "$?" > "$work/pub-$h.rc"
     ) &
@@ -109,9 +173,30 @@ if [ "$shard_index" -le 3 ]; then
 fi
 syntax_pool_case() {
   case "$1" in
-    syntax-small-contract) "$root/scripts/syntax-small-contract/run.sh" --case-only "$2" ;;
-    pattern-or-contract) "$root/scripts/pattern-or-contract/run.sh" --case-only "$2" ;;
-    for-pattern-contract) "$root/scripts/for-pattern-contract/run.sh" --case-only "$2" ;;
+    syntax-small-contract)
+      if [ -n "$dawnc" ]; then
+        DAWN_MUTANT_RT_OBJ="$rt_obj_o0" DAWN_SYNTAX_SMALL_JOBS=1 \
+          "$root/scripts/syntax-small-contract/run.sh" --dawnc "$dawnc" --case-only "$2"
+      else
+        "$root/scripts/syntax-small-contract/run.sh" --case-only "$2"
+      fi
+      ;;
+    pattern-or-contract)
+      if [ -n "$dawnc" ]; then
+        DAWN_MUTANT_RT_OBJ="$rt_obj_o2" DAWN_PATTERN_OR_JOBS=1 \
+          "$root/scripts/pattern-or-contract/run.sh" --dawnc "$dawnc" --case-only "$2"
+      else
+        "$root/scripts/pattern-or-contract/run.sh" --case-only "$2"
+      fi
+      ;;
+    for-pattern-contract)
+      if [ -n "$dawnc" ]; then
+        DAWN_MUTANT_RT_OBJ="$rt_obj_o2" DAWN_FOR_PATTERN_JOBS=1 \
+          "$root/scripts/for-pattern-contract/run.sh" --dawnc "$dawnc" --case-only "$2"
+      else
+        "$root/scripts/for-pattern-contract/run.sh" --case-only "$2"
+      fi
+      ;;
     *) echo 'FAIL: unknown complete syntax oracle' >&2; return 2 ;;
   esac
 }
