@@ -24,9 +24,10 @@ use check/types.{ty_adt, ty_fn, signature_scope_inert, ty_scope_refs, eff_scopes
   hard_reserved_builtin_type_name, peel_opaque,
   prelude_trait_ids, fn_max_params, ctl_max_op_params,
   prelude_trait_names, is_prelude_trait_name, OPTION_ID, RESULT_ID, FOREIGN_ERROR_ID,
+  HNIL_ID, HCONS_ID, PRODUCT_ID, product_repr_ty,
   ORD_ID, EQ_ID, HASH_ID, SHOW_ID, opaque_inherits, eq_scalars, hash_scalars, ord_scalars, Head, head_of, impl_at,
   derivable_traits, derivable_named, derivable_names, adt_derives,
-  has_impl_at, insert_impl, type_args_of, sub_goals, buffer_reach
+  has_impl_at, insert_impl, type_args_of, sub_goals, buffer_reach, ty_any_child
 }
 use check/capture
 use check/data_capture
@@ -517,7 +518,7 @@ pub(pkg) fn seed_prelude(cx: Cx) -> Cx = {
   # Option/Result/ForeignError and their constructors
   var abn = cx1.adts_by_name
   var cbn = cx1.ctors_by_name
-  for aid in [OPTION_ID, RESULT_ID, FOREIGN_ERROR_ID] {
+  for aid in [OPTION_ID, RESULT_ID, FOREIGN_ERROR_ID, HNIL_ID, HCONS_ID] {
     let a = adt_of(cx1.adts, aid)
     abn = map.insert(abn, a.name, aid)
     var i = 0
@@ -634,7 +635,7 @@ fn not_derivable_hint(name: String) -> String = {
 }
 
 test "the derive table is the one list and the diagnostic reads it" {
-  assert derivable_names() == "Ord, Show"
+  assert derivable_names() == "Ord, Show, Product"
   for dv in derivable_traits() {
     assert derivable_named(dv.name) == Some(dv)
   }
@@ -733,7 +734,8 @@ pub(pkg) fn pass_type_shells(cx: Cx, m: Module) -> (Cx, List[Option[Shell]]) = {
       continue
     }
     if map.has(cx1.adts_by_name, d.name) || map.has(cx1.aliases, d.name) {
-      let msg = if d.name == "Option" || d.name == "Result" || d.name == "ForeignError" {
+      let msg = if d.name == "Option" || d.name == "Result" || d.name == "ForeignError" ||
+        d.name == "HNil" || d.name == "HCons" {
         "`" ++ d.name ++ "` is a prelude type and cannot be redefined"
       } else {
         "type `" ++ d.name ++ "` is defined twice"
@@ -817,7 +819,15 @@ pub(pkg) fn pass_type_shells(cx: Cx, m: Module) -> (Cx, List[Option[Shell]]) = {
     var derives: List[Int] = []
     for b in d.derives {
       match derivable_named(b.name) {
-        Some(dv) -> if not list.contains(derives, dv.trait_id) { derives = derives ++ [dv.trait_id] }
+        Some(dv) ->
+          if dv.trait_id == PRODUCT_ID && not d.is_record {
+            cx1 = cerr_h(cx1, "cannot derive Product for `" ++ d.name ++
+                "`: Product can only be derived for record types", b.lo, b.hi,
+              "Product converts a record's named fields to and from an HCons/HNil product list; " ++
+                "enums have multiple constructors")
+          } else if not list.contains(derives, dv.trait_id) {
+            derives = derives ++ [dv.trait_id]
+          }
         None -> {
           cx1 = cerr_h(cx1, "`" ++ b.name ++ "` is not a derivable trait", b.lo, b.hi,
             not_derivable_hint(b.name))
@@ -2008,7 +2018,7 @@ pub(pkg) fn pass_register_impls(
     if tid == EQ_ID || tid == HASH_ID {
       eq_hash_impls = eq_hash_impls ++ [(tid, subject, d.tlo, d.thi)]
     }
-    let (bindings_cx, assoc_bindings, eff_bindings) = impl_member_bindings(cx1, d, applied, subject)
+    let (bindings_cx, assoc_bindings, eff_bindings) = impl_member_bindings(cx1, d, applied, subject, itvars)
     cx1 = bindings_cx
     if capture_contract {
       cx1 = check_impl_dependencies(cx1, app, iconstraints, assoc_bindings, eff_bindings, d.tlo, d.thi)
@@ -2086,18 +2096,27 @@ fn register_derived_impls(start: Cx, m: Module, shells: List[Option[Shell]]) -> 
           dhi = b.hi
         }
       }
+      let subj = ty_adt(sh.adt, info.tparams, capture.empty_arguments())
       let ii = ImplI { trait_args = [], scope_params = capture.empty_params(),
         trait_id = tid,
-        subject = ty_adt(sh.adt, info.tparams, capture.empty_arguments()),
+        subject = subj,
         tparams = info.tparams,
-        constraints = derive_constraints(info.tparams, tid),
+        constraints = if tid == PRODUCT_ID {
+          map(info.tparams, _tp => [])
+        } else {
+          derive_constraints(info.tparams, tid)
+        },
         lo = dlo,
         hi = dhi,
         derived = true,
         owner = cx1.owner_class,
         src_path = cx1.src_path,
         provided = [],
-        assoc_bindings = [],
+        assoc_bindings = if tid == PRODUCT_ID {
+          [("Repr", product_repr_ty(cx1.adts, subj))]
+        } else {
+          []
+        },
         eff_bindings = []
       }
       cx1 = Cx {
@@ -2177,16 +2196,39 @@ fn check_impl_dependencies(cx: Cx, app: capture.TraitApplication,
 ## (#241). Both halves read the impl, the trait and the resolved subject and
 ## produce only the two binding lists (and diagnostics), which the method
 ## signatures below are then reduced through.
+## Does every `TyAssoc` anywhere in `t` project directly from one of the impl's
+## own type parameters? Because Dawn impl subjects must be a type constructor
+## applied to distinct type variables, every impl type parameter is a strict
+## proper subterm of the subject, guaranteeing eager reduction terminates.
+fn assoc_rhs_projections_ok(t: Ty, impl_tvids: List[Int]) -> Bool =
+  match t {
+    TyAssoc(subj, _, _, _) ->
+      match subj {
+        TyVar(_, vid) -> list.contains(impl_tvids, vid)
+        _ -> false
+      }
+    _ -> not ty_any_child(t, c => not assoc_rhs_projections_ok(c, impl_tvids))
+  }
+
 fn impl_member_bindings(
   start: Cx,
   d: ImplView,
   tr: TraitI,
-  subject: Ty
+  subject: Ty,
+  itvars: List[Ty]
 ) -> (Cx, List[(String, Ty)], List[(String, Eff)]) !io = {
   var cx1 = start
+  var impl_tvids: List[Int] = []
+  for tv in itvars {
+    match tv {
+      TyVar(_, vid) -> { impl_tvids = impl_tvids ++ [vid] }
+      _ -> ()
+    }
+  }
   # `type Item = X` bindings: each associated type the trait declares,
-  # exactly once. The RHS resolves in the impl's own tparam scope and may
-  # not itself be a projection (assoc-types-design.md D4/D6).
+  # exactly once. The RHS resolves in the impl's own tparam scope; projections
+  # are allowed when every projection subject is one of the impl's own type
+  # parameters (strictly smaller than the impl head, docs/derive-product-design.md).
   var assoc_bindings: List[(String, Ty)] = []
   var bound_ns: List[String] = []
   for ab in d.assoc {
@@ -2216,13 +2258,10 @@ fn impl_member_bindings(
     if not data_capture.permits(cx1.adts, cx1.current_capture_params, bt, upper) {
       cx1 = cerr(cx1, "associated type `" ++ ab.name ++ "` exceeds its capture upper bound " ++ capture.show(upper), ab.nlo, ab.nhi)
     }
-    match bt {
-      TyAssoc(_, _, _, _) -> {
-        cx1 = cerr_h(cx1, "an associated type binding cannot be a projection", ab.nlo, ab.nhi,
-          "bind `" ++ ab.name ++ "` to a concrete type or an impl parameter")
-      }
-      _ -> { assoc_bindings = assoc_bindings ++ [(ab.name, bt)] }
+    if not assoc_rhs_projections_ok(bt, impl_tvids) {
+      panic("impl_member_bindings: associated type projection escaped impl type parameter scope")
     }
+    assoc_bindings = assoc_bindings ++ [(ab.name, bt)]
   }
   for an in tr.assoc {
     if not list.contains(bound_ns, an) {
@@ -2584,6 +2623,15 @@ fn check_derived_fields(cx: Cx, m: Module, shells: List[Option[Shell]]) -> Cx = 
           dlo = b.lo
           dhi = b.hi
         }
+      }
+      if tid == PRODUCT_ID {
+        let has_scope_binder = len(info.scope_params.scopes) > 0 || len(info.scope_params.captures) > 0
+        if has_scope_binder || not data_capture.permits(cx1.adts, capture.empty_params(), subject, []) {
+          cx1 = cerr_h(cx1, "cannot derive Product for `" ++ info.name ++
+              "`: record fields must not capture local scopes", dlo, dhi,
+            "Product is a closed trait; remove scoped fields or omit `derive Product`")
+        }
+        continue
       }
       for ci in info.ctors {
         for f in ci.fields {

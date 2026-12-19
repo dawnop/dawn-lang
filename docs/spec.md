@@ -853,16 +853,20 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   `FromInt`/`FromFloat`（再下一条），以及背后是 staged `for` 的 `StagedIter`/`StagedVar`
   （再下一条）、背后是 staged `if` 的 `StagedCond`/`StagedResult`，以及七个按位与移位 trait。
   标量的 impl 随语言提供；
-  `derive Ord` / `derive Show` 铸的是普通 impl，泛型类型上铸的是条件 impl；
+  `derive Ord` / `derive Show` / `derive Product` 铸的是普通 impl，泛型类型上铸的是条件 impl（其中 `derive Product` 仅适用于记录且不要求字段实现 `Product`）；
   `Display` 不可 derive（理由见下面 `Display` 那条）。
   元组没有 head，写不出 impl，前四者对元组由编译器按结构合成。
-- **`derive` 是一张封闭表**：可 derive 的只有 `Ord` 与 `Show` 两项，表在编译器里只写一处
+- **`derive` 是一张封闭表**：可 derive 的只有 `Ord`、`Show` 与 `Product` 三项，表在编译器里只写一处
   （`types.derivable_traits`），`derive` 列表里任何别的名字都是编译错误，诊断列出表内各项。
   `Eq`/`Hash` 不在表里，因为它们**不需要请求**：每个类型都有结构化的 `Eq`/`Hash`（§4.3、
   下面 `Eq`/`Hash` 那条），写 impl 是覆盖（Go 的结构体 `==` 同此）；`Show` 需要请求，
   因为渲染把表示印出来，是一个呈现决定，相等与哈希不是（opaque 类型同理，§2.7）。
+  `Product` 为记录合成异构积链表同构（见下面 `Product` 那条），仅接受记录类型，在 enum 上派生是编译错误。
   用户 trait 不能 derive：derive 要编译器知道该 trait 的结构规则，Dawn 没有让库陈述它的
   编译期元编程（Haskell 2010 的 deriving 同样只收 Prelude 的封闭集合）。
+- **`Product`** 与 prelude 积链表类型 `HNil`、`HCons[H, T]`（`head: H, tail: T`）提供领域中立的记录结构化同构（设计见 [derive-product-design.md](derive-product-design.md)）：
+  `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr  fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String] }`。
+  三个方法名随 prelude 注入函数命名空间，可被模块局部声明遮蔽。对任意无局部 Scope 捕获的记录（含单字段、多字段与泛型记录）书写 `derive Product` 时，编译器合成 `type Repr = HCons[F0, HCons[..., HNil]]`（以 `HNil` 作为空列表终结符），对泛型记录不附加字段类型参数的 `Product` 约束；`to_product`/`from_product` 经标准 Core IR 拆装字段，`field_names(r)` 返回按声明序排列的字段名列表。opaque 类型不继承底层记录的 `Product` impl；`HNil` 与 `HCons` 不可被模块重定义，并自带 prelude `Ord`/`Show` impl。
 - **`Iter`** declares two associated types and four methods (associated types are covered further
   down this section):
   `trait Iter[C: ^{dep}, ^dep] { type Cur: ^{dep}  type Item: ^{dep}  fn iter_start(it: C) -> C.Cur
@@ -972,7 +976,7 @@ checks remain independent of ordinary closure value captures.
 - **关联类型**（设计与裁决见
   [assoc-types-design.md](assoc-types-design.md)）：trait 体可声明裸 `type Item`
   成员，或写 `type Item: ^{c}` 声明公开捕获上界；裸 Item 的上界为空，不允许类型默认或任意 trait bound。impl 对每个声明**恰绑定一次** `type Item = X`
-  （X 在 impl 自己的参数作用域解析，且不得又是投影）；漏绑、多绑、绑 trait
+  （X 在 impl 自己的参数作用域解析，允许在条件 impl 中直接或嵌套引用受约束类型参数的关联类型投影如 `T.Item` 或 `HCons[H.Out, T.Out]`；因 impl 主体头严格结构递减且归约带环路与深度守卫，急切归约必然终止）；漏绑、多绑、绑 trait
   没有的名字，各是编译错误。方法签名以 `T.Item` **投影**它——主体必须是带该
   trait bound 的类型参数（恰一个 bound 声明该名字；零个与歧义都是错误），
   `List[Int].Item` 这样的具体主体不支持。

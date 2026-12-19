@@ -30,6 +30,8 @@ prints how many there are on every run.
 
 | [lambda-partial-expected-design.md](lambda-partial-expected-design.md) | current | issue #1094：泛型高阶函数回调内局部部分期望传播、`propagate_ret` 分离、严格闭合播种与防变量泄漏边界。 |
 
+| [derive-product-design.md](derive-product-design.md) | current | 领域中立结构化积协议 `derive Product`（prelude `HNil`/`HCons`/`Product`）与放宽条件 `impl` 关联类型投影及终止性守卫。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |

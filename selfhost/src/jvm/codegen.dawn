@@ -17,7 +17,9 @@ use check/capture
 use std/io
 use std/io.{Fs, Exit, Console}
 use std/str
+use std/bytes
 use std/map
+use sha2/sha256
 use ir/core.{subject_key}
 use front/diag.{render}
 use front/token.{mk_diag}
@@ -1092,8 +1094,18 @@ pub fn impl_symbol(
 ## forwarding the same bound get a singleton each. That is the price of the
 ## table being the only identity, and it is the cheaper side of the trade: a
 ## second derivation is a second thing that can be wrong.
-pub fn dict_class(owner: String, key: String) -> String =
-  "dawn/dict/" ++ join(str.split(owner, "/"), "$") ++ "$" ++ key
+##
+## Deeply nested generic subjects (such as 10+ field HCons chains produced by
+## `derive Product`) can exceed the 255-byte single-component filename limit on
+## Linux filesystems; cap the leaf at 180 bytes with a deterministic 128-bit
+## SHA-256 suffix while leaving shorter names byte-identical.
+pub fn dict_class(owner: String, key: String) -> String = {
+  let base = join(str.split(owner, "/"), "$") ++ "$" ++ key
+  let leaf = if len(base) <= 180 { base } else {
+    str.slice(base, 0, 120) ++ "\$h" ++ str.slice(sha256.hex(bytes.utf8(base)), 0, 32)
+  }
+  "dawn/dict/" ++ leaf
+}
 
 ## Recover the concrete type from an erased Object on the stack (unerase).
 pub fn emit_unerase(m: MethodVisitor, adts: Adts, t: Ty) -> Unit !io = {
