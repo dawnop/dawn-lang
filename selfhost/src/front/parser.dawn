@@ -1706,7 +1706,8 @@ fn fn_decl(p: P, st: St, vis: Vis, in_impl: Bool) -> PR[FnDecl] = {
       "write the variable in the row and it is introduced there: -> Int !e")))
   }
   let (st4, _) = want(p, st3, LPAREN, "`(`")?
-  let (st5, params) = typed_params(p, st4, "top-level function")?
+  let pwhat = if in_impl { "impl method" } else { "top-level function" }
+  let (st5, params) = typed_params(p, st4, pwhat, not in_impl)?
   let (st6, _) = want(p, st5, RPAREN, "`)`")?
   # pub functions are API: their full signature is the contract; private
   # functions may leave the return type (and effect) to inference
@@ -1744,11 +1745,28 @@ fn fn_decl(p: P, st: St, vis: Vis, in_impl: Bool) -> PR[FnDecl] = {
   }))
 }
 
-## name: Type, ... — the shared typed parameter list of fn/trait declarations
-fn typed_params(p: P, st: St, what: String) -> PR[List[Param]] = {
+## [comptime] name: Type [= default], ... for fn/trait/effect parameter lists
+fn typed_params(p: P, st: St, what: String, allow_comptime: Bool) -> PR[List[Param]] = {
   var params: List[Param] = []
   var st1 = skip_nl(p, st)
   while not at_kind(p, st1, RPAREN) {
+    var is_ct = false
+    if at_kind(p, st1, COMPTIME) {
+      let ct_tok = cur(p, st1)
+      if not allow_comptime {
+        return Err((st1, pd_h(what ++ " parameters cannot be `comptime`", ct_tok.lo, ct_tok.hi,
+          "only top-level functions may declare `comptime` value parameters")))
+      }
+      is_ct = true
+      st1 = adv1(p, st1)
+      if (at_kind(p, st1, TYPEIDENT) || at_kind(p, st1, IDENT)) &&
+        kind_ahead(p, st1, 1) == COLON && kind_ahead(p, st1, 2) == TYPE {
+        let nm = cur(p, st1)
+        let ty_tok = tok_at(p, st1.pos + 2, 0)
+        return Err((st1, pd_h("type-level `comptime` parameters are not supported", nm.lo, ty_tok.hi,
+          "use a generic type parameter `fn f[T](...)` instead; `comptime` parameters accept compile-time constant values only")))
+      }
+    }
     let (st2, n) = want_binding(p, st1, "a parameter name", "a parameter name")?
     let (st3, _) = want(p, st2, COLON, "`:` (" ++ what ++ " parameters must be typed)")?
     let (st4a, t) = type_ref(p, st3)?
@@ -1769,6 +1787,7 @@ fn typed_params(p: P, st: St, what: String) -> PR[List[Param]] = {
       tref = t,
       default = dflt,
       default_src = dsrc,
+      is_comptime = is_ct,
       lo = n.lo,
       hi = n.hi
     }]
@@ -1947,7 +1966,7 @@ fn trait_method(p: P, st: St) -> PR[TraitMethod] = {
       "the trait's subject type parameter is already in scope")))
   }
   let (st3, _) = want(p, st2, LPAREN, "`(`")?
-  let (st4, params) = typed_params(p, st3, "trait method")?
+  let (st4, params) = typed_params(p, st3, "trait method", false)?
   let (st5, _) = want(p, st4, RPAREN, "`)`")?
   let (st6, _) = want(p, st5, ARROW, "`->` (trait methods must declare a return type)")?
   let (st7, ret) = type_ref(p, st6)?
@@ -2112,7 +2131,7 @@ fn effect_op(p: P, st: St) -> PR[EffectOp] = {
       "v1 effects are bare labels")))
   }
   let (st3, _) = want(p, st2, LPAREN, "`(`")?
-  let (st4, params) = typed_params(p, st3, "effect operation")?
+  let (st4, params) = typed_params(p, st3, "effect operation", false)?
   let (st5, _) = want(p, st4, RPAREN, "`)`")?
   let (st6, _) = want(p, st5, ARROW, "`->` (an operation must declare a return type)")?
   let (st7, ret) = type_ref(p, st6)?
@@ -2658,6 +2677,10 @@ fn local_fn_stmt(p: P, st: St) -> PR[Stmt] = {
   var st4 = skip_nl(p, st3)
   var params: List[LambdaParam] = []
   while not at_kind(p, st4, RPAREN) {
+    if at_kind(p, st4, COMPTIME) {
+      return Err((st4, perr_h(p, st4, "local function parameters cannot be `comptime`",
+        "lift the function to the top level")))
+    }
     let (st5, n) = want_binding(p, st4, "a parameter name", "a parameter name")?
     let (st6, _) = want(p, st5, COLON, "`:` (local function parameters must be typed)")?
     let (st7, t) = type_ref(p, st6)?
@@ -3312,6 +3335,8 @@ fn postfix_tail(p: P, st: St, initial: Expr, nb: Bool) -> PR[Expr] = {
 fn is_unit_if(e: Expr) -> Bool = match e {
   EIf(_, _, None, _, _) -> true
   EIf(_, _, Some(els), _, _) -> is_unit_if(els)
+  EComptimeIf(_, _, None, _, _) -> true
+  EComptimeIf(_, _, Some(els), _, _) -> is_unit_if(els)
   _ -> false
 }
 
@@ -3448,6 +3473,9 @@ fn primary_expr(p: P, st: St, nb: Bool) -> PR[Expr] = {
       "write `(x) => e`, or `x => e` for a single unannotated parameter")))
   } else if k == COMPTIME {
     let st1 = adv1(p, st)
+    if at_kind(p, st1, IF) {
+      return comptime_if_expr(p, st1, t.lo)
+    }
     if is_word(p, st1, 0, "assert") {
       return Err((st1, perr_h(p, st1,
         "`comptime assert` is a declaration or statement, not an expression",
@@ -3744,6 +3772,10 @@ fn lambda_params(p: P, st: St, bare: Bool) -> Result[(St, List[LambdaParam]), (S
   var st2 = skip_nl(p, st1)
   var params: List[LambdaParam] = []
   while not at_kind(p, st2, RPAREN) {
+    if at_kind(p, st2, COMPTIME) {
+      return Err((st2, perr_h(p, st2, "lambda parameters cannot be `comptime`",
+        "only top-level functions may declare `comptime` value parameters")))
+    }
     if not at_kind(p, st2, IDENT) {
       if is_keyword_tok(cur(p, st2)) {
         return Err((st2, reserved_word_err(p, st2, "a parameter name")))
@@ -4017,6 +4049,29 @@ fn if_expr(p: P, st: St) -> PR[Expr] = {
     Ok((st6, EIf(cond, thn, Some(els), kw.lo, e_hi(els))))
   } else {
     Ok((st3, EIf(cond, thn, None, kw.lo, e_hi(thn))))
+  }
+}
+
+fn comptime_if_expr(p: P, st: St, ct_lo: Int) -> PR[Expr] = {
+  let (st1, _) = adv(p, st)
+  let (st2, cond) = expression(p, st1, true)?
+  no_lambda_header(p, st2, cond, "comptime if")?
+  let (st3, thn) = block_expr(p, st2)?
+  let st4 = skip_nl(p, st3)
+  if at_kind(p, st4, ELSE) {
+    let st5 = adv1(p, st4)
+    let (st6, els) = if at_kind(p, st5, IF) {
+      let if_tok = cur(p, st5)
+      comptime_if_expr(p, st5, if_tok.lo)?
+    } else if at_kind(p, st5, COMPTIME) && kind_ahead(p, st5, 1) == IF {
+      let ct2 = cur(p, st5)
+      comptime_if_expr(p, adv1(p, st5), ct2.lo)?
+    } else {
+      block_expr(p, st5)?
+    }
+    Ok((st6, EComptimeIf(cond, thn, Some(els), ct_lo, e_hi(els))))
+  } else {
+    Ok((st3, EComptimeIf(cond, thn, None, ct_lo, e_hi(thn))))
   }
 }
 

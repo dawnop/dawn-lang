@@ -65,7 +65,7 @@ use front/ast.{parameter_names,
   EMethod, EApply, ELambda, EBlock, EIf, EMatch, ECtor, ERecord, EQualRecord, EFieldAcc,
   EListLit, ETupleLit, EBinary, EUnary, EPropagate, EUnwrap, EIndex, EReturn,
   ListElem, LeExpr, LeSpread, LeIf, le_lo, le_hi,
-  EExtern, EComptime, Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr,
+  EExtern, EComptime, EComptimeIf, Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr,
   SAssert, SComptimeAssert, SWhile, SFor, LambdaParam, ConstView,
   EHandle, HandlerArm, HandlerCell, module_effects,
   VisPub, VisPkg, vis_exported
@@ -74,7 +74,7 @@ use check/tast.{CallSource, call_source,
   NO_NAME, TExpr, XInt, XChar, XFloat, XBool, XUnit, XStr, XLocal, XEvRead, XFnValue, XCallDyn,
   XCallBuiltin, XCallFn, XApply, XJava, XLambda, XCtor, XConstRef, XCtorValue, XField,
   XListLit, XTupleLit, XPropagate, XUnwrap, XIndex, XReturn, XBreak, XContinue,
-  XExtern, XComptime, XBinary, XUnary, XIf, XMatch, XBlock, XError, tex_ty,
+  XExtern, XComptime, XComptimeIf, XBinary, XUnary, XIf, XMatch, XBlock, XError, tex_ty,
   TBinOp, BAdd, BSub, BMul, BDiv, BMod, BConcat, BEq, BNeq, BLt, BLe, BGt, BGe,
   BAnd, BOr, BBand, BBor, BBxor, BShl, BShr, BUshr,
   UNeg, UNot, UBnot, TStrPart, TSPText, TSPInterp, TArm, TJavaCall,
@@ -385,6 +385,7 @@ fn scoped_value_signature(ty: Ty) -> Sig = match ty {
       param_names = map(ps, _p => ""),
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -3167,6 +3168,7 @@ test "propagate demands matching option and result shapes" {
       param_names = [],
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -4587,6 +4589,13 @@ pub fn name_refs(e: Expr, out: Set[String], sc: RefScope) -> Set[String] =
       None -> out
     }
     EComptime(body, _, _) -> name_refs(body, out, sc)
+    EComptimeIf(cond, thn, els, _, _) -> {
+      var o = name_refs(thn, name_refs(cond, out, sc), sc)
+      match els {
+        Some(x) -> name_refs(x, o, sc)
+        None -> o
+      }
+    }
     # every part of `with handle E { .. }` is ordinary code the function runs:
     # the state cells' initializers (evaluated at the installation, in the
     # enclosing scope), the arm bodies (each a lambda over the operation's
@@ -4794,7 +4803,35 @@ pub(pkg) fn enter_isolated(cx: Cx) -> (Cx, Frame) = {
       initializing = set.empty(),
       # keyed by depth in `loop_stack`, which starts again at zero here, so an
       # outer loop's mark would be read as the first inner loop's (#204)
-      loop_jumps = set.empty()
+      loop_jumps = set.empty(),
+      comptime_locals = map.empty()
+    }
+  }, cx.frame)
+}
+
+## Enter an isolated pure context that keeps only the enclosing top-level
+## function's `comptime` value parameters in scope. All runtime locals,
+## mutable bindings, closures, and effects remain unreachable.
+pub(pkg) fn enter_isolated_comptime(cx: Cx) -> (Cx, Frame) = {
+  let empty_w: Map[Eff, (Int, Int, String)] = map.empty()
+  let empty_d: Map[capture.DictionaryKey, Int] = map.empty()
+  let ct_scope = cx.frame.comptime_locals
+  (Cx {
+    ..cx,
+    frame = Frame {
+      environment = environment.empty(),
+      scope_bindings = map.empty(), capture_bindings = map.empty(), scope_keys = map.empty(),
+      scopes = [ct_scope],
+      used_effects = [],
+      eff_witness = empty_w,
+      current_sig = None,
+      dict_syms = empty_d,
+      lambda_stack = [],
+      loop_stack = [],
+      isolated = true,
+      initializing = set.empty(),
+      loop_jumps = set.empty(),
+      comptime_locals = ct_scope
     }
   }, cx.frame)
 }
@@ -4856,6 +4893,7 @@ test "an isolated context reports its own effects, then restores all ten fields"
           param_names = [],
           param_defaults = [],
           caller_params = [],
+          comptime_params = [],
           ret = identity_ret,
           eff = identity_eff,
           is_builtin = false,
@@ -4880,7 +4918,8 @@ test "an isolated context reports its own effects, then restores all ten fields"
       # the outer `let` whose initializer holds the isolated body
       initializing = outer_init,
       # a `break` already seen in the outer loop at depth 0
-      loop_jumps = set.insert(set.empty(), 0)
+      loop_jumps = set.insert(set.empty(), 0),
+      comptime_locals = map.empty()
     }
   }
   let (cx1, frame) = enter_isolated(cx)
@@ -5280,6 +5319,11 @@ pub(pkg) fn check_fn_value(
       "write `at: Loc = caller()` as a parameter's default, or call `loc.here()` for the site of a call"),
       TyError, XError(owner_off(initial, lo), owner_off(initial, hi)))
   }
+  if len(f.comptime_params) > 0 {
+    return (cerr_h(cx, "function `" ++ name ++ "` has comptime parameters and cannot be used as a value", lo, hi,
+      "wrap it in a lambda that supplies the comptime arguments, e.g. `(x) => " ++ name ++ "(..., x)`"),
+      TyError, XError(owner_off(initial, lo), owner_off(initial, hi)))
+  }
   if len(f.param_tys) > fn_max_params() {
     return (check_value_arity(cx, len(f.param_tys), lo, hi), TyError, XError(owner_off(initial, lo), owner_off(initial, hi)))
   }
@@ -5593,6 +5637,7 @@ test "fn values instantiate from the expected type" {
       param_names = ["xs"],
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = true,
@@ -5666,6 +5711,7 @@ test "bounded fn values read ordered evidence from the caller and expose ABI-onl
       param_names = ["x", "callback"],
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -5724,6 +5770,7 @@ fn ctor_signature(info: AdtI, constructor: CtorI, args: capture.Arguments) -> Si
       param_names = map(constructor.fields, field => field.name),
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -6592,6 +6639,7 @@ fn check_expr_at(cx: Cx, e: Expr, expected: Option[Ty]) -> (Cx, Ty, TExpr) !io =
       (cx1, TyError, XError(owner_off(cx, lo), owner_off(cx, hi)))
     }
     EComptime(body, lo, hi) -> check_comptime(cx, body, expected, lo, hi)
+    EComptimeIf(cond, thn, els, lo, hi) -> check_comptime_if(cx, cond, thn, els, expected, lo, hi)
     # the three constructor constructs are three nodes: a bare head here, a
     # record literal, and an EApply over a bare head, which reaches
     # check_ctor_call from check_apply
@@ -7791,7 +7839,7 @@ fn check_comptime(
   lo: Int,
   hi: Int
 ) -> (Cx, Ty, TExpr) !io = {
-  let (cx1, frame) = enter_isolated(cx)
+  let (cx1, frame) = enter_isolated_comptime(cx)
   let (cx2, t, bx) = check_expr(cx1, body, expected)
   let cx3 = leave_isolated(cx2, frame, "comptime blocks", e_lo(body), e_hi(body))
   let serializable = is_const_serializable(cx3, t, set.empty())
@@ -7803,6 +7851,81 @@ fn check_comptime(
       TyError, XError(owner_off(cx, lo), owner_off(cx, hi)))
   } else {
     (cx3, t, XComptime(bx, owner_off(cx, lo), owner_off(cx, hi), t))
+  }
+}
+
+## The `EComptimeIf` arm of `check_expr_at`: the condition is checked in an
+## isolated pure frame that sees only enclosing `comptime` parameters, while
+## both branches are fully type-checked in the enclosing runtime frame so
+## definition-site typing remains sound before specialization.
+fn check_comptime_if(
+  cx: Cx,
+  cond: Expr,
+  thn: Expr,
+  els: Option[Expr],
+  expected: Option[Ty],
+  lo: Int,
+  hi: Int
+) -> (Cx, Ty, TExpr) !io = {
+  let saved_tparams = cx.current_tparams
+  let saved_capture = cx.current_capture_params
+  let saved_effs = cx.current_eff_vars
+  let empty_tp: Map[String, Ty] = map.empty()
+  let empty_ev: Map[String, Eff] = map.empty()
+  let cleared = Cx {
+    ..cx,
+    current_tparams = empty_tp,
+    current_capture_params = capture.empty_params(),
+    current_eff_vars = empty_ev
+  }
+  let (cx1, frame) = enter_isolated_comptime(cleared)
+  let (cx1b, ct, cndx) = check_expr(cx1, cond, Some(TyBool))
+  var cx1c = cx1b
+  if ct != TyBool && not is_errorish(ct) {
+    let text = ty_show(cx1c.adts, ct)
+    cx1c = cerr(cx1c, "`comptime if` condition must be Bool, got " ++ text, e_lo(cond), e_hi(cond))
+  }
+  let cx1d = leave_isolated(cx1c, frame, "`comptime if` conditions", e_lo(cond), e_hi(cond))
+  let cx2 = Cx {
+    ..cx1d,
+    current_tparams = saved_tparams,
+    current_capture_params = saved_capture,
+    current_eff_vars = saved_effs
+  }
+  match els {
+    None -> {
+      let (cx3, tt, thnx) = check_expr(cx2, thn, expected)
+      var cx4 = cx3
+      if tt != TyUnit && not is_errorish(tt) {
+        let text = ty_show(cx4.adts, tt)
+        cx4 = cerr_h(cx4, "a `comptime if` without else is a statement, so its branch must be Unit (got " ++
+            text ++ ")", e_lo(thn), e_hi(thn),
+          "add an else branch to produce a value")
+      }
+      (cx4, TyUnit, XComptimeIf(cndx, thnx, None, owner_off(cx, lo), owner_off(cx, hi), TyUnit))
+    }
+    Some(eb) -> {
+      let has_concrete_exp = match expected {
+        Some(e) -> is_fully_concrete(cx2, e)
+        None -> false
+      }
+      let reverse = not has_concrete_exp && branch_waits_at(cx2, thn, expected) &&
+        not branch_waits_at(cx2, eb, expected)
+      let first = if reverse { eb } else { thn }
+      let second = if reverse { thn } else { eb }
+      let (cx3, ft, fx) = check_expr(cx2, first, expected)
+      let next_exp: Option[Ty] = if has_concrete_exp {
+        expected
+      } else if not is_errorish(ft) && is_fully_concrete(cx3, ft) {
+        Some(ft)
+      } else {
+        expected
+      }
+      let (cx4, st, sx) = check_expr(cx3, second, next_exp)
+      let (tt, thnx, et, ex) = if reverse { (st, sx, ft, fx) } else { (ft, fx, st, sx) }
+      let (cx5, t) = unify_branches(cx4, tt, et, lo, hi, "the `comptime if` branches")
+      (cx5, t, XComptimeIf(cndx, thnx, Some(ex), owner_off(cx, lo), owner_off(cx, hi), t))
+    }
   }
 }
 
@@ -7830,7 +7953,7 @@ fn check_comptime_assert_parts(
     current_capture_params = capture.empty_params(),
     current_eff_vars = empty_ev
   }
-  let (cx1, frame) = enter_isolated(cleared)
+  let (cx1, frame) = enter_isolated_comptime(cleared)
   let (cx2, ct, cnx) = check_expr(cx1, cond, Some(TyBool))
   var cx3 = cx2
   if ct != TyBool && not is_errorish(ct) {
@@ -8908,6 +9031,14 @@ fn cell_occurrences(e: Expr, name: String) -> Int =
       None -> 0
     }
     EComptime(body, _, _) -> cell_occurrences(body, name)
+    EComptimeIf(cond, thn, els, _, _) -> {
+      var o = cell_occurrences(cond, name) + cell_occurrences(thn, name)
+      match els {
+        Some(x) -> { o = o + cell_occurrences(x, name) }
+        None -> ()
+      }
+      o
+    }
     EBinary(_, l, r, _, _, _, _) -> cell_occurrences(l, name) + cell_occurrences(r, name)
     EUnary(_, operand, _, _) -> cell_occurrences(operand, name)
     EIf(cond, thn, els, _, _) -> {
@@ -11581,7 +11712,8 @@ fn arrange_call_args(
         Some(wi) -> tx_slots[wi]
         None ->
           if param_has_default(s, pd) {
-            Some(default_call(cx1, s, callee, pd, txs, m, em, wits, lo, hi))
+            let pref = comptime_default_prefix(s, pd, txs)
+            Some(default_call(cx1, s, callee, pd, pref, m, em, wits, lo, hi))
           } else {
             no_texpr()
           }
@@ -11596,17 +11728,33 @@ fn arrange_call_args(
   var cx2 = push_scope(cx1)
   var lets: List[TStmt] = []
   var locs: List[Option[TExpr]] = []
+  var ct_written: Set[Int] = set.empty()
+  var p_scan = 0
+  for so in slot_of {
+    if list.contains(s.comptime_params, p_scan) {
+      match so {
+        Some(wi) -> { ct_written = set.insert(ct_written, wi) }
+        None -> ()
+      }
+    }
+    p_scan = p_scan + 1
+  }
   var wi2 = 0
   for a0 in args0 {
     match tx_slots[wi2] {
-      Some(ax) -> {
-        let t = tex_ty(ax)
-        let nm = "arg\$${to_string(wi2)}"
-        let (cxd, sidw) = declare(cx2, nm, t, false, a0.lo, a0.hi)
-        cx2 = cxd
-        lets = lets ++ [TSLet(Some(sidw), nm, ax, owner_off(cx, a0.lo), owner_off(cx, a0.hi))]
-        locs = locs ++ [Some(XLocal(sidw, nm, owner_off(cx, a0.lo), owner_off(cx, a0.hi), t))]
-      }
+      Some(ax) ->
+        if set.has(ct_written, wi2) {
+          # comptime arguments are pure constants and must stay inline on XCallFn
+          # so specialization sees the expression rather than a runtime temp local
+          locs = locs ++ [Some(ax)]
+        } else {
+          let t = tex_ty(ax)
+          let nm = "arg\$${to_string(wi2)}"
+          let (cxd, sidw) = declare(cx2, nm, t, false, a0.lo, a0.hi)
+          cx2 = cxd
+          lets = lets ++ [TSLet(Some(sidw), nm, ax, owner_off(cx, a0.lo), owner_off(cx, a0.hi))]
+          locs = locs ++ [Some(XLocal(sidw, nm, owner_off(cx, a0.lo), owner_off(cx, a0.hi), t))]
+        }
       None -> { locs = locs ++ [no_texpr()] }
     }
     wi2 = wi2 + 1
@@ -11619,6 +11767,9 @@ fn arrange_call_args(
       None ->
         if not param_has_default(s, pk) {
           txs2 = txs2 ++ [err]
+        } else if list.contains(s.comptime_params, pk) {
+          let pref = comptime_default_prefix(s, pk, txs2)
+          txs2 = txs2 ++ [default_call(cx1, s, callee, pk, pref, m, em, wits, lo, hi)]
         } else if not reads_params {
           txs2 = txs2 ++ [default_call(cx1, s, callee, pk, [], m, em, wits, lo, hi)]
         } else {
@@ -11635,6 +11786,23 @@ fn arrange_call_args(
   }
   (pop_scope(cx2), lets, txs2)
 }
+
+## The prefix of already-assembled arguments passed to `f$default$pk`. For a
+## `comptime` parameter default, only earlier `comptime` arguments are passed
+## (matching `default_sig`); for a runtime parameter default, all earlier
+## arguments are passed as before.
+fn comptime_default_prefix(s: Sig, pk: Int, txs: List[TExpr]) -> List[TExpr] =
+  if not list.contains(s.comptime_params, pk) {
+    txs
+  } else {
+    var out: List[TExpr] = []
+    var j = 0
+    while j < pk && j < len(txs) {
+      if list.contains(s.comptime_params, j) { out = out ++ [txs[j]] }
+      j = j + 1
+    }
+    out
+  }
 
 ## `dbg` belongs to the program being debugged and never to one somebody else
 ## depends on (docs/source-location-design.md section 6.4). Its line is
@@ -12614,6 +12782,65 @@ fn first_pending_ctor_lit(cargs: List[Arg], atx: List[Option[TExpr]], idx_of: Li
   int_k
 }
 
+## Check an argument supplied to a `comptime` parameter inside an isolated pure
+## frame that exposes only the enclosing function's `comptime` parameters. Any
+## reference to an outer runtime local is reworded so the diagnostic names the
+## comptime requirement directly.
+fn check_comptime_call_arg(
+  cx: Cx,
+  s: Sig,
+  param_idx: Int,
+  a: Expr,
+  expected: Option[Ty]
+) -> (Cx, Ty, TExpr) !io = {
+  let saved_tparams = cx.current_tparams
+  let saved_capture = cx.current_capture_params
+  let saved_effs = cx.current_eff_vars
+  let empty_tp: Map[String, Ty] = map.empty()
+  let empty_ev: Map[String, Eff] = map.empty()
+  let cleared = Cx {
+    ..cx,
+    current_tparams = empty_tp,
+    current_capture_params = capture.empty_params(),
+    current_eff_vars = empty_ev
+  }
+  let before = len(cx.diags)
+  let (cxi, frame) = enter_isolated_comptime(cleared)
+  let (cxa, at, ax) = check_expr(cxi, a, expected)
+  let cxb = leave_isolated(cxa, frame, "comptime arguments", e_lo(a), e_hi(a))
+  var restored = Cx {
+    ..cxb,
+    current_tparams = saved_tparams,
+    current_capture_params = saved_capture,
+    current_eff_vars = saved_effs
+  }
+  if len(restored.diags) > before {
+    let pname = match get(s.param_names, param_idx) {
+      Some(n) -> n
+      None -> "comptime"
+    }
+    var out = list.take(restored.diags, before)
+    for dg in list.drop(restored.diags, before) {
+      let uname = match str.strip_prefix(dg.msg, "undefined variable: ") {
+        Some(n) -> n
+        None -> ""
+      }
+      if uname != "" && lookup(cx, uname) != None {
+        out = out ++ [Diag {
+          ..dg,
+          msg = "comptime argument for `" ++ pname ++
+            "` must be a compile-time constant, but `" ++ uname ++ "` is a runtime variable",
+          hint = "pass a literal, a `const`, or an enclosing `comptime` parameter"
+        }]
+      } else {
+        out = out ++ [dg]
+      }
+    }
+    restored = Cx { ..restored, diags = out }
+  }
+  (restored, at, ax)
+}
+
 ## One argument of a signature call, checked under what `m` and `em` know so
 ## far, its type unified into them. The body of both inference rounds.
 fn infer_call_arg(
@@ -12637,7 +12864,13 @@ fn infer_call_arg(
   # piecewise — a partially concrete expected type still helps
   let accepts = is_concrete(cx1, substd) || accepts_partial_expected(cx1, a)
   let exp2: Option[Ty] = if accepts { Some(substd) } else { None }
-  let (cxa, at, ax) = check_arg_at(cx1, a, i, pre0, exp2)
+  let is_ct_arg = pidx[i] >= 0 && list.contains(s.comptime_params, pidx[i])
+  let (cxa, at, ax) = if is_ct_arg {
+    check_comptime_call_arg(cx1, s, pidx[i], a, exp2)
+  } else {
+    let (cxa, at, ax) = check_arg_at(cx1, a, i, pre0, exp2)
+    (cxa, at, ax)
+  }
   cx1 = cxa
   # A function value's row is answered here and nowhere else, so this is
   # where the leftover `!(e|R)` leaves for `e` is computed (#350). The
@@ -15583,6 +15816,7 @@ test "named arguments land on a signature's parameters, and evaluate in written 
       param_names = ["dx", "wrap"],
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -15716,6 +15950,7 @@ test "named arguments land on a signature's parameters, and evaluate in written 
       param_names = ["xs", "probe"],
       param_defaults = [Some("[]"), None],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -15786,6 +16021,7 @@ test "omitted defaults run after the written arguments, in declaration order" {
       param_names = ["a", "b", "c", "d"],
       param_defaults = [None, Some("a"), None, Some("b")],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -16385,7 +16621,8 @@ fn enter_fn(cx: Cx, s: Sig, nlo: Int, nhi: Int) -> Cx = {
       eff_witness = empty_w,
       lambda_stack = [],
       loop_stack = [],
-      scopes = []
+      scopes = [],
+      comptime_locals = map.empty()
     }
   }
   let (keyed, _) = bind_scope_keys(push_scope(cx1), s.scope_params.scopes, nlo, nhi)
@@ -16631,17 +16868,38 @@ fn verify_effects(
 ## `eparams` stays empty because a default is refused any effect.
 pub fn default_sig(parent: Sig, fname: String, k: Int, pty: Ty) -> Sig =
   {
+    let is_ct_default = list.contains(parent.comptime_params, k)
+    var d_ptys: List[Ty] = []
+    var d_pnames: List[String] = []
+    var d_ct_params: List[Int] = []
+    if is_ct_default {
+      var j = 0
+      while j < k {
+        if list.contains(parent.comptime_params, j) {
+          d_ptys = d_ptys ++ [parent.param_tys[j]]
+          d_pnames = d_pnames ++ [parent.param_names[j]]
+        }
+        j = j + 1
+      }
+    } else {
+      d_ptys = list.take(parent.param_tys, k)
+      d_pnames = list.take(parent.param_names, k)
+      for idx in parent.comptime_params {
+        if idx < k { d_ct_params = d_ct_params ++ [idx] }
+      }
+    }
     let identity_scope_params: capture.Params = parent.scope_params
-    let identity_param_tys: List[Ty] = list.take(parent.param_tys, k)
+    let identity_param_tys: List[Ty] = d_ptys
     let identity_ret: Ty = pty
     let identity_eff: Eff = EPure
     let identity_constraints: List[List[capture.TraitApplication]] = parent.constraints
     Sig { scope_params = identity_scope_params,
       name = fname ++ "\$default\$" ++ to_string(k),
       param_tys = identity_param_tys,
-      param_names = list.take(parent.param_names, k),
+      param_names = d_pnames,
       param_defaults = [],
       caller_params = [],
+      comptime_params = d_ct_params,
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -16700,14 +16958,23 @@ pub(pkg) fn check_param_default(cx: Cx, d: FnDecl, s: Sig, k: Int) -> (Cx, TDefa
   let pty = s.param_tys[k]
   let dsig = default_sig(s, d.name, k, pty)
   var cxd = enter_fn(cx, dsig, p.lo, p.hi)
+  let is_ct_default = list.contains(s.comptime_params, k)
   var psyms: List[Int] = []
+  var ct_locals: Map[String, Int] = map.empty()
   var i = 0
   while i < k {
     let q = d.params[i]
-    let (cxa, sid) = declare(cxd, q.name, s.param_tys[i], false, q.lo, q.hi)
-    cxd = cxa
-    psyms = psyms ++ [sid]
+    let q_ct = list.contains(s.comptime_params, i)
+    if not is_ct_default || q_ct {
+      let (cxa, sid) = declare(cxd, q.name, s.param_tys[i], false, q.lo, q.hi)
+      cxd = cxa
+      psyms = psyms ++ [sid]
+      if q_ct { ct_locals = map.insert(ct_locals, q.name, sid) }
+    }
     i = i + 1
+  }
+  if len(ct_locals) > 0 {
+    cxd = Cx { ..cxd, frame = Frame { ..cxd.frame, comptime_locals = ct_locals } }
   }
   let before = len(cxd.diags)
   let (cxe, dt, dx) = check_expr(cxd, de, Some(pty))
@@ -16854,6 +17121,9 @@ fn check_function_expr(cx: Cx, d: FnDecl, s: Sig, psyms: List[Int], expected: Op
       if d.vis == VisPub {
         cx1 = cerr(cx1, "an extern function cannot be `pub`: wrap it in a Dawn function", d.nlo, d.nhi)
       }
+      if len(s.comptime_params) > 0 {
+        cx1 = cerr(cx1, "an extern function cannot declare `comptime` parameters", d.nlo, d.nhi)
+      }
       if d.effs != ["io"] || s.eff != EIo {
         cx1 = cerr(cx1, "an extern function must declare exactly `!io`", d.nlo, d.nhi)
       }
@@ -16927,7 +17197,7 @@ fn extern_has_java(e: TExpr) -> Bool = match e {
   XTupleLit(xs, ..) -> extern_any_java(xs)
   XIndex(x, y, ..) | XBinary(_, x, y, ..) -> extern_any_java([x, y])
   XReturn(x, ..) -> extern_opt_java(x)
-  XIf(c, t, el, ..) -> extern_any_java([c, t]) || extern_opt_java(el)
+  XIf(c, t, el, ..) | XComptimeIf(c, t, el, ..) -> extern_any_java([c, t]) || extern_opt_java(el)
   XMatch(x, arms, ..) -> {
     if extern_has_java(x) { return true }
     for a in arms { if extern_has_java(a.body) || extern_opt_java(a.guard) { return true } }
@@ -16970,12 +17240,19 @@ pub(pkg) type FunctionEntry = { cx: Cx, parameters: List[Int] }
 pub(pkg) fn function_entry(cx: Cx, d: FnDecl, s: Sig) -> FunctionEntry = {
   var cx1 = enter_fn(cx, s, d.nlo, d.nhi)
   var psyms: List[Int] = []
+  var ct_locals: Map[String, Int] = map.empty()
   var i = 0
   for p in d.params {
     let (cxa, sid) = declare(cx1, p.name, s.param_tys[i], false, p.lo, p.hi)
     cx1 = cxa
     psyms = psyms ++ [sid]
+    if p.is_comptime || list.contains(s.comptime_params, i) {
+      ct_locals = map.insert(ct_locals, p.name, sid)
+    }
     i = i + 1
+  }
+  if len(ct_locals) > 0 {
+    cx1 = Cx { ..cx1, frame = Frame { ..cx1.frame, comptime_locals = ct_locals } }
   }
   FunctionEntry { cx = cx1, parameters = psyms }
 }
@@ -17030,12 +17307,19 @@ pub(pkg) fn check_fn_inferred(cx: Cx, d: FnDecl, s: Sig) -> (Cx, Sig, TFun) !io 
 pub(pkg) fn check_fn_inferred_body(cx: Cx, d: FnDecl, s: Sig, dtxs: List[Option[TDefault]]) -> (Cx, Sig, TFun) !io = {
   var cx1 = enter_fn(cx, s, d.nlo, d.nhi)
   var psyms: List[Int] = []
+  var ct_locals: Map[String, Int] = map.empty()
   var i = 0
   for p in d.params {
     let (cxa, sid) = declare(cx1, p.name, s.param_tys[i], false, p.lo, p.hi)
     cx1 = cxa
     psyms = psyms ++ [sid]
+    if p.is_comptime || list.contains(s.comptime_params, i) {
+      ct_locals = map.insert(ct_locals, p.name, sid)
+    }
     i = i + 1
+  }
+  if len(ct_locals) > 0 {
+    cx1 = Cx { ..cx1, frame = Frame { ..cx1.frame, comptime_locals = ct_locals } }
   }
   let (cx2, bt, bx) = check_function_expr(cx1, d, s, psyms, no_expected())
   cx1 = cx2
@@ -17145,6 +17429,7 @@ fn test_sig(name: String) -> Sig =
       param_names = [],
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,

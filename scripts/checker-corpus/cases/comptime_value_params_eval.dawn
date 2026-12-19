@@ -1,0 +1,36 @@
+# interp.dawn: comptime value parameter specialization evaluation failures:
+# NC-5 dual-anchor GQA assertion failure, duplicate failed-call replay,
+# and NC-6 infinite specialization recursion hitting depth 32.
+
+fn is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+pub fn gqa_flash_attn(
+  comptime hq: Int,
+  comptime hkv: Int,
+  comptime bm: Int,
+  comptime bn: Int,
+  comptime sm_arch: Int,
+  x: Int,
+) -> Int = {
+  comptime assert(hq > 0 && hkv > 0 && hq % hkv == 0,
+    "GQA requires hq to be a positive multiple of hkv")
+  comptime assert(is_pow2(bm) && bm >= 32 && bm <= 128,
+    "block_m must be a power of two in [32, 128]")
+  comptime assert(is_pow2(bn) && bn >= 32 && bn <= 128,
+    "block_n must be a power of two in [32, 128]")
+  let group_size = hq / hkv
+  let pv_promote = comptime if sm_arch >= 100 { false } else { true }
+  if pv_promote { x + group_size + bm + bn } else { x + group_size * bm + bn }
+}
+
+fn inf_spec(comptime n: Int) -> Int = comptime if n >= 100 { 0 } else { inf_spec(n + 1) }
+
+pub fn ok_call(x: Int) -> Int = gqa_flash_attn(14, 2, 64, 64, 100, x)
+
+pub fn bad_gqa_1(x: Int) -> Int = gqa_flash_attn(14, 3, 64, 64, 100, x)
+
+pub fn bad_gqa_2(x: Int) -> Int = gqa_flash_attn(14, 3, 64, 64, 100, x)
+
+pub fn bad_pow2(x: Int) -> Int = gqa_flash_attn(14, 2, 48, 64, 100, x)
+
+pub fn bad_inf() -> Int = inf_spec(0)

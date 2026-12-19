@@ -52,7 +52,7 @@ use check/tast.{CallSource, call_source, witness_application,
   XInt, XChar, XFloat, XBool, XUnit, XStr, XLocal, XEvRead, XFnValue, XCallDyn, XCallBuiltin,
   XCallFn, XApply, XJava, XLambda, XCtor, XConstRef, XCtorValue, XField,
   XListLit, XTupleLit, XPropagate, XUnwrap, XIndex, XReturn, XBreak, XContinue,
-  XExtern, XComptime, XBinary, XUnary, XIf, XMatch, XBlock, XError,
+  XExtern, XComptime, XComptimeIf, XBinary, XUnary, XIf, XMatch, XBlock, XError,
   TListElem, TLEExpr, TLESpread, TLEIf, TListIfArm,
   TSPText, TSPInterp,
   BAdd, BSub, BMul, BDiv, BMod, BConcat, BEq, BNeq, BLt, BLe, BGt, BGe,
@@ -4016,6 +4016,7 @@ pub fn lower_expr(st0: LSt, e: TExpr) -> (LSt, CExpr) = {
     XExtern(sym, args, fallback, lo, hi, ty) ->
       lower_extern(st, sym, args, fallback, ty, site_at(st, lo, hi, lo))
     XComptime(body, lo, hi, ty) -> if st.ct_inline { lower_expr(st, body) } else { (st, CComptime(lo, hi, ty)) }
+    XComptimeIf(_, _, _, lo, _, _) -> panic("lower: XComptimeIf survived specialization at " ++ to_string(lo))
     XError(_, _) -> panic("lower: XError reached lowering")
     XStr(parts, _, _) -> lower_str(st, parts)
     XUnary(op, operand, _, _, ty) -> {
@@ -6399,6 +6400,7 @@ test "the flat module and the grouped functions are one lowering" {
         param_names = ["a", "b"],
         param_defaults = [],
         caller_params = [],
+        comptime_params = [],
         ret = identity_ret,
         eff = identity_eff,
         is_builtin = false,
@@ -6522,6 +6524,7 @@ test "emitted_core carries the test bodies and what they hoisted" {
         param_names = ["a", "b"],
         param_defaults = [],
         caller_params = [],
+        comptime_params = [],
         ret = identity_ret,
         eff = identity_eff,
         is_builtin = false,
@@ -6631,6 +6634,7 @@ test "a written call's site is measured from its declaration, and a call nobody 
       param_names = [],
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,

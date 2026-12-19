@@ -1,0 +1,41 @@
+# passes.dawn, checker.dawn: comptime value parameter type restrictions, escape ban,
+# non-constant arguments, comptime if checks, and extern refusal (NC-1..NC-4).
+use std/io
+use std/net.{TcpStream}
+
+# NC-1: non-pure comptime param types (closure and opaque resource handle)
+fn bad_cb(comptime cb: fn(Int) -> Int) -> Int = cb(1)
+
+fn bad_opaque(comptime s: TcpStream) -> Int = 0
+
+# NC-2: generic type variable in comptime param
+fn bad_gen[T](comptime x: T) -> T = x
+
+# extern function cannot declare comptime params
+fn bad_ext(comptime k: Int) -> Int !io = extern c "bad_ext"
+
+fn scale(comptime k: Int, x: Int) -> Int = x * k
+
+fn io_num() -> Int !io = {
+  io.println("hi")
+  4
+}
+
+pub fn bad_uses(rt: Int, xs: List[Int]) -> Int !io = {
+  # NC-3: first-class function value escape
+  let _g = scale
+  let _ys = map(xs, scale)
+  let _fs = [scale]
+
+  # NC-4: runtime variable, mutable var, and !io call passed to comptime param
+  let _a = scale(rt, 1)
+  var mv = 8
+  mv = mv + 1
+  let _b = scale(mv, 1)
+  let _c = scale(io_num(), 1)
+
+  # comptime if non-Bool condition and unit-only else-less branch
+  let _d = comptime if 123 { 1 } else { 2 }
+  comptime if true { 42 }
+  0
+}

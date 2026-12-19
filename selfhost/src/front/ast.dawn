@@ -115,6 +115,7 @@ pub type Param = {
   tref: TypeRef,
   default: Option[Expr],
   default_src: Option[String],
+  is_comptime: Bool,
   lo: Int,
   hi: Int
 }
@@ -394,6 +395,7 @@ pub type Expr =
 # the fallback here lets checking remain independent of the chosen backend.
   | EExtern(sym: String, fallback: Option[Expr], lo: Int, hi: Int)
   | EComptime(body: Expr, lo: Int, hi: Int)
+  | EComptimeIf(cond: Expr, thn: Expr, els: Option[Expr], lo: Int, hi: Int)
   | EBinary(op: BinOp, left: Expr, right: Expr, olo: Int, ohi: Int, lo: Int, hi: Int)
   | EUnary(op: UnOp, operand: Expr, lo: Int, hi: Int)
   | EIf(cond: Expr, thn: Expr, els: Option[Expr], lo: Int, hi: Int)
@@ -767,6 +769,7 @@ pub fn e_lo(e: Expr) -> Int =
     EContinue(lo, _) -> lo
     EExtern(_, _, lo, _) -> lo
     EComptime(_, lo, _) -> lo
+    EComptimeIf(_, _, _, lo, _) -> lo
     EBinary(_, _, _, _, _, lo, _) -> lo
     EUnary(_, _, lo, _) -> lo
     EIf(_, _, _, lo, _) -> lo
@@ -801,6 +804,7 @@ pub fn e_hi(e: Expr) -> Int =
     EContinue(_, hi) -> hi
     EExtern(_, _, _, hi) -> hi
     EComptime(_, _, hi) -> hi
+    EComptimeIf(_, _, _, _, hi) -> hi
     EBinary(_, _, _, _, _, _, hi) -> hi
     EUnary(_, _, _, hi) -> hi
     EIf(_, _, _, _, hi) -> hi

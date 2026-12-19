@@ -221,6 +221,13 @@ fn walk_expr(w: Walk, bound: Set[String], e: Expr) -> Walk =
       None -> w
     }
     EComptime(body, _, _) -> walk_expr(w, bound, body)
+    EComptimeIf(c, t, els, _, _) -> {
+      let o = walk_expr(walk_expr(w, bound, c), bound, t)
+      match els {
+        Some(x) -> walk_expr(o, bound, x)
+        None -> o
+      }
+    }
     EBinary(_, l, r, _, _, _, _) -> walk_expr(walk_expr(w, bound, l), bound, r)
     EUnary(_, v, _, _) -> walk_expr(w, bound, v)
     EIf(c, t, els, _, _) -> {

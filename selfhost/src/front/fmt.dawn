@@ -764,6 +764,7 @@ fn reflow(cps: List[Char], toks: List[Token], marks: Marks, barrow: Set[Int]) ->
   # line the arrow ended up on (#545).
   # whether the last `else` began its line
   var else_leads = false
+  var else_comptime = false
   var rparen_at = 0
   var rparen_calls = false
   var rbracket_lambda_at = -1
@@ -874,11 +875,18 @@ fn reflow(cps: List[Char], toks: List[Token], marks: Marks, barrow: Set[Int]) ->
     if headed {
       let d = len(openers)
       let top = if len(hdrs) > 0 { hdrs[len(hdrs) - 1].depth } else { -1 }
-      let else_if = have_prev_code && prev_code.kind == ELSE
+      let else_if = have_prev_code && (prev_code.kind == ELSE || (prev_code.kind == COMPTIME && else_comptime))
       if top == d && else_if { hdrs = list.take(hdrs, len(hdrs) - 1) }
       if top < d || else_if { hdrs = hdrs ++ [IfAt { depth = d, at = line_indent }] }
     }
-    if t.kind == ELSE { else_leads = line_first.lo == t.lo }
+    if t.kind == ELSE {
+      else_leads = line_first.lo == t.lo
+      else_comptime = false
+    } else if t.kind == COMPTIME {
+      else_comptime = have_prev_code && prev_code.kind == ELSE
+    } else if t.kind != COMMENT {
+      if t.kind != IF { else_comptime = false }
+    }
     let extern_start = t.kind == IDENT && t.text == "extern" && i + 2 < len(toks) &&
       toks[i + 1].kind == IDENT && toks[i + 1].text == "c" && toks[i + 2].kind == STRING
     if t.kind == IF || t.kind == ELSE || extern_start {
@@ -886,13 +894,15 @@ fn reflow(cps: List[Char], toks: List[Token], marks: Marks, barrow: Set[Int]) ->
       while len(ifs) > 0 && ifs[len(ifs) - 1].depth > d { ifs = list.take(ifs, len(ifs) - 1) }
       let seen = len(ifs) > 0 && ifs[len(ifs) - 1].depth == d
       if t.kind == IF || extern_start {
-        # an `else if` that starts its line stays in its chain: the next `else`
+        # an `else if` or `else comptime if` that starts its line stays in its chain: the next `else`
         # lines up with the first `if`, not with the line this one was wrapped
         # to. After a `}` on the same line it is a new `if` on that line.
-        let chained = seen && have_prev_code && prev_code.kind == ELSE && else_leads
+        let chained = seen && have_prev_code &&
+          (prev_code.kind == ELSE || (prev_code.kind == COMPTIME && else_comptime)) && else_leads
         let at = if chained { ifs[len(ifs) - 1].at } else { line_indent }
         if seen { ifs = list.take(ifs, len(ifs) - 1) }
         ifs = ifs ++ [IfAt { depth = d, at = at }]
+        else_comptime = false
       } else if seen && (len(hdrs) == 0 || hdrs[len(hdrs) - 1].depth < d) {
         hdrs = hdrs ++ [IfAt { depth = d, at = ifs[len(ifs) - 1].at }]
       }
@@ -2218,4 +2228,22 @@ test "module-qualified record literals and updates format idempotently (#1122)" 
 
   let multi = "fn m(p: geo.P) -> geo.P = geo.P {\n  ..p,\n  x = 1,\n  y = 2\n}\n"
   assert format(multi) == Ok(multi)
+}
+
+test "comptime value params and comptime if format idempotently" {
+  let sig = "pub fn k(comptime hq:Int,comptime align:Int=16,x:Int)->Int=x+hq+align\n"
+  let sig_want = "pub fn k(comptime hq: Int, comptime align: Int = 16, x: Int) -> Int = x + hq + align\n"
+  assert format(sig) == Ok(sig_want)
+  assert format(sig_want) == Ok(sig_want)
+
+  let branch =
+    "fn f(comptime n: Int, x: Int) -> Int =\n" ++
+    "  comptime if n >= 100 {\n" ++
+    "    x * 2\n" ++
+    "  } else comptime if n >= 90 {\n" ++
+    "    x + 1\n" ++
+    "  } else {\n" ++
+    "    x\n" ++
+    "  }\n"
+  assert format(branch) == Ok(branch)
 }

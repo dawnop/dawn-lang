@@ -21,7 +21,9 @@ use check/cx.{ModExports, Cx, cx_new}
 use check/checker.{check_module, check_module_headers, check_module_bodies, check_module_comptime_asserts_into, check_companion_module, ModuleHeaders, exports_of, exported_impl}
 use check/identity
 use check/identity.{Minted, EffectDecl}
-use ir/interp.{eval_comptime_in, CtOut, CtOpts, ct_default, CtWorld, ConstScope, ct_world_add, ct_world_empty, ct_size}
+use ir/interp.{eval_comptime_in, CtOut, empty_ct_out, CtOpts, ct_default, CtWorld, ConstScope, ct_world_add, ct_world_empty, ct_size}
+use ir/specialize
+use ir/specialize.{CtSpec}
 use check/jsig.{Jsig, jsig_refused}
 use driver/fsmem
 use std/memfs
@@ -29,7 +31,7 @@ use driver/stdlib.{
   StdCtx, load_std, std_load_error_text, std_module_of, is_std_dir, read_index, embedded_module_paths
 }
 use check/tast.{TModule}
-use check/types.{Sym, Impls, TyVar, EffVar, adt_of}
+use check/types.{Sym, Sig, Impls, TyVar, EffVar, adt_of}
 use front/parser
 use front/lexer
 
@@ -1836,10 +1838,73 @@ fn empty_tmodule() -> TModule = {
   TModule { fns = [], consts = [], comptime_asserts = [], tests = [], syms = no_syms }
 }
 
-fn empty_ctout() -> CtOut = {
-  let no_c: Map[String, ConstValue] = map.empty()
-  let no_b: Map[(Int, Int), ConstValue] = map.empty()
-  CtOut { diags = [], consts = no_c, blocks = no_b, reads = set.empty(), missed = false }
+fn empty_ctout() -> CtOut = empty_ct_out()
+
+## Materialize all demanded `comptime`-parameterized specializations and erase
+## `XComptimeIf` dead branches across every module of a program before Core IR
+## lowering. Returns the inputs unchanged when no module uses comptime params
+## or `comptime if`, so ordinary compilations pay zero overhead.
+pub(pkg) fn specialize_program(
+  std_mods: List[(String, Cx, TModule, CtOut)],
+  mods: List[CheckedMod],
+  prog_fns: Map[(String, String), Sig]
+) -> (List[(String, Cx, TModule, CtOut)], List[CheckedMod], Map[(String, String), Sig]) = {
+  var needed = false
+  for sm in std_mods {
+    let (_cls, _cx, tm, ct) = sm
+    if specialize.module_needs_spec(tm, ct.if_choices, ct.call_specs, ct.specs) {
+      needed = true
+      break
+    }
+  }
+  if not needed {
+    for cm in mods {
+      if specialize.module_needs_spec(cm.tm, cm.ct.if_choices, cm.ct.call_specs, cm.ct.specs) {
+        needed = true
+        break
+      }
+    }
+  }
+  if not needed { return (std_mods, mods, prog_fns) }
+  var all_specs: List[List[CtSpec]] = []
+  for sm in std_mods {
+    let (_cls, _cx, _tm, ct) = sm
+    if len(ct.specs) > 0 { all_specs = all_specs ++ [ct.specs] }
+  }
+  for cm in mods {
+    if len(cm.ct.specs) > 0 { all_specs = all_specs ++ [cm.ct.specs] }
+  }
+  let (by_owner, new_prog_fns) = specialize.collect_program_specs(all_specs, prog_fns)
+  var out_std: List[(String, Cx, TModule, CtOut)] = []
+  for sm in std_mods {
+    let (cls, cx, tm, ct) = sm
+    let own = match map.get(by_owner, cls) {
+      Some(xs) -> xs
+      None -> []
+    }
+    if len(own) > 0 || specialize.module_needs_spec(tm, ct.if_choices, ct.call_specs, ct.specs) {
+      let (tm1, b1) = specialize.specialize_module_bodies(cls, tm, prog_fns, ct.if_choices,
+        ct.call_specs, own, ct.blocks)
+      out_std = out_std ++ [(cls, cx, tm1, CtOut { ..ct, blocks = b1 })]
+    } else {
+      out_std = out_std ++ [sm]
+    }
+  }
+  var out_mods: List[CheckedMod] = []
+  for cm in mods {
+    let own = match map.get(by_owner, cm.class_name) {
+      Some(xs) -> xs
+      None -> []
+    }
+    if len(own) > 0 || specialize.module_needs_spec(cm.tm, cm.ct.if_choices, cm.ct.call_specs, cm.ct.specs) {
+      let (tm1, b1) = specialize.specialize_module_bodies(cm.class_name, cm.tm, prog_fns,
+        cm.ct.if_choices, cm.ct.call_specs, own, cm.ct.blocks)
+      out_mods = out_mods ++ [CheckedMod { ..cm, tm = tm1, ct = CtOut { ..cm.ct, blocks = b1 } }]
+    } else {
+      out_mods = out_mods ++ [cm]
+    }
+  }
+  (out_std, out_mods, new_prog_fns)
 }
 
 ## A loaded module under the identity it actually has, plus whether that

@@ -48,7 +48,7 @@ use driver/jmetadata
 use front/ast.{module_java_uses}
 use driver/analyze.{
   Program, LocDiag, LoadResult, project_plan_for_load, load_planned, load_target, is_companion_file,
-  std_dir_target, syntax_failure_diags, analyze_program, analyze_product,
+  std_dir_target, syntax_failure_diags, analyze_program, analyze_product, specialize_program,
   rendered_diags, dawn_files_under, std_imports, union_imports,
   own_module_paths
 }
@@ -2019,7 +2019,8 @@ fn cmd_lower(rest: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
   let loaded = load_target(std, t)
   let prog = analyze_program(loaded, std, ct_default(), jsig_refused())
   if len(prog.diags) > 0 { return fail_compile(rendered_diags(prog)) }
-  let (adts, traits, impl_table, prog_fns) = cdriver.program_tables(std, prog.modules)
+  let (adts, traits, impl_table, prog_fns0) = cdriver.program_tables(std, prog.modules)
+  let (std_mods_s, mods_s, prog_fns) = specialize_program(std.mods, prog.modules, prog_fns0)
 
   let dump_to = dump_dir
   let dumping = dump_to != ""
@@ -2054,7 +2055,7 @@ fn cmd_lower(rest: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
   var bad = 0
   var seen: Set[String] = set.empty()
   var cores: List[(String, CModule)] = []
-  for sm in std.mods {
+  for sm in std_mods_s {
     let (cls, _cx, tm, _ct) = sm
     match catch_panic(() => one(cls, tm)) {
       Ok(m) -> { cores = cores ++ [(cls, m)] }
@@ -2067,7 +2068,7 @@ fn cmd_lower(rest: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
       }
     }
   }
-  for cm in prog.modules {
+  for cm in mods_s {
     match catch_panic(() => one(cm.class_name, cm.tm)) {
       Ok(m) -> { cores = cores ++ [(cm.class_name, m)] }
       Err(e) -> {

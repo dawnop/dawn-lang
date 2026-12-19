@@ -434,7 +434,8 @@ fn kept(
   # A fold reads the remaining result allowance as well as named values.
   # Recompute both successes and refusals when earlier results change it.
   let ct = e.step.checked.ct
-  if (len(ct.consts) > 0 || len(ct.blocks) > 0 || len(ct.diags) > 0) &&
+  if (len(ct.consts) > 0 || len(ct.blocks) > 0 || len(ct.diags) > 0 ||
+      len(ct.specs) > 0 || len(ct.if_choices) > 0) &&
     carry.ct_world.payload != e.payload_in { return None }
   if not (impls_is == Some(e.pred) || same_rows(carry.impls, e.impls_in)) { return None }
   if ids_is == Some(e.pred) { return Some(Kept { identities = e.step.after.identities, minted = e.minted }) }

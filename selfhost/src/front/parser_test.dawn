@@ -2554,3 +2554,51 @@ test "comptime assert parses at top level and in blocks and refuses invalid form
   assert len(dnp) >= 1
   assert str.contains(dnp[0].msg, "expected `(` after `comptime assert`")
 }
+
+test "comptime value params and comptime if parse cleanly and refuse disallowed positions" {
+  let ok =
+    "pub fn kernel(comptime hq: Int, comptime align: Int = 16, x: Int) -> Int = {\n" ++
+    "  comptime if hq >= 16 {\n" ++
+    "    x * align\n" ++
+    "  } else if hq >= 8 {\n" ++
+    "    x + align\n" ++
+    "  } else comptime if hq > 0 {\n" ++
+    "    x\n" ++
+    "  } else {\n" ++
+    "    0\n" ++
+    "  }\n" ++
+    "}\n"
+  let (m, ds) = parse_module(ok)
+  assert len(ds) == 0
+  assert len(m.decls) == 1
+  let out = rendered(ok)
+  assert str.contains(out, "Param hq comptime=true")
+  assert str.contains(out, "Param align comptime=true")
+  assert str.contains(out, "ComptimeIf else=true")
+
+  # NC-1: type-level comptime parameter is refused
+  let (_, dty) = parse_module("fn bad(comptime T: type) -> Int = 0\n")
+  assert len(dty) >= 1
+  assert str.contains(dty[0].msg, "type-level `comptime` parameters are not supported")
+
+  # NC-10: trait, impl, effect, local fn, and lambda parameters cannot be comptime
+  let (_, dtr) = parse_module("trait Bad[T] { fn f(comptime k: Int, x: T) -> Int }\n")
+  assert len(dtr) >= 1
+  assert str.contains(dtr[0].msg, "trait method parameters cannot be `comptime`")
+
+  let (_, dimp) = parse_module("impl Eq[Int] { fn eq(comptime a: Int, b: Int) -> Bool = true }\n")
+  assert len(dimp) >= 1
+  assert str.contains(dimp[0].msg, "impl method parameters cannot be `comptime`")
+
+  let (_, deff) = parse_module("effect E { fn op(comptime k: Int) -> Int }\n")
+  assert len(deff) >= 1
+  assert str.contains(deff[0].msg, "effect operation parameters cannot be `comptime`")
+
+  let (_, dloc) = parse_module("fn f() -> Int = { fn g(comptime k: Int) -> Int = k\n g(1) }\n")
+  assert len(dloc) >= 1
+  assert str.contains(dloc[0].msg, "local function parameters cannot be `comptime`")
+
+  let (_, dlam) = parse_module("fn f() -> Int = { let g = (comptime k: Int) => k\n g(1) }\n")
+  assert len(dlam) >= 1
+  assert str.contains(dlam[0].msg, "lambda parameters cannot be `comptime`")
+}

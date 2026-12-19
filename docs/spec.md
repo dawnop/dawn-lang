@@ -2815,6 +2815,8 @@ fn lookup(d: Int) -> Float =
 
 `comptime assert(cond)` 与 `comptime assert(cond, msg)` 是零运行时开销的编译期静态断言，既可作为模块顶层声明（禁止 `pub`/`pub(pkg)`），也可作为任意块内语句（不可用作表达式）。条件 `cond` 须为 `Bool`，可选消息 `msg` 须为 `String`，两者均在隔离纯上下文中检查（不可引用外层运行时局部变量、泛型类型参数、效果或 `use java`）；顶层形式可引用同模块全部 `const` 与纯函数。编译期求值复用同一确定性解释器与预算：条件为 `false` 时在源位置报错（带自定义消息或源码条件文本；求值期除零、`panic` 或燃料耗尽附调用链）；条件为 `true` 时在 Core 降级阶段彻底擦除，不产生任何运行时代码或导出符号（详见 `docs/comptime-assert-design.md`）。
 
+顶层函数声明还可在任意参数前加 `comptime` 修饰以声明**纯值级编译期参数**（如 `fn kernel(comptime bm: Int, comptime align: Int = 16, x: Int) -> Int`），并可在表达式中使用 **`comptime if cond { ... } else { ... }`** 做编译期分支裁剪（详见 `docs/comptime-value-params-design.md`）。编译期参数不进入 `Ty` 类型系统，必须具有具体纯常量值类型（`Int`/`Float`/`Bool`/`Char`/`String`/`Bytes`/`Unit` 及仅由它们组成的 `List`/元组/record/ADT，禁止 `comptime T: type`、泛型类型参数、闭包、非 `Char` 的 `opaque` 类型与运行时句柄），且不得用于 `trait`/`impl` 方法、`effect` 操作、局部 `fn`、`extern` 函数或匿名闭包。带 `comptime` 参数的函数不得作为一等函数值使用；调用点必须提供可在隔离纯上下文求值的常量实参（可引用外层 `comptime` 形参），编译器按规范常量值哈希去重特化为仅含运行时参数的 `callee$ct$<hash16>` 函数（默认最大递归特化深度 32，单模块特化上限 512），并在调用点对函数体内的 `comptime assert` 给出双锚点诊断、`comptime if` 彻底擦除未命中分支（死分支不触发断言且不生成任何运行时代码）。
+
 ### 7.2 约束
 
 1. comptime 在**隔离上下文**执行普通纯 Dawn 表达式（可调用本模块与依赖模块的纯函数，

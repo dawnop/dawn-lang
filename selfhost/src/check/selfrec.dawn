@@ -223,7 +223,7 @@ fn flow(e: TExpr, me: Me) -> Fl =
       }
     }
     XUnary(_, x, _, _, _) -> flow(x, me)
-    XIf(c, t, el, _, _, _) -> {
+    XIf(c, t, el, _, _, _) | XComptimeIf(c, t, el, _, _, _) -> {
       let other = match el {
         Some(x) -> flow(x, me)
         None -> free()

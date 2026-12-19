@@ -349,6 +349,8 @@ pub fn expr(r: Resolver, e: TExpr) -> TExpr =
         None -> None
       }, at(r, lo), at(r, hi), ty)
     XComptime(body, lo, hi, ty) -> XComptime(expr(r, body), at(r, lo), at(r, hi), ty)
+    XComptimeIf(cond, thn, els, lo, hi, ty) ->
+      XComptimeIf(expr(r, cond), expr(r, thn), opt_expr(r, els), at(r, lo), at(r, hi), ty)
     XBinary(op, left, right, wit, olo, ohi, lo, hi, ty) ->
       XBinary(op, expr(r, left), expr(r, right), wit,
         at(r, olo), at(r, ohi), at(r, lo), at(r, hi), ty)

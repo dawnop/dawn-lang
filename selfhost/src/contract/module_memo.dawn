@@ -19,7 +19,7 @@ use std/io.{Fs, Env}
 use std/map
 use driver/incremental
 use driver/analyze.{
-  LoadedModule, LoadResult, LocDiag, Program, analyze_program, rendered_diags,
+  LoadedModule, LoadResult, LocDiag, Program, analyze_program, specialize_program, rendered_diags,
   load_entries_reusing, no_parses, project_plan
 }
 use driver/fsmem
@@ -33,6 +33,7 @@ use check/jsig.{jsig_refused}
 use ir/interp.{ct_default}
 use ir/core.{ConstValue, CVInt, CCall, CAt, CSyntax, CDefinition, CBinary}
 use ir/lower
+use ir/coredump
 use check/tast.{XApply, XBinary}
 use check/types.{Sig}
 use front/parser
@@ -1012,5 +1013,129 @@ test "comparison calls retain their operator token and complete syntax span" {
       }
     }
     assert found == 3
+  }))
+}
+
+test "comptime value params: dual-anchor assert, depth cap, dead-branch erasure, and dedup" {
+  io.with_fs_real(() => io.with_env_real(() => {
+    let std = std_ctx()
+    # NC-5: dual-anchor diagnostic pointing at call site with note at callee assert
+    let bad_src =
+      "fn gqa(comptime hq: Int, comptime hkv: Int, x: Int) -> Int = {\n" ++
+      "  comptime assert(hq > 0 && hkv > 0 && hq % hkv == 0, \"GQA requires hq multiple of hkv\")\n" ++
+      "  x * (hq / hkv)\n" ++
+      "}\n" ++
+      "pub fn main() -> Int = gqa(14, 3, 5)\n"
+    let bad_res = analyze_program(LoadResult { modules = [source("m", bad_src)], diags = [] },
+      std, ct_default(), jsig_refused())
+    assert len(bad_res.diags) == 1
+    let ld = bad_res.diags[0]
+    assert str.contains(ld.d.msg, "GQA requires hq multiple of hkv")
+    assert len(ld.d.notes) == 1
+    assert str.contains(ld.d.notes[0].msg, "in `gqa` with comptime hq = 14, hkv = 3")
+    assert ld.d.notes[0].lo < ld.d.lo
+
+    # NC-6: deep comptime specialization stops deterministically at depth 32
+    let inf_src =
+      "fn inf(comptime n: Int) -> Int = comptime if n >= 100 { 0 } else { inf(n + 1) }\n" ++
+      "pub fn main() -> Int = inf(0)\n"
+    let inf_res = analyze_program(LoadResult { modules = [source("m", inf_src)], diags = [] },
+      std, ct_default(), jsig_refused())
+    assert len(inf_res.diags) == 1
+    assert str.contains(inf_res.diags[0].d.msg, "comptime specialization depth limit (32) exceeded")
+
+    # NC-7 + NC-8: dead-branch elimination and identical-constant deduplication in Core IR
+    let ok_src =
+      "fn scale(comptime k: Int, comptime fast: Bool, x: Int) -> Int =\n" ++
+      "  comptime if fast {\n" ++
+      "    x * k\n" ++
+      "  } else {\n" ++
+      "    comptime assert(false, \"DEAD_ASSERT_MUST_NOT_FIRE\")\n" ++
+      "    let _dead = \"DEAD_BRANCH_SENTINEL_XYZ\"\n" ++
+      "    x + 1\n" ++
+      "  }\n" ++
+      "pub fn main(a: Int, b: Int) -> Int = scale(64, true, a) + scale(64, true, b)\n"
+    let ok_res = analyze_program(LoadResult { modules = [source("m", ok_src)], diags = [] },
+      std, ct_default(), jsig_refused())
+    assert ok_res.diags == []
+    var prog_fns: Map[(String, String), Sig] = map.empty()
+    for sm in std.mods {
+      let (cls, cx, _, _) = sm
+      for pr in map.entries(cx.fns) {
+        let (k, v) = pr
+        prog_fns = map.insert(prog_fns, (cls, k), v)
+      }
+    }
+    for cm in ok_res.modules {
+      for pr in map.entries(cm.cx.fns) {
+        let (k, v) = pr
+        prog_fns = map.insert(prog_fns, (cm.class_name, k), v)
+      }
+    }
+    let (_, mods_s, prog_fns_s) = specialize_program(std.mods, ok_res.modules, prog_fns)
+    let cm = mods_s[0]
+    let core = lower.lower_module("m", cm.tm, cm.cx.traits, cm.cx.impl_table, cm.cx.adts, prog_fns_s)
+    var spec_count = 0
+    var template_seen = false
+    for f in core.fns {
+      if f.name == "scale" { template_seen = true }
+      if str.starts_with(f.name, "scale\$ct\$") {
+        spec_count = spec_count + 1
+        assert len(f.params) == 1
+      }
+    }
+    assert not template_seen
+    assert spec_count == 1
+    let dumped = coredump.render(cm.cx.adts, core)
+    assert not str.contains(dumped, "DEAD_BRANCH_SENTINEL_XYZ")
+    assert not str.contains(dumped, "DEAD_ASSERT_MUST_NOT_FIRE")
+  }))
+}
+
+test "comptime value params: cross-module specialization and incremental memo invalidation (NC-9)" {
+  io.with_fs_real(() => io.with_env_real(() => {
+    let std = std_ctx()
+    let s0 = incremental.new(std, ct_default(), jsig_refused(), 64)
+    let lib_v1 =
+      "pub fn check_tile(comptime bm: Int, x: Int) -> Int = {\n" ++
+      "  comptime assert(bm <= 128, \"bm cap\")\n" ++
+      "  x + bm\n" ++
+      "}\n"
+    let extra_v1 = "pub fn ping() -> Int = 1\n"
+    let app_src =
+      "use lib\n" ++
+      "pub fn run(x: Int) -> Int = lib.check_tile(64, x)\n"
+    let u1 = incremental.analyze(s0, LoadResult {
+      modules = [source("lib", lib_v1), source("extra", extra_v1), source("app", app_src)],
+      diags = []
+    })
+    assert u1.program.diags == []
+    assert set.has(u1.program.modules[2].ct.reads, "lib")
+
+    # Editing an unrelated module keeps `app` cached via memo.
+    let extra_v2 = "pub fn ping() -> Int = 2\n"
+    let u2 = incremental.analyze(u1.session, LoadResult {
+      modules = [source("lib", lib_v1), source("extra", extra_v2), source("app", app_src)],
+      diags = []
+    })
+    assert u2.program.diags == []
+    assert set.has(u2.reused, "app")
+    assert set.has(u2.reused, "lib")
+
+    # Editing `lib`'s comptime assert body without changing its signature invalidates `app`.
+    let lib_v2 =
+      "pub fn check_tile(comptime bm: Int, x: Int) -> Int = {\n" ++
+      "  comptime assert(bm <= 32, \"bm exceeds 32\")\n" ++
+      "  x + bm\n" ++
+      "}\n"
+    let u3 = incremental.analyze(u2.session, LoadResult {
+      modules = [source("lib", lib_v2), source("extra", extra_v2), source("app", app_src)],
+      diags = []
+    })
+    assert not set.has(u3.reused, "app")
+    assert len(u3.program.diags) == 1
+    assert str.contains(u3.program.diags[0].d.msg, "bm exceeds 32")
+    assert str.contains(u3.program.diags[0].d.hint, "lib.check_tile")
+    assert str.contains(u3.program.diags[0].d.hint, "bm = 64")
   }))
 }

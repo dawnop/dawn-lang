@@ -191,6 +191,10 @@ fn without_first(s: Sig) -> Sig = {
   for c in s.caller_params {
     if c > 0 { shifted = shifted ++ [c - 1] }
   }
+  var shifted_ct: List[Int] = []
+  for c in s.comptime_params {
+    if c > 0 { shifted_ct = shifted_ct ++ [c - 1] }
+  }
   {
     let identity_base = s
     let identity_param_tys: List[Ty] = list.drop(s.param_tys, 1)
@@ -199,6 +203,7 @@ fn without_first(s: Sig) -> Sig = {
       param_names = list.drop(s.param_names, 1),
       param_defaults = list.drop(s.param_defaults, 1),
       caller_params = shifted,
+      comptime_params = shifted_ct,
       scope_inert = signature_scope_inert(identity_base.scope_params, identity_base.constraints, identity_param_tys, identity_base.ret, identity_base.eff) }
   }
 }

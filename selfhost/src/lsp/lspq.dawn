@@ -25,7 +25,7 @@ use front/ast.{ScopeSyntax, CaptureArg, t_lo, trait_header, capture_arg_show, TS
   EInt, EChar, EFloat, EStr, EVar, EApply, EMethod, ELambda,
   ECtor, ERecord, EQualRecord, EFieldAcc, EListLit, ETupleLit, EPropagate, EUnwrap, EIndex, EReturn,
   ListElem, LeExpr, LeSpread, LeIf,
-  EExtern, EComptime, EBinary, EUnary, EIf, EMatch, MatchArm,
+  EExtern, EComptime, EComptimeIf, EBinary, EUnary, EIf, EMatch, MatchArm,
   EBlock, EHandle, OpNeg,
   PBind, POr, PCtor, PRecord, PQual, PQualRecord, PTuple, PList,
   SLet, SLetPat, SLocalFn, SAssign, SExpr, SAssert, SComptimeAssert, SWhile, SFor,
@@ -39,7 +39,7 @@ use check/tast.{call_source,
   XCallFn, XApply, XJava, XLambda, XCtor, XConstRef, XCtorValue, XField,
   XListLit, XTupleLit, XPropagate, XUnwrap, XIndex, XReturn, XUnit,
   TListElem, TLEExpr, TLESpread, TLEIf, TModule, TConst,
-  XInt, UNeg, XExtern, XComptime, XBinary, XUnary, XIf, XMatch, XBlock, XFloat, WitRef, WForward, WConcrete, WApply,
+  XInt, UNeg, XExtern, XComptime, XComptimeIf, XBinary, XUnary, XIf, XMatch, XBlock, XFloat, WitRef, WForward, WConcrete, WApply,
   TPWild, TPBind, TPLit, TPOr, TPTuple, TPList, TPCtor,
   TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert, TSWhile, TSFor,
   x_lo, x_hi, tex_ty
@@ -3609,6 +3609,25 @@ fn walk_e(qc: QCx, q0: Q, pe: Expr, te: Option[TExpr]) -> Q = {
     }
     EExtern(_, fallback, _, _) -> { q = walk_extern(qc, q, fallback, te) }
     EComptime(body, _, _) -> { q = walk_comptime(qc, q, pe, body, te) }
+    EComptimeIf(cond, thn, els, _, _) ->
+      match te {
+        Some(XComptimeIf(tc, tt, tels, _, _, _)) -> {
+          q = walk_e(qc, q, cond, Some(tc))
+          q = walk_e(qc, q, thn, Some(tt))
+          match els {
+            Some(e) -> { q = walk_e(qc, q, e, tels) }
+            None -> ()
+          }
+        }
+        _ -> {
+          q = walk_e(qc, q, cond, None)
+          q = walk_e(qc, q, thn, None)
+          match els {
+            Some(e) -> { q = walk_e(qc, q, e, None) }
+            None -> ()
+          }
+        }
+      }
     EPropagate(operand, _, hi) ->
       match te {
         Some(XPropagate(t, _, _, _)) -> {
@@ -4989,6 +5008,21 @@ fn collect_e(
         _ -> None
       }
       acc = collect_e(qc, acc, body, tb, before)
+    }
+    EComptimeIf(cond, thn, els, _, _) -> {
+      let (tc, tt, tels) = match te {
+        Some(XComptimeIf(c, t, e, _, _, _)) -> (Some(c), Some(t), e)
+        _ -> {
+          let n: Option[TExpr] = None
+          (n, n, n)
+        }
+      }
+      acc = collect_e(qc, acc, cond, tc, before)
+      acc = collect_e(qc, acc, thn, tt, before)
+      match els {
+        Some(e) -> { acc = collect_e(qc, acc, e, tels, before) }
+        None -> ()
+      }
     }
     EFieldAcc(target, _, _, _, _, _) -> {
       let tt: Option[TExpr] = match te {

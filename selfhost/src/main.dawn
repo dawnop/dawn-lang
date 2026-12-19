@@ -42,7 +42,7 @@ use driver/analyze.{
   CheckedMod, LocDiag, LoadResult, Program, ProjectPlan,
   load_file, load_target, load_planned, load_closure_with_companions, is_companion_file,
   project_plan_for_load, std_dir_target,
-  analyze_program, analyze_product, rendered_diags, dawn_files_under, planner_diags, own_module_paths,
+  analyze_program, analyze_product, specialize_program, rendered_diags, dawn_files_under, planner_diags, own_module_paths,
   std_imports, union_imports
 }
 use driver/clifail.{fail_compile, fail_planner}
@@ -644,6 +644,10 @@ fn collect_program_full(
   # ride along for the user's modules only, because only those are emitted --
   # unless `dawn test --stdlib` asked for std's, in which case there is no
   # user module and std's are the whole program.
+  let (std_mods_s, mods_s, prog_fns_s) = specialize_program(std_mods, mods, prog_fns)
+  std_mods = std_mods_s
+  mods = mods_s
+  prog_fns = prog_fns_s
   let (std_lm, user_lm, live) = lower_program(
     std_mods, mods, traits, impl_table, adts, prog_fns, std_tests, target)
   let tuse =
@@ -2193,7 +2197,8 @@ fn run_lower(rest: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
   let loaded = load_target(std, t)
   let prog = analyze_program(loaded, std, ct_default(), jsig_real())
   if len(prog.diags) > 0 { fail_compile(rendered_diags(prog)) }
-  let (adts, traits, impl_table, prog_fns) = cdriver.program_tables(std, prog.modules)
+  let (adts, traits, impl_table, prog_fns0) = cdriver.program_tables(std, prog.modules)
+  let (std_mods_s, mods_s, prog_fns) = specialize_program(std.mods, prog.modules, prog_fns0)
 
   # `--dump` writes one .core per module next to the coverage count. The
   # golden it feeds is the only detector for the parts of Core no shipping
@@ -2251,7 +2256,7 @@ fn run_lower(rest: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
   # std first: the compiler is compiled against it, so a gap there matters
   # just as much.
   var cores: List[(String, CModule)] = []
-  for sm in std.mods {
+  for sm in std_mods_s {
     let (cls, _cx, tm, _ct) = sm
     match catch_panic(() => one(cls, tm)) {
       Ok(m) -> { cores = cores ++ [(cls, m)] }
@@ -2264,7 +2269,7 @@ fn run_lower(rest: List[String]) -> Unit !Fs !Proc !Env !Exit !Console !io = {
       }
     }
   }
-  for cm in prog.modules {
+  for cm in mods_s {
     match catch_panic(() => one(cm.class_name, cm.tm)) {
       Ok(m) -> { cores = cores ++ [(cm.class_name, m)] }
       Err(e) -> {

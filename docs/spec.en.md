@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ ed176bf7aa2c4b00 -->
+<!-- doc-check: translation-of docs/spec.md @ 2df527876ec1c461 -->
 
 # Dawn Language Specification
 
@@ -3535,6 +3535,8 @@ built-in interpreter, and the result is embedded in the output as a constant. Th
 right-hand side of a top-level `const` is implicitly in a comptime context.
 
 `comptime assert(cond)` and `comptime assert(cond, msg)` are zero-runtime-overhead compile-time static assertions, allowed both as module top-level declarations (without `pub`/`pub(pkg)`) and as statements inside blocks (not as expressions). The condition `cond` must have type `Bool` and the optional message `msg` must have type `String`, both checked in an isolated pure context (no outer runtime locals, generic type parameters, effects, or `use java`); top-level assertions may reference all `const` declarations and pure functions in the module. Compile-time evaluation reuses the same deterministic interpreter and budgets: a `false` condition reports a compile error at the assertion span (with the evaluated custom message or source condition text; evaluation faults such as division by zero, `panic`, or fuel exhaustion include the comptime call chain); a `true` condition is erased completely during Core lowering with zero runtime code or exported symbols (see `docs/comptime-assert-design.md`).
+
+Top-level function declarations may also prefix any parameter with `comptime` to declare **pure value-level compile-time parameters** (for example `fn kernel(comptime bm: Int, comptime align: Int = 16, x: Int) -> Int`), and expressions may use **`comptime if cond { ... } else { ... }`** for compile-time branch elimination (see `docs/comptime-value-params-design.md`). Compile-time parameters do not enter `Ty`; each must have a concrete pure constant value type (`Int`/`Float`/`Bool`/`Char`/`String`/`Bytes`/`Unit` and `List`/tuple/record/ADT values built only from them; `comptime T: type`, generic type parameters, closures, non-`Char` `opaque` types, and runtime handles are refused), and `comptime` parameters are disallowed on `trait`/`impl` methods, `effect` operations, local `fn`s, `extern` functions, and lambdas. Functions with `comptime` parameters cannot be used as first-class function values; call sites must supply pure constant arguments (which may reference enclosing `comptime` parameters). The compiler deduplicates specializations by a canonical constant-value hash into runtime-only `callee$ct$<hash16>` functions (bounded by a maximum specialization depth of 32 and 512 specializations per module), reports dual-anchor diagnostics at the call site for failing in-body `comptime assert` checks, and erases untaken `comptime if` branches completely so dead branches neither trigger assertions nor emit runtime code.
 
 ### 7.2 Constraints
 

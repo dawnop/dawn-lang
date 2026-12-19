@@ -1,0 +1,831 @@
+# Specialization and TAST rewriting for value-level `comptime` parameters and
+# `comptime if` (docs/comptime-value-params-design.md).
+#
+# Lives in its own module above `ir/core` and `check/tast` so both the comptime
+# interpreter (`ir/interp`) and the whole-program lowering entry points
+# (`main`, `nmain`, `c/cdriver`) share one canonical key encoder, signature
+# stripper, and dead-branch eraser without duplicating TAST walkers or adding
+# any new Core IR node. Neither backend learns about `comptime` parameters:
+# template functions are dropped before lowering, deduplicated specialized
+# `TFun`s (`f$ct$<hash16>`) are placed in their declaring module so private
+# helpers remain directly callable, and `XComptimeIf` dead branches vanish
+# before Core IR or reachability ever sees them.
+
+use std/bytes
+use std/list
+use std/map
+use std/set
+use std/str
+use sha2/sha256
+use ir/float_eval
+use check/types.{
+  Ty, TyInt, TyFloat, TyBool, TyString, TyUnit, Sig, signature_scope_inert
+}
+use check/tast.{
+  TExpr, TStmt, TFun, TModule, TStrPart, TSPText, TSPInterp, TArm, TListElem,
+  TLEExpr, TLESpread, TLEIf, TListIfArm, TJavaCall,
+  XInt, XFloat, XBool, XUnit, XStr, XLocal, XEvRead,
+  XCallDyn, XCallBuiltin, XCallFn, XApply, XJava, XLambda, XCtor,
+  XField, XListLit, XTupleLit, XPropagate, XUnwrap, XIndex,
+  XReturn, XExtern, XComptime, XComptimeIf, XBinary,
+  XUnary, XIf, XMatch, XBlock,
+  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert,
+  TSWhile, TSFor
+}
+use ir/core.{
+  ConstValue, CVInt, CVFloat, CVBool, CVStr, CVBytes, CVUnit, CVList, CVTuple, CVAdt
+}
+
+## Maximum recursive specialization depth (guards infinite comptime recursion
+## such as `fn inf(comptime n: Int) -> Int = inf(n + 1)`).
+pub const MAX_SPEC_DEPTH: Int = 32
+
+## Maximum number of distinct specialized functions generated per module.
+pub const MAX_SPECS_PER_MOD: Int = 512
+
+## One specialized instantiation of a `comptime`-parameterized function.
+pub type CtSpec = {
+  callee_owner: String,
+  callee_name: String,
+  spec_name: String,
+  param_vals: Map[Int, ConstValue],
+  if_choices: Map[(Int, Int), Bool],
+  block_vals: Map[(Int, Int), ConstValue],
+  call_specs: Map[(Int, Int), String]
+}
+
+## Canonical injective encoding of a ConstValue for specialization key hashing.
+## Uses explicit type tags, length prefixes, and IEEE-754 float bits so distinct
+## values (including `-0.0` vs `0.0` and distinct ADT tags) never collide.
+pub fn canonical_const_value(v: ConstValue) -> String =
+  match v {
+    CVInt(n) -> "i:" ++ to_string(n) ++ ";"
+    CVFloat(x) -> "f:" ++ to_string(float_eval.to_bits(x)) ++ ";"
+    CVBool(b) -> if b { "b:1;" } else { "b:0;" }
+    CVStr(s) -> "s:" ++ to_string(len(s)) ++ ":" ++ s ++ ";"
+    CVBytes(bs) -> "y:" ++ to_string(len(bs)) ++ ":" ++ sha256.hex(bs) ++ ";"
+    CVUnit -> "u:;"
+    CVList(xs) -> {
+      var out = "l:" ++ to_string(len(xs)) ++ "["
+      for x in xs { out = out ++ canonical_const_value(x) }
+      out ++ "];"
+    }
+    CVTuple(xs) -> {
+      var out = "t:" ++ to_string(len(xs)) ++ "("
+      for x in xs { out = out ++ canonical_const_value(x) }
+      out ++ ");"
+    }
+    CVAdt(aid, ci, fs) -> {
+      var out = "a:" ++ to_string(aid) ++ ":" ++ to_string(ci) ++ ":" ++ to_string(len(fs)) ++ "("
+      for f in fs { out = out ++ canonical_const_value(f) }
+      out ++ ");"
+    }
+  }
+
+## Deterministic specialized function name: `<callee>$ct$<sha256_prefix_16>`.
+pub fn spec_name_for(callee_name: String, vals: List[ConstValue]) -> String = {
+  var buf = "v" ++ to_string(len(vals)) ++ "|"
+  for v in vals { buf = buf ++ canonical_const_value(v) }
+  let digest = sha256.hex(bytes.utf8(buf))
+  callee_name ++ "\$ct\$" ++ str.slice(digest, 0, 16)
+}
+
+## Render one ConstValue concisely for diagnostic notes.
+pub fn render_const_value(v: ConstValue) -> String =
+  match v {
+    CVInt(n) -> to_string(n)
+    CVFloat(x) -> to_string(x)
+    CVBool(b) -> if b { "true" } else { "false" }
+    CVStr(s) -> "\"" ++ s ++ "\""
+    CVBytes(bs) -> "Bytes(" ++ to_string(len(bs)) ++ ")"
+    CVUnit -> "()"
+    CVList(xs) -> "[" ++ join(map(xs, x => render_const_value(x)), ", ") ++ "]"
+    CVTuple(xs) -> "(" ++ join(map(xs, x => render_const_value(x)), ", ") ++ ")"
+    CVAdt(_, _, fs) ->
+      if len(fs) == 0 {
+        "<adt>"
+      } else {
+        "<adt>(" ++ join(map(fs, f => render_const_value(f)), ", ") ++ ")"
+      }
+  }
+
+## Format `name1 = val1, name2 = val2` for dual-anchor comptime assert notes.
+pub fn format_comptime_bindings(
+  param_names: List[String],
+  comptime_params: List[Int],
+  vals: List[ConstValue]
+) -> String = {
+  var parts: List[String] = []
+  var i = 0
+  for idx in comptime_params {
+    let nm = match get(param_names, idx) {
+      Some(n) -> n
+      None -> "_"
+    }
+    let val_str = match get(vals, i) {
+      Some(v) -> render_const_value(v)
+      None -> "?"
+    }
+    parts = parts ++ [nm ++ " = " ++ val_str]
+    i = i + 1
+  }
+  join(parts, ", ")
+}
+
+## Build the specialized runtime-only signature by stripping all `comptime`
+## parameters and shifting any remaining `caller_params` indices.
+pub fn specialized_sig(s: Sig, spec_name: String) -> Sig = {
+  var ptys: List[Ty] = []
+  var pnames: List[String] = []
+  var pdefaults: List[Option[String]] = []
+  let has_defaults = len(s.param_defaults) > 0
+  var i = 0
+  for pt in s.param_tys {
+    if not list.contains(s.comptime_params, i) {
+      ptys = ptys ++ [pt]
+      match get(s.param_names, i) {
+        Some(n) -> { pnames = pnames ++ [n] }
+        None -> ()
+      }
+      if has_defaults {
+        let no_s: Option[String] = None
+        match get(s.param_defaults, i) {
+          Some(d) -> { pdefaults = pdefaults ++ [d] }
+          None -> { pdefaults = pdefaults ++ [no_s] }
+        }
+      }
+    }
+    i = i + 1
+  }
+  var shifted_caller: List[Int] = []
+  for ci in s.caller_params {
+    if not list.contains(s.comptime_params, ci) {
+      var shift = 0
+      for ct in s.comptime_params {
+        if ct < ci { shift = shift + 1 }
+      }
+      shifted_caller = shifted_caller ++ [ci - shift]
+    }
+  }
+  Sig {
+    ..s,
+    name = spec_name,
+    param_tys = ptys,
+    param_names = pnames,
+    param_defaults = pdefaults,
+    caller_params = shifted_caller,
+    comptime_params = [],
+    scope_inert = signature_scope_inert(s.scope_params, s.constraints, ptys, s.ret, s.eff)
+  }
+}
+
+## Strip `comptime` parameter symbols from `TFun.param_syms`, preserving any
+## trailing hidden Scope key symbols.
+pub fn strip_comptime_param_syms(s: Sig, param_syms: List[Int]) -> List[Int] = {
+  let n_user = len(s.param_tys)
+  var out: List[Int] = []
+  var i = 0
+  for sid in param_syms {
+    if i >= n_user || not list.contains(s.comptime_params, i) {
+      out = out ++ [sid]
+    }
+    i = i + 1
+  }
+  out
+}
+
+## Whether a TExpr references any symbol in `syms`. Used by `ir/interp` to
+## decide whether a `comptime assert` or `comptime { }` inside a template
+## function can be folded at definition time or must wait for specialization.
+pub fn texpr_uses_syms(e: TExpr, syms: Set[Int]) -> Bool = {
+  if len(syms) == 0 { return false }
+  match e {
+    XLocal(sym, _, _, _, _) -> set.has(syms, sym)
+    XStr(parts, _, _) -> {
+      for p in parts {
+        match p {
+          TSPInterp(x, _) -> if texpr_uses_syms(x, syms) { return true }
+          TSPText(_) -> ()
+        }
+      }
+      false
+    }
+    XEvRead(_, _, _, _, _, domain) ->
+      match domain {
+        Some(x) -> texpr_uses_syms(x, syms)
+        None -> false
+      }
+    XCallDyn(sym, _, args, evs, ..) ->
+      set.has(syms, sym) || texpr_list_uses_syms(args, syms) || texpr_list_uses_syms(evs, syms)
+    XCallBuiltin(_, args, _, evs, ..) ->
+      texpr_list_uses_syms(args, syms) || texpr_list_uses_syms(evs, syms)
+    XCallFn(_, _, args, _, evs, ..) ->
+      texpr_list_uses_syms(args, syms) || texpr_list_uses_syms(evs, syms)
+    XApply(target, args, evs, ..) ->
+      texpr_uses_syms(target, syms) || texpr_list_uses_syms(args, syms) || texpr_list_uses_syms(evs, syms)
+    XJava(jc, ..) -> {
+      match jc.target {
+        Some(t) -> if texpr_uses_syms(t, syms) { return true }
+        None -> ()
+      }
+      if texpr_list_uses_syms(jc.args, syms) { return true }
+      for se in jc.sam_evs {
+        let (_, ex) = se
+        if texpr_uses_syms(ex, syms) { return true }
+      }
+      false
+    }
+    XLambda(_, _, body, caps, ..) -> {
+      for c in caps { if set.has(syms, c) { return true } }
+      texpr_uses_syms(body, syms)
+    }
+    XCtor(_, _, written, _, spread, ..) -> {
+      match spread {
+        Some(sp) -> if texpr_uses_syms(sp, syms) { return true }
+        None -> ()
+      }
+      texpr_list_uses_syms(written, syms)
+    }
+    XField(target, ..) -> texpr_uses_syms(target, syms)
+    XListLit(elems, ..) -> {
+      for x in elems {
+        match x {
+          TLEExpr(ex) | TLESpread(ex) -> if texpr_uses_syms(ex, syms) { return true }
+          TLEIf(arms) -> {
+            for a in arms {
+              if texpr_uses_syms(a.cond, syms) || texpr_uses_syms(a.body, syms) { return true }
+            }
+          }
+        }
+      }
+      false
+    }
+    XTupleLit(elems, ..) -> texpr_list_uses_syms(elems, syms)
+    XPropagate(x, ..) | XUnwrap(x, ..) | XUnary(_, x, ..) -> texpr_uses_syms(x, syms)
+    XIndex(t, idx, ..) -> texpr_uses_syms(t, syms) || texpr_uses_syms(idx, syms)
+    XReturn(v, _, _) ->
+      match v {
+        Some(x) -> texpr_uses_syms(x, syms)
+        None -> false
+      }
+    XExtern(_, args, fallback, ..) -> {
+      if texpr_list_uses_syms(args, syms) { return true }
+      match fallback {
+        Some(b) -> texpr_uses_syms(b, syms)
+        None -> false
+      }
+    }
+    XComptime(body, ..) -> texpr_uses_syms(body, syms)
+    XComptimeIf(c, t, el, ..) | XIf(c, t, el, ..) -> {
+      if texpr_uses_syms(c, syms) || texpr_uses_syms(t, syms) { return true }
+      match el {
+        Some(eb) -> texpr_uses_syms(eb, syms)
+        None -> false
+      }
+    }
+    XBinary(_, l, r, ..) -> texpr_uses_syms(l, syms) || texpr_uses_syms(r, syms)
+    XMatch(scrut, arms, ..) -> {
+      if texpr_uses_syms(scrut, syms) { return true }
+      for a in arms {
+        match a.guard {
+          Some(g) -> if texpr_uses_syms(g, syms) { return true }
+          None -> ()
+        }
+        if texpr_uses_syms(a.body, syms) { return true }
+      }
+      false
+    }
+    XBlock(stmts, tail, ..) -> {
+      for s in stmts { if tstmt_uses_syms(s, syms) { return true } }
+      match tail {
+        Some(x) -> texpr_uses_syms(x, syms)
+        None -> false
+      }
+    }
+    _ -> false
+  }
+}
+
+fn texpr_list_uses_syms(xs: List[TExpr], syms: Set[Int]) -> Bool = {
+  for x in xs { if texpr_uses_syms(x, syms) { return true } }
+  false
+}
+
+fn tstmt_uses_syms(s: TStmt, syms: Set[Int]) -> Bool =
+  match s {
+    TSLet(_, _, init, _, _) | TSLetPat(_, init, _, _) -> texpr_uses_syms(init, syms)
+    TSLocalFn(_, _, _, _, body, caps, _, _) -> {
+      for c in caps { if set.has(syms, c) { return true } }
+      texpr_uses_syms(body, syms)
+    }
+    TSAssign(_, _, value, _, _) -> texpr_uses_syms(value, syms)
+    TSExpr(e, _, _) | TSAssert(e, _, _, _) -> texpr_uses_syms(e, syms)
+    TSComptimeAssert(c, m, _, _, _) -> {
+      if texpr_uses_syms(c, syms) { return true }
+      match m {
+        Some(me) -> texpr_uses_syms(me, syms)
+        None -> false
+      }
+    }
+    TSWhile(c, body, _, _, _) -> texpr_uses_syms(c, syms) || texpr_uses_syms(body, syms)
+    TSFor(_, _, from, to_opt, _, body, _, _, _) -> {
+      if texpr_uses_syms(from, syms) || texpr_uses_syms(body, syms) { return true }
+      match to_opt {
+        Some(t) -> texpr_uses_syms(t, syms)
+        None -> false
+      }
+    }
+  }
+
+# ---- TAST specialization rewriting ----
+
+type RwSt = {
+  owner: String,
+  prog_fns: Map[(String, String), Sig],
+  param_vals: Map[Int, ConstValue],
+  if_choices: Map[(Int, Int), Bool],
+  block_vals: Map[(Int, Int), ConstValue],
+  call_specs: Map[(Int, Int), String],
+  blocks: Map[(Int, Int), ConstValue],
+  next_syn: Int
+}
+
+fn filter_caps(caps: List[Int], param_vals: Map[Int, ConstValue]) -> List[Int] = {
+  if len(param_vals) == 0 { return caps }
+  var out: List[Int] = []
+  for c in caps {
+    if not map.has(param_vals, c) { out = out ++ [c] }
+  }
+  out
+}
+
+fn alloc_const_node(st: RwSt, cv: ConstValue, ty: Ty, lo: Int, hi: Int) -> (RwSt, TExpr) =
+  match (ty, cv) {
+    (TyInt, CVInt(n)) -> (st, XInt(n, lo, hi))
+    (TyFloat, CVFloat(x)) -> (st, XFloat(x, lo, hi))
+    (TyBool, CVBool(b)) -> (st, XBool(b, lo, hi))
+    (TyUnit, CVUnit) -> (st, XUnit(lo, hi))
+    (TyString, CVStr(s)) -> (st, XStr([TSPText(s)], lo, hi))
+    _ -> {
+      let syn = st.next_syn
+      let st1 = RwSt {
+        ..st,
+        blocks = map.insert(st.blocks, (syn, syn), cv),
+        next_syn = syn - 1
+      }
+      (st1, XComptime(XUnit(lo, hi), syn, syn, ty))
+    }
+  }
+
+fn rw_exprs(st: RwSt, xs: List[TExpr]) -> (RwSt, List[TExpr]) = {
+  var cur = st
+  var out: List[TExpr] = []
+  for x in xs {
+    let (s1, rx) = rw_expr(cur, x)
+    cur = s1
+    out = out ++ [rx]
+  }
+  (cur, out)
+}
+
+fn rw_opt_expr(st: RwSt, ox: Option[TExpr]) -> (RwSt, Option[TExpr]) =
+  match ox {
+    None -> (st, None)
+    Some(x) -> {
+      let (s1, rx) = rw_expr(st, x)
+      (s1, Some(rx))
+    }
+  }
+
+fn rw_stmt(st: RwSt, s: TStmt) -> (RwSt, Option[TStmt]) =
+  match s {
+    TSComptimeAssert(_, _, _, _, _) -> (st, None)
+    TSLet(sym, name, init, lo, hi) -> {
+      let (s1, ri) = rw_expr(st, init)
+      (s1, Some(TSLet(sym, name, ri, lo, hi)))
+    }
+    TSLetPat(pat, init, lo, hi) -> {
+      let (s1, ri) = rw_expr(st, init)
+      (s1, Some(TSLetPat(pat, ri, lo, hi)))
+    }
+    TSLocalFn(sym, name, params, pnames, body, caps, lo, hi) -> {
+      let (s1, rb) = rw_expr(st, body)
+      (s1, Some(TSLocalFn(sym, name, params, pnames, rb, filter_caps(caps, st.param_vals), lo, hi)))
+    }
+    TSAssign(sym, name, value, lo, hi) -> {
+      let (s1, rv) = rw_expr(st, value)
+      (s1, Some(TSAssign(sym, name, rv, lo, hi)))
+    }
+    TSExpr(e, lo, hi) -> {
+      let (s1, re) = rw_expr(st, e)
+      (s1, Some(TSExpr(re, lo, hi)))
+    }
+    TSAssert(cond, src, lo, hi) -> {
+      let (s1, rc) = rw_expr(st, cond)
+      (s1, Some(TSAssert(rc, src, lo, hi)))
+    }
+    TSWhile(cond, body, has_jumps, lo, hi) -> {
+      let (s1, rc) = rw_expr(st, cond)
+      let (s2, rb) = rw_expr(s1, body)
+      (s2, Some(TSWhile(rc, rb, has_jumps, lo, hi)))
+    }
+    TSFor(pat, item_ty, from, to_opt, wit, body, has_jumps, lo, hi) -> {
+      let (s1, rf) = rw_expr(st, from)
+      let (s2, rt) = rw_opt_expr(s1, to_opt)
+      let (s3, rb) = rw_expr(s2, body)
+      (s3, Some(TSFor(pat, item_ty, rf, rt, wit, rb, has_jumps, lo, hi)))
+    }
+  }
+
+fn rw_expr(st: RwSt, e: TExpr) -> (RwSt, TExpr) =
+  match e {
+    XLocal(sym, _, lo, hi, ty) ->
+      match map.get(st.param_vals, sym) {
+        Some(cv) -> alloc_const_node(st, cv, ty, lo, hi)
+        None -> (st, e)
+      }
+    XComptime(body, lo, hi, ty) ->
+      match map.get(st.block_vals, (lo, hi)) {
+        Some(cv) -> alloc_const_node(st, cv, ty, lo, hi)
+        None -> (st, XComptime(body, lo, hi, ty))
+      }
+    XComptimeIf(_, thn, els, lo, hi, _) ->
+      match map.get(st.if_choices, (lo, hi)) {
+        Some(true) -> rw_expr(st, thn)
+        Some(false) ->
+          match els {
+            Some(eb) -> rw_expr(st, eb)
+            None -> (st, XUnit(lo, hi))
+          }
+        None -> panic("specialize: missing comptime if decision at " ++ to_string(lo))
+      }
+    XCallFn(c_owner, name, args, wits, evid, trait_id, lo, hi, nlo, ty, source) -> {
+      let (s1, rev) = rw_exprs(st, evid)
+      if trait_id == None {
+        let o = match c_owner {
+          Some(x) -> x
+          None -> st.owner
+        }
+        match map.get(st.prog_fns, (o, name)) {
+          Some(sg) ->
+            if len(sg.comptime_params) > 0 {
+              match map.get(st.call_specs, (lo, hi)) {
+                Some(spec_name) -> {
+                  var rt_args: List[TExpr] = []
+                  var cur = s1
+                  var i = 0
+                  for a in args {
+                    if not list.contains(sg.comptime_params, i) {
+                      let (sn, ra) = rw_expr(cur, a)
+                      cur = sn
+                      rt_args = rt_args ++ [ra]
+                    }
+                    i = i + 1
+                  }
+                  return (cur, XCallFn(Some(o), spec_name, rt_args, wits, rev, None, lo, hi, nlo, ty, source))
+                }
+                None -> ()
+              }
+            }
+          None -> ()
+        }
+      }
+      let (s2, rargs) = rw_exprs(s1, args)
+      (s2, XCallFn(c_owner, name, rargs, wits, rev, trait_id, lo, hi, nlo, ty, source))
+    }
+    XStr(parts, lo, hi) -> {
+      var cur = st
+      var out: List[TStrPart] = []
+      for p in parts {
+        match p {
+          TSPText(_) -> { out = out ++ [p] }
+          TSPInterp(x, wit) -> {
+            let (s1, rx) = rw_expr(cur, x)
+            cur = s1
+            out = out ++ [TSPInterp(rx, wit)]
+          }
+        }
+      }
+      (cur, XStr(out, lo, hi))
+    }
+    XEvRead(key, origin, lo, hi, ty, domain) -> {
+      let (s1, rd) = rw_opt_expr(st, domain)
+      (s1, XEvRead(key, origin, lo, hi, ty, rd))
+    }
+    XCallDyn(sym, name, args, evid, lo, hi, nlo, ty) -> {
+      let (s1, rargs) = rw_exprs(st, args)
+      let (s2, rev) = rw_exprs(s1, evid)
+      (s2, XCallDyn(sym, name, rargs, rev, lo, hi, nlo, ty))
+    }
+    XCallBuiltin(name, args, wits, evid, lo, hi, nlo, ty) -> {
+      let (s1, rargs) = rw_exprs(st, args)
+      let (s2, rev) = rw_exprs(s1, evid)
+      (s2, XCallBuiltin(name, rargs, wits, rev, lo, hi, nlo, ty))
+    }
+    XApply(target, args, evid, lo, hi, nlo, ty, source) -> {
+      let (s1, rt) = rw_expr(st, target)
+      let (s2, rargs) = rw_exprs(s1, args)
+      let (s3, rev) = rw_exprs(s2, evid)
+      (s3, XApply(rt, rargs, rev, lo, hi, nlo, ty, source))
+    }
+    XJava(jc, lo, hi, nlo, ty) -> {
+      let (s1, rt) = rw_opt_expr(st, jc.target)
+      let (s2, rargs) = rw_exprs(s1, jc.args)
+      var cur = s2
+      var rsam: List[(Int, TExpr)] = []
+      for se in jc.sam_evs {
+        let (idx, ex) = se
+        let (sn, rex) = rw_expr(cur, ex)
+        cur = sn
+        rsam = rsam ++ [(idx, rex)]
+      }
+      (cur, XJava(TJavaCall { ..jc, target = rt, args = rargs, sam_evs = rsam }, lo, hi, nlo, ty))
+    }
+    XLambda(params, pnames, body, caps, lo, hi, ty, role) -> {
+      let (s1, rb) = rw_expr(st, body)
+      (s1, XLambda(params, pnames, rb, filter_caps(caps, st.param_vals), lo, hi, ty, role))
+    }
+    XCtor(adt, ci, written, slots, spread, lo, hi, ty) -> {
+      let (s1, rw) = rw_exprs(st, written)
+      let (s2, rsp) = rw_opt_expr(s1, spread)
+      (s2, XCtor(adt, ci, rw, slots, rsp, lo, hi, ty))
+    }
+    XField(target, field_idx, lo, hi, ty) -> {
+      let (s1, rt) = rw_expr(st, target)
+      (s1, XField(rt, field_idx, lo, hi, ty))
+    }
+    XListLit(elems, lo, hi, ty) -> {
+      var cur = st
+      var out: List[TListElem] = []
+      for x in elems {
+        match x {
+          TLEExpr(ex) -> {
+            let (s1, rex) = rw_expr(cur, ex)
+            cur = s1
+            out = out ++ [TLEExpr(rex)]
+          }
+          TLESpread(ex) -> {
+            let (s1, rex) = rw_expr(cur, ex)
+            cur = s1
+            out = out ++ [TLESpread(rex)]
+          }
+          TLEIf(arms) -> {
+            var rarms: List[TListIfArm] = []
+            for a in arms {
+              let (s1, rc) = rw_expr(cur, a.cond)
+              let (s2, rb) = rw_expr(s1, a.body)
+              cur = s2
+              rarms = rarms ++ [TListIfArm { cond = rc, body = rb }]
+            }
+            out = out ++ [TLEIf(rarms)]
+          }
+        }
+      }
+      (cur, XListLit(out, lo, hi, ty))
+    }
+    XTupleLit(elems, lo, hi, ty) -> {
+      let (s1, rels) = rw_exprs(st, elems)
+      (s1, XTupleLit(rels, lo, hi, ty))
+    }
+    XPropagate(op, lo, hi, ty) -> {
+      let (s1, ro) = rw_expr(st, op)
+      (s1, XPropagate(ro, lo, hi, ty))
+    }
+    XUnwrap(op, msg, lo, hi, ty) -> {
+      let (s1, ro) = rw_expr(st, op)
+      (s1, XUnwrap(ro, msg, lo, hi, ty))
+    }
+    XIndex(target, index, wit, lo, hi, ty) -> {
+      let (s1, rt) = rw_expr(st, target)
+      let (s2, ri) = rw_expr(s1, index)
+      (s2, XIndex(rt, ri, wit, lo, hi, ty))
+    }
+    XReturn(v, lo, hi) -> {
+      let (s1, rv) = rw_opt_expr(st, v)
+      (s1, XReturn(rv, lo, hi))
+    }
+    XExtern(sym, args, fallback, lo, hi, ty) -> {
+      let (s1, rargs) = rw_exprs(st, args)
+      let (s2, rf) = rw_opt_expr(s1, fallback)
+      (s2, XExtern(sym, rargs, rf, lo, hi, ty))
+    }
+    XBinary(op, l, r, wit, olo, ohi, lo, hi, ty) -> {
+      let (s1, rl) = rw_expr(st, l)
+      let (s2, rr) = rw_expr(s1, r)
+      (s2, XBinary(op, rl, rr, wit, olo, ohi, lo, hi, ty))
+    }
+    XUnary(op, operand, lo, hi, ty) -> {
+      let (s1, ro) = rw_expr(st, operand)
+      (s1, XUnary(op, ro, lo, hi, ty))
+    }
+    XIf(cond, thn, els, lo, hi, ty) -> {
+      let (s1, rc) = rw_expr(st, cond)
+      let (s2, rt) = rw_expr(s1, thn)
+      let (s3, re) = rw_opt_expr(s2, els)
+      (s3, XIf(rc, rt, re, lo, hi, ty))
+    }
+    XMatch(scrut, arms, lo, hi, ty) -> {
+      let (s1, rs) = rw_expr(st, scrut)
+      var cur = s1
+      var rarms: List[TArm] = []
+      for a in arms {
+        let (sg, rg) = rw_opt_expr(cur, a.guard)
+        let (sb, rb) = rw_expr(sg, a.body)
+        cur = sb
+        rarms = rarms ++ [TArm { pat = a.pat, guard = rg, body = rb }]
+      }
+      (cur, XMatch(rs, rarms, lo, hi, ty))
+    }
+    XBlock(stmts, tail, lo, hi, ty) -> {
+      var cur = st
+      var rstmts: List[TStmt] = []
+      for s in stmts {
+        let (s1, rs) = rw_stmt(cur, s)
+        cur = s1
+        match rs {
+          Some(kept) -> { rstmts = rstmts ++ [kept] }
+          None -> ()
+        }
+      }
+      let (s2, rt) = rw_opt_expr(cur, tail)
+      (s2, XBlock(rstmts, rt, lo, hi, ty))
+    }
+    _ -> (st, e)
+  }
+
+## Rewrite one expression before lowering inside the comptime interpreter.
+pub fn rewrite_expr_for_eval(
+  owner: String,
+  prog_fns: Map[(String, String), Sig],
+  param_vals: Map[Int, ConstValue],
+  if_choices: Map[(Int, Int), Bool],
+  block_vals: Map[(Int, Int), ConstValue],
+  call_specs: Map[(Int, Int), String],
+  blocks: Map[(Int, Int), ConstValue],
+  next_syn: Int,
+  e: TExpr
+) -> (TExpr, Map[(Int, Int), ConstValue], Int) = {
+  let st0 = RwSt {
+    owner = owner,
+    prog_fns = prog_fns,
+    param_vals = param_vals,
+    if_choices = if_choices,
+    block_vals = block_vals,
+    call_specs = call_specs,
+    blocks = blocks,
+    next_syn = next_syn
+  }
+  let (st1, re) = rw_expr(st0, e)
+  (re, st1.blocks, st1.next_syn)
+}
+
+## Materialize one specialized `TFun` from its template `orig` and `CtSpec`.
+pub fn materialize_spec_tfun(
+  orig: TFun,
+  sp: CtSpec,
+  owner: String,
+  prog_fns: Map[(String, String), Sig],
+  blocks: Map[(Int, Int), ConstValue],
+  next_syn: Int
+) -> (TFun, Map[(Int, Int), ConstValue], Int) = {
+  let st0 = RwSt {
+    owner = owner,
+    prog_fns = prog_fns,
+    param_vals = sp.param_vals,
+    if_choices = sp.if_choices,
+    block_vals = sp.block_vals,
+    call_specs = sp.call_specs,
+    blocks = blocks,
+    next_syn = next_syn
+  }
+  let (st1, rbody) = rw_expr(st0, orig.body)
+  let ssig = specialized_sig(orig.sig, sp.spec_name)
+  let psyms = strip_comptime_param_syms(orig.sig, orig.param_syms)
+  (TFun {
+    ..orig,
+    name = sp.spec_name,
+    sig = ssig,
+    param_syms = psyms,
+    defaults = [],
+    body = rbody
+  }, st1.blocks, st1.next_syn)
+}
+
+## Deduplicate every `CtSpec` demanded across all modules of a program, group
+## them by declaring module owner, and extend `prog_fns` with each specialized
+## runtime signature.
+pub fn collect_program_specs(
+  all_specs: List[List[CtSpec]],
+  prog_fns: Map[(String, String), Sig]
+) -> (Map[String, List[CtSpec]], Map[(String, String), Sig]) = {
+  var by_owner: Map[String, List[CtSpec]] = map.empty()
+  var seen: Set[(String, String)] = set.empty()
+  var out_sigs = prog_fns
+  for mod_specs in all_specs {
+    for sp in mod_specs {
+      let key = (sp.callee_owner, sp.spec_name)
+      if not set.has(seen, key) {
+        seen = set.insert(seen, key)
+        let prev = match map.get(by_owner, sp.callee_owner) {
+          Some(xs) -> xs
+          None -> []
+        }
+        by_owner = map.insert(by_owner, sp.callee_owner, prev ++ [sp])
+        match map.get(prog_fns, (sp.callee_owner, sp.callee_name)) {
+          Some(orig_sig) -> {
+            out_sigs = map.insert(out_sigs, key, specialized_sig(orig_sig, sp.spec_name))
+          }
+          None -> ()
+        }
+      }
+    }
+  }
+  (by_owner, out_sigs)
+}
+
+## Specialize one module's `TModule` and `blocks` map before Core IR lowering:
+## template functions with `comptime` parameters are dropped, deduplicated
+## specialized `TFun`s owned by this module are appended, `XComptimeIf` dead
+## branches are erased, and calls to `comptime`-parameterized functions are
+## rewritten to their specialized runtime targets.
+pub fn specialize_module_bodies(
+  owner: String,
+  tm: TModule,
+  orig_prog_fns: Map[(String, String), Sig],
+  if_choices: Map[(Int, Int), Bool],
+  call_specs: Map[(Int, Int), String],
+  own_specs: List[CtSpec],
+  blocks0: Map[(Int, Int), ConstValue]
+) -> (TModule, Map[(Int, Int), ConstValue]) = {
+  var by_name: Map[String, TFun] = map.empty()
+  for f in tm.fns {
+    if f.impl_of == None && f.default_of == None {
+      by_name = map.insert(by_name, f.name, f)
+    }
+  }
+  let empty_pv: Map[Int, ConstValue] = map.empty()
+  let empty_bv: Map[(Int, Int), ConstValue] = map.empty()
+  var blocks = blocks0
+  var next_syn = -1
+  var new_fns: List[TFun] = []
+  for f in tm.fns {
+    if len(f.sig.comptime_params) == 0 {
+      let (rb, b1, ns1) = rewrite_expr_for_eval(owner, orig_prog_fns, empty_pv,
+        if_choices, empty_bv, call_specs, blocks, next_syn, f.body)
+      blocks = b1
+      next_syn = ns1
+      new_fns = new_fns ++ [TFun { ..f, body = rb }]
+    }
+  }
+  for sp in own_specs {
+    match map.get(by_name, sp.callee_name) {
+      Some(orig) -> {
+        let (sf, b1, ns1) = materialize_spec_tfun(orig, sp, owner, orig_prog_fns, blocks, next_syn)
+        blocks = b1
+        next_syn = ns1
+        new_fns = new_fns ++ [sf]
+      }
+      None -> ()
+    }
+  }
+  var new_tests: List[TFun] = []
+  for t in tm.tests {
+    let (rb, b1, ns1) = rewrite_expr_for_eval(owner, orig_prog_fns, empty_pv,
+      if_choices, empty_bv, call_specs, blocks, next_syn, t.body)
+    blocks = b1
+    next_syn = ns1
+    new_tests = new_tests ++ [TFun { ..t, body = rb }]
+  }
+  (TModule { ..tm, fns = new_fns, tests = new_tests }, blocks)
+}
+
+## Fast check: whether a module has any comptime-parameterized function or
+## recorded specialization / `comptime if` decision.
+pub fn module_needs_spec(
+  tm: TModule,
+  if_choices: Map[(Int, Int), Bool],
+  call_specs: Map[(Int, Int), String],
+  specs: List[CtSpec]
+) -> Bool = {
+  if len(if_choices) > 0 || len(call_specs) > 0 || len(specs) > 0 { return true }
+  for f in tm.fns {
+    if len(f.sig.comptime_params) > 0 { return true }
+  }
+  false
+}
+
+test "canonical comptime keys distinguish values, signs, and types" {
+  let k_i0 = spec_name_for("f", [CVInt(0)])
+  let k_f0 = spec_name_for("f", [CVFloat(0.0)])
+  let k_fn0 = spec_name_for("f", [CVFloat(-0.0)])
+  let k_bf = spec_name_for("f", [CVBool(false)])
+  let k_s0 = spec_name_for("f", [CVStr("0")])
+  assert str.starts_with(k_i0, "f\$ct\$")
+  assert len(k_i0) == len("f\$ct\$") + 16
+  assert k_i0 != k_f0
+  assert k_f0 != k_fn0
+  assert k_i0 != k_bf
+  assert k_i0 != k_s0
+  assert spec_name_for("f", [CVInt(64), CVBool(true)]) == spec_name_for("f", [CVInt(64), CVBool(true)])
+  assert format_comptime_bindings(["hq", "hkv", "x"], [0, 1], [CVInt(14), CVInt(3)]) == "hq = 14, hkv = 3"
+}

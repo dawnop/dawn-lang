@@ -18,7 +18,7 @@ use check/types.{Adts, Traits, Impls, Sig, prelude_adts}
 use check/cx.{Cx}
 use ir/interp.{CtOut, ct_default}
 use driver/stdlib.{StdCtx, load_std, std_load_error_text}
-use driver/analyze.{CheckedMod, Program, analyze_program, load_target}
+use driver/analyze.{CheckedMod, Program, analyze_program, specialize_program, load_target}
 use check/jsig.{jsig_refused}
 use ir/externs
 use ir/lower
@@ -404,19 +404,20 @@ fn build_units(
   # `DAWN_CORE_LINT=1` (ir/lint.dawn): the pairing half is read per module
   # here, where the checker's module is still at hand; the rest once every
   # module is lowered, below.
+  let (std_mods_s, mods_s, prog_fns_s) = specialize_program(std.mods, prog.modules, prog_fns)
   let linting = lint.enabled()
   var found: List[lint.Violation] = []
-  for sm in std.mods {
+  for sm in std_mods_s {
     let (cls, cx, tm, ct) = sm
-    let lm = externs.select_lowered(lower.lower_module_full(cls, tm, traits, impl_table, adts, prog_fns, std_tests), true)
+    let lm = externs.select_lowered(lower.lower_module_full(cls, tm, traits, impl_table, adts, prog_fns_s, std_tests), true)
     if linting { found = found ++ lint.check_module(cls, tm, lm) }
     let core = if std_tests { named_tests(lower.emitted_core(lm)) } else { lm.m }
     pre = pre ++ [
       EmitMod { m = core, consts = merged_consts(cx, ct, const_vals), blocks = ct.blocks }
     ]
   }
-  for cm in prog.modules {
-    let lm = externs.select_lowered(lower.lower_module_full(cm.class_name, cm.tm, traits, impl_table, adts, prog_fns,
+  for cm in mods_s {
+    let lm = externs.select_lowered(lower.lower_module_full(cm.class_name, cm.tm, traits, impl_table, adts, prog_fns_s,
       with_tests), true)
     if linting { found = found ++ lint.check_module(cm.class_name, cm.tm, lm) }
     let core = if with_tests { named_tests(lower.emitted_core(lm)) } else { lm.m }

@@ -2345,6 +2345,10 @@ pub type Sig = {
   # Kept apart from `param_defaults`, whose text is for readers: the text
   # `caller()` says nothing once a module declares a `caller` of its own.
   caller_params: List[Int],
+  # Indices of `comptime` value parameters (docs/comptime-value-params-design.md).
+  # Empty for every ordinary function; populated only on top-level `fn`
+  # declarations that spell `comptime p: T`. Never alters `Ty`.
+  comptime_params: List[Int],
   ret: Ty,
   eff: Eff,
   is_builtin: Bool,
@@ -2407,6 +2411,7 @@ impl Eq[Sig] {
     a.param_names == b.param_names &&
     a.param_defaults == b.param_defaults &&
     a.caller_params == b.caller_params &&
+    a.comptime_params == b.comptime_params &&
     a.ret == b.ret &&
     a.eff == b.eff &&
     a.is_builtin == b.is_builtin &&
@@ -2428,6 +2433,7 @@ impl Hash[Sig] {
     h = (31 * h + hash(s.param_names)) & 0xFFFFFFFF
     h = (31 * h + hash(s.param_defaults)) & 0xFFFFFFFF
     h = (31 * h + hash(s.caller_params)) & 0xFFFFFFFF
+    h = (31 * h + hash(s.comptime_params)) & 0xFFFFFFFF
     h = (31 * h + hash(s.ret)) & 0xFFFFFFFF
     h = (31 * h + hash(s.eff)) & 0xFFFFFFFF
     h = (31 * h + hash(s.is_builtin)) & 0xFFFFFFFF
@@ -2737,6 +2743,7 @@ test "a signature's ABI row lays its labels out by effect id" {
       param_names = [],
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -3303,6 +3310,7 @@ test "a default renders as its source text, cut at the shown width" {
       param_names = ["s", "width", "fill"],
       param_defaults = [None, None, Some("\" \"")],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -3436,7 +3444,8 @@ fn sig_render_parts_at(adts: Adts, traits: Traits, s: Sig, java_fqn: Bool) -> (S
       Some(Some(src)) -> " = " ++ default_display(src)
       _ -> ""
     }
-    ps = ps ++ [pn ++ ": " ++ ty_show_at(adts, pt, false, java_fqn) ++ dm]
+    let ct_prefix = if list.contains(s.comptime_params, j) { "comptime " } else { "" }
+    ps = ps ++ [ct_prefix ++ pn ++ ": " ++ ty_show_at(adts, pt, false, java_fqn) ++ dm]
     j = j + 1
   }
   ("fn " ++ s.name ++ tp ++ "(", ps,
@@ -3867,6 +3876,7 @@ fn prelude_method(tid: Int, tv: Ty, name: String, ptys: List[Ty], pnames: List[S
       param_names = pnames,
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -3912,6 +3922,7 @@ fn prelude_trait_definitions() -> List[(Int, TraitI)] = {
       param_names = ["a", "b"],
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = false,
@@ -4583,6 +4594,7 @@ fn bsig(name: String, ptys: List[Ty], pnames: List[String], ret: Ty) -> Sig =
       param_names = pnames,
       param_defaults = [],
       caller_params = [],
+      comptime_params = [],
       ret = identity_ret,
       eff = identity_eff,
       is_builtin = true,

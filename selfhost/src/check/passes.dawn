@@ -27,7 +27,7 @@ use check/types.{ty_adt, ty_fn, signature_scope_inert, ty_scope_refs, eff_scopes
   HNIL_ID, HCONS_ID, PRODUCT_ID, product_repr_ty,
   ORD_ID, EQ_ID, HASH_ID, SHOW_ID, opaque_inherits, eq_scalars, hash_scalars, ord_scalars, Head, head_of, impl_at,
   derivable_traits, derivable_named, derivable_names, adt_derives,
-  has_impl_at, insert_impl, type_args_of, sub_goals, buffer_reach, ty_any_child
+  has_impl_at, insert_impl, type_args_of, sub_goals, buffer_reach, ty_any_child, is_errorish
 }
 use check/capture
 use check/data_capture
@@ -60,6 +60,7 @@ use check/cx.{with_capture_premises,
   alias_shadow, alias_shadow_at, effect_of, resolve_eff_at,
   label_eff,
   resolve_alias_target, resolve_type, resolve_return_type, is_const_serializable,
+  is_comptime_param_type, ty_mentions_generic,
   const_refusal_hint, no_sig,
   TySpan, ty_span_kid, ty_span_of
 }
@@ -1386,6 +1387,7 @@ pub(pkg) fn pass_effects(cx: Cx, m: Module) -> Cx !io = {
           param_names = map(op.params, p => p.name),
           param_defaults = [],
           caller_params = [],
+          comptime_params = [],
           ret = identity_ret,
           eff = identity_eff,
           is_builtin = false,
@@ -1677,6 +1679,7 @@ pub(pkg) fn pass_register_traits(cx: Cx, m: Module) -> Cx !io = {
           param_names = map(me.params, p => p.name),
           param_defaults = [],
           caller_params = [],
+          comptime_params = [],
           ret = identity_ret,
           eff = identity_eff,
           is_builtin = false,
@@ -1739,8 +1742,8 @@ test "trait registration puts methods in the fn namespace" {
   let m = Module { decls = [DTrait("Eq2", "T", 10, 11, [TraitMethod {
     name = "eq2",
     params = [
-      Param { name = "a", tref = TNamed("T", [], [], 22, 23), default = None, default_src = None, lo = 19, hi = 20 },
-      Param { name = "b", tref = TNamed("T", [], [], 28, 29), default = None, default_src = None, lo = 25, hi = 26 }
+      Param { name = "a", tref = TNamed("T", [], [], 22, 23), default = None, default_src = None, is_comptime = false, lo = 19, hi = 20 },
+      Param { name = "b", tref = TNamed("T", [], [], 28, 29), default = None, default_src = None, is_comptime = false, lo = 25, hi = 26 }
     ],
     ret = TNamed("Bool", [], [], 34, 38),
     effs = [],
@@ -2426,6 +2429,7 @@ fn impl_method_sigs(
         param_names = map(me.params, p => p.name),
         param_defaults = [],
         caller_params = [],
+        comptime_params = [],
         ret = identity_ret,
         eff = identity_eff,
         is_builtin = false,
@@ -2685,8 +2689,8 @@ test "impl registration enforces coherence and signature matching" {
   let tm = TraitMethod {
     name = "eq4",
     params = [
-      Param { name = "a", tref = TNamed("T", [], [], 22, 23), default = None, default_src = None, lo = 19, hi = 20 },
-      Param { name = "b", tref = TNamed("T", [], [], 28, 29), default = None, default_src = None, lo = 25, hi = 26 }
+      Param { name = "a", tref = TNamed("T", [], [], 22, 23), default = None, default_src = None, is_comptime = false, lo = 19, hi = 20 },
+      Param { name = "b", tref = TNamed("T", [], [], 28, 29), default = None, default_src = None, is_comptime = false, lo = 25, hi = 26 }
     ],
     ret = TNamed("Bool", [], [], 34, 38),
     effs = [],
@@ -2702,8 +2706,8 @@ test "impl registration enforces coherence and signature matching" {
     tparams = no_tparams(),
     eparams = no_eparams(),
     params = [
-      Param { name = "a", tref = TNamed("Int", [], [], 0, 1), default = None, default_src = None, lo = 0, hi = 1 },
-      Param { name = "b", tref = TNamed("Int", [], [], 2, 3), default = None, default_src = None, lo = 2, hi = 3 }
+      Param { name = "a", tref = TNamed("Int", [], [], 0, 1), default = None, default_src = None, is_comptime = false, lo = 0, hi = 1 },
+      Param { name = "b", tref = TNamed("Int", [], [], 2, 3), default = None, default_src = None, is_comptime = false, lo = 2, hi = 3 }
     ],
     ret = Some(TNamed("Bool", [], [], 4, 8)),
     effs = no_effs(),
@@ -2989,10 +2993,29 @@ pub(pkg) fn pass_fn_signatures(cx: Cx, m: Module) -> (Cx, PathTable[Sig]) !io = 
       None -> true
     }
     var ptys: List[Ty] = []
+    var fn_comptime_params: List[Int] = []
+    var pi = 0
     for p in d.params {
       let (cx4, t) = resolve_type(cx1, p.tref)
       cx1 = cx4
+      if p.is_comptime {
+        fn_comptime_params = fn_comptime_params ++ [pi]
+        if not is_errorish(t) && not is_comptime_param_type(cx1, t, set.empty()) {
+          if ty_mentions_generic(t) {
+            cx1 = cerr_h(cx1, "comptime parameter `" ++ p.name ++ "` cannot have generic type `" ++
+                ty_show(cx1.adts, t) ++ "`", p.lo, p.hi,
+              "comptime parameters must have a concrete constant value type " ++
+                "(Int, Float, Bool, Char, String, Bytes, Unit, or List/tuple/record/ADT of them)")
+          } else {
+            cx1 = cerr_h(cx1, "comptime parameter `" ++ p.name ++
+                "` must have a pure constant value type, got " ++ ty_show(cx1.adts, t), p.lo, p.hi,
+              "only Int, Float, Bool, Char, String, Bytes, Unit, and List/tuple/record/ADT " ++
+                "values built from them are allowed; closures, opaque types, and runtime handles are not")
+          }
+        }
+      }
       ptys = ptys ++ [t]
+      pi = pi + 1
     }
     let (cx5, ret) = match d.ret {
       Some(r) -> resolve_return_type(cx1, r)
@@ -3025,6 +3048,7 @@ pub(pkg) fn pass_fn_signatures(cx: Cx, m: Module) -> (Cx, PathTable[Sig]) !io = 
         param_names = map(d.params, p => p.name),
         param_defaults = map(d.params, p => default_text(p)),
         caller_params = fn_caller_params,
+        comptime_params = fn_comptime_params,
         ret = identity_ret,
         eff = identity_eff,
         is_builtin = false,
@@ -3125,7 +3149,7 @@ test "fn signatures resolve with bounds and worst-effect inference" {
         hi = 12
       }],
       eparams = no_eparams(),
-      params = [Param { name = "x", tref = TNamed("T", [], [], 17, 18), default = None, default_src = None, lo = 14, hi = 15 }],
+      params = [Param { name = "x", tref = TNamed("T", [], [], 17, 18), default = None, default_src = None, is_comptime = false, lo = 14, hi = 15 }],
       ret = Some(TNamed("T", [], [], 23, 24)),
       effs = no_effs(),
       body = EVar("x", 27, 28),
@@ -3139,7 +3163,7 @@ test "fn signatures resolve with bounds and worst-effect inference" {
       name = "g",
       tparams = no_tparams(),
       eparams = no_eparams(),
-      params = [Param { name = "x", tref = TNamed("Int", [], [], 36, 39), default = None, default_src = None, lo = 33, hi = 34 }],
+      params = [Param { name = "x", tref = TNamed("Int", [], [], 36, 39), default = None, default_src = None, is_comptime = false, lo = 33, hi = 34 }],
       ret = None,
       effs = no_effs(),
       body = EVar("x", 43, 44),
@@ -3169,9 +3193,9 @@ test "a signature's effect variables land in eparams once each, in mint order" {
       tparams = no_tparams(),
       eparams = no_eparams(),
       params = [
-        Param { name = "f", tref = arrow("a"), default = None, default_src = None, lo = 5, hi = 6 },
-        Param { name = "g", tref = arrow("b"), default = None, default_src = None, lo = 7, hi = 8 },
-        Param { name = "k", tref = arrow("a"), default = None, default_src = None, lo = 9, hi = 10 }
+        Param { name = "f", tref = arrow("a"), default = None, default_src = None, is_comptime = false, lo = 5, hi = 6 },
+        Param { name = "g", tref = arrow("b"), default = None, default_src = None, is_comptime = false, lo = 7, hi = 8 },
+        Param { name = "k", tref = arrow("a"), default = None, default_src = None, is_comptime = false, lo = 9, hi = 10 }
       ],
       ret = Some(TNamed("Int", [], [], 12, 15)),
       effs = ["c"],
@@ -3224,9 +3248,9 @@ test "an explicit binder list produces the eparams the implicit spelling does" {
   let arrow = (e: String) => TFn([], TNamed("Int", [], [], 0, 3), [e], 0, 3, no_scope_syntax())
   let binder = (n: String) => EffParamDecl { name = n, lo = 0, hi = 2 }
   let params = [
-    Param { name = "f", tref = arrow("a"), default = None, default_src = None, lo = 5, hi = 6 },
-    Param { name = "g", tref = arrow("b"), default = None, default_src = None, lo = 7, hi = 8 },
-    Param { name = "k", tref = arrow("a"), default = None, default_src = None, lo = 9, hi = 10 }
+    Param { name = "f", tref = arrow("a"), default = None, default_src = None, is_comptime = false, lo = 5, hi = 6 },
+    Param { name = "g", tref = arrow("b"), default = None, default_src = None, is_comptime = false, lo = 7, hi = 8 },
+    Param { name = "k", tref = arrow("a"), default = None, default_src = None, is_comptime = false, lo = 9, hi = 10 }
   ]
   let decl = FnDecl { scope = no_scope_syntax(),
     vis = VisPrivate,

@@ -1,0 +1,105 @@
+# End-to-end dual-backend verification of pure value-level `comptime` function
+# parameters and `comptime if` specialization: GPU GQA config, protocol header,
+# chained comptime calls, defaulted/named comptime args, dead-branch erasure
+# (NC-7), identical-constant deduplication (NC-8), closure capture of comptime
+# params, composite records/tuples/Char, self-recursion, and const folding.
+use std/io
+use std/bytes
+use std/str
+
+type TileCfg = { bm: Int, bn: Int, tag: String }
+
+fn is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn gqa_kernel(
+  comptime hq: Int,
+  comptime hkv: Int,
+  comptime bm: Int,
+  comptime bn: Int,
+  comptime sm_arch: Int,
+  x: Int,
+) -> Int = {
+  comptime assert(hq > 0 && hkv > 0 && hq % hkv == 0,
+    "GQA requires hq to be a positive multiple of hkv")
+  comptime assert(is_pow2(bm) && bm >= 32 && bm <= 128,
+    "block_m must be a power of two in [32, 128]")
+  comptime assert(is_pow2(bn) && bn >= 32 && bn <= 128,
+    "block_n must be a power of two in [32, 128]")
+  let group_size = hq / hkv
+  let pv_promote = comptime if sm_arch >= 100 { false } else { true }
+  if pv_promote { x + group_size + bm + bn } else { x + group_size * bm + bn }
+}
+
+fn read_fixed_header(
+  comptime magic_len: Int,
+  comptime hdr_bytes: Int,
+  raw: Bytes,
+) -> Result[Bytes, String] = {
+  comptime assert(magic_len > 0 && magic_len <= hdr_bytes,
+    "magic_len must be in 1..=hdr_bytes")
+  comptime assert(hdr_bytes <= 4096, "header exceeds 4 KiB protocol cap")
+  if len(raw) < hdr_bytes { Err("truncated") } else { Ok(bytes.slice(raw, 0, hdr_bytes)) }
+}
+
+fn scale(comptime k: Int, x: Int) -> Int = x * k
+
+fn outer_chain(comptime k: Int, x: Int) -> Int = scale(k * 2, x) + k
+
+fn aligned_tile(comptime k: Int, comptime align: Int = 16, x: Int) -> Int = {
+  comptime assert(is_pow2(align), "align must be power of two")
+  ((x + k + align - 1) / align) * align
+}
+
+fn choose_branch(comptime use_fast: Bool, x: Int) -> Int =
+  comptime if use_fast {
+    x * 2 + 1
+  } else {
+    comptime assert(false, "DEAD_BRANCH_NEVER_RUN")
+    let _dead = "DEAD_BRANCH_SENTINEL_STRING_999"
+    x + len(_dead)
+  }
+
+fn map_scaled(comptime factor: Int, comptime bias: Int, xs: List[Int]) -> List[Int] =
+  map(xs, x => x * factor + bias)
+
+fn describe_cfg(comptime cfg: TileCfg, comptime pair: (Int, Bool), comptime sep: Char, x: Int) -> String = {
+  let (mult, flag) = pair
+  let base = if flag { (cfg.bm + cfg.bn) * mult + x } else { x }
+  cfg.tag ++ str.from_char(sep) ++ to_string(base)
+}
+
+fn loop_sum(comptime step: Int, n: Int, acc: Int) -> Int =
+  if n <= 0 { acc } else { loop_sum(step, n - step, acc + n) }
+
+fn pow_unrolled(comptime exp: Int, base: Int) -> Int =
+  comptime if exp <= 0 {
+    1
+  } else {
+    base * pow_unrolled(exp - 1, base)
+  }
+
+const PRECOMP: Int = scale(7, 6)
+
+pub fn main() -> Unit !io = {
+  io.println("b200=" ++ to_string(gqa_kernel(14, 2, 64, 64, 100, 5)))
+  io.println("h200=" ++ to_string(gqa_kernel(14, 2, 64, 64, 90, 5)))
+  let raw = bytes.utf8("DAWN0123456789")
+  let h1 = match read_fixed_header(4, 8, raw) {
+    Ok(bs) -> to_string(len(bs))
+    Err(e) -> e
+  }
+  let h2 = match read_fixed_header(4, 32, raw) {
+    Ok(bs) -> to_string(len(bs))
+    Err(e) -> e
+  }
+  io.println("hdr=" ++ h1 ++ "," ++ h2)
+  io.println("dedup=" ++ to_string(scale(64, 2) + scale(64, 3)))
+  io.println("chain=" ++ to_string(outer_chain(5, 10)))
+  io.println("def=" ++ to_string(aligned_tile(k = 3, x = 10)) ++ "," ++ to_string(aligned_tile(x = 10, k = 3, align = 32)))
+  io.println("branch=" ++ to_string(choose_branch(true, 20)))
+  let mapped = map_scaled(3, 1, [1, 2, 4])
+  io.println("map=" ++ to_string(mapped[0]) ++ "," ++ to_string(mapped[1]) ++ "," ++ to_string(mapped[2]))
+  io.println("cfg=" ++ describe_cfg(TileCfg { bm = 64, bn = 32, tag = "fa" }, (2, true), ':', 7))
+  io.println("rec=" ++ to_string(loop_sum(2, 10, 0)) ++ "," ++ to_string(pow_unrolled(5, 3)))
+  io.println("const=" ++ to_string(PRECOMP))
+}
