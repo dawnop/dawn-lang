@@ -422,6 +422,98 @@ def capture_control_family(gates, gate_jobs):
 def capture_jvm_family(gates, gate_jobs):
     return capture_family(gates, gate_jobs, '--calls-shard', 2, backend='jvm')
 
+
+def split_shard_family(gates, gate_jobs, script_pat, expected_count, label):
+    """Derive a 0-based `--shards N --shard I` receipt family from gates.yml."""
+    selectors = {}
+    total = None
+    for gate in gates:
+        if gate.workflow != GATES_NAME:
+            continue
+        for command in gate.commands:
+            if not re.search(r"(?:^|\s)(?:\./)?" + script_pat + r"(?:\s|$)", command):
+                continue
+            shards_m = re.search(r"--shards\s+(\d+)(?:\s|$)", command)
+            shard_m = re.search(r"--shard\s+(\d+)(?:\s|$)", command)
+            if shards_m is None or shard_m is None:
+                continue
+            count = int(shards_m.group(1))
+            index = int(shard_m.group(1))
+            job = gate.id.split(' / ', 1)[0]
+            if (count != expected_count or not 0 <= index < count or index in selectors or
+                    job not in gate_jobs or (total is not None and count != total)):
+                raise ValueError(f'inconsistent {label} shard family')
+            total = count
+            selectors[index] = job
+    if total is not None and (set(selectors) != set(range(total)) or
+                              len(set(selectors.values())) != total):
+        raise ValueError(f'incomplete {label} shard family')
+    return set(selectors.values())
+
+
+def slash_shard_family(gates, gate_jobs, script_pat, expected_count, label):
+    """Derive a 1-based `--shard I/N` receipt family from gates.yml."""
+    selectors = {}
+    total = None
+    for gate in gates:
+        if gate.workflow != GATES_NAME:
+            continue
+        for command in gate.commands:
+            if not re.search(r"(?:^|\s)(?:\./)?" + script_pat + r"(?:\s|$)", command):
+                continue
+            shard_m = re.search(r"--shard\s+(\d+)/(\d+)(?:\s|$)", command)
+            if shard_m is None:
+                continue
+            index, count = map(int, shard_m.groups())
+            job = gate.id.split(' / ', 1)[0]
+            if (count != expected_count or not 1 <= index <= count or index in selectors or
+                    job not in gate_jobs or (total is not None and count != total)):
+                raise ValueError(f'inconsistent {label} shard family')
+            total = count
+            selectors[index] = job
+    if total is not None and (set(selectors) != set(range(1, total + 1)) or
+                              len(set(selectors.values())) != total):
+        raise ValueError(f'incomplete {label} shard family')
+    return set(selectors.values())
+
+
+def lsp_memo_family(gates, gate_jobs):
+    return split_shard_family(
+        gates, gate_jobs,
+        r"scripts/incremental-semantics-contract/lsp-module-memo\.py",
+        3, 'LSP memo',
+    )
+
+
+def playground_family(gates, gate_jobs):
+    return split_shard_family(
+        gates, gate_jobs, r"playground/test/contract\.sh", 2, 'playground',
+    )
+
+
+def checker_corpus_family(gates, gate_jobs):
+    return split_shard_family(
+        gates, gate_jobs, r"scripts/checker-corpus/run\.sh", 2, 'checker corpus',
+    )
+
+
+def native_diff_family(gates, gate_jobs):
+    return slash_shard_family(
+        gates, gate_jobs, r"scripts/spike-native/run\.sh", 2, 'native diff',
+    )
+
+
+def syntax_family(gates, gate_jobs):
+    return slash_shard_family(
+        gates, gate_jobs, r"scripts/syntax-pool/run\.sh", 4, 'syntax',
+    )
+
+
+def builtin_type_family(gates, gate_jobs):
+    return slash_shard_family(
+        gates, gate_jobs, r"scripts/builtin-type-contract/run\.sh", 3, 'builtin type',
+    )
+
 def git(args, timeout=GIT_TIMEOUT):
     return subprocess.run(
         ["git", "-C", str(ROOT)] + args,
@@ -452,6 +544,22 @@ class MapView:
         self.gate_jobs = gate_jobs
         self.capture_controls = capture_control_family(gm.gates, gate_jobs)
         self.capture_jvm = capture_jvm_family(gm.gates, gate_jobs)
+        self.lsp_memo = lsp_memo_family(gm.gates, gate_jobs)
+        self.playground = playground_family(gm.gates, gate_jobs)
+        self.checker_corpus = checker_corpus_family(gm.gates, gate_jobs)
+        self.native_diff = native_diff_family(gm.gates, gate_jobs)
+        self.syntax = syntax_family(gm.gates, gate_jobs)
+        self.builtin_type = builtin_type_family(gm.gates, gate_jobs)
+        self.shard_families = (
+            self.capture_controls,
+            self.capture_jvm,
+            self.lsp_memo,
+            self.playground,
+            self.checker_corpus,
+            self.native_diff,
+            self.syntax,
+            self.builtin_type,
+        )
         # gatemap's `unread` kind, spelled the same way as its check
         self.unread = {
             p for p in gm.unseen()
@@ -476,7 +584,7 @@ class MapView:
         previous = None
         while previous != jobs:
             previous = set(jobs)
-            for family in (self.capture_controls, self.capture_jvm):
+            for family in self.shard_families:
                 if jobs & family:
                     jobs |= family
         return jobs
@@ -694,6 +802,93 @@ def selftest():
               file=sys.stderr)
     else:
         print("  PASS  the needs closure selects the aggregator of a selected shard")
+
+    # Shard receipt families: every receipt-checked shard family in gates.yml
+    # is derived completely and expands any single-shard companion hit to the
+    # entire family so mutant-shards-complete never sees a partial receipt set.
+    expected_families = [
+        ("capture_controls", view.capture_controls, 3),
+        ("capture_jvm", view.capture_jvm, 2),
+        ("lsp_memo", view.lsp_memo, 3),
+        ("playground", view.playground, 2),
+        ("checker_corpus", view.checker_corpus, 2),
+        ("native_diff", view.native_diff, 2),
+        ("syntax", view.syntax, 4),
+        ("builtin_type", view.builtin_type, 3),
+    ]
+    for label, family, size in expected_families:
+        if len(family) != size:
+            failures.append(f"family-{label}")
+            print(f"SELFTEST FAIL: {label} derived {sorted(family)}, expected {size} jobs",
+                  file=sys.stderr)
+    # Companion files that only one shard job directly executes must still
+    # pull in the complete shard family plus mutant-shards-complete.
+    family_probes = [
+        ("LSP memo companion (lsp-bench.py)",
+         ["scripts/incremental-semantics-contract/lsp-bench.py"],
+         view.lsp_memo | {"mutant-shards-complete"}),
+        ("LSP memo companion (workspace.py)",
+         ["scripts/lsp-workspace-contract/workspace.py"],
+         view.lsp_memo | {"mutant-shards-complete"}),
+        ("native diff companion (math-contract/audit.py)",
+         ["scripts/math-contract/audit.py"],
+         view.native_diff | {"mutant-shards-complete"}),
+    ]
+    for label, probe_paths, must_include in family_probes:
+        is_all, got, _reason = decide(PR, "b", probe_paths, None, real_map, jobs)
+        missing = must_include - set(got)
+        if is_all or missing:
+            failures.append(f"probe-{label}")
+            print(f"SELFTEST FAIL: {label} selected all={is_all} jobs={got!r}, "
+                  f"missing {sorted(missing)!r}", file=sys.stderr)
+        else:
+            print(f"  PASS  {label} expands complete shard family ({len(got)} jobs)")
+
+    # Prove the LSP memo family closure is load-bearing and partial selectors fail closed.
+    saved_families = view.shard_families
+    try:
+        view.shard_families = tuple(f for f in saved_families if f is not view.lsp_memo)
+        _, unclosed, _ = decide(
+            PR, "b", ["scripts/incremental-semantics-contract/lsp-bench.py"],
+            None, real_map, jobs,
+        )
+        if view.lsp_memo.issubset(set(unclosed)):
+            failures.append("lsp-memo-not-load-bearing")
+            print("SELFTEST FAIL: dropping lsp_memo closure still selected all shards",
+                  file=sys.stderr)
+        else:
+            print("  refused: partial LSP memo shard set without lsp_memo closure")
+    finally:
+        view.shard_families = saved_families
+
+    from types import SimpleNamespace
+    bad_split = [
+        SimpleNamespace(
+            id="incremental-memo-4 / memo", workflow=GATES_NAME,
+            commands=["python3 scripts/incremental-semantics-contract/lsp-module-memo.py --shards 3 --shard 0"],
+        ),
+        SimpleNamespace(
+            id="incremental-memo-7 / memo", workflow=GATES_NAME,
+            commands=["python3 scripts/incremental-semantics-contract/lsp-module-memo.py --shards 3 --shard 1"],
+        ),
+    ]
+    bad_slash = [
+        SimpleNamespace(
+            id="native-diff-1 / diff", workflow=GATES_NAME,
+            commands=["./scripts/spike-native/run.sh --shard 1/2"],
+        ),
+    ]
+    for label, fn, bad_gates in (
+        ("incomplete split shard family", lsp_memo_family, bad_split),
+        ("incomplete slash shard family", native_diff_family, bad_slash),
+    ):
+        try:
+            fn(bad_gates, ["incremental-memo-4", "incremental-memo-7", "native-diff-1"])
+        except ValueError:
+            print(f"  refused: {label}")
+        else:
+            failures.append(label)
+            print(f"SELFTEST FAIL: accepted {label}", file=sys.stderr)
 
     failures += wiring_selftest()
     failures += evidence_step_selftest()
