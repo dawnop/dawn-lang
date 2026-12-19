@@ -156,52 +156,11 @@ PY
       cat "$mutant/build.out" >&2
       fail "$name mutant did not emit C"
     fi
-    if ! python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$mutant/dawnc" "$cc_jobs" \
-        >> "$mutant/build.out" 2>&1 <<'PY'
-from concurrent.futures import ThreadPoolExecutor
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-
-units_dir = Path(sys.argv[1])
-rt_dir = Path(sys.argv[2])
-rt_obj = sys.argv[3]
-out_bin = sys.argv[4]
-jobs = max(1, int(sys.argv[5]))
-cc = os.environ.get("CC") or "cc"
-
-srcs = sorted(units_dir.glob("tu*.c"))
-if not srcs:
-    srcs = [units_dir / "main.c"]
-
-flags = [
-    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
-    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
-    "-I", str(units_dir), "-I", str(rt_dir),
-]
-
-with tempfile.TemporaryDirectory(prefix="dawn-builtin-type-cc-") as objdir:
-    items = [(p.stat().st_size, idx, str(p), os.path.join(objdir, f"{idx:03d}.o"))
-             for idx, p in enumerate(srcs)]
-
-    def compile_one(item):
-        _, _, src, obj = item
-        return subprocess.run([cc] + flags + ["-c", src, "-o", obj]).returncode
-
-    with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as pool:
-        rcs = list(pool.map(compile_one, sorted(items, reverse=True)))
-    for rc in rcs:
-        if rc != 0:
-            sys.exit(rc)
-
-    objs = [obj for _, _, _, obj in sorted(items, key=lambda item: item[1])]
-    objs.append(rt_obj)
-    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
-    sys.exit(link.returncode)
-PY
-    then
+    if ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+        --opt O0 --cache-dir "$work/mutant-o0-cache" \
+        --rt-obj "$work/dawn_rt_o0.o" --jobs "$cc_jobs" \
+        --runtime "$root/runtime/c" -o "$mutant/dawnc" "$c_dir" \
+        >> "$mutant/build.out" 2>&1; then
       cat "$mutant/build.out" >&2
       fail "$name mutant did not compile"
     fi
@@ -358,9 +317,10 @@ JOBS="$(detect_jobs)"
 BUILD_DAWN="$dawn"
 RUN_JAVA="${DAWN_JAVA:-java}"
 if [ -n "$dawnc" ]; then
-  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
-    -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" \
-    -c -o "$work/dawn_rt_o0.o" "$root/runtime/c/dawn_rt.c"
+  mkdir -p "$work/mutant-o0-cache"
+  CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+    --opt O0 --runtime "$root/runtime/c" \
+    --compile-rt-obj "$work/dawn_rt_o0.o"
   DAWN_PROBE_JOBS="$JOBS" python3 "$probe" --native "$dawnc"
 else
   if [ -z "${DAWN_BIN:-}" ]; then

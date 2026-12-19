@@ -109,6 +109,10 @@ esac
 if [ -n "$dawnc" ]; then
   emitc_subcmd="emitc"
   compiler_cli="$dawnc"
+  mkdir -p "$work/mutant-o0-cache"
+  CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+    --opt O0 --runtime "$root/runtime/c" \
+    --compile-rt-obj "$work/dawn_rt_o0.o"
 else
   emitc_subcmd="__emitc"
   # Warm the selfhost JAR once and reuse the exact JDK resolved by the launcher
@@ -292,11 +296,15 @@ run_spread_group() {
     mkdir -p "$mdir/c"
     if ! "$dawnc" emitc "$native_entry" --split "$mdir/c" \
         > "$mdir/build.out" 2>&1 ||
-        ! CC="$cc_bin" CC_JOBS="$jobs" "$root/scripts/cc-units.sh" -o "$mdir/dawn" "$mdir/c" \
-        >> "$mdir/build.out" 2>&1; then
+        ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+          --opt O0 --cache-dir "$work/mutant-o0-cache" \
+          --rt-obj "$work/dawn_rt_o0.o" --jobs "$jobs" \
+          --runtime "$root/runtime/c" -o "$mdir/dawn" "$mdir/c" \
+          >> "$mdir/build.out" 2>&1; then
       cat "$mdir/build.out" >&2
       fail "$mutation did not compile"
     fi
+    rm -rf "$mdir/c" "$mdir/src"
   else
     cp -R "$root/selfhost" "$mdir/selfhost"
     cp -R "$root/compiler-plan" "$mdir/compiler-plan"

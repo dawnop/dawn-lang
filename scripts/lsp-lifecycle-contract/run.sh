@@ -109,42 +109,18 @@ PY
       > "$build_log" 2>&1; then
     return 1
   fi
-  python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$output_bin" \
-      >> "$build_log" 2>&1 <<'PY'
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-
-units_dir = Path(sys.argv[1])
-rt_dir = Path(sys.argv[2])
-rt_obj = sys.argv[3]
-out_bin = sys.argv[4]
-cc = os.environ.get("CC") or "cc"
-
-srcs = sorted(units_dir.glob("tu*.c"))
-if not srcs:
-    srcs = [units_dir / "main.c"]
-
-flags = [
-    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
-    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
-    "-I", str(units_dir), "-I", str(rt_dir),
-]
-
-with tempfile.TemporaryDirectory(prefix="dawn-lsp-life-cc-") as objdir:
-    objs = []
-    for idx, src in enumerate(srcs):
-        obj = os.path.join(objdir, f"{idx:03d}.o")
-        rc = subprocess.run([cc] + flags + ["-c", str(src), "-o", obj]).returncode
-        if rc != 0:
-            sys.exit(rc)
-        objs.append(obj)
-    objs.append(rt_obj)
-    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
-    sys.exit(link.returncode)
-PY
+  local cc_jobs=1
+  if [ "$jobs" -le 1 ] || [ "${#q_name[@]}" -le 1 ]; then
+    cc_jobs="$jobs"
+  fi
+  if ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+      --opt O0 --cache-dir "$work/mutant-o0-cache" \
+      --rt-obj "$work/dawn_rt_o0.o" --jobs "$cc_jobs" \
+      --runtime "$root/runtime/c" -o "$output_bin" "$c_dir" \
+      >> "$build_log" 2>&1; then
+    return 1
+  fi
+  rm -rf "$c_dir"
 }
 
 run_one_mutant() {
@@ -270,10 +246,10 @@ run_queued_mutants() {
 
 detect_jobs
 if [ -n "$dawnc" ]; then
-  rt_dir="$root/runtime/c"
-  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
-    -fno-strict-aliasing -ffp-contract=off -pthread -I "$rt_dir" \
-    -c -o "$work/dawn_rt_o0.o" "$rt_dir/dawn_rt.c"
+  mkdir -p "$work/mutant-o0-cache"
+  CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+    --opt O0 --runtime "$root/runtime/c" \
+    --compile-rt-obj "$work/dawn_rt_o0.o"
   "$harness" --dawnc "$dawnc"
 else
   "$root/bin/dawn" --version > /dev/null
