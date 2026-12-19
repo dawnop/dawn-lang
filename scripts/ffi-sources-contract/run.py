@@ -5,6 +5,7 @@ Fixtures are generated in a private tree; F1's independent transcript remains
 our value/ownership oracle. Every refusal and the collection mutant precede
 the corresponding positive builds, and compiler failures must name a cause.
 """
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -22,6 +23,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "scripts/ffi-sources-contract"
 F1 = ROOT / "scripts/ffi-extern-contract"
+NATIVE_DRIVER_CONTRACT = ROOT / "scripts/native_driver_contract.py"
 DAWN = ROOT / "bin/dawn"
 SJAR = ROOT / "build/dawn-selfhost.jar"
 REAL_CC = shutil.which(os.environ.get("CC", "cc"))
@@ -45,6 +47,22 @@ def run(args, *, env=None, good=True):
     if good and r.returncode:
         raise AssertionError(f"command failed ({r.returncode}): {args}\n{r.stdout}{r.stderr}")
     return r
+
+
+def verify_native_dawnc(candidate):
+    path = Path(candidate)
+    if not path.is_absolute():
+        path = path if path.exists() else (ROOT / path)
+    probe = subprocess.run(
+        [sys.executable, "-B", str(NATIVE_DRIVER_CONTRACT), str(path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        sys.stderr.write(probe.stderr or probe.stdout)
+        raise SystemExit(2)
+    return probe.stdout.strip()
 
 
 def resolve_jvm_commands():
@@ -233,6 +251,25 @@ def controls(driver, base_env, work):
     return msgs
 
 
+def collection_mutant_native(driver, app, work, base_env, jobs):
+    env, tdir = task_env(base_env, work, "omit-transitive")
+    tree = tdir / "tree"
+    native_entry = run([sys.executable, "-B", ROOT / "scripts/native-source-tree.py", tree]).stdout.strip()
+    run([sys.executable, HERE / "mutate.py", "omit-transitive", tree])
+    units = tdir / "units"
+    mutant_bin = tdir / "dawnc-mutant"
+    build_env = dict(os.environ, CC=REAL_CC, CC_JOBS=str(max(1, jobs)))
+    build_env.pop("DAWN_SEED_CHAIN", None)
+    build_env.pop("DAWN_SEED", None)
+    run([driver, "emitc", native_entry, "--split", units], env=build_env)
+    run([ROOT / "scripts/cc-units.sh", "-o", mutant_bin, units], env=build_env)
+    reset_log(env)
+    r = run([mutant_bin, "build", app, "-o", tdir / "mutant"], env=env, good=False)
+    assert r.returncode and "extern `f1_add` needs the package" in r.stdout + r.stderr, r.stdout + r.stderr
+    assert entries(env) == []
+    return "mutant: omitting the transitive leaf collection fails its real build before cc"
+
+
 def collection_mutant(app, work, base_env, java_bin, dawn_full):
     env, tdir = task_env(base_env, work, "omit-transitive")
     tree = tdir / "tree"
@@ -347,12 +384,12 @@ def pos_jvm_fallbacks(dawn_fast, work, base_env):
     return "JVM uses transitive package fallbacks, refuses absent fallbacks and never invokes cc"
 
 
-def url_contract(driver, app, leaf, work, base_env, dawn_fast):
+def url_contract(driver, app, leaf, work, base_env, pkghash_cmd, jvm_cmd=None):
     env, tdir = task_env(base_env, work, "url", {"DAWN_PKG_CACHE": str(work / "cache-url")})
     msgs = []
     archive_tree = tdir / "archive"
     shutil.copytree(leaf, archive_tree / "packages/leaf")
-    hash = run([*dawn_fast, "__pkghash", archive_tree], env=env).stdout.strip()
+    hash = run([*pkghash_cmd, "__pkghash", archive_tree], env=env).stdout.strip()
     assert hash.startswith("d1:") and len(hash) == 67, hash
     archive = tdir / "sources.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
@@ -391,7 +428,7 @@ pub fn main() -> Unit !io = { if number() != 7 { panic("root header") }
         path = archive_tree / "packages/leaf/src" / rel
         original = path.read_bytes()
         path.write_bytes(original[:-1] + b" ")
-        changed_hash = run([*dawn_fast, "__pkghash", archive_tree], env=env).stdout.strip()
+        changed_hash = run([*pkghash_cmd, "__pkghash", archive_tree], env=env).stdout.strip()
         assert changed_hash != hash
         # Build information's s1/b1 check uses a path package so the changed
         # content can be read after the url lock has correctly refused it.
@@ -409,44 +446,126 @@ pub fn main() -> Unit !io = { if number() != 7 { panic("root header") }
         run([driver, "build", *(["--target", "wasm"] if wasm else []), url_app, "-o", out], env=env)
         command = ["node", "--no-warnings", ROOT / "scripts/wasm-contract/runwasi.mjs", out] if wasm else [out]
         transcript(run(command, env=env))
-    reset_log(env)
-    transcript(run([*dawn_fast, "run", url_app], env=env))
-    assert entries(env) == []
-    msgs.append("url plus subdir: same package builds and runs on native, wasm and JVM")
+    if jvm_cmd is not None:
+        reset_log(env)
+        transcript(run([*jvm_cmd, "run", url_app], env=env))
+        assert entries(env) == []
+        msgs.append("url plus subdir: same package builds and runs on native, wasm and JVM")
+    else:
+        msgs.append("url plus subdir: same package builds and runs on native and wasm (--skip-jvm)")
     return msgs
 
 
+def url_jvm_only(app, leaf, work, base_env, dawn_fast):
+    env, tdir = task_env(base_env, work, "url-jvm", {"DAWN_PKG_CACHE": str(work / "cache-url-jvm")})
+    archive_tree = tdir / "archive"
+    shutil.copytree(leaf, archive_tree / "packages/leaf")
+    hash = run([*dawn_fast, "__pkghash", archive_tree], env=env).stdout.strip()
+    assert hash.startswith("d1:") and len(hash) == 67, hash
+    archive = tdir / "sources.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(archive_tree, arcname="bundle")
+    url_app = tdir / "urlapp"
+    shutil.copytree(app, url_app)
+    write(url_app / "dawn.toml", manifest("urlapp", ["src/stub.c"], f'''\n[deps.leaf]
+url = "{archive.as_uri()}"
+version = "1.0.0"
+hash = "{hash}"
+subdir = "packages/leaf"
+'''))
+    write(url_app / "src/main.dawn", '''# The identical leaf is consumed through url plus subdir.
+use leaf/api
+fn number() -> Int !io = extern c "f2_root" else 7
+pub fn main() -> Unit !io = { if number() != 7 { panic("root header") }
+  api.exercise()
+}
+''')
+    reset_log(env)
+    transcript(run([*dawn_fast, "run", url_app], env=env))
+    assert entries(env) == []
+    return "url plus subdir: same package runs on JVM without invoking cc"
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-mutant", action="store_true")
+    parser.add_argument("--dawnc", default=None)
+    parser.add_argument("--skip-jvm", action="store_true")
+    parser.add_argument("--jvm-only", action="store_true")
+    args = parser.parse_args()
+
+    if args.skip_jvm and args.jvm_only:
+        print("error: --skip-jvm and --jvm-only are mutually exclusive", file=sys.stderr)
+        raise SystemExit(2)
+    if args.dawnc == "":
+        print("error: --dawnc requires a non-empty path", file=sys.stderr)
+        raise SystemExit(2)
+
+    raw_dawnc = args.dawnc if args.dawnc is not None else os.environ.get("DAWNC_BIN", "")
+    if args.jvm_only and raw_dawnc:
+        print("error: --jvm-only cannot be combined with --dawnc / DAWNC_BIN", file=sys.stderr)
+        raise SystemExit(2)
+    if args.skip_jvm and not raw_dawnc:
+        print("error: --skip-jvm requires --dawnc or DAWNC_BIN", file=sys.stderr)
+        raise SystemExit(2)
+
     start = time.monotonic()
     jobs = detect_jobs()
-    java_bin, dawn_fast, dawn_full = resolve_jvm_commands()
-    assert REAL_CC and REAL_WCC, "native and WASI C compilers are required"
+    verified_dawnc = None
+    if args.dawnc is not None or (args.skip_jvm and raw_dawnc):
+        verified_dawnc = verify_native_dawnc(raw_dawnc)
+    if args.skip_jvm:
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        java_bin = dawn_fast = dawn_full = None
+    else:
+        java_bin, dawn_fast, dawn_full = resolve_jvm_commands()
+
+    if not args.jvm_only:
+        assert REAL_CC and REAL_WCC, "native and WASI C compilers are required"
+
     with tempfile.TemporaryDirectory(prefix="ffi-sources.", dir=os.environ.get("TMPDIR")) as directory:
         work = Path(directory)
-        driver = os.environ.get("DAWNC_BIN")
-        if not driver:
-            driver = work / "dawnc"
-            run([DAWN, "__emitc", ROOT / "selfhost/src/nmain.dawn", "--split", work / "units"])
-            run([ROOT / "scripts/cc-units.sh", "-o", driver, work / "units"])
         # Read-only fixture tree shared across non-mutating native/wasm/mutant tasks.
         ro_app, _, ro_leaf = fixtures(work / "ro")
         wrapper = compiler_wrapper(work)
         base_env = dict(os.environ, CC=str(wrapper), DAWN_WASM_CC=str(wrapper),
-                        F2_REAL_CC=REAL_CC, F2_REAL_WCC=REAL_WCC, DAWN_PKG_CACHE=str(work / "cache"),
+                        F2_REAL_CC=REAL_CC or "", F2_REAL_WCC=REAL_WCC or "",
+                        DAWN_PKG_CACHE=str(work / "cache"),
                         ASAN_OPTIONS="detect_leaks=1:halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1")
+        if args.jvm_only:
+            with ThreadPoolExecutor(max_workers=min(jobs, 2)) as pool:
+                jvm_f = pool.submit(pos_jvm_fallbacks, dawn_fast, work, base_env)
+                url_f = pool.submit(url_jvm_only, ro_app, ro_leaf, work, base_env, dawn_fast)
+                ok(jvm_f.result())
+                ok(url_f.result())
+            print(f"ffi sources contract (--jvm-only): OK ({time.monotonic() - start:.1f}s)", flush=True)
+            return
+
+        driver = verified_dawnc or raw_dawnc
+        if not driver:
+            driver = work / "dawnc"
+            run([DAWN, "__emitc", ROOT / "selfhost/src/nmain.dawn", "--split", work / "units"])
+            run([ROOT / "scripts/cc-units.sh", "-o", driver, work / "units"])
         variants = [
             ("plain", {"DAWN_NO_INLINE_RC": "1"}, False),
             ("inline", {"DAWN_NO_INLINE_RC": ""}, True),
             ("san", {"DAWN_NO_INLINE_RC": "1", "F2_SAN": "1"}, False),
             ("san-inline", {"DAWN_NO_INLINE_RC": "", "F2_SAN": "1"}, True),
         ]
+        pkghash_cmd = [driver] if args.skip_jvm else dawn_fast
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             # Start the longest build (collection_mutant) first for balanced tail latency.
-            mut_f = None if "--no-mutant" in sys.argv else pool.submit(
-                collection_mutant, ro_app, work, base_env, java_bin, dawn_full)
+            if args.no_mutant:
+                mut_f = None
+            elif args.skip_jvm:
+                mut_f = pool.submit(collection_mutant_native, driver, ro_app, work, base_env, max(1, jobs // 2))
+            else:
+                mut_f = pool.submit(collection_mutant, ro_app, work, base_env, java_bin, dawn_full)
             ctrl_f = pool.submit(controls, driver, base_env, work)
-            url_f = pool.submit(url_contract, driver, ro_app, ro_leaf, work, base_env, dawn_fast)
-            jvm_f = pool.submit(pos_jvm_fallbacks, dawn_fast, work, base_env)
+            url_f = pool.submit(url_contract, driver, ro_app, ro_leaf, work, base_env,
+                                pkghash_cmd, None if args.skip_jvm else dawn_fast)
+            jvm_f = None if args.skip_jvm else pool.submit(pos_jvm_fallbacks, dawn_fast, work, base_env)
             variant_fs = [pool.submit(pos_native_variant, driver, ro_app, work, base_env, *v) for v in variants]
             run_f = pool.submit(pos_driver_run, driver, ro_app, work, base_env)
             test_app_f = pool.submit(pos_driver_test, driver, ro_app, "app", work, base_env)
@@ -472,13 +591,15 @@ def main():
             ok("package and dependency tests compile their stubs under ASan/UBSan/LSan")
             ok(emitc_f.result())
             ok(wasm_f.result())
-            ok(jvm_f.result())
+            if jvm_f is not None:
+                ok(jvm_f.result())
             for msg in url_f.result():
                 ok(msg)
         assert not list((work / "ro").rglob(".dawn")), (
             "shared read-only fixture tree received unexpected .dawn artifacts"
         )
-    print(f"ffi sources contract: OK ({time.monotonic() - start:.1f}s)", flush=True)
+    suffix = " (--skip-jvm)" if args.skip_jvm else ""
+    print(f"ffi sources contract{suffix}: OK ({time.monotonic() - start:.1f}s)", flush=True)
 
 
 if __name__ == "__main__":

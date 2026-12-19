@@ -2,7 +2,8 @@
 # Contract test for the `I64Buf` and `F64Buf` primitives and their byte endpoints (docs/mem-buffer-design.md 5, 6).
 #
 #   ./scripts/mem-contract/run.sh
-#   ./scripts/mem-contract/run.sh --dawnc <native dawnc>
+#   ./scripts/mem-contract/run.sh --dawnc <native dawnc> [--skip-jvm]
+#   ./scripts/mem-contract/run.sh --jvm-only
 #
 # There is no `--record`. `expected.txt` is the answer the design gives, written
 # down before either backend was asked; recording it from a run would make it a
@@ -42,28 +43,48 @@ source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/mem-contract"
 
 dawnc="${DAWNC_BIN:-}"
+skip_jvm=0
+jvm_only=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dawnc)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2; exit 2; }
       dawnc="$2"
       shift 2
       ;;
     --dawnc=*)
       dawnc="${1#--dawnc=}"
-      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2; exit 2; }
+      shift
+      ;;
+    --skip-jvm)
+      skip_jvm=1
+      shift
+      ;;
+    --jvm-only)
+      jvm_only=1
       shift
       ;;
     *)
-      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      echo "usage: run.sh [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2
       exit 2
       ;;
   esac
 done
 
+if [ "$skip_jvm" -eq 1 ] && [ "$jvm_only" -eq 1 ]; then
+  echo "error: --skip-jvm and --jvm-only are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$jvm_only" -eq 1 ] && [ -n "$dawnc" ]; then
+  echo "error: --jvm-only cannot be combined with --dawnc / DAWNC_BIN" >&2
+  exit 2
+fi
+
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
   unset DAWN_SEED_CHAIN DAWN_SEED
+  skip_jvm=1
 fi
 
 if [ -n "${DAWN_MEM_CONTRACT_JOBS:-}" ]; then
@@ -97,7 +118,8 @@ rt_inc="$root/runtime/c"
 
 python3 -B - \
   "$dawn_java" "$jar" "$dawnc" "$cc_bin" "$work" \
-  "$probe_src" "$expected_txt" "$order_src" "$kernel_src" "$rt_c" "$rt_inc" <<'PY'
+  "$probe_src" "$expected_txt" "$order_src" "$kernel_src" "$rt_c" "$rt_inc" \
+  "$skip_jvm" "$jvm_only" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import difflib
 import os
@@ -118,7 +140,12 @@ import sys
     kernel_src,
     rt_c,
     rt_inc,
-) = sys.argv[1:12]
+    skip_jvm_str,
+    jvm_only_str,
+) = sys.argv[1:14]
+
+skip_jvm = skip_jvm_str == "1"
+jvm_only = jvm_only_str == "1"
 
 work = Path(work_str)
 expected_bytes = Path(expected_txt).read_text(encoding="utf-8")
@@ -322,7 +349,7 @@ def leg_core_order() -> str:
         print(f"FAIL: Core for order.dawn calls {calls}, want {want}", file=sys.stderr)
         print("      a read or a write was merged, moved or dropped (docs/mem-buffer-design.md 9, K3)", file=sys.stderr)
         raise SystemExit(1)
-    if dawnc:
+    if dawnc or skip_jvm:
         order_c = work / "order.c"
         order_exe = work / "order_native"
         em = subprocess.run([*EMITC_CMD, order_src, "-o", str(order_c)], capture_output=True, text=True)
@@ -360,7 +387,7 @@ def leg_kernel_borrow() -> str:
         fail("failed to compile kernel.c")
     nat_r = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     got_k = nat_r.stdout.rstrip("\n")
-    if dawnc:
+    if dawnc or skip_jvm:
         if nat_r.returncode != 0 or not re.fullmatch(r"-?\d+", got_k):
             fail(f"the native kernel failed or printed non-integer '{got_k}'")
     else:
@@ -369,6 +396,23 @@ def leg_kernel_borrow() -> str:
         if jvm_r.returncode != 0 or nat_r.returncode != 0 or got_k != want_k:
             fail(f"the native kernel printed '{got_k}', the JVM '{want_k}'")
     return "PASS  Mem evidence is borrowed in the generated C"
+
+
+def leg_jvm_order() -> str:
+    run_r = subprocess.run([*PROBE_JVM, "run", order_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    got = run_r.stdout.rstrip("\n")
+    if run_r.returncode != 0 or got != "7":
+        fail(f"JVM order.dawn printed '{got}', want 7 (first read 0, second read 7)")
+    return "PASS  JVM keeps reads and writes in order"
+
+
+def leg_jvm_kernel() -> str:
+    jvm_r = subprocess.run([*PROBE_JVM, "run", kernel_src], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    want_k = jvm_r.stdout.rstrip("\n")
+    if jvm_r.returncode != 0 or not re.fullmatch(r"-?\d+", want_k):
+        sys.stderr.write(jvm_r.stderr)
+        fail(f"the JVM kernel failed or printed non-integer '{want_k}'")
+    return "PASS  JVM Mem kernel executes cleanly"
 
 
 def leg_kernel_neg() -> str:
@@ -390,9 +434,18 @@ def leg_kernel_neg() -> str:
 
 def main() -> None:
     jobs = resolve_jobs()
+    if jvm_only:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            f_jvm = pool.submit(leg_jvm_probe)
+            f_order = pool.submit(leg_jvm_order)
+            f_kernel = pool.submit(leg_jvm_kernel)
+            for fut in (f_jvm, f_order, f_kernel):
+                print(fut.result(), flush=True)
+            print("PASS  mem contract JVM-only suite", flush=True)
+        return
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         f_emit = pool.submit(leg_emit_probe)
-        f_jvm = None if dawnc else pool.submit(leg_jvm_probe)
+        f_jvm = None if (dawnc or skip_jvm) else pool.submit(leg_jvm_probe)
         f_order = pool.submit(leg_core_order)
         f_kernel = pool.submit(leg_kernel_borrow)
         f_neg = pool.submit(leg_kernel_neg)
@@ -407,8 +460,8 @@ def main() -> None:
             ordered = [f_jvm, *ordered]
         for fut in ordered:
             print(fut.result(), flush=True)
-        if dawnc:
-            print("PASS  mem contract native suite (--dawnc: JVM probe leg skipped under --dawnc)", flush=True)
+        if dawnc or skip_jvm:
+            print("PASS  mem contract native suite (--dawnc/--skip-jvm: JVM probe leg skipped)", flush=True)
 
 
 if __name__ == "__main__":
@@ -416,8 +469,12 @@ if __name__ == "__main__":
 PY
 
 # Domain identity is observable independently of the allocation handlers' bodies.
-if [ -n "$dawnc" ]; then
-  python3 "$here/scope.py" --selftest --dawnc "$dawnc"
+if [ "$jvm_only" -eq 1 ]; then
+  python3 "$here/scope.py" --selftest --jvm-only
+elif [ -n "$dawnc" ]; then
+  python3 "$here/scope.py" --selftest --dawnc "$dawnc" --skip-jvm
+elif [ "$skip_jvm" -eq 1 ]; then
+  python3 "$here/scope.py" --selftest --skip-jvm
 else
   python3 "$here/scope.py" --selftest
 fi

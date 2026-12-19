@@ -103,23 +103,56 @@ def main():
                       name + " did not satisfy its owning contract\n"))
 
     with tempfile.TemporaryDirectory(prefix="dawn-declaration-identity-") as temp:
-        def run_task(slot_root, item):
-            label, name, edit_path, test_path, source, fail_re, pos_err, mut_err = item
-            target = slot_root / edit_path
-            try:
-                target.write_text(source)
-                status, output = run("test", slot_root / test_path, timeout=600)
-                if name == "positive":
-                    if status:
-                        raise RuntimeError(pos_err + output)
-                elif not status or not re.search(fail_re, output, re.M):
-                    raise RuntimeError(mut_err + output)
-                return f"OK: {label} {name}"
-            finally:
-                target.write_text(all_originals[edit_path])
+        prev_cc_cache = os.environ.get("DAWN_CC_CACHE_DIR")
+        set_cc_cache = False
+        if dawnc is not None and not prev_cc_cache:
+            os.environ["DAWN_CC_CACHE_DIR"] = str(Path(temp) / "cc-cache")
+            set_cc_cache = True
+        try:
+            def run_task(slot_root, item):
+                _idx, label, name, edit_path, test_path, source, fail_re, pos_err, mut_err = item
+                target = slot_root / edit_path
+                try:
+                    target.write_text(source)
+                    if dawnc is not None:
+                        # Light targets (identity/lower/cx) are compile-bound and run
+                        # fastest at -O0; driver/analyze runs 547 full-compiler tests
+                        # where -O2 execution beats -O0 by >2x while sharing cached .o files.
+                        opt = "-O2" if test_path == driver_path else "-O0"
+                        status, output = run("test", opt, slot_root / test_path, timeout=600)
+                    else:
+                        status, output = run("test", slot_root / test_path, timeout=600)
+                    if name == "positive":
+                        if status:
+                            raise RuntimeError(pos_err + output)
+                    elif not status or not re.search(fail_re, output, re.M):
+                        raise RuntimeError(mut_err + output)
+                    return f"OK: {label} {name}"
+                finally:
+                    target.write_text(all_originals[edit_path])
 
-        for line in run_in_slots(Path(temp), tasks, run_task):
-            print(line, flush=True)
+            indexed = [(idx, *task) for idx, task in enumerate(tasks)]
+            if dawnc is not None:
+                # LPT + cache-warm schedule: start driver/analyze positive first on
+                # slot 0 so its -O2 .o cache populates while the other slots finish
+                # the 30 fast -O0 targets (positives before mutants), then all slots
+                # run the 5 driver/analyze mutants against the warm -O2 .o cache.
+                driver_pos = [it for it in indexed if it[4] == driver_path and it[2] == "positive"]
+                driver_mut = [it for it in indexed if it[4] == driver_path and it[2] != "positive"]
+                fast_pos = [it for it in indexed if it[4] != driver_path and it[2] == "positive"]
+                fast_mut = [it for it in indexed if it[4] != driver_path and it[2] != "positive"]
+                scheduled = driver_pos + fast_pos + fast_mut + driver_mut
+            else:
+                scheduled = indexed
+            raw_lines = run_in_slots(Path(temp), scheduled, run_task)
+            ordered = [None] * len(tasks)
+            for item, line in zip(scheduled, raw_lines):
+                ordered[item[0]] = line
+            for line in ordered:
+                print(line, flush=True)
+        finally:
+            if set_cc_cache:
+                os.environ.pop("DAWN_CC_CACHE_DIR", None)
     print(f"OK: declaration identity and {total} compiling mutants, "
           f"{time.monotonic() - started:.2f}s")
 
