@@ -33,7 +33,7 @@ use check/types.{ty_adt, ty_list, ty_map, ty_array, ty_opaque, ty_tuple, ty_fn, 
   NEG_ID, BIT_AND_ID, BIT_OR_ID, BIT_XOR_ID, SHL_ID, SHR_ID, USHR_ID, BIT_NOT_ID,
   is_bitwise_trait, bitwise_trait_name, is_shift_trait, shift_amount_name, is_arith_trait, arith_trait_name, opaque_inherits, CHAR_OPAQUE_ID, FROM_INT_ID, FROM_FLOAT_ID,
   STAGED_ITER_ID, STAGED_VAR_ID, STAGED_COND_ID, STAGED_RESULT_ID, LEN_ID,
-  head_of, impl_at, has_impl_at,
+  head_of, impl_at, has_impl_at, insert_impl,
   is_ord_scalar, ord_scalar_names, public_builtin_type_names, is_ground, expandable, type_args_of, witness_goals,
   AWorld, PkgDep
 }
@@ -1147,11 +1147,20 @@ pub(pkg) fn unify_branches(cx: Cx, a: Ty, b: Ty, lo: Int, hi: Int, what: String)
 ## answers for itself first and then through its target, mirroring
 ## resolve_witness. A projection over a still-rigid subject stays put: the
 ## canonical-form invariant only bans it from ground types.
+const MAX_ASSOC_REDUCE_DEPTH: Int = 64
+
 pub(pkg) fn reduce_assoc(cx: Cx, t: Ty) -> Ty =
+  reduce_assoc_in(cx, t, [], 0)
+
+fn reduce_assoc_in(cx: Cx, t: Ty, active: List[(Ty, Int, String)], depth: Int) -> Ty =
   match t {
     TyAssoc(s0, tid, n, upper) -> {
-      let s = reduce_assoc(cx, s0)
+      let s = reduce_assoc_in(cx, s0, active, depth)
       let keep = TyAssoc(s, tid, n, upper)
+      let key = (s, tid.id, n)
+      if depth >= MAX_ASSOC_REDUCE_DEPTH || list.contains(active, key) {
+        return keep
+      }
       match head_of(s) {
         None -> keep
         Some(_) ->
@@ -1167,13 +1176,13 @@ pub(pkg) fn reduce_assoc(cx: Cx, t: Ty) -> Ty =
               match bound {
                 # a missing binding already errored at the impl; stay put
                 None -> keep
-                Some(bt) -> reduce_assoc(cx, bt)
+                Some(bt) -> reduce_assoc_in(cx, bt, active ++ [key], depth + 1)
               }
             }
           }
       }
     }
-    _ -> ty_map_children(t, x => reduce_assoc(cx, x))
+    _ -> ty_map_children(t, x => reduce_assoc_in(cx, x, active, depth))
   }
 
 ## The impl a projection reduces through: the subject's own and nobody
@@ -20288,7 +20297,7 @@ test "a local declaration shadows a prelude trait method rather than colliding" 
   # measurement 1). Adding a name to the prelude may not break a program that
   # checks today; shadowing is how that promise is kept.
   let env: Map[String, ModExports] = map.empty()
-  assert len(prelude_method_names()) == 9
+  assert len(prelude_method_names()) == 12
   for n in prelude_method_names() {
     # arity 1, where every prelude method of that name takes two or more
     let src = "fn " ++ n ++ "(x: Int) -> Int = x + 1\n" ++
@@ -21261,4 +21270,96 @@ test "module-qualified record literals and updates check symmetrically (#1122)" 
     assert len(bcx.diags) >= 1
     assert str.contains(bcx.diags[0].msg, want)
   }
+}
+
+test "derive Product and conditional impl associated type projections check and guard cycles" {
+  # 1. Positive: 1-field, generic, 10-field records + conditional impl projections.
+  let ok_src =
+    "type Single = { x: Int } derive Product\n" ++
+    "type Pair[A, B] = { a: A, b: B } derive Product\n" ++
+    "type Box[T] = { v: T }\n" ++
+    "trait Wrap[T] { type Inner\n fn unwrap(x: T) -> T.Inner }\n" ++
+    "impl Wrap[Int] { type Inner = Int\n fn unwrap(x: Int) -> Int = x }\n" ++
+    "impl[T: Wrap] Wrap[Box[T]] { type Inner = T.Inner\n fn unwrap(x: Box[T]) -> T.Inner = unwrap(x.v) }\n" ++
+    "trait MapS[T] { type Out\n fn ms(x: T) -> T.Out }\n" ++
+    "impl MapS[Int] { type Out = String\n fn ms(x: Int) -> String = to_string(x) }\n" ++
+    "impl MapS[HNil] { type Out = HNil\n fn ms(_x: HNil) -> HNil = HNil }\n" ++
+    "impl[H: MapS, T: MapS] MapS[HCons[H, T]] {\n" ++
+    "  type Out = HCons[H.Out, T.Out]\n" ++
+    "  fn ms(x: HCons[H, T]) -> HCons[H.Out, T.Out] = HCons { head = ms(x.head), tail = ms(x.tail) }\n" ++
+    "}\n" ++
+    "pub fn rt[R: Product](r: R) -> R = from_product(to_product(r))\n" ++
+    "pub fn use_all() -> Int = {\n" ++
+    "  let s = rt(Single { x = 7 })\n" ++
+    "  let _ = field_names(s)\n" ++
+    "  let p: Pair[Int, String] = from_product(to_product(Pair { a = 1, b = \"k\" }))\n" ++
+    "  let _ = field_names(p)\n" ++
+    "  let deep: Int = unwrap(Box { v = Box { v = 5 } })\n" ++
+    "  let mapped: HCons[String, HNil] = ms(to_product(s))\n" ++
+    "  let _ = mapped.head\n" ++
+    "  deep\n" ++
+    "}\n"
+  let (om, op) = parser.parse_module(ok_src)
+  assert len(op) == 0
+  let (ocx, _) = check_module(seed_prelude(cx_new(Some("main"), None)), om, map.empty())
+  assert len(ocx.diags) == 0
+
+  # 2. Negative: enum derive Product is refused cleanly.
+  let bad_enum = "type Color = Red | Blue derive Product\n"
+  let (em, ep) = parser.parse_module(bad_enum)
+  assert len(ep) == 0
+  let (ecx, _) = check_module(seed_prelude(cx_new(Some("main"), None)), em, map.empty())
+  assert len(ecx.diags) == 1
+  assert str.contains(ecx.diags[0].msg, "Product can only be derived for record types")
+
+  # 3. Negative: blanket impl cycle `impl[T: Loop] Loop[T] { type Out = T.Out }` is refused.
+  let bad_loop =
+    "trait Loop[T] { type Out\n fn f(x: T) -> T.Out }\n" ++
+    "impl[T: Loop] Loop[T] { type Out = T.Out\n fn f(x: T) -> T.Out = f(x) }\n"
+  let (lm, lp) = parser.parse_module(bad_loop)
+  assert len(lp) == 0
+  let (lcx, _) = check_module(seed_prelude(cx_new(Some("main"), None)), lm, map.empty())
+  assert len(lcx.diags) >= 1
+
+  # 4. Negative: cross-module opaque record does not inherit Product.
+  let lib_src =
+    "pub type Inner = { x: Int } derive Product\n" ++
+    "pub opaque type Secret = Inner\n" ++
+    "pub fn make_secret() -> Secret = Inner { x = 1 }\n"
+  let (lbm, lbp) = parser.parse_module(lib_src)
+  assert len(lbp) == 0
+  let (lbcx, _) = check_module(seed_prelude(cx_new(Some("a/lib"), None)), lbm, map.empty())
+  assert len(lbcx.diags) == 0
+  let env = map.from([("a/lib", exports_of(lbcx, lbm, "a/lib", "a/lib"))])
+  let use_opaque = "use a/lib\npub fn f() -> List[String] = field_names(lib.make_secret())\n"
+  let (um, up) = parser.parse_module(use_opaque)
+  assert len(up) == 0
+  let (ucx, _) = check_module(seed_prelude(cx_new(Some("main"), None)), um, env)
+  assert len(ucx.diags) >= 1
+  assert str.contains(ucx.diags[0].msg, "requires `Product[Secret]`, but `Secret` has no such impl")
+  assert str.contains(ucx.diags[0].hint, "an opaque type inherits only Eq, Hash and Ord")
+
+  # 5. White-box negative control: reduce_assoc cycle guard terminates on a synthetic cyclic ImplI.
+  let mut_cx0 = seed_prelude(cx_new(Some("cyc"), None))
+  let cyc_tid = 9001
+  let cyc_app = capture.closed_trait(cyc_tid)
+  let cyc_self = TyAssoc(TyInt, cyc_app, "Loop", [])
+  let cyc_impl = ImplI {
+    trait_args = [],
+    scope_params = capture.empty_params(),
+    trait_id = cyc_tid,
+    subject = TyInt,
+    tparams = [],
+    constraints = [],
+    lo = 0,
+    hi = 1,
+    derived = false,
+    owner = None,
+    src_path = None,
+    provided = [],
+    assoc_bindings = [("Loop", cyc_self)],
+    eff_bindings = []
+  }
+  let mut_cx1 = Cx { ..mut_cx0, impl_table = insert_impl(mut_cx0.impl_table, cyc_impl) }
+  assert reduce_assoc(mut_cx1, cyc_self) == cyc_self
 }

@@ -3456,6 +3456,13 @@ pub const RESULT_ID: Int = 1
 ## anything, and std cannot declare a type the compiler already had to know.
 pub const FOREIGN_ERROR_ID: Int = 2
 
+## Heterogeneous product list end (`HNil`) and cons (`HCons[H, T]`), backing
+## `derive Product` (docs/derive-product-design.md). Prelude ADTs rather than a
+## std module so `derive Product` needs no import and creates no cycle with std.
+pub const HNIL_ID: Int = 3
+
+pub const HCONS_ID: Int = 4
+
 pub const ORD_ID: Int = 0
 
 ## `==` and `!=`. Unlike Ord it is not reached by a method call in source --
@@ -3599,6 +3606,9 @@ pub const STAGED_COND_ID: Int = 25
 ## Results are indexed by their own type, independently of the condition.
 pub const STAGED_RESULT_ID: Int = 26
 
+## Structural record isomorphism (`derive Product`, docs/derive-product-design.md).
+pub const PRODUCT_ID: Int = 27
+
 pub fn bitwise_trait_ids() -> List[Int] =
   [BIT_AND_ID, BIT_OR_ID, BIT_XOR_ID, SHL_ID, SHR_ID, USHR_ID, BIT_NOT_ID]
 
@@ -3634,7 +3644,8 @@ pub type Derivable = { name: String, trait_id: Int, adjective: String }
 ## did before the table existed.
 pub fn derivable_traits() -> List[Derivable] = [
   Derivable { name = "Ord", trait_id = ORD_ID, adjective = "orderable" },
-  Derivable { name = "Show", trait_id = SHOW_ID, adjective = "printable" }
+  Derivable { name = "Show", trait_id = SHOW_ID, adjective = "printable" },
+  Derivable { name = "Product", trait_id = PRODUCT_ID, adjective = "a product" }
 ]
 
 pub fn derivable_named(name: String) -> Option[Derivable] = {
@@ -3660,6 +3671,43 @@ pub fn opt_ty(t: Ty) -> Ty = ty_adt(OPTION_ID, [t], capture.empty_arguments())
 pub fn result_ty(t: Ty, e: Ty) -> Ty = ty_adt(RESULT_ID, [t, e], capture.empty_arguments())
 
 pub fn foreign_error_ty() -> Ty = ty_adt(FOREIGN_ERROR_ID, [], capture.empty_arguments())
+
+pub fn hnil_ty() -> Ty = ty_adt(HNIL_ID, [], capture.empty_arguments())
+
+pub fn hcons_ty(h: Ty, t: Ty) -> Ty = ty_adt(HCONS_ID, [h, t], capture.empty_arguments())
+
+## Structural `HCons`/`HNil` representation type for a record `subject`.
+## Shared by `passes.dawn` (derived impl registration) and `lower.dawn`
+## (primitive Product lowering) so both agree on one nested shape.
+pub fn product_repr_ty(adts: Adts, subject: Ty) -> Ty =
+  match peel_opaque(subject) {
+    TyAdt(aid, targs, _, _) -> {
+      let info = adt_of(adts, aid)
+      if not info.is_record || len(info.ctors) != 1 {
+        panic("product_repr_ty: expected a record type")
+      }
+      var m: Map[Int, Ty] = map.empty()
+      var i = 0
+      for tp in info.tparams {
+        match tp {
+          TyVar(_, vid) -> if i < len(targs) { m = map.insert(m, vid, targs[i]) }
+          _ -> ()
+        }
+        i = i + 1
+      }
+      let em: Map[Int, Eff] = map.empty()
+      let fields = info.ctors[0].fields
+      var acc = hnil_ty()
+      var fi = len(fields) - 1
+      while fi >= 0 {
+        let fty = subst(fields[fi].ty, m, em)
+        acc = hcons_ty(fty, acc)
+        fi = fi - 1
+      }
+      acc
+    }
+    _ -> panic("product_repr_ty: expected a record ADT")
+  }
 
 ## The `T` in a `cast` call's `Result[T, ForeignError]`.
 ##
@@ -3754,6 +3802,43 @@ pub fn prelude_adts() -> Adts = {
     audience = AWorld,
     bound_eparams = []
   }
+  let hnil = AdtI { scope_params = capture.data_params(capture.empty_params(), []),
+    capture_summary = None,
+    id = HNIL_ID,
+    name = "HNil",
+    is_record = false,
+    tparams = [],
+    eparams = no_eparam_names(),
+    ctors = [CtorI { adt = HNIL_ID, name = "HNil", fields = [] }],
+    derives = [ORD_ID, SHOW_ID],
+    owner = None,
+    audience = AWorld,
+    bound_eparams = []
+  }
+  let hc_h = TyVar("H", -50)
+  let hc_t = TyVar("T", -51)
+  let hcons = AdtI { scope_params = capture.data_params(capture.empty_params(), [-50, -51]),
+    capture_summary = None,
+    id = HCONS_ID,
+    name = "HCons",
+    is_record = true,
+    tparams = [hc_h, hc_t],
+    eparams = no_eparam_names(),
+    ctors = [
+      CtorI {
+        adt = HCONS_ID,
+        name = "HCons",
+        fields = [
+          FieldI { name = "head", ty = hc_h },
+          FieldI { name = "tail", ty = hc_t }
+        ]
+      }
+    ],
+    derives = [ORD_ID, SHOW_ID],
+    owner = None,
+    audience = AWorld,
+    bound_eparams = []
+  }
   # the evidence pack rides here rather than being minted per module: it is
   # one shape for the whole program, and its id is negative so that adding it
   # leaves `first_minted_id` -- and therefore every minted id in every program
@@ -3762,6 +3847,8 @@ pub fn prelude_adts() -> Adts = {
     (OPTION_ID, option),
     (RESULT_ID, result),
     (FOREIGN_ERROR_ID, ferr),
+    (HNIL_ID, hnil),
+    (HCONS_ID, hcons),
     (EV_PACK_ID, ev_pack_adt())
   ])
 }
@@ -3974,7 +4061,43 @@ fn prelude_trait_definitions() -> List[(Int, TraitI)] = {
     (SHR_ID, bitwise_trait(SHR_ID, "Shr", "shr", -45, 2)),
     (USHR_ID, bitwise_trait(USHR_ID, "Ushr", "ushr", -46, 2)),
     (BIT_NOT_ID, bitwise_trait(BIT_NOT_ID, "BitNot", "bit_not", -47, 1)),
-    (STAGED_COND_ID, staged_cond_trait()), (STAGED_RESULT_ID, staged_result_trait())]
+    (STAGED_COND_ID, staged_cond_trait()), (STAGED_RESULT_ID, staged_result_trait()),
+    (PRODUCT_ID, product_trait())]
+}
+
+## `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr
+## fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String] }`.
+## `field_names` takes `r: R` so callers infer `R` without call-site type
+## arguments (docs/derive-product-design.md).
+fn product_trait() -> TraitI = {
+  let rv = TyVar("R", -52)
+  let repr = TyAssoc(rv, capture.closed_trait(PRODUCT_ID), "Repr", [])
+  TraitI { scope_params = capture.empty_params(), assoc_bounds = [],
+    id = PRODUCT_ID,
+    name = "Product",
+    tvar = rv,
+    audience = AWorld,
+    owner = None,
+    src_path = None,
+    methods = [
+      ("to_product", MethodSig {
+        sig = prelude_method(PRODUCT_ID, rv, "to_product", [rv], ["r"], repr),
+        has_default = false
+      }),
+      ("from_product", MethodSig {
+        sig = prelude_method(PRODUCT_ID, rv, "from_product", [repr], ["repr"], rv),
+        has_default = false
+      }),
+      ("field_names", MethodSig {
+        sig = prelude_method(PRODUCT_ID, rv, "field_names", [rv], ["r"], ty_list(TyString)),
+        has_default = false
+      })
+    ],
+    assoc = ["Repr"],
+    eff_assoc = [],
+    eff_defaults = [],
+    injects = true
+  }
 }
 
 ## `trait StagedIter[R] { type Item  effect StagedIter = !()
@@ -4183,7 +4306,8 @@ fn bitwise_trait(tid: Int, name: String, method: String, tvid: Int, arity: Int) 
 pub fn prelude_trait_ids() -> List[Int] =
   [ORD_ID, EQ_ID, HASH_ID, SHOW_ID, ITER_ID, INDEX_ID, DISPLAY_ID, ADD_ID, SUB_ID, MUL_ID, DIV_ID,
     REM_ID, NEG_ID, FROM_INT_ID, FROM_FLOAT_ID, STAGED_ITER_ID, STAGED_VAR_ID, LEN_ID,
-    BIT_AND_ID, BIT_OR_ID, BIT_XOR_ID, SHL_ID, SHR_ID, USHR_ID, BIT_NOT_ID, STAGED_COND_ID, STAGED_RESULT_ID]
+    BIT_AND_ID, BIT_OR_ID, BIT_XOR_ID, SHL_ID, SHR_ID, USHR_ID, BIT_NOT_ID, STAGED_COND_ID, STAGED_RESULT_ID,
+    PRODUCT_ID]
 
 ## The prelude trait names, derived from the table rather than transcribed.
 pub fn prelude_trait_names() -> List[String] = {
@@ -4418,6 +4542,8 @@ fn prelude_impl_definitions() -> List[ImplI] = {
   let lt = TyVar("T", -19)
   let mk = TyVar("K", -20)
   let mv = TyVar("V", -21)
+  let hc_h = TyVar("H", -50)
+  let hc_t = TyVar("T", -51)
   out ++ [
     prelude_cond_impl(SHOW_ID, ty_adt(OPTION_ID, [ot], capture.empty_arguments()), [ot]),
     prelude_cond_impl(SHOW_ID, ty_adt(RESULT_ID, [rt, re], capture.empty_arguments()), [rt, re]),
@@ -4425,6 +4551,10 @@ fn prelude_impl_definitions() -> List[ImplI] = {
     # mint with nothing to constrain -- the fields are String/String/
     # Option[String] and each already shows.
     prelude_cond_impl(SHOW_ID, foreign_error_ty(), []),
+    prelude_cond_impl(ORD_ID, hnil_ty(), []),
+    prelude_cond_impl(SHOW_ID, hnil_ty(), []),
+    prelude_cond_impl(ORD_ID, hcons_ty(hc_h, hc_t), [hc_h, hc_t]),
+    prelude_cond_impl(SHOW_ID, hcons_ty(hc_h, hc_t), [hc_h, hc_t]),
     # `xs[i]`: an Int in, the element out, and nothing asked of the element.
     prelude_assoc_impl(INDEX_ID, ty_list(lt), [lt], [[]],
       [("Idx", TyInt), ("Item", lt)]),
@@ -6152,6 +6282,9 @@ test "prelude shapes" {
   assert trait_of(traits, ITER_ID).name == "Iter"
   assert trait_of(traits, INDEX_ID).name == "Index"
   assert trait_of(traits, DISPLAY_ID).name == "Display"
+  assert trait_of(traits, PRODUCT_ID).name == "Product"
+  assert adt_of(adts, HNIL_ID).name == "HNil"
+  assert adt_of(adts, HCONS_ID).name == "HCons"
   # the two traits whose method name the language consumes on the user's
   # behalf, so neither injects it: `[]` calls `index`, `${...}` calls `display`
   assert not trait_of(traits, INDEX_ID).injects
@@ -6161,7 +6294,7 @@ test "prelude shapes" {
   # each trait over its own list -- one table per question, which is the point
   # (the arithmetic traits: Int and Float for each of the six)
   assert len(prelude_impls()) == len(ord_scalars()) + len(eq_scalars()) +
-    len(hash_scalars()) + len(show_scalars()) + 5 + 2 * len(arith_trait_ids()) + 3 + len(bitwise_trait_ids())
+    len(hash_scalars()) + len(show_scalars()) + 9 + 2 * len(arith_trait_ids()) + 3 + len(bitwise_trait_ids())
   # the literal traits: not injected, one pure-by-default effect member each
   for tid in [FROM_INT_ID, FROM_FLOAT_ID] {
     let tr = trait_of(traits, tid)
@@ -6261,12 +6394,12 @@ test "builtin type inventory keeps its surface boundaries" {
   # here rather than left to the reader.
   let prelude = prelude_adts()
   let prelude_names = sort(map(map.keys(prelude), id => adt_of(prelude, id).name))
-  assert prelude_names == ["ForeignError", "Option", "Result", "ev\$Pack"]
+  assert prelude_names == ["ForeignError", "HCons", "HNil", "Option", "Result", "ev\$Pack"]
   var spellable: List[String] = []
   for n in prelude_names {
     if not str.contains(n, "\$") { spellable = spellable ++ [n] }
   }
-  assert spellable == ["ForeignError", "Option", "Result"]
+  assert spellable == ["ForeignError", "HCons", "HNil", "Option", "Result"]
 }
 
 test "builtin table renders signatures" {

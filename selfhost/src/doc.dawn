@@ -920,7 +920,9 @@ fn prelude_trait_docs() -> List[(String, String)] = [
   ("StagedResult",
     "`StagedResult[T, c]` bounds T and Slot by c. It provides a typed uninitialized result slot for staged if: each branch writes its value, the conditional library merges both writes, and only then can the result be read. Host scalars have no default impl"),
   ("StagedVar",
-    "`StagedVar[T, c]` bounds T and Cell by c. It defines how an outer `var` crosses a staged loop body: opened as a cell before the loop, read and written through it inside, read back after. A `var` whose type has no impl cannot be mentioned in a staged body")
+    "`StagedVar[T, c]` bounds T and Cell by c. It defines how an outer `var` crosses a staged loop body: opened as a cell before the loop, read and written through it inside, read back after. A `var` whose type has no impl cannot be mentioned in a staged body"),
+  ("Product",
+    "structural isomorphism between a closed record and a nested `HCons`/`HNil` product list (`type Repr`, `to_product`, `from_product`, `field_names`). Derived on records with `derive Product`; fields need not implement `Product`, and opaque wrappers do not inherit it")
 ]
 
 fn prelude_trait_doc(name: String) -> String = {

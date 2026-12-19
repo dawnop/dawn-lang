@@ -15,7 +15,7 @@
 #                                         class-path packages in (standalone)
 
 use check/types.{ty_fn, prelude_adts, adt_of, adt_jvm_name, trait_of, OPTION_ID, RESULT_ID,
-  FOREIGN_ERROR_ID, EV_PACK_ID, ORD_ID,
+  FOREIGN_ERROR_ID, HNIL_ID, HCONS_ID, EV_PACK_ID, ORD_ID,
   prelude_trait_ids, bounds_of, fn_interface_arities, ty_fn_arities,
   Ty, TyUnit, Sig, Traits, Adts, Impls, sig_abi_eff
 }
@@ -555,7 +555,7 @@ fn collect_program_full(
   classes = classes ++ [(FN_CMP_CLASS, gen_fn_comparator(sup))]
   # the evidence pack joins the three: it is program-wide, owned by no module,
   # and every function value's hidden slot may carry one
-  for aid in [OPTION_ID, RESULT_ID, FOREIGN_ERROR_ID, EV_PACK_ID] {
+  for aid in [OPTION_ID, RESULT_ID, FOREIGN_ERROR_ID, HNIL_ID, HCONS_ID, EV_PACK_ID] {
     classes = classes ++ gen_adt(sup, adts, adt_of(adts, aid), no_override())
   }
   # program-wide tables for module emission: traits/impls/fn sigs unioned

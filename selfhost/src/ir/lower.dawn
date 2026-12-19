@@ -13,7 +13,7 @@
 #   2. Nothing implicit. A discarded value gets a CSDiscard; a boxed value
 #      gets a CBox. If a backend has to re-derive it, it is not lowered.
 
-use check/types.{ty_adt, ty_tuple, ty_fn, signature_scope_inert, ev_record_name, ty_scope_refs, scope_key_name, ScopedEffect, TyI64Buf, TyF64Buf, EvidenceLabel, apply_scope_arguments, ev_pack_ty, fn_runtime_params, sig_runtime_params, EvidenceRole, ScopedLabelSlot, LabelSlot, CallPlan, evidence_roles, evidence_labels, evidence_label_role, evidence_label_type, Intr,
+use check/types.{ty_adt, ty_list, ty_tuple, ty_fn, signature_scope_inert, ev_record_name, ty_scope_refs, scope_key_name, ScopedEffect, TyI64Buf, TyF64Buf, EvidenceLabel, apply_scope_arguments, ev_pack_ty, fn_runtime_params, sig_runtime_params, EvidenceRole, ScopedLabelSlot, LabelSlot, CallPlan, evidence_roles, evidence_labels, evidence_label_role, evidence_label_type, Intr,
   intrinsics,
   subst, subst_scopes,
   reduce_via_bindings,
@@ -28,7 +28,8 @@ use check/types.{ty_adt, ty_tuple, ty_fn, signature_scope_inert, ev_record_name,
   EV_PACK_ID, key_is_label, key_effect_id, label_key, var_key, assoc_key,
   VariableSlot, AssociatedSlot,
   Adts, adt_of, trait_of, prelude_adts, prelude_traits, prelude_impls, insert_impl,
-  OPTION_ID, RESULT_ID, ORD_ID, EQ_ID, HASH_ID, SHOW_ID, ITER_ID, INDEX_ID,
+  OPTION_ID, RESULT_ID, HNIL_ID, HCONS_ID, PRODUCT_ID, hnil_ty, hcons_ty, product_repr_ty,
+  ORD_ID, EQ_ID, HASH_ID, SHOW_ID, ITER_ID, INDEX_ID,
   DISPLAY_ID, ADD_ID, SUB_ID, MUL_ID, DIV_ID, REM_ID, NEG_ID, is_arith_trait,
   FROM_INT_ID, FROM_FLOAT_ID, is_lit_trait, LEN_ID,
   BIT_AND_ID, BIT_OR_ID, BIT_XOR_ID, SHL_ID, SHR_ID, USHR_ID, BIT_NOT_ID, is_bitwise_trait, is_shift_trait,
@@ -1942,13 +1943,18 @@ fn make_bridge(
 ## uses it to fill a dictionary slot where one is. That the devirtualised
 ## form and the forwarded form are the same relation is now a fact about the
 ## code rather than a claim in a comment.
-fn prim_relation(st: LSt, app: capture.TraitApplication, subject: Ty, args: List[CExpr]) -> (LSt, CExpr) = {
+fn prim_relation(st: LSt, app: capture.TraitApplication, method: String, subject: Ty, args: List[CExpr]) -> (LSt, CExpr) = {
   let tid = app.id
   if tid == EQ_ID { return eq_at(st, args[0], args[1], subject) }
   if tid == HASH_ID { return hash_at(st, args[0], subject) }
   if tid == ORD_ID { return cmp_at(st, args[0], args[1], subject) }
   if tid == SHOW_ID { return show_at(st, args[0], subject) }
   if tid == INDEX_ID { return index_at(st, app, args[0], args[1], subject) }
+  if tid == PRODUCT_ID {
+    if method == "to_product" { return product_to_at(st, args[0], subject) }
+    if method == "from_product" { return product_from_at(st, args[0], subject) }
+    if method == "field_names" { return product_field_names_at(st, args[0], subject) }
+  }
   # Int and Float arithmetic reached through a dictionary: the very node a
   # written `a + b` lowers to, so a backend only ever sees CBinary over the
   # two scalars (docs/arith-operator-traits-design.md D8)
@@ -2002,11 +2008,13 @@ fn exact_to_float(st0: LSt, n: CExpr) -> (LSt, CExpr) = {
 ## List. Asked here rather than read off the impl because the impl's binding
 ## RHS is verbatim (`Item = T`, the impl's own parameter) -- right for a real
 ## callee's ABI, wrong for a relation spelled out at the instantiated subject.
-fn prim_param_ty(tid: Int, subject: Ty, i: Int) -> Ty =
+fn prim_param_ty(st: LSt, tid: Int, method: String, subject: Ty, i: Int) -> Ty =
   if is_shift_trait(tid) && i == 1 {
     TyInt
   } else if tid == INDEX_ID && i == 1 {
     index_idx_ty(subject)
+  } else if tid == PRODUCT_ID && method == "from_product" && i == 0 {
+    product_repr_ty(st.adts, subject)
   } else if tid == FROM_INT_ID {
     # the subject is only the result; the parameter is the host type
     TyInt
@@ -2016,7 +2024,7 @@ fn prim_param_ty(tid: Int, subject: Ty, i: Int) -> Ty =
     subject
   }
 
-fn prim_ret_ty(tid: Int, subject: Ty) -> Ty =
+fn prim_ret_ty(st: LSt, tid: Int, method: String, subject: Ty) -> Ty =
   if tid == EQ_ID {
     TyBool
   } else if tid == HASH_ID || tid == ORD_ID {
@@ -2025,10 +2033,102 @@ fn prim_ret_ty(tid: Int, subject: Ty) -> Ty =
     TyString
   } else if tid == INDEX_ID {
     index_item_ty(subject)
+  } else if tid == PRODUCT_ID {
+    if method == "to_product" {
+      product_repr_ty(st.adts, subject)
+    } else if method == "from_product" {
+      subject
+    } else {
+      ty_list(TyString)
+    }
   } else if is_arith_trait(tid) || is_lit_trait(tid) || is_bitwise_trait(tid) {
     subject
   } else {
     panic("lower: no primitive relation for trait ${to_string(tid)}")
+  }
+
+fn product_to_at(st: LSt, r: CExpr, subject: Ty) -> (LSt, CExpr) =
+  match peel_opaque(subject) {
+    TyAdt(aid, _, _, _) -> {
+      let a = adt_of(st.adts, aid)
+      let fields = a.ctors[0].fields
+      let k = len(fields)
+      let repr_ty = product_repr_ty(st.adts, subject)
+      if k == 0 {
+        return (st, CBlock([CSDiscard(r)], Some(CCtor(HNIL_ID, 0, [], hnil_ty())), repr_ty))
+      }
+      let (st1, rsym) = fresh_sym(st)
+      let rloc = CLocal(rsym, subject)
+      let head_decl = declared_field_ty(st1, HCONS_ID, 0, 0)
+      let tail_decl = declared_field_ty(st1, HCONS_ID, 0, 1)
+      var acc: CExpr = CCtor(HNIL_ID, 0, [], hnil_ty())
+      var acc_ty: Ty = hnil_ty()
+      var fi = k - 1
+      while fi >= 0 {
+        let fty = concrete_field_ty(st1, subject, aid, 0, fi)
+        let fv = read_field(st1, rloc, subject, aid, 0, fi)
+        let next_ty = hcons_ty(fty, acc_ty)
+        acc = CCtor(HCONS_ID, 0, [adapt_in(fv, fty, head_decl), adapt_in(acc, acc_ty, tail_decl)], next_ty)
+        acc_ty = next_ty
+        fi = fi - 1
+      }
+      (st1, CBlock([CSLet(rsym, subject, r)], Some(acc), repr_ty))
+    }
+    _ -> panic("lower: product_to_at expects a record subject")
+  }
+
+fn product_from_at(st: LSt, repr: CExpr, subject: Ty) -> (LSt, CExpr) =
+  match peel_opaque(subject) {
+    TyAdt(aid, _, _, _) -> {
+      let a = adt_of(st.adts, aid)
+      let fields = a.ctors[0].fields
+      let k = len(fields)
+      if k == 0 {
+        return (st, CBlock([CSDiscard(repr)], Some(CCtor(aid, 0, [], subject)), subject))
+      }
+      var st1 = st
+      let repr_ty = product_repr_ty(st1.adts, subject)
+      var stmts: List[CStmt] = []
+      var fargs: List[CExpr] = []
+      var cur_ty = repr_ty
+      let (st2, first_sym) = fresh_sym(st1)
+      st1 = st2
+      stmts = stmts ++ [CSLet(first_sym, cur_ty, repr)]
+      var cur_sym = first_sym
+      var fi = 0
+      while fi < k {
+        let fty = concrete_field_ty(st1, subject, aid, 0, fi)
+        let decl_fty = declared_field_ty(st1, aid, 0, fi)
+        let hv = read_field(st1, CLocal(cur_sym, cur_ty), cur_ty, HCONS_ID, 0, 0)
+        fargs = fargs ++ [adapt_in(hv, fty, decl_fty)]
+        if fi + 1 < k {
+          let tail_ty = concrete_field_ty(st1, cur_ty, HCONS_ID, 0, 1)
+          let tv = read_field(st1, CLocal(cur_sym, cur_ty), cur_ty, HCONS_ID, 0, 1)
+          let (st3, next_sym) = fresh_sym(st1)
+          st1 = st3
+          stmts = stmts ++ [CSLet(next_sym, tail_ty, tv)]
+          cur_sym = next_sym
+          cur_ty = tail_ty
+        }
+        fi = fi + 1
+      }
+      (st1, CBlock(stmts, Some(CCtor(aid, 0, fargs, subject)), subject))
+    }
+    _ -> panic("lower: product_from_at expects a record subject")
+  }
+
+fn product_field_names_at(st: LSt, r: CExpr, subject: Ty) -> (LSt, CExpr) =
+  match peel_opaque(subject) {
+    TyAdt(aid, _, _, _) -> {
+      let fields = adt_of(st.adts, aid).ctors[0].fields
+      var elems: List[CExpr] = []
+      for f in fields {
+        elems = elems ++ [CStr(f.name)]
+      }
+      let lt = ty_list(TyString)
+      (st, CBlock([CSDiscard(r)], Some(CListLit(elems, lt)), lt))
+    }
+    _ -> panic("lower: product_field_names_at expects a record subject")
   }
 
 ## Wrap `prim_relation` in a top-level function with the trait method's own
@@ -2066,7 +2166,7 @@ fn make_prim_slot(
     # Per parameter, not `subject` for all of them: see `prim_param_ty`. For
     # Eq/Ord/Hash/Show every parameter *is* the subject, so this is the same
     # expression it always was.
-    args = args ++ [adapt_out(CLocal(sym, gt), gt, prim_param_ty(tid, subject, i))]
+    args = args ++ [adapt_out(CLocal(sym, gt), gt, prim_param_ty(st1, tid, method, subject, i))]
     i = i + 1
   }
   let (st3, dsym) = fresh_sym(st1)
@@ -2081,10 +2181,10 @@ fn make_prim_slot(
     }
     ai = ai + 1
   }
-  let (st4a, body0) = prim_relation(LSt { ..st1, dict_env = env }, app, subject, args)
+  let (st4a, body0) = prim_relation(LSt { ..st1, dict_env = env }, app, method, subject, args)
   # ...and the result crosses back out the same way. A scalar answer needs no
   # box, which is every relation but `Index`.
-  let body = adapt_in(body0, prim_ret_ty(tid, subject), sg.ret)
+  let body = adapt_in(body0, prim_ret_ty(st4a, tid, method, subject), sg.ret)
   # The slot has the trait method's erased ABI, so each projection in the
   # method's row is one evidence parameter, which a primitive relation never
   # reads. The arithmetic traits are the first prelude traits with an effect
@@ -3172,7 +3272,7 @@ fn lower_trait_call(
     # them in scope here is what lets the relation be spelled out at the call
     # site -- no dictionary for the whole is ever built.
     let (st3, saved) = enter_wit_env(st1, ws[0])
-    let (st4, e) = prim_relation(st3, witness_application(ws[0]), subject_of(ws[0]), vs)
+    let (st4, e) = prim_relation(st3, witness_application(ws[0]), name, subject_of(ws[0]), vs)
     let value = match site {
       CSyntax(_, _, _, _) -> result_site(e, site)
       CAt(_, _, _, _) | CNoSite -> e

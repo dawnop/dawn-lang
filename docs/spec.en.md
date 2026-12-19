@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 48a73cf4b4d63293 -->
+<!-- doc-check: translation-of docs/spec.md @ 0f7f2ad63d5e2c60 -->
 
 # Dawn Language Specification
 
@@ -1078,20 +1078,24 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   `FromInt`/`FromFloat` behind numeric literals (the entry after that), and
   `StagedIter`/`StagedVar` behind the staged `for`, `StagedCond`/`StagedResult` behind the staged `if`, and the seven bitwise and shift traits.
   The impls for the scalars ship with the language;
-  `derive Ord` / `derive Show` cast an ordinary impl, and on a generic type a conditional impl;
+  `derive Ord` / `derive Show` / `derive Product` cast an ordinary impl, and on a generic type a conditional impl (`derive Product` applies only to records and places no `Product` bound on field type parameters);
   `Display` cannot be derived (the reason is under `Display` below).
   A tuple has no head, so no impl can be written for it; the first four are synthesised
   structurally for tuples by the compiler.
-- **`derive` is a closed table**: only `Ord` and `Show` can be derived, the table is written in
+- **`derive` is a closed table**: only `Ord`, `Show` and `Product` can be derived, the table is written in
   exactly one place in the compiler (`types.derivable_traits`), any other name in a `derive` list is
   a compile error, and the diagnostic lists the table's entries. `Eq`/`Hash` are not in the table
   because they **need no request**: every type has a structural `Eq`/`Hash` (§4.3 and the
   `Eq`/`Hash` entry below), and an impl overrides it (as Go's struct `==` does); `Show` has to be
   requested because rendering prints the representation, which is a presentation decision, while
-  equality and hashing are not (the same reason applies to opaque types, §2.7). A user trait cannot
+  equality and hashing are not (the same reason applies to opaque types, §2.7). `Product` synthesises
+  a heterogeneous product isomorphism for records (see `Product` below) and is rejected on enums. A user trait cannot
   be derived: a derive needs the compiler to know the trait's structural rule, and Dawn has no
   compile-time metaprogramming for a library to state one (Haskell 2010's deriving likewise only
   accepts a closed set from the Prelude).
+- **`Product`** together with the prelude product-list types `HNil` and `HCons[H, T]` (`head: H, tail: T`) provides a domain-neutral structural record isomorphism (design in [derive-product-design.md](derive-product-design.md)):
+  `trait Product[R] { type Repr  fn to_product(r: R) -> R.Repr  fn from_product(repr: R.Repr) -> R  fn field_names(r: R) -> List[String] }`.
+  All three method names are injected into the prelude function namespace and may be shadowed by local declarations. For any closed record (single-field, multi-field, or generic) with `derive Product`, the compiler synthesises `type Repr = HCons[F0, HCons[..., HNil]]` (terminated by `HNil`) without adding `Product` bounds on generic type parameters; `to_product`/`from_product` lower to standard Core IR field access and construction, and `field_names(r)` returns the declared field names in order. Opaque types do not inherit an underlying record's `Product` impl; `HNil` and `HCons` cannot be redefined and ship with prelude `Ord`/`Show` impls.
 - **`Iter`** declares two associated types and four methods (associated types are covered further
   down this section):
   `trait Iter[C: ^{dep}, ^dep] { type Cur: ^{dep}  type Item: ^{dep}  fn iter_start(it: C) -> C.Cur
@@ -1227,8 +1231,10 @@ checks remain independent of ordinary closure value captures.
   [assoc-types-design.md](assoc-types-design.md)): a trait body may declare a bare `type Item`
   member, or declare its public capture upper bound as `type Item: ^{c}`. A bare member has an
   empty capture bound. Type defaults and arbitrary trait bounds remain unsupported. An impl **binds each declaration exactly once** with
-  `type Item = X` (X resolves in the impl's own parameter scope, and must not itself be a
-  projection); a missing binding, multiple bindings, and binding a name the trait does not have
+  `type Item = X` (X resolves in the impl's own parameter scope and in conditional impls may
+  directly or nestedly project from bounded impl type parameters such as `T.Item` or
+  `HCons[H.Out, T.Out]`; because impl heads strictly decrease structurally and reduction enforces
+  cycle and depth guards, eager reduction always terminates); a missing binding, multiple bindings, and binding a name the trait does not have
   are each a compile error. A method signature **projects** it as `T.Item` — the subject must be
   a type parameter carrying that trait bound (exactly one bound declares the name; zero and
   ambiguity are both errors), and a concrete subject such as `List[Int].Item` is not supported.

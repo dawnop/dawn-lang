@@ -1,0 +1,281 @@
+# End-to-end dual-backend verification of `derive Product` (`HCons`/`HNil` +
+# `field_names`) and conditional `impl` associated type projections.
+# Covers 1/3/8/10/12-field records, generic records, HNil/HCons, recursive
+# HCons mapping, a 10-field heterogeneous KernelArgs flattening prototype,
+# and a generic structured JSON-like record encoder prototype.
+use std/io
+
+type Single = { only: Int } derive Ord, Product
+
+type Triple = { a: Int, b: String, c: Bool } derive Ord, Product
+
+type Octet = {
+  f0: Int,
+  f1: Int,
+  f2: String,
+  f3: Bool,
+  f4: Float,
+  f5: Int,
+  f6: String,
+  f7: Bool
+} derive Product
+
+type Dozen = {
+  n0: Int,
+  n1: Int,
+  n2: Int,
+  n3: Int,
+  n4: Int,
+  n5: Int,
+  n6: Int,
+  n7: Int,
+  n8: Int,
+  n9: Int,
+  n10: Int,
+  n11: Int
+} derive Ord, Product
+
+type Pair[A, B] = { first: A, second: B } derive Ord, Product
+
+fn roundtrip[R: Product](r: R) -> R = from_product(to_product(r))
+
+# ---- 1. Conditional impl associated type projection (direct forwarding) ----
+
+type Box[T] = { v: T }
+
+trait Wrap[T] {
+  type Inner
+  fn unwrap(x: T) -> T.Inner
+}
+
+impl Wrap[Int] {
+  type Inner = Int
+  fn unwrap(x: Int) -> Int = x
+}
+
+impl[T: Wrap] Wrap[Box[T]] {
+  type Inner = T.Inner
+  fn unwrap(x: Box[T]) -> T.Inner = unwrap(x.v)
+}
+
+# ---- 2. Conditional impl associated type projection (recursive HCons map) ----
+
+trait DoubleSlot[T] {
+  type Out
+  fn double_slot(x: T) -> T.Out
+}
+
+impl DoubleSlot[Int] {
+  type Out = String
+  fn double_slot(x: Int) -> String = to_string(x * 2)
+}
+
+impl DoubleSlot[String] {
+  type Out = Int
+  fn double_slot(x: String) -> Int = len(x)
+}
+
+impl DoubleSlot[Bool] {
+  type Out = Int
+  fn double_slot(x: Bool) -> Int = if x { 1 } else { 0 }
+}
+
+impl DoubleSlot[HNil] {
+  type Out = HNil
+  fn double_slot(_x: HNil) -> HNil = HNil
+}
+
+impl[H: DoubleSlot, T: DoubleSlot] DoubleSlot[HCons[H, T]] {
+  type Out = HCons[H.Out, T.Out]
+  fn double_slot(x: HCons[H, T]) -> HCons[H.Out, T.Out] =
+    HCons { head = double_slot(x.head), tail = double_slot(x.tail) }
+}
+
+# ---- 3. Prototype (a): 10-field KernelArgs / Entry[P] flattening collector ----
+
+type BufArg = { tag: String, elems: Int }
+
+type ScalarArg = { name: String, value: Int }
+
+trait ArgSlot[A] {
+  fn emit_slot(a: A) -> String
+}
+
+impl ArgSlot[BufArg] {
+  fn emit_slot(a: BufArg) -> String = "buf:${a.tag}:${to_string(a.elems)}"
+}
+
+impl ArgSlot[ScalarArg] {
+  fn emit_slot(a: ScalarArg) -> String = "scalar:${a.name}=${to_string(a.value)}"
+}
+
+trait ArgList[P] {
+  fn collect_slots(p: P) -> List[String]
+}
+
+impl ArgList[HNil] {
+  fn collect_slots(_p: HNil) -> List[String] = []
+}
+
+impl[H: ArgSlot, T: ArgList] ArgList[HCons[H, T]] {
+  fn collect_slots(p: HCons[H, T]) -> List[String] =
+    [emit_slot(p.head)] ++ collect_slots(p.tail)
+}
+
+type Fa10Args = {
+  q: BufArg,
+  k: BufArg,
+  v: BufArg,
+  o: BufArg,
+  lse: BufArg,
+  dq: BufArg,
+  dk: BufArg,
+  dv: BufArg,
+  scale: ScalarArg,
+  kv_len: ScalarArg
+} derive Product
+
+fn check(cond: Bool, msg: String) -> Unit = if not cond { panic(msg) }
+
+fn check_and_flatten[R: Product, P: ArgList](
+  expected_names: List[String],
+  args: R,
+  repr: P
+) -> List[String] = {
+  let names = field_names(args)
+  check(names == expected_names, "fa10 field names mismatch")
+  let slots = collect_slots(repr)
+  check(len(names) == len(slots), "fa10 slot count mismatch")
+  var out: List[String] = []
+  var i = 0
+  while i < len(names) {
+    out = out ++ ["${names[i]}=>${slots[i]}"]
+    i = i + 1
+  }
+  out
+}
+
+# ---- 4. Prototype (b): Generic structured JSON-like record encoder ----
+
+trait EncVal[V] {
+  fn enc_val(v: V) -> String
+}
+
+impl EncVal[Int] {
+  fn enc_val(v: Int) -> String = to_string(v)
+}
+
+impl EncVal[String] {
+  fn enc_val(v: String) -> String = "\"${v}\""
+}
+
+impl EncVal[Bool] {
+  fn enc_val(v: Bool) -> String = if v { "true" } else { "false" }
+}
+
+trait EncList[P] {
+  fn enc_list(p: P) -> List[String]
+}
+
+impl EncList[HNil] {
+  fn enc_list(_p: HNil) -> List[String] = []
+}
+
+impl[H: EncVal, T: EncList] EncList[HCons[H, T]] {
+  fn enc_list(p: HCons[H, T]) -> List[String] = [enc_val(p.head)] ++ enc_list(p.tail)
+}
+
+fn encode_obj[R: Product, P: EncList](r: R, repr: P) -> String = {
+  let names = r.field_names()
+  let vals = enc_list(repr)
+  var parts: List[String] = []
+  var i = 0
+  while i < len(names) {
+    parts = parts ++ ["\"${names[i]}\":${vals[i]}"]
+    i = i + 1
+  }
+  "{" ++ join(parts, ",") ++ "}"
+}
+
+type UserRow = { id: Int, name: String, active: Bool } derive Product
+
+pub fn main() -> Unit !io = {
+  # Empty product terminator HNil
+  check(HNil == HNil, "HNil eq")
+  check(to_string(HNil) == "HNil", "HNil show")
+
+  # 1-field record
+  let s = Single { only = 77 }
+  check(s == from_product(to_product(s)), "single roundtrip")
+  check(roundtrip(s) == s, "single generic roundtrip")
+  check(s.field_names() == ["only"], "single field_names")
+  check(to_product(s) == HCons { head = 77, tail = HNil }, "single repr")
+
+  # 3-field record
+  let t = Triple { a = 9, b = "hi", c = true }
+  check(t == from_product(to_product(t)), "triple roundtrip")
+  check(roundtrip(t) == t, "triple generic roundtrip")
+  check(field_names(t) == ["a", "b", "c"], "triple field_names")
+
+  # 8-field record (includes Float, which does not derive Ord, proving Product
+  # does not require Ord/Show bounds on fields)
+  let oct = Octet {
+    f0 = 10, f1 = 20, f2 = "x", f3 = false, f4 = 1.5, f5 = 60, f6 = "y", f7 = true
+  }
+  let oct_rt: Octet = from_product(to_product(oct))
+  let oct_rt2 = roundtrip(oct)
+  check(oct_rt.f0 == 10 && oct_rt.f4 == 1.5 && oct_rt.f7, "octet rt1")
+  check(oct_rt2.f1 == 20 && oct_rt2.f2 == "x" && oct_rt2.f6 == "y", "octet rt2")
+  check(field_names(oct) == ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"], "octet names")
+
+  # 12-field record
+  let doz = Dozen {
+    n0 = 0, n1 = 1, n2 = 2, n3 = 3, n4 = 4, n5 = 5,
+    n6 = 6, n7 = 7, n8 = 8, n9 = 9, n10 = 10, n11 = 11
+  }
+  check(doz == from_product(to_product(doz)), "dozen roundtrip")
+  check(roundtrip(doz) == doz, "dozen generic roundtrip")
+  check(field_names(doz) == ["n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "n10", "n11"], "dozen names")
+
+  # Generic record
+  let pr = Pair { first = 42, second = "ok" }
+  check(pr == from_product(to_product(pr)), "pair roundtrip")
+  check(roundtrip(pr) == pr, "pair generic roundtrip")
+  check(field_names(pr) == ["first", "second"], "pair names")
+
+  # HNil / HCons prelude Show and Ord
+  let h1 = HCons { head = 1, tail = HCons { head = 2, tail = HNil } }
+  let h2 = HCons { head = 1, tail = HCons { head = 3, tail = HNil } }
+  check(h1 < h2, "hcons ord")
+  io.println("hshow=" ++ to_string(h1))
+
+  # Conditional impl direct projection forwarding (depth 3)
+  let deep = Box { v = Box { v = Box { v = 314 } } }
+  let unwrapped: Int = unwrap(deep)
+  io.println("unwrap=" ++ to_string(unwrapped))
+
+  # Conditional impl recursive HCons projection mapping
+  let mapped: HCons[String, HCons[Int, HCons[Int, HNil]]] = double_slot(to_product(t))
+  io.println("mapped=" ++ mapped.head ++ "," ++ to_string(mapped.tail.head) ++ "," ++ to_string(mapped.tail.tail.head))
+
+  # 10-field KernelArgs flattening collector
+  let fa = Fa10Args {
+    q = BufArg { tag = "bf16", elems = 1024 },
+    k = BufArg { tag = "bf16", elems = 1024 },
+    v = BufArg { tag = "bf16", elems = 1024 },
+    o = BufArg { tag = "bf16", elems = 1024 },
+    lse = BufArg { tag = "f32", elems = 128 },
+    dq = BufArg { tag = "bf16", elems = 1024 },
+    dk = BufArg { tag = "bf16", elems = 1024 },
+    dv = BufArg { tag = "bf16", elems = 1024 },
+    scale = ScalarArg { name = "inv_sqrt_d", value = 8 },
+    kv_len = ScalarArg { name = "seq_kv", value = 2048 }
+  }
+  let want_names = ["q", "k", "v", "o", "lse", "dq", "dk", "dv", "scale", "kv_len"]
+  let flat = check_and_flatten(want_names, fa, to_product(fa))
+  io.println("fa10=" ++ to_string(len(flat)) ++ ":" ++ flat[0] ++ "|" ++ flat[9])
+
+  # Generic structured JSON encoder
+  let u = UserRow { id = 42, name = "dawn", active = true }
+  io.println("json=" ++ encode_obj(u, to_product(u)))
+}
