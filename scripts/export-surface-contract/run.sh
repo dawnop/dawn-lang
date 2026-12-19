@@ -133,9 +133,10 @@ warm_compiler() {
     if [ -z "${DAWN_STD:-}" ] && [ -d "$root/std" ]; then
       export DAWN_STD="$root/std"
     fi
-    "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
-      -fno-strict-aliasing -ffp-contract=off -pthread -I "$root/runtime/c" \
-      -c -o "$work/dawn_rt_o0.o" "$root/runtime/c/dawn_rt.c"
+    mkdir -p "$work/mutant-o0-cache"
+    CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+      --opt O0 --runtime "$root/runtime/c" \
+      --compile-rt-obj "$work/dawn_rt_o0.o"
   elif [ -z "${DAWN_BIN:-}" ]; then
     "$dawn" --version > /dev/null
     local resolved
@@ -329,43 +330,11 @@ PY
       cat "$dir/build.out" >&2
       fail "$mutation mutant did not emit C"
     fi
-    if ! python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$dir/dawnc" \
-        >> "$dir/build.out" 2>&1 <<'PY'
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-
-units_dir = Path(sys.argv[1])
-rt_dir = Path(sys.argv[2])
-rt_obj = sys.argv[3]
-out_bin = sys.argv[4]
-cc = os.environ.get("CC") or "cc"
-
-srcs = sorted(units_dir.glob("tu*.c"))
-if not srcs:
-    srcs = [units_dir / "main.c"]
-
-flags = [
-    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
-    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
-    "-I", str(units_dir), "-I", str(rt_dir),
-]
-
-with tempfile.TemporaryDirectory(prefix="dawn-export-cc-") as objdir:
-    objs = []
-    for idx, src in enumerate(srcs):
-        obj = os.path.join(objdir, f"{idx:03d}.o")
-        rc = subprocess.run([cc] + flags + ["-c", str(src), "-o", obj]).returncode
-        if rc != 0:
-            sys.exit(rc)
-        objs.append(obj)
-    objs.append(rt_obj)
-    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
-    sys.exit(link.returncode)
-PY
-    then
+    if ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+        --opt O0 --cache-dir "$work/mutant-o0-cache" \
+        --rt-obj "$work/dawn_rt_o0.o" --jobs 1 \
+        --runtime "$root/runtime/c" -o "$dir/dawnc" "$c_dir" \
+        >> "$dir/build.out" 2>&1; then
       cat "$dir/build.out" >&2
       fail "$mutation mutant did not compile"
     fi

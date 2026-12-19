@@ -140,7 +140,7 @@ pipe_selfhost_dir="$root/selfhost"
 pipe_packages_dir="$root/packages"
 pipe_plan_dir="$root/compiler-plan"
 pipe_native_source_tree="$root/scripts/native-source-tree.py"
-pipe_cc_units="$root/scripts/cc-units.sh"
+pipe_cc_units="$root/scripts/cc-mutant-units.py"
 observed="$work/observed.txt"
 
 python3 -B - \
@@ -435,19 +435,23 @@ def build_mutant(mutation: str, jobs: int) -> str:
         if em.returncode != 0:
             sys.stderr.write(em.stdout)
             fail(f"{mutation} mutant did not emit C")
-        try:
-            avail = len(os.sched_getaffinity(0))
-        except AttributeError:
-            avail = os.cpu_count() or 1
-        cc_per_worker = max(1, min(8, avail // max(1, jobs)))
         out_bin = str(mdir / "dawn")
+        cache_dir = Path(work) / "mutant-o2-cache"
+        rt_obj = Path(work) / "dawn_rt_o2.o"
         bld = subprocess.run(
-            [cc_units, "-o", out_bin, str(cdir)],
+            [
+                sys.executable, "-B", cc_units,
+                "--opt", "O2",
+                "--cache-dir", str(cache_dir),
+                "--rt-obj", str(rt_obj),
+                "--jobs", "1",
+                "--runtime", os.path.join(root, "runtime", "c"),
+                "-o", out_bin, str(cdir),
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
-            env={**os.environ, "CC_JOBS": str(cc_per_worker)},
         )
         if bld.returncode != 0:
             sys.stderr.write(bld.stdout)
@@ -562,6 +566,25 @@ def main() -> None:
             continue
         if recording or (n % shard_n == shard_i - 1):
             selected.append(mutation)
+
+    if dawnc_bin and selected:
+        rt_obj = Path(work) / "dawn_rt_o2.o"
+        (Path(work) / "mutant-o2-cache").mkdir(parents=True, exist_ok=True)
+        rt_bld = subprocess.run(
+            [
+                sys.executable, "-B", cc_units,
+                "--opt", "O2",
+                "--runtime", os.path.join(root, "runtime", "c"),
+                "--compile-rt-obj", str(rt_obj),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        if rt_bld.returncode != 0:
+            sys.stderr.write(rt_bld.stdout)
+            fail("failed to precompile dawn_rt.o for mutant builds")
 
     # ---- build & assess mutants through one shared bounded worker pool ----
     mutant_results: dict[str, dict[str, bool]] = {m: {} for m in selected}
