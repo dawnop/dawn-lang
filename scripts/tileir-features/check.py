@@ -354,8 +354,7 @@ def check(table_text, bytecode_text, files, ledger_text):
     if not ops:
         problems.append("packages/tileir/src/bytecode.dawn has no OP_ constants at all")
 
-    mutants = files.get("scripts/tile-golden/run.sh", "") + \
-        files.get("scripts/tile-gpu-diff/run.sh", "")
+    mutants = _mutant_sources(files)
     devices = "\n".join(v for k, v in files.items() if k.startswith("scripts/tile-gpu-diff/")
                         and k.endswith(".dawn"))
 
@@ -540,8 +539,7 @@ def check_types(table_text, bytecode_text, files, ledger_text):
     if not tags:
         problems.append("packages/tileir/src/bytecode.dawn has no type tag table at all")
 
-    mutants = files.get("scripts/tile-golden/run.sh", "") + \
-        files.get("scripts/tile-gpu-diff/run.sh", "")
+    mutants = _mutant_sources(files)
     devices = "\n".join(v for k, v in files.items() if k.startswith("scripts/tile-gpu-diff/")
                         and k.endswith(".dawn"))
 
@@ -706,8 +704,7 @@ def check_attrs(table_text, bytecode_text, files, ledger_text):
     if not consts:
         problems.append("packages/tileir/src/bytecode.dawn has no integer constants at all")
 
-    mutants = files.get("scripts/tile-golden/run.sh", "") + \
-        files.get("scripts/tile-gpu-diff/run.sh", "")
+    mutants = _mutant_sources(files)
     devices = "\n".join(v for k, v in files.items() if k.startswith("scripts/tile-gpu-diff/")
                         and k.endswith(".dawn"))
 
@@ -837,6 +834,17 @@ def spelled(mlir, name):
     return re.search(r"(?:^|[<x,:( ])%s(?![A-Za-z0-9_])" % re.escape(name), mlir, re.M) is not None
 
 
+def _mutant_sources(files):
+    parts = [
+        files.get("scripts/tile-golden/run.sh", ""),
+        files.get("scripts/tile-gpu-diff/run.sh", ""),
+    ]
+    for k in sorted(files):
+        if k.startswith("scripts/tile-gpu-diff/families/") and k.endswith(".sh"):
+            parts.append(files[k])
+    return "\n".join(parts)
+
+
 def gather():
     files = {}
     for golden in GOLDEN.glob("*.mlir"):
@@ -845,6 +853,10 @@ def gather():
         files[f"scripts/tile-gpu-diff/{program.name}"] = program.read_text()
     files["scripts/tile-golden/run.sh"] = read(GOLDEN / "run.sh")
     files["scripts/tile-gpu-diff/run.sh"] = read(DIFF / "run.sh")
+    fam_dir = DIFF / "families"
+    if fam_dir.is_dir():
+        for fam in sorted(fam_dir.glob("*.sh")):
+            files[f"scripts/tile-gpu-diff/families/{fam.name}"] = fam.read_text()
     # The NAMED ledgers (knife TA): one per machine that is not this
     # repository's own. They arrive through `files` and not through the
     # `ledger_text` argument, which is ledger.txt and only ledger.txt,
