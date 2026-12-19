@@ -573,6 +573,9 @@ kernels=(
   gqa_fa_bf16_g4 gqa_fa_bf16_g3_tail gqa_fa_f16_mqa gqa_fa_bf16_decode causal_gqa_fa_bf16_g4 causal_gqa_fa_bf16_prefill causal_gqa_fa_f16_d128 causal_gqa_fa_bf16_mqa_dec
   split_kv_bf16_g4_s4_part split_kv_bf16_g4_s4_combine split_kv_bf16_g7_tail_s8_part split_kv_bf16_g7_tail_s8_combine split_kv_f16_g8_s16_part split_kv_f16_g8_s16_combine split_kv_bf16_g1_s1_part split_kv_bf16_g1_s1_combine
   ce_bf16_tail ce_bf16_v32k ce_bf16_v50257 ce_bf16_v128k ce_f16_v152k ce_f32_v32k ce_smooth_bf16_v50257 ce_reduce_mean
+  layernorm_bf16_d768 layernorm_bf16_tail layernorm_f16_d1539 layernorm_f32_large layernorm_nobias_bf16 res_layernorm_bf16_tail res_layernorm_bf16_large res_layernorm_f16_d3072
+  paged_kv_gqa_p16_d64_bf16 paged_kv_gqa_p16_d128_bf16 paged_kv_gqa_p32_d128_f32 paged_kv_gqa_p64_d128_bf16 paged_kv_p128_subblk_bf16 paged_kv_mqa_wide_g32_bf16 paged_kv_empty_splits_bf16 paged_kv_gqa_p16_d128_f16
+  fp8_blk_gemm_sq_f32 fp8_blk_gemm_tn128_bf16 fp8_blk_gemm_tail_f32 fp8_blk_gemm_longk_f32 fp8_blk_gemm_llm_bf16 fp8_mxfp8_gemm_sq_f32 fp8_mxfp8_gemm_tail_f32 fp8_mxfp8_gemm_llm_bf16
   gemm_bf16 gemm_bf16_sm90 gemm_bf16_sm100 gemm_scale_bf16 gemm_bias_relu_bf16 gemm_bias_relu_bf16_sm100
   matmul_tail matmul_f16_tail matmul_f16_tail_sm90 matmul_f16_tail_sm100 matmul_i8_tail_sm100
   gemm_bf16_tail gemm_bf16_tail_sm90 gemm_bf16_tail_sm100 gemm_scale_bf16_tail gemm_bias_relu_bf16_tail gemm_bias_relu_bf16_tail_sm100
@@ -752,6 +755,9 @@ mutants=(
   gqa-fa-type-rejections gqa-fa-drop-scale gqa-fa-drop-log2e gqa-fa-drop-prefix-mask gqa-fa-drop-causal-mask gqa-fa-causal-strict-lt gqa-fa-causal-drop-offset gqa-fa-causal-early-stop-short gqa-fa-drop-online-alpha gqa-fa-drop-v-rescale gqa-fa-ignore-kv-len gqa-fa-out-roundup
   splitkv-type-rejections splitkv-bad-kv-start splitkv-short-kv-end splitkv-drop-scale splitkv-drop-log2e splitkv-drop-tail-mask splitkv-ignore-kv-len splitkv-drop-empty-guard splitkv-part-drop-online-alpha splitkv-part-wrong-lse splitkv-combine-drop-lse-max splitkv-combine-unweighted-avg
   ce-type-rejections ce-drop-pad-neginf ce-drop-online-alpha ce-drop-shift-m ce-drop-target-sub ce-bad-tgt-block ce-drop-tgt-col-mask ce-drop-ignore-guard ce-hardcode-ignore-100 ce-lse-wrong-sign ce-smooth-drop-tail-mask ce-reduce-count-ignored
+  ln-type-rejections ln-drop-mean ln-naive-ex2-var ln-drop-var-tail-mask ln-drop-welford-cross-term ln-div-padded-d ln-drop-eps ln-drop-gamma ln-drop-beta ln-drop-residual ln-use-rsqrt ln-out-roundup
+  paged-kv-type-rejections paged-kv-bad-btable-group paged-kv-drop-btable paged-kv-v-reads-k paged-kv-wrong-hkv paged-kv-drop-tail-mask paged-kv-bad-subblk paged-kv-drop-empty-guard paged-kv-ignore-seq-len paged-kv-drop-log2e
+  fp8-invalid-plan-reject fp8-mxfp8-bad-block fp8-arch-refuse-sm86 fp8-mxfp8-refuse-sm90 fp8-blk-drop-sa fp8-blk-drop-sb fp8-blk-no-reset-mma fp8-blk-bad-k-scale-idx fp8-blk-bad-sb-n-idx fp8-blk-swap-ab fp8-mxfp8-swap-scales fp8-mxfp8-bad-k-scale
   gemm-bias-after-convert gemm-relu-before-bias gemm-scale-dropped
   fa-tail-no-mask fa-tail-q-roundup fa-tail-extent-short
   mm-tail-k-floor mm-tail-no-pad mm-tail-out-roundup
@@ -1129,9 +1135,9 @@ check_global_syms_symbols() { # cubin
 # between.
 kernel_arch() { # kernel
   case "$1" in
-    gemm_f32_sm100|gemm_f32_tail_sm100|gemm_f16_sm100|gemm_f16_tail_sm100|flash_bf16_tail_sm100_d64|flash_bf16_tail_sm100_d128|gemm_bf16_sm100|gemm_bias_relu_bf16_sm100|gemm_bf16_tail_sm100|gemm_bias_relu_bf16_tail_sm100|matmul_f16_tail_sm100|matmul_i8_tail_sm100|matmul_f16_sm100|matmul_i8_sm100|matmul_sm100|flash_bf16_sm100_d64|flash_bf16_sm100_d128|dtype_e4m3|dtype_e5m2|dtype_e8m0|e8m0_source|dtype_e2m1|mmaf_scaled_e4m3|mmaf_scaled_e5m2|mmaf_scaled_fp4_e8m0_v16|mmaf_scaled_fp4_e8m0_v32|mmaf_scaled_fp4_e4m3_v16|mmaf_scaled_e5m2_acc|mmaf_scaled_fp4_e8m0_v16_acc) echo sm_100 ;;
+    fp8_mxfp8_gemm_sq_f32|fp8_mxfp8_gemm_tail_f32|fp8_mxfp8_gemm_llm_bf16|gemm_f32_sm100|gemm_f32_tail_sm100|gemm_f16_sm100|gemm_f16_tail_sm100|flash_bf16_tail_sm100_d64|flash_bf16_tail_sm100_d128|gemm_bf16_sm100|gemm_bias_relu_bf16_sm100|gemm_bf16_tail_sm100|gemm_bias_relu_bf16_tail_sm100|matmul_f16_tail_sm100|matmul_i8_tail_sm100|matmul_f16_sm100|matmul_i8_sm100|matmul_sm100|flash_bf16_sm100_d64|flash_bf16_sm100_d128|dtype_e4m3|dtype_e5m2|dtype_e8m0|e8m0_source|dtype_e2m1|mmaf_scaled_e4m3|mmaf_scaled_e5m2|mmaf_scaled_fp4_e8m0_v16|mmaf_scaled_fp4_e8m0_v32|mmaf_scaled_fp4_e4m3_v16|mmaf_scaled_e5m2_acc|mmaf_scaled_fp4_e8m0_v16_acc) echo sm_100 ;;
     dtype_e5m3|mmaf_scaled_e5m3|mmaf_scaled_fp4_e5m3_v32) echo sm_107 ;;
-    gemm_f32_sm90|gemm_f32_tail_sm90|gemm_f16_sm90|gemm_f16_tail_sm90|flash_bf16_tail_sm90_d64|flash_bf16_tail_sm90_d128|gemm_bf16_sm90|gemm_bf16_tail_sm90|matmul_f16_tail_sm90|matmul_f16_sm90|matmul_i8_sm90|matmul_sm90|flash_bf16_sm90_d64|flash_bf16_sm90_d128) echo sm_90 ;;
+    fp8_blk_gemm_sq_f32|fp8_blk_gemm_tn128_bf16|fp8_blk_gemm_tail_f32|fp8_blk_gemm_longk_f32|fp8_blk_gemm_llm_bf16|gemm_f32_sm90|gemm_f32_tail_sm90|gemm_f16_sm90|gemm_f16_tail_sm90|flash_bf16_tail_sm90_d64|flash_bf16_tail_sm90_d128|gemm_bf16_sm90|gemm_bf16_tail_sm90|matmul_f16_tail_sm90|matmul_f16_sm90|matmul_i8_sm90|matmul_sm90|flash_bf16_sm90_d64|flash_bf16_sm90_d128) echo sm_90 ;;
     view_atomic_bf16) echo sm_89 ;;
     *) echo "$gpu_name" ;;
   esac
@@ -4160,6 +4166,208 @@ if run_item ce-smooth-drop-tail-mask; then
 fi
 if run_item ce-reduce-count-ignored; then
   gemm_mutant ce-reduce-count-ignored ce_reduce_mean
+fi
+
+if run_item ln-type-rejections; then
+  # LayerNorm refuses unsupported I32/F64 inputs at check time and invalid
+  # shape or block parameters at recording.
+  project "$work/ln-rejected" "$root/packages/tileir" "scripts/tile-golden/families/layernorm/kernels.dawn"
+  mv "$work/ln-rejected/src/main.dawn" "$work/ln-rejected/src/kernels.dawn"
+  cp "$here/layernorm-rejected.dawn" "$work/ln-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/ln-rejected" > "$work/ln-rejected.out" 2>&1; then
+    fail "ln-type-rejections: invalid LayerNorm input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/ln-rejected.out" > "$work/ln-rejected.errors"
+  cmp -s "$here/layernorm-rejected.expected" "$work/ln-rejected.errors" || {
+    diff -u "$here/layernorm-rejected.expected" "$work/ln-rejected.errors" >&2 || true
+    fail "ln-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/ln-domain" "$root/packages/tileir" "scripts/tile-golden/families/layernorm/kernels.dawn"
+  for probe in zero_rows zero_dim dim_over_limit block_non_pow2 block_too_small block_too_large; do
+    if "$root/bin/dawn" run "$work/ln-domain" -- --layernorm-domain-probe "$probe" > "$work/ln-domain.$probe.out" 2>&1; then
+      fail "ln-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/ln-domain" -- --layernorm-domain-probe ok_all > "$work/ln-domain.ok.out" 2>&1 || {
+    cat "$work/ln-domain.ok.out" >&2
+    fail "ln-type-rejections: legal BF16/F16/F32 LayerNorm positive controls failed"
+  }
+  echo "PASS  layernorm factory: I32/F64 inputs and invalid shape/block domains refused; legal BF16/F16/F32 accepted"
+fi
+
+if run_item ln-drop-mean; then
+  gemm_mutant ln-drop-mean layernorm_bf16_d768
+fi
+if run_item ln-naive-ex2-var; then
+  gemm_mutant ln-naive-ex2-var layernorm_f32_large
+fi
+if run_item ln-drop-var-tail-mask; then
+  gemm_mutant ln-drop-var-tail-mask layernorm_bf16_d768
+fi
+if run_item ln-drop-welford-cross-term; then
+  gemm_mutant ln-drop-welford-cross-term layernorm_f32_large
+fi
+if run_item ln-div-padded-d; then
+  gemm_mutant ln-div-padded-d layernorm_bf16_d768
+fi
+if run_item ln-drop-eps; then
+  gemm_mutant ln-drop-eps layernorm_bf16_d768
+fi
+if run_item ln-drop-gamma; then
+  gemm_mutant ln-drop-gamma layernorm_bf16_d768
+fi
+if run_item ln-drop-beta; then
+  gemm_mutant ln-drop-beta layernorm_bf16_d768
+fi
+if run_item ln-drop-residual; then
+  gemm_mutant ln-drop-residual res_layernorm_bf16_tail
+fi
+if run_item ln-use-rsqrt; then
+  gemm_mutant ln-use-rsqrt layernorm_bf16_d768
+fi
+if run_item ln-out-roundup; then
+  gemm_mutant ln-out-roundup layernorm_bf16_d768
+fi
+
+if run_item paged-kv-type-rejections; then
+  # PagedAttention refuses unsupported F32/I32 inputs at check time and
+  # invalid shape, page_size, bk, or scale parameters at recording.
+  project "$work/pagedkv-rejected" "$root/packages/tileir" "scripts/tile-golden/families/paged_attn/kernels.dawn"
+  mv "$work/pagedkv-rejected/src/main.dawn" "$work/pagedkv-rejected/src/kernels.dawn"
+  cp "$here/pagedkv-rejected.dawn" "$work/pagedkv-rejected/src/main.dawn"
+  if "$root/bin/dawn" check "$work/pagedkv-rejected" > "$work/pagedkv-rejected.out" 2>&1; then
+    fail "paged-kv-type-rejections: invalid PagedAttention input formats were accepted"
+  fi
+  sed -n '/^error:/p' "$work/pagedkv-rejected.out" > "$work/pagedkv-rejected.errors"
+  cmp -s "$here/pagedkv-rejected.expected" "$work/pagedkv-rejected.errors" || {
+    diff -u "$here/pagedkv-rejected.expected" "$work/pagedkv-rejected.errors" >&2 || true
+    fail "paged-kv-type-rejections: the expected checker refusals changed"
+  }
+  project "$work/pagedkv-domain" "$root/packages/tileir" "scripts/tile-golden/families/paged_attn/kernels.dawn"
+  for probe in zero_batch bad_group bad_page_size bad_d bad_bk_div bad_scale; do
+    if "$root/bin/dawn" run "$work/pagedkv-domain" -- --paged-attn-domain-probe "$probe" > "$work/pagedkv-domain.$probe.out" 2>&1; then
+      fail "paged-kv-type-rejections: invalid domain probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/pagedkv-domain" -- --paged-attn-domain-probe ok_all > "$work/pagedkv-domain.ok.out" 2>&1 || {
+    cat "$work/pagedkv-domain.ok.out" >&2
+    fail "paged-kv-type-rejections: legal BF16/F16 PagedAttention positive controls failed"
+  }
+  echo "PASS  paged-kv factory: F32/I32 inputs and invalid shape/page_size/bk/scale domains refused; legal BF16/F16 accepted"
+fi
+
+if run_item paged-kv-bad-btable-group; then
+  kernel_mutant_project paged-kv-bad-btable-group
+  build_native "$work/m-paged-kv-bad-btable-group" "$work/m-paged-kv-bad-btable-group.bin" -O0
+  mutant_run paged-kv-bad-btable-group paged_kv_gqa_p16_d64_bf16
+  mutant_run paged-kv-bad-btable-group paged_kv_mqa_wide_g32_bf16
+  for backend in jvm native; do
+    out="$work/m-paged-kv-bad-btable-group.paged_kv_gqa_p16_d64_bf16.$backend"
+    [ "$(cat "$out.rc")" != 0 ] || fail "paged-kv-bad-btable-group stayed green on $backend for hkv=2"
+    ctrl="$work/m-paged-kv-bad-btable-group.paged_kv_mqa_wide_g32_bf16.$backend"
+    [ "$(cat "$ctrl.rc")" = 0 ] && cmp -s "$here/paged_kv_mqa_wide_g32_bf16.mlir" "$ctrl" ||
+      fail "paged-kv-bad-btable-group broke hkv=1 control on $backend"
+  done
+  echo "PASS  mutant: paged-kv-bad-btable-group (refused for hkv=2 on both backends; hkv=1 MQA control unchanged)"
+fi
+if run_item paged-kv-drop-btable; then
+  gemm_mutant paged-kv-drop-btable paged_kv_gqa_p16_d64_bf16
+fi
+if run_item paged-kv-v-reads-k; then
+  gemm_mutant paged-kv-v-reads-k paged_kv_gqa_p16_d64_bf16
+fi
+if run_item paged-kv-wrong-hkv; then
+  gemm_mutant paged-kv-wrong-hkv paged_kv_gqa_p16_d64_bf16
+fi
+if run_item paged-kv-drop-tail-mask; then
+  gemm_mutant paged-kv-drop-tail-mask paged_kv_gqa_p16_d64_bf16
+fi
+if run_item paged-kv-bad-subblk; then
+  gemm_mutant paged-kv-bad-subblk paged_kv_p128_subblk_bf16
+fi
+if run_item paged-kv-drop-empty-guard; then
+  gemm_mutant paged-kv-drop-empty-guard paged_kv_empty_splits_bf16
+fi
+if run_item paged-kv-ignore-seq-len; then
+  gemm_mutant paged-kv-ignore-seq-len paged_kv_gqa_p16_d64_bf16
+fi
+if run_item paged-kv-drop-log2e; then
+  gemm_mutant paged-kv-drop-log2e paged_kv_gqa_p16_d64_bf16
+fi
+
+if run_item fp8-invalid-plan-reject; then
+  project "$work/fp8-blk-domain" "$root/packages/tileir" "scripts/tile-golden/families/fp8_gemm/kernels.dawn"
+  for probe in blk_zero_m blk_zero_k blk_bad_tn blk_bad_tk blk_bad_tm; do
+    if "$root/bin/dawn" run "$work/fp8-blk-domain" -- --fp8-gemm-domain-probe "$probe" > "$work/fp8-blk.$probe.out" 2>&1; then
+      fail "fp8-invalid-plan-reject: invalid primary-track probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/fp8-blk-domain" -- --fp8-gemm-domain-probe ok_all > "$work/fp8-blk.ok.out" 2>&1 || {
+    cat "$work/fp8-blk.ok.out" >&2
+    fail "fp8-invalid-plan-reject: positive FP8 GEMM domain control failed"
+  }
+  echo "PASS  fp8-gemm primary domain: invalid shape/tn/tk/tm refused; legal dual-track accepted"
+fi
+if run_item fp8-mxfp8-bad-block; then
+  project "$work/fp8-mx-domain" "$root/packages/tileir" "scripts/tile-golden/families/fp8_gemm/kernels.dawn"
+  for probe in mx_zero_n mx_tk_small mx_tk_non_pow2 mx_tk_not_32; do
+    if "$root/bin/dawn" run "$work/fp8-mx-domain" -- --fp8-gemm-domain-probe "$probe" > "$work/fp8-mx.$probe.out" 2>&1; then
+      fail "fp8-mxfp8-bad-block: invalid MXFP8 block probe $probe was accepted"
+    fi
+  done
+  "$root/bin/dawn" run "$work/fp8-mx-domain" -- --fp8-gemm-domain-probe ok_all > "$work/fp8-mx.ok.out" 2>&1 || {
+    cat "$work/fp8-mx.ok.out" >&2
+    fail "fp8-mxfp8-bad-block: positive MXFP8 domain control failed"
+  }
+  echo "PASS  fp8-gemm mxfp8 domain: invalid V=32 tk/shape refused; legal dual-track accepted"
+fi
+if run_item fp8-arch-refuse-sm86; then
+  if [ -n "$tileiras" ]; then
+    for k in fp8_blk_gemm_sq_f32 fp8_mxfp8_gemm_sq_f32; do
+      rc=0
+      "$tileiras" --gpu-name sm_86 -o "$work/refuse-sm86-$k.cubin" "$here/$k.tilebc" > "$work/refuse-sm86-$k.log" 2>&1 || rc=$?
+      [ "$rc" = 5 ] && grep -Fq "unsupported type 'f8E4M3FN'" "$work/refuse-sm86-$k.log" || {
+        cat "$work/refuse-sm86-$k.log" >&2
+        fail "fp8-arch-refuse-sm86: expected rc=5 unsupported type f8E4M3FN for $k, got rc=$rc"
+      }
+    done
+    echo "PASS  arch-floor: sm_86 refuses both FP8 tracks with rc=5 (unsupported type 'f8E4M3FN')"
+  fi
+fi
+if run_item fp8-mxfp8-refuse-sm90; then
+  if [ -n "$tileiras" ]; then
+    rc=0
+    "$tileiras" --gpu-name sm_90 -o "$work/refuse-sm90-mx.cubin" "$here/fp8_mxfp8_gemm_sq_f32.tilebc" > "$work/refuse-sm90-mx.log" 2>&1 || rc=$?
+    [ "$rc" = 5 ] && grep -Fq "unsupported type 'f8E8M0FNU'" "$work/refuse-sm90-mx.log" || {
+      cat "$work/refuse-sm90-mx.log" >&2
+      fail "fp8-mxfp8-refuse-sm90: expected rc=5 unsupported type f8E8M0FNU, got rc=$rc"
+    }
+    echo "PASS  arch-floor: sm_90 refuses MXFP8 with rc=5 (unsupported type 'f8E8M0FNU')"
+  fi
+fi
+if run_item fp8-blk-drop-sa; then
+  gemm_mutant fp8-blk-drop-sa fp8_blk_gemm_sq_f32
+fi
+if run_item fp8-blk-drop-sb; then
+  gemm_mutant fp8-blk-drop-sb fp8_blk_gemm_sq_f32
+fi
+if run_item fp8-blk-no-reset-mma; then
+  gemm_mutant fp8-blk-no-reset-mma fp8_blk_gemm_sq_f32
+fi
+if run_item fp8-blk-bad-k-scale-idx; then
+  gemm_mutant fp8-blk-bad-k-scale-idx fp8_blk_gemm_sq_f32
+fi
+if run_item fp8-blk-bad-sb-n-idx; then
+  gemm_mutant fp8-blk-bad-sb-n-idx fp8_blk_gemm_sq_f32
+fi
+if run_item fp8-blk-swap-ab; then
+  gemm_mutant fp8-blk-swap-ab fp8_blk_gemm_longk_f32
+fi
+if run_item fp8-mxfp8-swap-scales; then
+  gemm_mutant fp8-mxfp8-swap-scales fp8_mxfp8_gemm_sq_f32
+fi
+if run_item fp8-mxfp8-bad-k-scale; then
+  gemm_mutant fp8-mxfp8-bad-k-scale fp8_mxfp8_gemm_sq_f32
 fi
 
 if run_item gemm-bias-after-convert; then

@@ -1,0 +1,725 @@
+# Independent PagedAttention Split-KV GQA Decode host oracle (GPU P0 N11).
+#
+# Executes Stage 1 (paged_split_kv_part) and reused N8 Stage 2
+# (split_kv_combine) back-to-back on the same CUDA stream over shared device
+# buffers (O_part, LSE_part), reading geometry strictly from the recorder's
+# receipt. Decodes uploaded quantized bit patterns on the host and checks:
+#   - e1-exact-identity: aligned power-of-two exact dyadic mean (0-ULP exact)
+#   - e2-shuffled-varlen: shuffled/reversed physical page tables + per-request
+#     variable seq_lens with poisoned tail slots in half-full pages, covering
+#     page_size in {16, 32, 64, 128} (including sub_per_page = 2), GQA g=4/7/8,
+#     MQA g=32 > bm=16, extreme empty splits (seq_lens=[1, 17], S=8), and F16
+#   - e3-prefix-share: cross-request zero-copy physical prefix page sharing
+#   - e4-vk-equal: K == V control (green for paged-kv-v-reads-k)
+#   - inv-split-s1-vs-s4: S=1 vs S=4 cross-split invariance
+#   - inv-page-permutation: 0-ULP bit-identical output under physical page permutation
+#   - +Inf tail poison on Q and kv_pool, >= 64 sentinel rows on O_part/LSE_part/O,
+#     and read-only input invariance on Q, kv_pool, block_table, and seq_lens.
+use std/io
+use std/gpu
+use std/gpu.{Gpu, with_gpu_real}
+use std/narrow
+use std/float.{INFINITY}
+use std/list
+use std/map
+use std/math
+use std/fmt
+
+const SENT_ROWS: Int = 64
+const POISON_ELEMS: Int = 4096
+const OUT_SENTINEL: Float = -1280.0
+
+fn require(ok: Bool, why: String) -> Unit = if not ok { panic("paged_attn corpus: ${why}") }
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+fn fill_i(n: Int, v: Int) -> List[Int] = list.map(range(0, n), _i => v)
+fn ints_to_floats(xs: List[Int]) -> List[Float] = list.map(xs, x => to_float(x))
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != 0.0 - INFINITY
+fn fabs(x: Float) -> Float = if x < 0.0 { 0.0 - x } else { x }
+
+fn q_in_val(dt: String, x: Float) -> Float =
+  if dt == "bf16" { narrow.round_bf16(x) }
+  else if dt == "f16" { narrow.round_f16(x) }
+  else { narrow.round_f32(x) }
+
+fn ulp_at(dt: String, x: Float) -> Float = {
+  let ax = fabs(x)
+  let mag = if ax < 1.0e-4 { 1.0e-4 } else { ax }
+  if dt == "bf16" { mag / 128.0 }
+  else if dt == "f16" { mag / 1024.0 }
+  else { mag / 8388608.0 }
+}
+
+fn lcg_next(state: Int) -> Int = (state * 1103515245 + 12345) & 0x7FFFFFFF
+
+fn rand_vec(seed: Int, n: Int, amp: Float) -> List[Float] = {
+  var st = seed
+  var out: List[Float] = []
+  for _i in range(0, n) {
+    st = lcg_next(st)
+    let u = to_float(st & 0xFFFF) / 32768.0 - 1.0
+    out = out ++ [u * amp]
+  }
+  out
+}
+
+fn default_scale(d: Int) -> Float =
+  if d == 64 { 0.125 } else { 0.08838834764831845 }
+
+type PairPlan = {
+  id: String,
+  part_cubin: String,
+  part_name: String,
+  combine_cubin: String,
+  combine_name: String,
+  batch: Int,
+  hq: Int,
+  hkv: Int,
+  num_pages: Int,
+  max_blocks: Int,
+  page_size: Int,
+  d: Int,
+  num_splits: Int,
+  bm: Int,
+  bk: Int,
+  in_dt: String,
+  out_dt: String,
+}
+
+type Stats = {
+  ok: Bool,
+  exact: Bool,
+  diff: Int,
+  sent_bad: Int,
+  nonfin: Int,
+  max_err: Float,
+  tol: Float,
+  max_ratio: Float,
+  detail: String,
+}
+
+fn verify_readonly_f(tag: String, dt: String, orig: List[Float], after: List[Float]) -> Unit = {
+  require(len(after) >= len(orig), "${tag}: short readback")
+  for i in range(0, len(orig)) {
+    let want = orig[i]
+    let got = after[i]
+    if is_finite(want) {
+      if got != q_in_val(dt, want) {
+        panic("paged_attn readonly violated on ${tag} at ${i}: got=${got} want=${q_in_val(dt, want)}")
+      }
+    } else if got != want {
+      panic("paged_attn readonly nonfinite violated on ${tag} at ${i}")
+    }
+  }
+}
+
+fn verify_readonly_i(tag: String, orig: List[Int], after: List[Float]) -> Unit = {
+  require(len(after) >= len(orig), "${tag}: short readback")
+  for i in range(0, len(orig)) {
+    if after[i] != to_float(orig[i]) {
+      panic("paged_attn readonly i32 violated on ${tag} at ${i}: got=${after[i]} want=${orig[i]}")
+    }
+  }
+}
+
+fn run_device(p: PairPlan, q_in: List[Float], pool_in: List[Float], btable: List[Int],
+  seq_lens: List[Int]) -> Result[(List[Float], Int, List[Float], List[Float], List[Float], List[Float]), ForeignError] !Gpu = {
+  let bhkv = p.batch * p.hkv
+  let bhkv_s = bhkv * p.num_splits
+  let g = p.hq / p.hkv
+  let out_elems = bhkv * g * p.d
+  let opart_elems = bhkv_s * g * p.d
+  let lse_elems = bhkv_s * g
+  let sent_elems = SENT_ROWS * p.d
+
+  let q_full = q_in ++ fill(POISON_ELEMS, INFINITY)
+  let pool_full = pool_in ++ fill(POISON_ELEMS, INFINITY)
+  let bt_full = ints_to_floats(btable ++ fill_i(64, 0))
+  let sl_full = ints_to_floats(seq_lens ++ fill_i(64, 1))
+  let opart_init = fill(opart_elems + sent_elems, OUT_SENTINEL)
+  let lse_init = fill(lse_elems + SENT_ROWS, OUT_SENTINEL)
+  let o_init = fill(out_elems + sent_elems, OUT_SENTINEL)
+
+  let qh = gpu.gpu_alloc(p.in_dt, len(q_full))?
+  let poolh = gpu.gpu_alloc(p.in_dt, len(pool_full))?
+  let bth = gpu.gpu_alloc("i32", len(bt_full))?
+  let slh = gpu.gpu_alloc("i32", len(sl_full))?
+  let oph = gpu.gpu_alloc("f32", len(opart_init))?
+  let lph = gpu.gpu_alloc("f32", len(lse_init))?
+  let oh = gpu.gpu_alloc(p.out_dt, len(o_init))?
+
+  gpu.gpu_copy_from_host(qh, gpu.encode_floats(p.in_dt, q_full))?
+  gpu.gpu_copy_from_host(poolh, gpu.encode_floats(p.in_dt, pool_full))?
+  gpu.gpu_copy_from_host(bth, gpu.encode_floats("i32", bt_full))?
+  gpu.gpu_copy_from_host(slh, gpu.encode_floats("i32", sl_full))?
+  gpu.gpu_copy_from_host(oph, gpu.encode_floats("f32", opart_init))?
+  gpu.gpu_copy_from_host(lph, gpu.encode_floats("f32", lse_init))?
+  gpu.gpu_copy_from_host(oh, gpu.encode_floats(p.out_dt, o_init))?
+
+  let gx = ceil_div(g, p.bm)
+  gpu.gpu_launch(p.part_name, gx, 1, bhkv_s, [
+    gpu.Buffer(qh), gpu.Buffer(poolh), gpu.Buffer(bth),
+    gpu.Buffer(slh), gpu.Buffer(oph), gpu.Buffer(lph),
+  ])?
+  gpu.gpu_launch(p.combine_name, gx, 1, bhkv, [
+    gpu.Buffer(oph), gpu.Buffer(lph), gpu.Buffer(oh),
+  ])?
+  gpu.gpu_sync()?
+
+  let got = gpu.decode_floats(p.out_dt, gpu.gpu_copy_to_host(oh)?)
+  let opart_after = gpu.decode_floats("f32", gpu.gpu_copy_to_host(oph)?)
+  let lse_after = gpu.decode_floats("f32", gpu.gpu_copy_to_host(lph)?)
+  let q_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(qh)?)
+  let pool_after = gpu.decode_floats(p.in_dt, gpu.gpu_copy_to_host(poolh)?)
+  let bt_after = gpu.decode_floats("i32", gpu.gpu_copy_to_host(bth)?)
+  let sl_after = gpu.decode_floats("i32", gpu.gpu_copy_to_host(slh)?)
+
+  gpu.gpu_free(qh)?
+  gpu.gpu_free(poolh)?
+  gpu.gpu_free(bth)?
+  gpu.gpu_free(slh)?
+  gpu.gpu_free(oph)?
+  gpu.gpu_free(lph)?
+  gpu.gpu_free(oh)?
+
+  var aux_sent_bad = 0
+  for i in range(opart_elems, len(opart_after)) {
+    if opart_after[i] != OUT_SENTINEL { aux_sent_bad = aux_sent_bad + 1 }
+  }
+  for i in range(lse_elems, len(lse_after)) {
+    if lse_after[i] != OUT_SENTINEL { aux_sent_bad = aux_sent_bad + 1 }
+  }
+  Ok((got, aux_sent_bad, q_after, pool_after, bt_after, sl_after))
+}
+
+fn compare_result(p: PairPlan, got: List[Float], aux_sent_bad: Int, want: List[Float],
+  exact: Bool, tol_f32: Float) -> Stats = {
+  let n = len(want)
+  let total = len(got)
+  require(total >= n + SENT_ROWS * p.d, "short output buffer")
+  var diff = 0
+  var sent_bad = aux_sent_bad
+  var nonfin = 0
+  var max_err = 0.0
+  var max_ratio = 0.0
+  var first_bad = ""
+  for i in range(0, n) {
+    let g = got[i]
+    let w = if p.out_dt == "f32" { want[i] } else { q_in_val(p.out_dt, want[i]) }
+    let tol = if exact { 0.0 }
+    else if p.out_dt == "f32" { tol_f32 }
+    else { math.max(tol_f32, 2.0 * ulp_at(p.out_dt, w)) }
+    if not is_finite(g) {
+      nonfin = nonfin + 1
+      diff = diff + 1
+      if first_bad == "" { first_bad = "at=${i}:nonfinite" }
+    } else {
+      let err = fabs(g - w)
+      if err > max_err { max_err = err }
+      if tol > 0.0 {
+        let ratio = err / tol
+        if ratio > max_ratio { max_ratio = ratio }
+      }
+      if err > tol {
+        diff = diff + 1
+        if first_bad == "" { first_bad = "at=${i}:got=${g}:want=${w}" }
+      }
+    }
+  }
+  for i in range(n, total) {
+    if got[i] != OUT_SENTINEL { sent_bad = sent_bad + 1 }
+  }
+  let ok = diff == 0 && sent_bad == 0 && nonfin == 0
+  Stats {
+    ok = ok,
+    exact = exact,
+    diff = diff,
+    sent_bad = sent_bad,
+    nonfin = nonfin,
+    max_err = max_err,
+    tol = if exact { 0.0 } else { tol_f32 },
+    max_ratio = max_ratio,
+    detail = if first_bad == "" { "ok" } else { first_bad },
+  }
+}
+
+# Independent FP64 host reference decoding quantized Q and unified kv_pool via
+# block_table[b, lp] and per-request seq_lens[b].
+fn ref_paged_kv(p: PairPlan, q_raw: List[Float], pool_raw: List[Float],
+  btable: List[Int], seq_lens: List[Int]) -> List[Float] = {
+  let g = p.hq / p.hkv
+  let d = p.d
+  let sc = default_scale(d)
+  let q = list.map(q_raw, v => q_in_val(p.in_dt, v))
+  let pool = list.map(pool_raw, v => q_in_val(p.in_dt, v))
+  let plane_slices = p.num_pages * p.hkv
+  var out: List[Float] = []
+  for b in range(0, p.batch) {
+    let kv_len = seq_lens[b]
+    require(kv_len >= 1 && kv_len <= p.max_blocks * p.page_size, "bad seq_len")
+    for hk in range(0, p.hkv) {
+      let bhkv = b * p.hkv + hk
+      for gi in range(0, g) {
+        let q_off = (bhkv * g + gi) * d
+        var scores: List[Float] = []
+        var m = 0.0 - INFINITY
+        for t in range(0, kv_len) {
+          let lp = t / p.page_size
+          let off = t % p.page_size
+          let phys = btable[b * p.max_blocks + lp]
+          require(phys >= 0 && phys < p.num_pages, "bad phys page")
+          let k_off = ((phys * p.hkv + hk) * p.page_size + off) * d
+          var dot = 0.0
+          for k in range(0, d) { dot = dot + q[q_off + k] * pool[k_off + k] }
+          let s = dot * sc
+          if s > m { m = s }
+          scores = scores ++ [s]
+        }
+        var w_sum = 0.0
+        var weights: List[Float] = []
+        for t in range(0, kv_len) {
+          let w = math.exp(scores[t] - m)
+          w_sum = w_sum + w
+          weights = weights ++ [w]
+        }
+        for col in range(0, d) {
+          var acc = 0.0
+          for t in range(0, kv_len) {
+            let lp = t / p.page_size
+            let off = t % p.page_size
+            let phys = btable[b * p.max_blocks + lp]
+            let v_off = (((plane_slices + phys * p.hkv + hk) * p.page_size) + off) * d
+            acc = acc + weights[t] * pool[v_off + col]
+          }
+          out = out ++ [acc / w_sum]
+        }
+      }
+    }
+  }
+  out
+}
+
+fn hash_val(seed: Int, a: Int, b: Int, c: Int, amp: Float) -> Float = {
+  let h0 = ((a + 1) * 1103515245 + (b + 3) * 2654435761 + (c + 7) * 2246822519 + seed) & 0x7FFFFFFF
+  let h1 = ((h0 >> 7) ^ (h0 * 1597334677)) & 0xFFFF
+  (to_float(h1) / 32768.0 - 1.0) * amp
+}
+
+fn dyadic_v(hk: Int, col: Int) -> Float = {
+  let sgn = if hk % 2 == 0 { 1.0 } else { -1.0 }
+  sgn * to_float((col % 4) + 1 + (hk % 3)) / 16.0
+}
+
+fn pow2_le(n: Int) -> Int = {
+  var p = 1
+  while p * 2 <= n { p = p * 2 }
+  p
+}
+
+fn build_pool_fn(p: PairPlan, f: fn(Int, Int, Int, Int, Int) -> Float) -> List[Float] = {
+  let plane_slices = p.num_pages * p.hkv
+  let slice_elems = p.page_size * p.d
+  let total = 2 * plane_slices * slice_elems
+  list.map(range(0, total), idx => {
+    let slice = idx / slice_elems
+    let rem0 = idx % slice_elems
+    let off = rem0 / p.d
+    let col = rem0 % p.d
+    let plane = if slice < plane_slices { 0 } else { 1 }
+    let local_s = if slice < plane_slices { slice } else { slice - plane_slices }
+    let phys = local_s / p.hkv
+    let hk = local_s % p.hkv
+    f(plane, phys, hk, off, col)
+  })
+}
+
+fn mk_e1_exact_identity(p: PairPlan) -> (List[Float], List[Float], List[Int], List[Int], List[Float]) = {
+  let g = p.hq / p.hkv
+  let bhkv = p.batch * p.hkv
+  let max_kv = p.max_blocks * p.page_size
+  let kv_len = pow2_le(max_kv)
+  let seq_lens = fill_i(p.batch, kv_len)
+  let q = fill(bhkv * g * p.d, 0.25)
+  var bt: List[Int] = []
+  for b in range(0, p.batch) {
+    for lp in range(0, p.max_blocks) {
+      let page = (b * p.max_blocks + lp) % p.num_pages
+      bt = bt ++ [page]
+    }
+  }
+  let pool = build_pool_fn(p, (plane, _phys, hk, _off, col) =>
+      if plane == 0 { 0.0 } else { dyadic_v(hk, col) })
+  let want = ref_paged_kv(p, q, pool, bt, seq_lens)
+  (q, pool, bt, seq_lens, want)
+}
+
+fn varlen_for_plan(p: PairPlan) -> List[Int] =
+  if p.id == "paged_g1_bf16_bf16" || p.id == "paged_g1_s1_bf16_f32" || p.id == "paged_g1_s4_bf16_f32" {
+    [17, 113]
+  } else if p.id == "paged_g2_bf16_bf16" {
+    [1, 31, 128, 251]
+  } else if p.id == "paged_g3_bf16_f32" {
+    [33, 225]
+  } else if p.id == "paged_g4_bf16_bf16" {
+    [2001]
+  } else if p.id == "paged_g5_p128_bf16_f32" {
+    [65, 500]
+  } else if p.id == "paged_g6_mqa_bf16_f32" {
+    [256]
+  } else if p.id == "paged_g7_empty_bf16_f32" {
+    [1, 17]
+  } else {
+    [19, 111]
+  }
+
+fn mk_e2_shuffled_varlen(p: PairPlan, seed: Int, vk_equal: Bool) -> (List[Float], List[Float], List[Int], List[Int], List[Float]) = {
+  let g = p.hq / p.hkv
+  let bhkv = p.batch * p.hkv
+  let seq_lens = varlen_for_plan(p)
+  let q = rand_vec(seed + 13, bhkv * g * p.d, 0.5)
+  let poison_page = p.num_pages - 1
+  let usable = if p.num_pages > 1 { p.num_pages - 1 } else { 1 }
+  var bt: List[Int] = []
+  var tail_page: List[Int] = []
+  var tail_valid: List[Int] = []
+  var cursor = usable - 1
+  for b in range(0, p.batch) {
+    let lv = seq_lens[b]
+    let used_pages = ceil_div(lv, p.page_size)
+    let rem = lv % p.page_size
+    for lp in range(0, p.max_blocks) {
+      if lp < used_pages {
+        let phys = cursor
+        cursor = if cursor == 0 { usable - 1 } else { cursor - 1 }
+        bt = bt ++ [phys]
+        if lp == used_pages - 1 && rem != 0 {
+          tail_page = tail_page ++ [phys]
+          tail_valid = tail_valid ++ [rem]
+        }
+      } else {
+        bt = bt ++ [poison_page]
+      }
+    }
+  }
+  let tps = tail_page
+  let tvs = tail_valid
+  let pool = build_pool_fn(p, (plane, phys, hk, off, col) => {
+    var lim = p.page_size
+    for ti in range(0, len(tps)) {
+      if tps[ti] == phys { lim = tvs[ti] }
+    }
+    if phys == poison_page && p.num_pages > 1 {
+      if plane == 0 || vk_equal { 6.0 } else { -6.0 }
+    } else if off >= lim {
+      if plane == 0 || vk_equal { 8.0 } else { -8.0 }
+    } else {
+      let pl = if vk_equal { 0 } else { plane }
+      let sub_bias = if off >= p.bk { 0.35 } else { -0.35 }
+      let base = hash_val(seed + pl * 997 + hk * 131, phys * p.page_size + off, col, hk, 0.45)
+      if pl == 1 { base + sub_bias } else { base }
+    }
+  })
+  let want = ref_paged_kv(p, q, pool, bt, seq_lens)
+  (q, pool, bt, seq_lens, want)
+}
+
+fn mk_e3_prefix_share(p: PairPlan, seed: Int) -> (List[Float], List[Float], List[Int], List[Int], List[Float]) = {
+  let g = p.hq / p.hkv
+  let bhkv = p.batch * p.hkv
+  let seq_lens = varlen_for_plan(p)
+  let q = rand_vec(seed + 41, bhkv * g * p.d, 0.5)
+  let shared0 = p.num_pages - 2
+  let shared1 = p.num_pages - 3
+  let poison_page = p.num_pages - 1
+  var bt: List[Int] = []
+  var next_p = 0
+  for b in range(0, p.batch) {
+    let used = ceil_div(seq_lens[b], p.page_size)
+    for lp in range(0, p.max_blocks) {
+      if lp >= used {
+        bt = bt ++ [poison_page]
+      } else if lp == 0 && used > 1 {
+        bt = bt ++ [shared0]
+      } else if lp == 1 && used > 2 {
+        bt = bt ++ [shared1]
+      } else {
+        let phys = next_p
+        next_p = (next_p + 1) % (p.num_pages - 3)
+        bt = bt ++ [phys]
+      }
+    }
+  }
+  let pool = build_pool_fn(p, (plane, phys, hk, off, col) =>
+      hash_val(seed + plane * 733 + hk * 101, phys * p.page_size + off, col, hk, 0.5))
+  let want = ref_paged_kv(p, q, pool, bt, seq_lens)
+  (q, pool, bt, seq_lens, want)
+}
+
+fn mk_e5_scale_log2e(p: PairPlan) -> (List[Float], List[Float], List[Int], List[Int], List[Float]) = {
+  let g = p.hq / p.hkv
+  let bhkv = p.batch * p.hkv
+  let seq_lens = varlen_for_plan(p)
+  let q = list.map(range(0, bhkv * g * p.d), idx => if idx % p.d == 0 { 2.0 } else { 0.0 })
+  let poison_page = p.num_pages - 1
+  let usable = if p.num_pages > 1 { p.num_pages - 1 } else { 1 }
+  var bt: List[Int] = []
+  var first_pages: List[Int] = []
+  var cursor = usable - 1
+  for b in range(0, p.batch) {
+    let used_pages = ceil_div(seq_lens[b], p.page_size)
+    for lp in range(0, p.max_blocks) {
+      if lp < used_pages {
+        let phys = cursor
+        cursor = if cursor == 0 { usable - 1 } else { cursor - 1 }
+        bt = bt ++ [phys]
+        if lp == 0 { first_pages = first_pages ++ [phys] }
+      } else {
+        bt = bt ++ [poison_page]
+      }
+    }
+  }
+  let fps = first_pages
+  let pool = build_pool_fn(p, (plane, phys, _hk, off, col) => {
+    var is_first = false
+    for fi in range(0, len(fps)) {
+      if fps[fi] == phys { is_first = true }
+    }
+    if plane == 0 {
+      if is_first && off == 0 && col == 0 { 16.0 } else { 0.0 }
+    } else {
+      if is_first && off == 0 { 1.0 } else { -1.0 }
+    }
+  })
+  let want = ref_paged_kv(p, q, pool, bt, seq_lens)
+  (q, pool, bt, seq_lens, want)
+}
+
+fn run_case(p: PairPlan, label: String, exact: Bool, tol_f32: Float,
+  q: List[Float], pool: List[Float], bt: List[Int], sl: List[Int], want: List[Float]) -> (Bool, Bool) !(Gpu | io) = {
+  let tag = "${p.id} ${label}"
+  match run_device(p, q, pool, bt, sl) {
+    Err(e) -> {
+      println("FAIL paged_attn ${p.in_dt}->${p.out_dt} ${p.id} ${label} blocked=${e.kind}:${e.message}")
+      (false, exact)
+    }
+    Ok((got, aux_sent_bad, qa, pa, bta, sla)) -> {
+      verify_readonly_f("${tag}:q", p.in_dt, q, qa)
+      verify_readonly_f("${tag}:kv_pool", p.in_dt, pool, pa)
+      verify_readonly_i("${tag}:block_table", bt, bta)
+      verify_readonly_i("${tag}:seq_lens", sl, sla)
+      let st = compare_result(p, got, aux_sent_bad, want, exact, tol_f32)
+      let verb = if st.ok { "PASS" } else { "FAIL" }
+      let hdr = "paged_attn ${p.in_dt}->${p.out_dt} ${p.id} ${label}"
+      println("${verb} ${hdr} different=${st.diff} sentinel=${st.sent_bad} nonfinite=${st.nonfin} max-error=${st.max_err} tolerance=${st.tol} max-ratio=${st.max_ratio} ${st.detail}")
+      (st.ok, exact)
+    }
+  }
+}
+
+fn run_plan(p: PairPlan, idx: Int) -> (Int, Int, Int) !(Gpu | io) = {
+  var exact_cnt = 0
+  var tol_cnt = 0
+  var fails = 0
+  let gen_tol = if p.in_dt == "bf16" { 0.008 } else { 0.0015 }
+
+  # E1: aligned power-of-two exact dyadic mean (0-ULP exact)
+  let (q1, pool1, bt1, sl1, w1) = mk_e1_exact_identity(p)
+  let (ok1, _e1) = run_case(p, "e1-exact-identity", true, 0.0, q1, pool1, bt1, sl1, w1)
+  exact_cnt = exact_cnt + 1
+  if not ok1 { fails = fails + 1 }
+
+  # E2: shuffled/reversed page table + per-request variable seq_lens + poisoned tail slots
+  let (q2, pool2, bt2, sl2, w2) = mk_e2_shuffled_varlen(p, 5003 + idx * 107, false)
+  let (ok2, _e2) = run_case(p, "e2-shuffled-varlen", false, gen_tol, q2, pool2, bt2, sl2, w2)
+  tol_cnt = tol_cnt + 1
+  if not ok2 { fails = fails + 1 }
+
+  # E3: cross-request zero-copy prefix physical page sharing
+  if p.id == "paged_g1_s4_bf16_f32" || p.id == "paged_g2_bf16_bf16" {
+    let (q3, pool3, bt3, sl3, w3) = mk_e3_prefix_share(p, 8111 + idx * 59)
+    let (ok3, _e3) = run_case(p, "e3-prefix-share", false, gen_tol, q3, pool3, bt3, sl3, w3)
+    tol_cnt = tol_cnt + 1
+    if not ok3 { fails = fails + 1 }
+  }
+
+  # E4: K == V control (green control for paged-kv-v-reads-k)
+  if p.id == "paged_g1_s4_bf16_f32" {
+    let (q4, pool4, bt4, sl4, w4) = mk_e2_shuffled_varlen(p, 9221, true)
+    let (ok4, _e4) = run_case(p, "e4-vk-equal", false, gen_tol, q4, pool4, bt4, sl4, w4)
+    tol_cnt = tol_cnt + 1
+    if not ok4 { fails = fails + 1 }
+  }
+
+  # E5: high-separation scaled-score witness for LOG2E (exp(s) vs 2^s)
+  if p.id == "paged_g1_s4_bf16_f32" || p.id == "paged_g3_bf16_f32" {
+    let (q5, pool5, bt5, sl5, w5) = mk_e5_scale_log2e(p)
+    let (ok5, _e5) = run_case(p, "e5-scale-log2e", false, gen_tol, q5, pool5, bt5, sl5, w5)
+    tol_cnt = tol_cnt + 1
+    if not ok5 { fails = fails + 1 }
+  }
+
+  (exact_cnt, tol_cnt, fails)
+}
+
+fn check_invariances(plans: List[PairPlan]) -> (Int, Int, Int) !(Gpu | io) = {
+  var p_s1: Option[PairPlan] = None
+  var p_s4: Option[PairPlan] = None
+  for p in plans {
+    if p.id == "paged_g1_s1_bf16_f32" { p_s1 = Some(p) }
+    if p.id == "paged_g1_s4_bf16_f32" { p_s4 = Some(p) }
+  }
+  var exact_cnt = 0
+  var tol_cnt = 0
+  var fails = 0
+  match (p_s1, p_s4) {
+    (Some(pa), Some(pb)) -> {
+      # 1. S=1 vs S=4 split invariance on shuffled varlen batch
+      let (q, pool, bt, sl, _w) = mk_e2_shuffled_varlen(pa, 13007, false)
+      match (run_device(pa, q, pool, bt, sl), run_device(pb, q, pool, bt, sl)) {
+        (Ok((ga, sa, _, _, _, _)), Ok((gb, sb, _, _, _, _))) -> {
+          let n = pa.batch * pa.hq * pa.d
+          var max_diff = 0.0
+          var nonfin = 0
+          for i in range(0, n) {
+            if not is_finite(ga[i]) || not is_finite(gb[i]) { nonfin = nonfin + 1 }
+            else {
+              let df = fabs(ga[i] - gb[i])
+              if df > max_diff { max_diff = df }
+            }
+          }
+          let inv_tol = 0.002
+          let ok = nonfin == 0 && sa == 0 && sb == 0 && max_diff <= inv_tol
+          let verb = if ok { "PASS" } else { "FAIL" }
+          println("${verb} paged_attn bf16->f32 paged_invariance s1-vs-s4 different=${if ok { 0 } else { 1 }} sentinel=${sa + sb} nonfinite=${nonfin} max-error=${max_diff} tolerance=${inv_tol}")
+          tol_cnt = tol_cnt + 1
+          if not ok { fails = fails + 1 }
+        }
+        _ -> {
+          println("FAIL paged_attn bf16->f32 paged_invariance s1-vs-s4 blocked=device-error")
+          tol_cnt = tol_cnt + 1
+          fails = fails + 1
+        }
+      }
+      # 2. Physical page permutation 0-ULP bit-exact invariance
+      let sl_p = [17, 113]
+      let g = pb.hq / pb.hkv
+      let qp = rand_vec(17011, pb.batch * pb.hkv * g * pb.d, 0.5)
+      # Two completely distinct physical page bijections over 32 pages
+      let perm_a = list.map(range(0, pb.batch * pb.max_blocks), i => (i * 5 + 3) % pb.num_pages)
+      let perm_b = list.map(range(0, pb.batch * pb.max_blocks), i => (pb.num_pages - 1 - ((i * 7 + 11) % pb.num_pages)))
+      let pool_a = build_pool_fn(pb, (plane, phys, hk, off, col) => {
+        var logical = 999
+        for idx in range(0, len(perm_a)) {
+          if perm_a[idx] == phys { logical = idx }
+        }
+        hash_val(17021 + plane * 613 + hk * 89, logical * pb.page_size + off, col, hk, 0.5)
+      })
+      let pool_b = build_pool_fn(pb, (plane, phys, hk, off, col) => {
+        var logical = 999
+        for idx in range(0, len(perm_b)) {
+          if perm_b[idx] == phys { logical = idx }
+        }
+        hash_val(17021 + plane * 613 + hk * 89, logical * pb.page_size + off, col, hk, 0.5)
+      })
+      match (run_device(pb, qp, pool_a, perm_a, sl_p), run_device(pb, qp, pool_b, perm_b, sl_p)) {
+        (Ok((ga, sa, _, _, _, _)), Ok((gb, sb, _, _, _, _))) -> {
+          let n = pb.batch * pb.hq * pb.d
+          var max_diff = 0.0
+          var diff = 0
+          var nonfin = 0
+          for i in range(0, n) {
+            if not is_finite(ga[i]) || not is_finite(gb[i]) {
+              nonfin = nonfin + 1
+              diff = diff + 1
+            } else if ga[i] != gb[i] {
+              diff = diff + 1
+              let df = fabs(ga[i] - gb[i])
+              if df > max_diff { max_diff = df }
+            }
+          }
+          let ok = diff == 0 && nonfin == 0 && sa == 0 && sb == 0
+          let verb = if ok { "PASS" } else { "FAIL" }
+          println("${verb} paged_attn bf16->f32 paged_invariance page-permutation different=${diff} sentinel=${sa + sb} nonfinite=${nonfin} max-error=${max_diff} tolerance=0.0")
+          exact_cnt = exact_cnt + 1
+          if not ok { fails = fails + 1 }
+        }
+        _ -> {
+          println("FAIL paged_attn bf16->f32 paged_invariance page-permutation blocked=device-error")
+          exact_cnt = exact_cnt + 1
+          fails = fails + 1
+        }
+      }
+    }
+    _ -> ()
+  }
+  (exact_cnt, tol_cnt, fails)
+}
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(n) -> n
+  None -> panic("paged_attn_diff: invalid int ${s}")
+}
+
+fn read_cubin(path: String) -> Bytes !io =
+  match io.with_fs_real(() => io.read_bytes(path)) {
+    Ok(b) -> b
+    Err(e) -> panic("paged_attn_diff: cannot read ${path}: ${e.message}")
+  }
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  if len(ps) < 18 || (len(ps) - 1) % 17 != 0 {
+    panic("usage: paged_attn_diff <arch> (<part_cubin> <part_name> <combine_cubin> <combine_name> <id> <batch> <hq> <hkv> <num_pages> <max_blocks> <page_size> <d> <num_splits> <bm> <bk> <in_dt> <out_dt>)...")
+  }
+  let n = (len(ps) - 1) / 17
+  var plans: List[PairPlan] = []
+  var kernels: Map[String, Bytes] = map.empty()
+  for i in range(0, n) {
+    let base = 1 + i * 17
+    let pc = ps[base]
+    let pn = ps[base + 1]
+    let cc = ps[base + 2]
+    let cn = ps[base + 3]
+    kernels = map.insert(kernels, pn, read_cubin(pc))
+    kernels = map.insert(kernels, cn, read_cubin(cc))
+    plans = plans ++ [PairPlan {
+      id = ps[base + 4],
+      part_cubin = pc,
+      part_name = pn,
+      combine_cubin = cc,
+      combine_name = cn,
+      batch = int_arg(ps[base + 5]),
+      hq = int_arg(ps[base + 6]),
+      hkv = int_arg(ps[base + 7]),
+      num_pages = int_arg(ps[base + 8]),
+      max_blocks = int_arg(ps[base + 9]),
+      page_size = int_arg(ps[base + 10]),
+      d = int_arg(ps[base + 11]),
+      num_splits = int_arg(ps[base + 12]),
+      bm = int_arg(ps[base + 13]),
+      bk = int_arg(ps[base + 14]),
+      in_dt = ps[base + 15],
+      out_dt = ps[base + 16],
+    }]
+  }
+  let plist = plans
+  let kmap = kernels
+  println("  arch ${ps[0]} pairs=${len(plist)} sentinel-rows=${SENT_ROWS}")
+  let res: (Int, Int, Int) = with_gpu_real(kmap, () => {
+    var ex = 0
+    var tl = 0
+    var fl = 0
+    for i in range(0, len(plist)) {
+      let (e, t, f) = run_plan(plist[i], i)
+      ex = ex + e
+      tl = tl + t
+      fl = fl + f
+    }
+    let (ie, it, ifl) = check_invariances(plist)
+    (ex + ie, tl + it, fl + ifl)
+  })
+  let (exact_cnt, tol_cnt, fails) = res
+  println("tiers exact=${exact_cnt} tolerance=${tol_cnt}")
+  println("tile-gpu-diff: ${if fails == 0 { "pass" } else { "fail" }}")
+  if fails != 0 { io.exit(1) }
+})

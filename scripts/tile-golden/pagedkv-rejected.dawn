@@ -1,0 +1,14 @@
+# PagedAttention factories only offer BF16 and F16 input impls via SplitKvElem.
+# Unsupported F32 or integer inputs must fail in the type checker before any
+# recording or assembly runs.
+use std/narrow.{F32}
+use std/int/i32.{I32}
+use kernels.{Generic, paged_kv_shapes, paged_split_kv_part_record}
+
+pub fn no_f32_paged_kv() -> Unit = {
+  let _p = paged_split_kv_part_record("p", F32, Generic, paged_kv_shapes()[0])
+}
+
+pub fn no_i32_paged_kv() -> Unit = {
+  let _p = paged_split_kv_part_record("q", I32, Generic, paged_kv_shapes()[0])
+}

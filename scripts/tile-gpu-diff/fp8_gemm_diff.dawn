@@ -1,0 +1,510 @@
+# Independent FP64 host oracle for GPU P0 N12 FP8 (E4M3) Block-Scaled & MXFP8 GEMM.
+#
+# Tests both tracks on real CUDA devices via with_gpu_real:
+#   - track "block" (DeepSeek-V3 1x128 / 128x128, arch_floor = sm_90):
+#       E1 unit/sa-only/sb-only exact dyadic 0-ULP checks,
+#       E2 Hopper 14-bit mantissa truncation probe (K=2048: 2^18 + 15*1 = 262159.0 exact 0-ULP),
+#       E3 non-aligned M,N,K tail poison isolation (0x7F NaN / 448.0),
+#       E4 full-mantissa multi-scale F8E4M3FN general envelope (F32 & monotonic BF16).
+#   - track "mxfp8" (OCP MXFP8 hardware mma_scaled, V=32, arch_floor = sm_100):
+#       E1 unit-scale and asymmetric E8M0 scale exact 0-ULP checks,
+#       E3 non-aligned tail poison isolation (verifying F8E8M0FNU PadZero = 2^-127, zero NaN),
+#       E4 full-mantissa multi-scale general envelope (F32 & monotonic BF16).
+#
+# Every input buffer carries trailing sentinel rows and is read back after each launch
+# to verify zero read-only mutation; output buffers carry 64 trailing sentinel rows.
+use std/io
+use std/gpu
+use std/gpu.{Gpu, with_gpu_real}
+use std/list
+use std/map
+use std/fmt
+use std/narrow
+use std/float.{INFINITY}
+
+const SENT_ROWS: Int = 64
+const SENT_VAL: Float = 0.0 - 12345.0
+
+type KernelPlan = {
+  track: String,
+  id: String,
+  cubin: String,
+  m: Int,
+  n: Int,
+  k: Int,
+  tm: Int,
+  tn: Int,
+  tk: Int,
+  out_dt: String,
+}
+
+type Verdict = {
+  ok: Bool,
+  diff: Int,
+  sent_bad: Int,
+  nonfin: Int,
+  max_err: Float,
+  tol: Float,
+  max_ratio: Float,
+  detail: String,
+}
+
+fn ceil_div(a: Int, b: Int) -> Int = (a + b - 1) / b
+
+fn fabs(x: Float) -> Float = if x < 0.0 { 0.0 - x } else { x }
+
+fn is_finite(x: Float) -> Bool = x == x && x != INFINITY && x != (0.0 - INFINITY)
+
+fn q_e4m3(x: Float) -> Float = narrow.f8e4m3fn_of_bits(narrow.f8e4m3fn_bits(x))
+
+fn q_e8m0(x: Float) -> Float = narrow.f8e8m0_of_bits(narrow.f8e8m0_bits(x))
+
+fn q_f32(x: Float) -> Float = narrow.round_f32(x)
+
+fn q_out_bits(dt: String, x: Float) -> Int =
+  if dt == "bf16" { narrow.bf16_bits(narrow.round_bf16(x)) }
+  else if dt == "f16" { narrow.f16_bits(narrow.round_f16(x)) }
+  else { narrow.f32_bits(narrow.round_f32(x)) }
+
+fn q_out_val(dt: String, x: Float) -> Float =
+  if dt == "bf16" { narrow.round_bf16(x) }
+  else if dt == "f16" { narrow.round_f16(x) }
+  else { narrow.round_f32(x) }
+
+fn fill(n: Int, v: Float) -> List[Float] = list.map(range(0, n), _i => v)
+
+fn hash_u16(seed: Int, a: Int, b: Int) -> Int = {
+  let h0 = ((a + 1) * 1103515245 + (b + 3) * 2654435761 + seed) & 0x7FFFFFFF
+  ((h0 >> 7) ^ (h0 * 1597334677)) & 0xFFFF
+}
+
+fn hash_f(seed: Int, a: Int, b: Int, amp: Float) -> Float =
+  (to_float(hash_u16(seed, a, b)) / 32768.0 - 1.0) * amp
+
+fn pow2_from_idx(idx: Int) -> Float = match idx % 5 {
+  0 -> 0.25
+  1 -> 0.5
+  2 -> 1.0
+  3 -> 2.0
+  _ -> 4.0
+}
+
+fn dyadic_small(seed: Int, i: Int, j: Int) -> Float = match hash_u16(seed, i, j) % 7 {
+  0 -> 0.0 - 2.0
+  1 -> 0.0 - 1.0
+  2 -> 0.0 - 0.5
+  3 -> 0.0
+  4 -> 0.5
+  5 -> 1.0
+  _ -> 2.0
+}
+
+fn run_device(p: KernelPlan, a: List[Float], b: List[Float], sa: List[Float], sb: List[Float],
+  poison_a: Float, poison_s: Float) -> Result[(List[Float], Int, List[Float], List[Float], List[Float], List[Float]), ForeignError] !Gpu = {
+  let out_elems = p.m * p.n
+  let sent_elems = SENT_ROWS * p.n
+  let pad_a = fill(SENT_ROWS * p.k, poison_a)
+  let pad_b = fill(SENT_ROWS * p.n, poison_a)
+  let sa_dt = if p.track == "block" { "f32" } else { "f8E8M0FNU" }
+  let pad_s = fill(SENT_ROWS * 4, poison_s)
+  let a_up = a ++ pad_a
+  let b_up = b ++ pad_b
+  let sa_up = sa ++ pad_s
+  let sb_up = sb ++ pad_s
+  let out_init = fill(out_elems + sent_elems, SENT_VAL)
+  let ha = gpu.gpu_alloc("f8E4M3FN", len(a_up))?
+  let hb = gpu.gpu_alloc("f8E4M3FN", len(b_up))?
+  let hsa = gpu.gpu_alloc(sa_dt, len(sa_up))?
+  let hsb = gpu.gpu_alloc(sa_dt, len(sb_up))?
+  let ho = gpu.gpu_alloc(p.out_dt, len(out_init))?
+  let release = () => {
+    let _ = gpu.gpu_free(ha)
+    let _ = gpu.gpu_free(hb)
+    let _ = gpu.gpu_free(hsa)
+    let _ = gpu.gpu_free(hsb)
+    let _ = gpu.gpu_free(ho)
+  }
+  let res: Result[(List[Float], Int, List[Float], List[Float], List[Float], List[Float]), ForeignError] = {
+    gpu.gpu_copy_from_host(ha, gpu.encode_floats("f8E4M3FN", a_up))?
+    gpu.gpu_copy_from_host(hb, gpu.encode_floats("f8E4M3FN", b_up))?
+    gpu.gpu_copy_from_host(hsa, gpu.encode_floats(sa_dt, sa_up))?
+    gpu.gpu_copy_from_host(hsb, gpu.encode_floats(sa_dt, sb_up))?
+    gpu.gpu_copy_from_host(ho, gpu.encode_floats(p.out_dt, out_init))?
+    let gx = ceil_div(p.m, p.tm)
+    let gy = ceil_div(p.n, p.tn)
+    gpu.gpu_launch(p.id, gx, gy, 1, [gpu.Buffer(ha), gpu.Buffer(hb), gpu.Buffer(hsa), gpu.Buffer(hsb), gpu.Buffer(ho)])?
+    gpu.gpu_sync()?
+    let raw_o = gpu.gpu_copy_to_host(ho)?
+    let dec_o = gpu.decode_floats(p.out_dt, raw_o)
+    let raw_a = gpu.gpu_copy_to_host(ha)?
+    let raw_b = gpu.gpu_copy_to_host(hb)?
+    let raw_sa = gpu.gpu_copy_to_host(hsa)?
+    let raw_sb = gpu.gpu_copy_to_host(hsb)?
+    let dec_a = gpu.decode_floats("f8E4M3FN", raw_a)
+    let dec_b = gpu.decode_floats("f8E4M3FN", raw_b)
+    let dec_sa = gpu.decode_floats(sa_dt, raw_sa)
+    let dec_sb = gpu.decode_floats(sa_dt, raw_sb)
+    let sent_exp = q_out_bits(p.out_dt, SENT_VAL)
+    var sent_bad = 0
+    for i in range(out_elems, out_elems + sent_elems) {
+      if q_out_bits(p.out_dt, dec_o[i]) != sent_exp { sent_bad = sent_bad + 1 }
+    }
+    Ok((dec_o, sent_bad, dec_a, dec_b, dec_sa, dec_sb))
+  }
+  release()
+  res
+}
+
+fn verify_ro(tag: String, dt: String, before: List[Float], after: List[Float]) -> Unit = {
+  let n = len(before)
+  for i in range(0, n) {
+    let b0 = if dt == "f8E4M3FN" { narrow.f8e4m3fn_bits(before[i]) }
+    else if dt == "f8E8M0FNU" { narrow.f8e8m0_bits(before[i]) }
+    else { narrow.f32_bits(before[i]) }
+    let b1 = if dt == "f8E4M3FN" { narrow.f8e4m3fn_bits(after[i]) }
+    else if dt == "f8E8M0FNU" { narrow.f8e8m0_bits(after[i]) }
+    else { narrow.f32_bits(after[i]) }
+    if b0 != b1 { panic("fp8_gemm_diff: read-only input mutated at ${tag}[${i}]") }
+  }
+}
+
+# Independent FP64 host reference for DeepSeek-V3 1x128 + 128x128 block-scaled GEMM.
+# Returns (want_f64, abs_sum_f64) for every output (i, j).
+fn ref_block_gemm(p: KernelPlan, a_raw: List[Float], b_raw: List[Float],
+  sa_raw: List[Float], sb_raw: List[Float]) -> List[(Float, Float)] = {
+  let a = list.map(a_raw, v => q_e4m3(v))
+  let b = list.map(b_raw, v => q_e4m3(v))
+  let sa = list.map(sa_raw, v => q_f32(v))
+  let sb = list.map(sb_raw, v => q_f32(v))
+  let kb_cnt = ceil_div(p.k, 128)
+  let nb_cnt = ceil_div(p.n, 128)
+  list.map(range(0, p.m * p.n), idx => {
+    let i = idx / p.n
+    let j = idx % p.n
+    let a_row = i * p.k
+    let sa_row = i * kb_cnt
+    let nb = j / 128
+    var total = 0.0
+    var energy = 0.0
+    for kb in range(0, kb_cnt) {
+      let k0 = kb * 128
+      let k1 = if k0 + 128 < p.k { k0 + 128 } else { p.k }
+      var dot = 0.0
+      var adot = 0.0
+      for kk in range(k0, k1) {
+        let av = a[a_row + kk]
+        let bv = b[kk * p.n + j]
+        let prod = av * bv
+        dot = dot + prod
+        adot = adot + fabs(prod)
+      }
+      let sc = sa[sa_row + kb] * sb[kb * nb_cnt + nb]
+      total = total + dot * sc
+      energy = energy + adot * fabs(sc)
+    }
+    (total, energy)
+  })
+}
+
+# Independent FP64 host reference for OCP MXFP8 V=32 hardware block-scaled GEMM.
+fn ref_mxfp8_gemm(p: KernelPlan, a_raw: List[Float], b_raw: List[Float],
+  sa_raw: List[Float], sb_raw: List[Float]) -> List[(Float, Float)] = {
+  let a = list.map(a_raw, v => q_e4m3(v))
+  let b = list.map(b_raw, v => q_e4m3(v))
+  let sa = list.map(sa_raw, v => q_e8m0(v))
+  let sb = list.map(sb_raw, v => q_e8m0(v))
+  let ks_cnt = ceil_div(p.k, 32)
+  list.map(range(0, p.m * p.n), idx => {
+    let i = idx / p.n
+    let j = idx % p.n
+    let a_row = i * p.k
+    let sa_row = i * ks_cnt
+    var total = 0.0
+    var energy = 0.0
+    for ks in range(0, ks_cnt) {
+      let k0 = ks * 32
+      let k1 = if k0 + 32 < p.k { k0 + 32 } else { p.k }
+      var dot = 0.0
+      var adot = 0.0
+      for kk in range(k0, k1) {
+        let av = a[a_row + kk]
+        let bv = b[kk * p.n + j]
+        let prod = av * bv
+        dot = dot + prod
+        adot = adot + fabs(prod)
+      }
+      let sc = sa[sa_row + ks] * sb[ks * p.n + j]
+      total = total + dot * sc
+      energy = energy + adot * fabs(sc)
+    }
+    (total, energy)
+  })
+}
+
+fn compare_result(p: KernelPlan, got: List[Float], sent_bad: Int, refs: List[(Float, Float)],
+  exact: Bool) -> Verdict = {
+  let n = p.m * p.n
+  var diff = 0
+  var nonfin = 0
+  var max_err = 0.0
+  var max_tol = 0.0
+  var max_ratio = 0.0
+  var detail = "ok"
+  for i in range(0, n) {
+    let g = got[i]
+    let (w, energy) = refs[i]
+    if not is_finite(g) {
+      nonfin = nonfin + 1
+      diff = diff + 1
+      if detail == "ok" { detail = "nonfinite@${i}:got=${g},want=${w}" }
+    } else if exact {
+      let wb = q_out_bits(p.out_dt, w)
+      let gb = q_out_bits(p.out_dt, g)
+      let err = fabs(g - q_out_val(p.out_dt, w))
+      if err > max_err { max_err = err }
+      if gb != wb {
+        diff = diff + 1
+        if detail == "ok" { detail = "exact@${i}:got=${g},want=${w}" }
+      }
+    } else {
+      let e = if 2.0e-4 * energy > 1.0e-4 { 2.0e-4 * energy } else { 1.0e-4 }
+      if e > max_tol { max_tol = e }
+      let err = fabs(g - w)
+      if err > max_err { max_err = err }
+      let ok_lane = if p.out_dt == "bf16" {
+        let lo = narrow.round_bf16(w - e)
+        let hi = narrow.round_bf16(w + e)
+        g >= lo && g <= hi
+      } else {
+        err <= e
+      }
+      let ratio = err / e
+      if ratio > max_ratio { max_ratio = ratio }
+      if not ok_lane {
+        diff = diff + 1
+        if detail == "ok" { detail = "tol@${i}:got=${g},want=${w},err=${err},e=${e}" }
+      }
+    }
+  }
+  let ok = diff == 0 && sent_bad == 0 && nonfin == 0
+  Verdict { ok = ok, diff = diff, sent_bad = sent_bad, nonfin = nonfin,
+    max_err = max_err, tol = if exact { 0.0 } else { max_tol }, max_ratio = max_ratio, detail = detail }
+}
+
+fn run_case(p: KernelPlan, label: String, exact: Bool, a: List[Float], b: List[Float],
+  sa: List[Float], sb: List[Float], poison_a: Float, poison_s: Float) -> Bool !(Gpu | io) = {
+  let refs = if p.track == "block" { ref_block_gemm(p, a, b, sa, sb) }
+  else { ref_mxfp8_gemm(p, a, b, sa, sb) }
+  let sa_dt = if p.track == "block" { "f32" } else { "f8E8M0FNU" }
+  match run_device(p, a, b, sa, sb, poison_a, poison_s) {
+    Err(e) -> {
+      println("FAIL fp8_gemm ${p.track} ${p.out_dt} ${p.id} ${label} blocked=${e.kind}:${e.message}")
+      false
+    }
+    Ok((got, sent_bad, da, db, dsa, dsb)) -> {
+      verify_ro("${p.id}:${label}:a", "f8E4M3FN", a, da)
+      verify_ro("${p.id}:${label}:b", "f8E4M3FN", b, db)
+      verify_ro("${p.id}:${label}:sa", sa_dt, sa, dsa)
+      verify_ro("${p.id}:${label}:sb", sa_dt, sb, dsb)
+      let st = compare_result(p, got, sent_bad, refs, exact)
+      let verb = if st.ok { "PASS" } else { "FAIL" }
+      println("${verb} fp8_gemm ${p.track} ${p.out_dt} ${p.id} ${label} different=${st.diff} sentinel=${st.sent_bad} nonfinite=${st.nonfin} max-error=${st.max_err} tolerance=${st.tol} max-ratio=${st.max_ratio} ${st.detail}")
+      st.ok
+    }
+  }
+}
+
+fn mk_sparse_dyadic(m: Int, k: Int, n: Int, seed: Int) -> (List[Float], List[Float]) = {
+  let a = list.map(range(0, m * k), idx => {
+    let i = idx / k
+    let kk = idx % k
+    if kk % 8 == (i % 4) { dyadic_small(seed + 11, i, kk) } else { 0.0 }
+  })
+  let b = list.map(range(0, k * n), idx => {
+    let kk = idx / n
+    let j = idx % n
+    if kk % 8 == (j % 4) { dyadic_small(seed + 29, kk, j) } else { 0.0 }
+  })
+  (a, b)
+}
+
+fn mk_general_ab(m: Int, k: Int, n: Int, seed: Int) -> (List[Float], List[Float]) = {
+  let a = list.map(range(0, m * k), idx => q_e4m3(hash_f(seed + 101, idx / k, idx % k, 2.5)))
+  let b = list.map(range(0, k * n), idx => q_e4m3(hash_f(seed + 211, idx / n, idx % n, 2.5)))
+  (a, b)
+}
+
+fn mk_e2_mantissa_14bit(p: KernelPlan) -> (List[Float], List[Float], List[Float], List[Float]) = {
+  let kb_cnt = ceil_div(p.k, 128)
+  let nb_cnt = ceil_div(p.n, 128)
+  # K block 0: 64 active lanes of 1.0 * 1.0 = 64.0, scaled by 2^12 = 4096.0 -> 262144.0 (2^18)
+  # K blocks 1..15: 8 active lanes of 1.0 * 1.0 = 8.0, scaled by 2^-3 = 0.125 -> +1.0 each
+  # Exact sum = 262144 + 15 = 262159.0 (requires 19 mantissa bits; 14-bit Hopper truncation loses all 15!)
+  let a = list.map(range(0, p.m * p.k), idx => {
+    let kk = idx % p.k
+    let kb = kk / 128
+    let off = kk % 128
+    if kb == 0 { if off < 64 { 1.0 } else { 0.0 } }
+    else { if off < 8 { 1.0 } else { 0.0 } }
+  })
+  let b = list.map(range(0, p.k * p.n), idx => {
+    let kk = idx / p.n
+    let kb = kk / 128
+    let off = kk % 128
+    if kb == 0 { if off < 64 { 1.0 } else { 0.0 } }
+    else { if off < 8 { 1.0 } else { 0.0 } }
+  })
+  let sa = list.map(range(0, p.m * kb_cnt), idx => {
+    let kb = idx % kb_cnt
+    if kb == 0 { 4096.0 } else { 0.125 }
+  })
+  let sb = fill(kb_cnt * nb_cnt, 1.0)
+  (a, b, sa, sb)
+}
+
+fn run_plan(p: KernelPlan, idx: Int) -> (Int, Int, Int) !(Gpu | io) = {
+  var ex = 0
+  var tl = 0
+  var fl = 0
+  let nan_f8 = narrow.f8e4m3fn_of_bits(0x7F)
+  let nan_e8 = narrow.f8e8m0_of_bits(0xFF)
+  if p.track == "block" {
+    let kb_cnt = ceil_div(p.k, 128)
+    let nb_cnt = ceil_div(p.n, 128)
+    if p.id == "fp8_blk_g1_sq_f32" {
+      let (a, b) = mk_sparse_dyadic(p.m, p.k, p.n, 3101)
+      let ones_a = fill(p.m * kb_cnt, 1.0)
+      let ones_b = fill(kb_cnt * nb_cnt, 1.0)
+      let var_sa = list.map(range(0, p.m * kb_cnt), i => pow2_from_idx((i / kb_cnt) + (i % kb_cnt) * 2 + 1))
+      let var_sb = list.map(range(0, kb_cnt * nb_cnt), i => pow2_from_idx((i / nb_cnt) * 2 + (i % nb_cnt) + 3))
+      if not run_case(p, "e1-unit-scale", true, a, b, ones_a, ones_b, 0.0, 1.0) { fl = fl + 1 }
+      ex = ex + 1
+      if not run_case(p, "e1-sa-only", true, a, b, var_sa, ones_b, 0.0, 1.0) { fl = fl + 1 }
+      ex = ex + 1
+      if not run_case(p, "e1-sb-only", true, a, b, ones_a, var_sb, 0.0, 1.0) { fl = fl + 1 }
+      ex = ex + 1
+      let (ag, bg) = mk_general_ab(p.m, p.k, p.n, 3201)
+      if not run_case(p, "e4-general-multiscale", false, ag, bg, var_sa, var_sb, 0.0, 1.0) { fl = fl + 1 }
+      tl = tl + 1
+    } else if p.id == "fp8_blk_g4_longk_f32" {
+      let (a2, b2, sa2, sb2) = mk_e2_mantissa_14bit(p)
+      if not run_case(p, "e2-mantissa-14bit", true, a2, b2, sa2, sb2, 0.0, 1.0) { fl = fl + 1 }
+      ex = ex + 1
+      # Asymmetric matrix with unit scales so (A @ B)^T != A @ B kills fp8-blk-swap-ab
+      let a_asym = list.map(range(0, p.m * p.k), i => {
+        let r = i / p.k
+        let kk = i % p.k
+        if kk == 0 { if r < 32 { 2.0 } else { 0.0 - 1.0 } } else { 0.0 }
+      })
+      let b_asym = list.map(range(0, p.k * p.n), i => {
+        let kk = i / p.n
+        let c = i % p.n
+        if kk == 0 { if c < 16 { 1.0 } else { 0.5 } } else { 0.0 }
+      })
+      if not run_case(p, "e1-asym-swap", true, a_asym, b_asym, fill(p.m * kb_cnt, 1.0), fill(kb_cnt * nb_cnt, 1.0), 0.0, 1.0) { fl = fl + 1 }
+      ex = ex + 1
+      let (ag, bg) = mk_general_ab(p.m, p.k, p.n, 3401)
+      let var_sa = list.map(range(0, p.m * kb_cnt), i => pow2_from_idx((i / kb_cnt) + (i % kb_cnt)))
+      let var_sb = list.map(range(0, kb_cnt * nb_cnt), i => pow2_from_idx(i + 2))
+      if not run_case(p, "e4-general-multiscale", false, ag, bg, var_sa, var_sb, 0.0, 1.0) { fl = fl + 1 }
+      tl = tl + 1
+    } else {
+      let (a, b) = mk_sparse_dyadic(p.m, p.k, p.n, 3501 + idx * 71)
+      let var_sa = list.map(range(0, p.m * kb_cnt), i => pow2_from_idx((i / kb_cnt) + (i % kb_cnt) * 3))
+      let var_sb = list.map(range(0, kb_cnt * nb_cnt), i => pow2_from_idx((i / nb_cnt) + (i % nb_cnt) * 2 + 1))
+      let is_tail = p.m % 128 != 0 || p.n % 128 != 0 || p.k % 128 != 0
+      let lbl = if is_tail { "e3-tail-poison" } else { "e1-exact-dyadic" }
+      let pa = if is_tail { nan_f8 } else { 0.0 }
+      if not run_case(p, lbl, true, a, b, var_sa, var_sb, pa, 1.0) { fl = fl + 1 }
+      ex = ex + 1
+      let (ag, bg) = mk_general_ab(p.m, p.k, p.n, 3601 + idx * 71)
+      if not run_case(p, "e4-general-multiscale", false, ag, bg, var_sa, var_sb, pa, 1.0) { fl = fl + 1 }
+      tl = tl + 1
+    }
+  } else {
+    let ks_cnt = ceil_div(p.k, 32)
+    let (a, b) = mk_sparse_dyadic(p.m, p.k, p.n, 5101 + idx * 89)
+    let ones_a = fill(p.m * ks_cnt, 1.0)
+    let ones_b = fill(ks_cnt * p.n, 1.0)
+    let var_sa = list.map(range(0, p.m * ks_cnt), i => pow2_from_idx((i / ks_cnt) + (i % ks_cnt) * 2 + 1))
+    let var_sb = list.map(range(0, ks_cnt * p.n), i => pow2_from_idx((i / p.n) * 3 + (i % p.n) + 2))
+    if p.id == "fp8_mx_g6_sq_f32" {
+      if not run_case(p, "e1-unit-scale", true, a, b, ones_a, ones_b, 0.0, 1.0) { fl = fl + 1 }
+      ex = ex + 1
+      if not run_case(p, "e1-asym-scales", true, a, b, var_sa, var_sb, 0.0, 1.0) { fl = fl + 1 }
+      ex = ex + 1
+    } else {
+      let is_tail = p.m % 128 != 0 || p.n % 128 != 0 || p.k % 128 != 0
+      let lbl = if is_tail { "e3-tail-poison" } else { "e1-exact-dyadic" }
+      let pa = if is_tail { nan_f8 } else { 0.0 }
+      let ps = if is_tail { nan_e8 } else { 1.0 }
+      if not run_case(p, lbl, true, a, b, var_sa, var_sb, pa, ps) { fl = fl + 1 }
+      ex = ex + 1
+    }
+    let (ag, bg) = mk_general_ab(p.m, p.k, p.n, 5301 + idx * 89)
+    let is_tail2 = p.m % 128 != 0 || p.n % 128 != 0 || p.k % 128 != 0
+    let pa2 = if is_tail2 { nan_f8 } else { 0.0 }
+    let ps2 = if is_tail2 { nan_e8 } else { 1.0 }
+    if not run_case(p, "e4-general-multiscale", false, ag, bg, var_sa, var_sb, pa2, ps2) { fl = fl + 1 }
+    tl = tl + 1
+  }
+  (ex, tl, fl)
+}
+
+fn int_arg(s: String) -> Int = match fmt.parse_int(s) {
+  Some(n) -> n
+  None -> panic("fp8_gemm_diff: invalid int ${s}")
+}
+
+fn read_cubin(path: String) -> Bytes !io =
+  match io.with_fs_real(() => io.read_bytes(path)) {
+    Ok(b) -> b
+    Err(e) -> panic("fp8_gemm_diff: cannot read ${path}: ${e.message}")
+  }
+
+pub fn main() -> Unit !io = io.with_exit_real(() => {
+  let ps = args()
+  if len(ps) < 11 || (len(ps) - 1) % 10 != 0 {
+    panic("usage: fp8_gemm_diff <arch> (<track> <id> <cubin> <m> <n> <k> <tm> <tn> <tk> <out_dt>)...")
+  }
+  let n = (len(ps) - 1) / 10
+  var plans: List[KernelPlan] = []
+  var kernels: Map[String, Bytes] = map.empty()
+  for i in range(0, n) {
+    let base = 1 + i * 10
+    let id = ps[base + 1]
+    let cb = ps[base + 2]
+    kernels = map.insert(kernels, id, read_cubin(cb))
+    plans = plans ++ [KernelPlan {
+      track = ps[base],
+      id = id,
+      cubin = cb,
+      m = int_arg(ps[base + 3]),
+      n = int_arg(ps[base + 4]),
+      k = int_arg(ps[base + 5]),
+      tm = int_arg(ps[base + 6]),
+      tn = int_arg(ps[base + 7]),
+      tk = int_arg(ps[base + 8]),
+      out_dt = ps[base + 9],
+    }]
+  }
+  let plist = plans
+  let kmap = kernels
+  println("  arch ${ps[0]} kernels=${len(plist)} sentinel-rows=${SENT_ROWS}")
+  let res: (Int, Int, Int) = with_gpu_real(kmap, () => {
+    var ex = 0
+    var tl = 0
+    var fl = 0
+    for i in range(0, len(plist)) {
+      let (e, t, f) = run_plan(plist[i], i)
+      ex = ex + e
+      tl = tl + t
+      fl = fl + f
+    }
+    (ex, tl, fl)
+  })
+  let (exact_cnt, tol_cnt, fails) = res
+  println("tiers exact=${exact_cnt} tolerance=${tol_cnt}")
+  println("tile-gpu-diff: ${if fails == 0 { "pass" } else { "fail" }}")
+  if fails != 0 { io.exit(1) }
+})
