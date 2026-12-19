@@ -888,17 +888,69 @@ fi
 # A project over a copy of (or the real) packages/tileir, and the real
 # packages/tileref: kernels.dawn takes the static global tables the T7 and TG
 # kernels bake in from the same functions the host references answer with.
-project() { # dir, package-dir
-  mkdir -p "$1/src"
-  cp "$here/kernels.dawn" "$1/src/main.dawn"
-  cat > "$1/dawn.toml" <<TOML
+# An optional third argument names a per-family kernel source
+# (`scripts/tile-golden/families/<k>/kernels.dawn`), copying any sibling
+# helper `.dawn` modules from that family directory into `src/`.
+project() { # dir, package-dir[, kernel-source-rel]
+  local dst="$1" pkg="$2" ksrc="${3:-scripts/tile-golden/kernels.dawn}"
+  mkdir -p "$dst/src"
+  cp "$root/$ksrc" "$dst/src/main.dawn"
+  if [ "$ksrc" != "scripts/tile-golden/kernels.dawn" ]; then
+    local fdir sib
+    fdir="$(dirname "$root/$ksrc")"
+    for sib in "$fdir"/*.dawn; do
+      [ -f "$sib" ] || continue
+      [ "$(basename "$sib")" = "kernels.dawn" ] && continue
+      cp "$sib" "$dst/src/$(basename "$sib")"
+    done
+  fi
+  cat > "$dst/dawn.toml" <<TOML
 schema = 1
 name = "tile_golden"
 
 [deps]
-tileir = "$2"
+tileir = "$pkg"
 tileref = "$root/packages/tileref"
 TOML
+}
+
+# Resolve which kernel source owns golden stem <k> from families.json
+# (working tree so --record and sandbox runs work before commit).
+kernel_source_for_stem() { # stem
+  local manifest="$root/scripts/tile-gpu-diff/families.json"
+  if [ ! -f "$manifest" ]; then
+    echo "scripts/tile-golden/kernels.dawn"
+    return 0
+  fi
+  python3 -B - "$manifest" "$1" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+stem = sys.argv[2]
+for _fam, entry in m.get("families", {}).items():
+    if stem in entry.get("tilebc_stems", []):
+        print(entry.get("kernel_source", "scripts/tile-golden/kernels.dawn"))
+        raise SystemExit(0)
+print("scripts/tile-golden/kernels.dawn")
+PY
+}
+
+# Select (and lazily build once per family source) the clean project and
+# native binary for <ksrc>. Sets clean_proj and clean_bin.
+clean_project_for() { # kernel-source-rel
+  local ksrc="$1"
+  if [ "$ksrc" = "scripts/tile-golden/kernels.dawn" ]; then
+    clean_proj="$work/clean"
+    clean_bin="$work/clean.bin"
+    return 0
+  fi
+  local slug
+  slug="$(printf '%s' "$ksrc" | tr '/.' '__')"
+  clean_proj="$work/clean-fam-$slug"
+  clean_bin="$work/clean-fam-$slug.bin"
+  if [ ! -x "$clean_bin" ]; then
+    project "$clean_proj" "$root/packages/tileir" "$ksrc"
+    build_native "$clean_proj" "$clean_bin"
+  fi
 }
 
 fork_pkg() { # dst
@@ -1165,14 +1217,15 @@ for k in "${kernels[@]}"; do
   fi
   golden="$here/$k.mlir"
   bc_golden="$here/$k.tilebc"
-  run_jvm "$work/clean" "$work/$k.jvm" "$k" ||
+  clean_project_for "$(kernel_source_for_stem "$k")"
+  run_jvm "$clean_proj" "$work/$k.jvm" "$k" ||
     { cat "$work/$k.jvm.err" >&2; fail "$k did not trace and render on the JVM"; }
-  run_native "$work/clean.bin" "$work/$k.native" "$k" ||
+  run_native "$clean_bin" "$work/$k.native" "$k" ||
     { cat "$work/$k.native.err" >&2; fail "$k did not trace and render natively"; }
   [ -s "$work/$k.jvm" ] || fail "$k rendered nothing on the JVM"
-  run_jvm "$work/clean" "$work/$k.jvm.out" "$k" --bytecode "$work/$k.jvm.tilebc" ||
+  run_jvm "$clean_proj" "$work/$k.jvm.out" "$k" --bytecode "$work/$k.jvm.tilebc" ||
     { cat "$work/$k.jvm.out.err" >&2; fail "$k did not trace and encode on the JVM"; }
-  run_native "$work/clean.bin" "$work/$k.native.out" "$k" --bytecode "$work/$k.native.tilebc" ||
+  run_native "$clean_bin" "$work/$k.native.out" "$k" --bytecode "$work/$k.native.tilebc" ||
     { cat "$work/$k.native.out.err" >&2; fail "$k did not trace and encode natively"; }
   [ -s "$work/$k.jvm.tilebc" ] || fail "$k encoded nothing on the JVM"
   echo "PASS  trace: $k traced twice is one program (both backends, text and bytecode)"
@@ -1363,22 +1416,54 @@ mutant_project() { # name, module
   build_native "$work/m-$name" "$work/m-$name.bin" -O0
 }
 
-# A mutant of a KERNEL, not of packages/tileir: kernels.dawn is copied under
-# the tree, mutate.py edits the copy, and the project is built over the
-# unmodified package with the edited copy as its main module.
+# A mutant of a KERNEL, not of packages/tileir: copies whichever kernel source
+# file(s) mutate.py targets (either monolithic `scripts/tile-golden/kernels.dawn`
+# or a standalone `scripts/tile-golden/families/<k>/*.dawn`), applies mutate.py,
+# and builds the project over the unmodified package with the mutated file(s).
 kernel_mutant_project() { # name
   local name="$1"
   local tree="$work/tree-$name"
-  mkdir -p "$tree/scripts/tile-golden"
-  cp "$here/kernels.dawn" "$tree/scripts/tile-golden/kernels.dawn"
-  local before after
-  before=$(digest "$tree/scripts/tile-golden/kernels.dawn")
+  local rels ksrc="scripts/tile-golden/kernels.dawn" rel before after
+  rels="$(python3 -B - "$here/mutate.py" "$name" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("_tg_mut", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+edits = mod.MUTATIONS.get(sys.argv[2])
+if not edits:
+    raise SystemExit(f"unknown mutation: {sys.argv[2]}")
+seen = []
+for rel, _old, _new in edits:
+    if rel not in seen:
+        seen.append(rel)
+print("\n".join(seen))
+PY
+)" || fail "mutant $name: failed to resolve target paths in mutate.py"
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    mkdir -p "$tree/$(dirname "$rel")"
+    cp "$root/$rel" "$tree/$rel"
+    case "$rel" in
+      scripts/tile-golden/families/*/*.dawn)
+        ksrc="$(dirname "$rel")/kernels.dawn" ;;
+    esac
+  done <<< "$rels"
+  local primary
+  primary="$(printf '%s\n' "$rels" | head -n 1)"
+  before=$(digest "$tree/$primary")
   python3 "$here/mutate.py" "$name" "$tree"
-  after=$(digest "$tree/scripts/tile-golden/kernels.dawn")
-  [ "$before" != "$after" ] || fail "mutant $name: mutate.py left kernels.dawn as it was"
-  echo "      $name: kernels.dawn md5 $before -> $after"
-  project "$work/m-$name" "$root/packages/tileir"
-  cp "$tree/scripts/tile-golden/kernels.dawn" "$work/m-$name/src/main.dawn"
+  after=$(digest "$tree/$primary")
+  [ "$before" != "$after" ] || fail "mutant $name: mutate.py left $primary as it was"
+  echo "      $name: $(basename "$primary") md5 $before -> $after"
+  project "$work/m-$name" "$root/packages/tileir" "$ksrc"
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if [ "$rel" = "$ksrc" ]; then
+      cp "$tree/$rel" "$work/m-$name/src/main.dawn"
+    else
+      cp "$tree/$rel" "$work/m-$name/src/$(basename "$rel")"
+    fi
+  done <<< "$rels"
 }
 
 # Run one kernel's text under a mutant on both backends into
