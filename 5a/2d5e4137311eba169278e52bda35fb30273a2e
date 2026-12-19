@@ -1,0 +1,2073 @@
+{
+  "bundle": {
+    "complete": true,
+    "gates_blob": "9790d87c6efde06b6e20cc61269f4e5172a813cc",
+    "steps": [
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-diff-1",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/spike-native/run.sh --shard 1/2",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-diff-1",
+        "name": "native differential (both backends, plus written expectations; shard 1 of 2)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "850b5cf8c722dfddc1762639b8ea96bfd53c8eced95e5733312df4588bb06d20"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-diff-2",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/spike-native/run.sh --shard 2/2",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-diff-2",
+        "name": "native differential (both backends, plus written expectations; shard 2 of 2)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "cd42d04dd77b1d20f74cfb854f89f9ecc18c1fa7c6e72be1f89f36bb66f94dce"
+      },
+      {
+        "command": "./scripts/math-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-diff-2",
+        "name": "math raw-bit accuracy and live controls",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "dbc47da602dc2e5b76eb7f5c84fb3d0dbcc6d7ad1d05d02b6e1ba1c0b7859f02"
+      },
+      {
+        "command": "python3 scripts/check-no-server-identity.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "no server identity in the repo",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "81dad773f7f93384b965a4caf9ae401f79838cd216912175db325300fbe771bf"
+      },
+      {
+        "command": "python3 scripts/check-no-dbg.py\npython3 scripts/check-no-dbg.py --selftest\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "no dbg in the tree's own sources",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "0bcbc44ad265b3a9c8a75754ffd2c33bd485378e1eabbf9246db482038b1fd80"
+      },
+      {
+        "command": "python3 scripts/core-site-normalise.py --selftest",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "core-diff site normalisation self-test",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "d3de3c47342e5a38651010b7f02c6b41de6a267e5858ce70bc49625469c78e41"
+      },
+      {
+        "command": "python3 scripts/mutation-anchor-preflight.py\npython3 scripts/mutation-anchor-preflight-test.py\npython3 scripts/anchor-guard.py\npython3 scripts/anchor-guard.py --selftest\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "mutation anchors match before compiler builds",
+        "stderr_sha256": "4adab470cc4a05b8955883915a8c4499e351ac896675190dac6e38280d53195e",
+        "stdout_sha256": "95e058f05ff018a80fd53c487c2cccf09fdf11e2a7e41c6370670545d0f3b26b"
+      },
+      {
+        "command": "python3 -B scripts/native-seed-light.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "native seed light structure and fixture controls",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "64ce0df124d819e8b38cdce310a1ac419ab2cce635b45784fbce143ac2e4b8b5"
+      },
+      {
+        "command": "python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --user pyyaml==6.0.3",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "PyYAML for the steps lock",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "command": "python3 -B scripts/trait-capture-contract/scheduling_test.py\npython3 -B scripts/trait-capture-contract/controls_shards.py --self-test\npython3 -B scripts/sqlite-contract/scheduling_test.py\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "Capture scheduling and oracle fixtures",
+        "stderr_sha256": "ecbfdde479a67bd253dd8e02dd74874206b0693f20839d46b1b00b157f3fa817",
+        "stdout_sha256": "d8145197adb1d3b17536127748f100e62b5d7e417be8f8f0919fd9c14bcf2d71"
+      },
+      {
+        "command": "python3 scripts/fixed-ints/gen.py --check",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "the fixed-width integer modules match their generator",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "48f47247b3ac01b4e7b87e117b6c5b83109659a28eed3ec46111d158279a6edf"
+      },
+      {
+        "command": "python3 scripts/check-gate-budgets.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "every timeout is backed by an observation",
+        "stderr_sha256": "61722da1a8e0b860e7bcb9e8a2a74048875f796765f1c27a32b50abaf70c6c2c",
+        "stdout_sha256": "38f018510381e3fc813350b44e7cb702dbb8c1155e0b06b8c10697a9a07e7657"
+      },
+      {
+        "command": "python3 scripts/gate-map/gatemap.py --check",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "the gate map still describes this tree",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "8f77696fb9974df929770a09c5297aff4aa07a4f74b4223d368c7436128c4791"
+      },
+      {
+        "command": "python3 scripts/gate-map/plan.py --check-wiring --selftest",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "every gate job is wired to the pull-request plan",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "535ef2c091eb6dcbb7184d075a7ca8aef8fa7458e24adc12447d92a896a179db"
+      },
+      {
+        "command": "python3 scripts/gate-totals.py --self-test\nscripts/nightly-issue.sh --self-test\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "the nightly totals report and its issue step keep their rules",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "9a829ca734385e7a52c49229452c27e3ef975b277cdec77b24e837b7f1b40c9e"
+      },
+      {
+        "command": "python3 scripts/gates-external/release_evidence.py --selftest\npython3 scripts/gates-external/publish.py --selftest-rerun-ci\npython3 scripts/gates-external/inputs.py lockcheck\npython3 scripts/gates-external/inputs.py lockcheck --selftest\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "the external evidence readers keep their refusals",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "a07f43bbc5c4167238ee36b7192f8b55a787a603cc9a3165d6b304ad460f8f2b"
+      },
+      {
+        "command": "python3 scripts/gates-external/steps_lock.py check\npython3 scripts/gates-external/steps_lock.py selftest\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "every gate job family still carries the steps its lock records",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "202215819cf20b87164a63fa06106bb446e80fa526180fd16f4109c3d1ceea37"
+      },
+      {
+        "command": "python3 scripts/tileir-features/check.py\npython3 scripts/tileir-features/check.py --self-test\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "tree-policy",
+        "name": "the Tile IR ledgers (every opcode and attribute value is accounted for)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "0e2240ff262aee0e689743315119ddb1a3d0b5c917da2db294e64f65c93e5128"
+      },
+      {
+        "command": "python3 -B scripts/syntax-pool/plan_test.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "syntax-mutants-3-1",
+        "name": "complete syntax plans and worker controls",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c352dc7c5fb0f95bf58d31055ec1c6a14ac131b2ba34bc06329c9ca182506822"
+      },
+      {
+        "command": "./scripts/syntax-pool/run.sh --shard 1/4 --plan-id 12baddc5e9e11082afa1f9b6aefb9976bbd65c68a4dc29af7dac456eb7f9591b",
+        "executed": true,
+        "exit_code": 0,
+        "job": "syntax-mutants-3-1",
+        "name": "complete syntax ownership and recovery (piece 1 of 4)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "f46bb1c02aec087d9389a724906eb84e6b06f59d22f3d5da9a9e606e1168499f"
+      },
+      {
+        "command": "./scripts/syntax-pool/run.sh --shard 2/4 --plan-id 12baddc5e9e11082afa1f9b6aefb9976bbd65c68a4dc29af7dac456eb7f9591b",
+        "executed": true,
+        "exit_code": 0,
+        "job": "syntax-mutants-3-2",
+        "name": "complete syntax ownership and recovery (piece 2 of 4)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "627762c30655e35d7bb7064137ef1283d51d9e798f5430a4559f918d5992c03f"
+      },
+      {
+        "command": "./scripts/syntax-pool/run.sh --shard 3/4 --plan-id 12baddc5e9e11082afa1f9b6aefb9976bbd65c68a4dc29af7dac456eb7f9591b",
+        "executed": true,
+        "exit_code": 0,
+        "job": "syntax-mutants-3-3",
+        "name": "complete syntax ownership and recovery (piece 3 of 4)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "cff1edcb3f66794f803996ebb2196f6e39346cb8e865612518501c6f983ab4c6"
+      },
+      {
+        "command": "./scripts/syntax-pool/run.sh --shard 4/4 --plan-id 12baddc5e9e11082afa1f9b6aefb9976bbd65c68a4dc29af7dac456eb7f9591b",
+        "executed": true,
+        "exit_code": 0,
+        "job": "syntax-mutants-3-4",
+        "name": "complete syntax ownership and recovery (piece 4 of 4)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "8beeaffc52616c74b819ef65e3452678359817b14a7fc9523d53b9d893640b2f"
+      },
+      {
+        "command": "./scripts/builtin-type-contract/run.sh --shard 1/3",
+        "executed": true,
+        "exit_code": 0,
+        "job": "builtin-type-3-1",
+        "name": "builtin type inventory contract (shard 1 of 3)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b18df965876cb4b0d0bf5e2b6c6f5b4697450e0af8e197bd1e9d992fbf15af8e"
+      },
+      {
+        "command": "./scripts/builtin-type-contract/run.sh --shard 2/3",
+        "executed": true,
+        "exit_code": 0,
+        "job": "builtin-type-3-2",
+        "name": "builtin type inventory contract (shard 2 of 3)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "5ec8ad74f565faa8fa673a724e420b6d9dc78aa58708813eccb42ea9018b5b82"
+      },
+      {
+        "command": "./scripts/builtin-type-contract/run.sh --shard 3/3",
+        "executed": true,
+        "exit_code": 0,
+        "job": "builtin-type-3-3",
+        "name": "builtin type inventory contract (shard 3 of 3)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "9e01cece0f8437fd04659d5651bb9eeaf0f1dca4dc19b8821f73e638eb9675c7"
+      },
+      {
+        "command": "./scripts/classfile-verify/run.sh --never-mutants-only",
+        "executed": true,
+        "exit_code": 0,
+        "job": "classfile-never-mutants",
+        "name": "classfile Never mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "65f01f75c0929b1ec74404f1a6a1e9ba415a9cf97bee0a9754aa3a8bbc5c2ee5"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler-2",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/comptime-trace-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler-2",
+        "name": "comptime trace contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "6f1b2eb5b70b8b65244a33390854a389394b8741bebfe98584e0d44841fe3ea6"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "DAWN_SEED_CHAIN=jar ./bin/dawn test compiler-plan",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "compiler Planner tests",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "09c224828a84378c2acdc9c312f9906eec306bc85375cf3dfb1924b2877877f4"
+      },
+      {
+        "command": "DAWN_SEED_CHAIN=jar ./bin/dawn test selfhost\npython3 scripts/java-metadata/run.py\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "selfhost tests",
+        "stderr_sha256": "1ab1392288827a183b50d8c43ada7f736e8e763ed6d597792880f6d7b81eb667",
+        "stdout_sha256": "57b949f73372d4c2387ec46dcd993cb9a9e7ff85fdf1af4390f6329a2ca3cec6"
+      },
+      {
+        "command": "./scripts/comptime-eval-closed-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "comptime eval_closed barrier contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c8af456e069e83eea3eb9729613608ad6d1551828e77de80d1798bd30aecfbf4"
+      },
+      {
+        "command": "./scripts/selfhost-fixpoint.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "selfhost fixed point (B == C)",
+        "stderr_sha256": "bbecbeb3130fbd6d7086b48369aa87c8a2f9523702aa43be4cfa186e5d5ea86a",
+        "stdout_sha256": "2f4812ab3e31e80705a8ea277a1f47a33d750f1cf84e4aade3ee122117337829"
+      },
+      {
+        "command": "./scripts/grammar-corpus/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "grammar corpus",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "bc2470ad90d4bfb12447d8d46cea6d058faa2ef9863d055377be9e96db2ba496"
+      },
+      {
+        "command": "./scripts/int-min-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "Int.MIN literal contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "f6d176631ced2c8d4ae7c53194d352e649770f43799a64213bb5d23bc40d0a57"
+      },
+      {
+        "command": "./scripts/emitchange-selftest.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "Emit-Change declaration parser",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "4f3ca2f397ef9acfd6081736e57ec2a8aae1a03fcc8350ed802eeea96d888833"
+      },
+      {
+        "command": "DAWN_SEED_CHAIN=jar ./bin/dawn fmt compiler-plan std site selfhost packages examples scripts/tile-gpu-diff --check",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-compiler",
+        "name": "formatting",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-programs",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "DAWN_SEED_CHAIN=jar ./bin/dawn test --stdlib",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-programs",
+        "name": "standard library tests",
+        "stderr_sha256": "35c0b20f3a3995bd3cccc2627fe9f45f6d511e7033a46bdf603d13397726d19f",
+        "stdout_sha256": "1a8dcdc08e4780e4f1978daf4b019502d21ec9c1cf834e8246d18cdb3b870de3"
+      },
+      {
+        "command": "./scripts/narrow-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-programs",
+        "name": "narrow float contract (exact oracle, both backends, seven mutants)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1dbe09e99c5802ca334cfc5d5b0d9cbeb327b93d7f59f68093b148b65d4724ff"
+      },
+      {
+        "command": "./scripts/package-tests.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-programs",
+        "name": "package tests",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b7d160d8d918d8e7b352da344fcd4a9954ee4c5c8db613a1c5167d2f473b81ba"
+      },
+      {
+        "command": "./scripts/example-tests.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-programs",
+        "name": "example tests",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c525ae1af5a6a5057e3b6e9d4b3db1e567773ec08be6991eff3f30ccbab36abd"
+      },
+      {
+        "command": "python3 scripts/example-main-contract/selftest.py\npython3 scripts/example-main-contract/run.py\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-programs",
+        "name": "example main contracts",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "6fbbd431d184b68f31e0554b922fe9e4bbf963543e6efa47b47a1647a4215793"
+      },
+      {
+        "command": "./scripts/effect-evidence-contract/run.sh --self-test\n./scripts/effect-evidence-contract/run.sh\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-programs",
+        "name": "effect evidence contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "ecd4588a90ed6a6147e878a07a98e3ceff57ddf11246521f7f95afbe6ffede85"
+      },
+      {
+        "command": "python3 scripts/method-size-gate.py --selftest\npython3 scripts/method-size-gate.py\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "test-programs",
+        "name": "no compiler method over the JIT's huge-method limit",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "fbcdad391b3ffd4b5f8ca0a2ed52ade5ea4f0c0036243308b1993f1fc4e97f73"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/module-memo.py --self-test",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-1",
+        "name": "module memo shard CLI contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "7521fe0b957ffd47b75180b1366cfcbe504b4d68b5edfbaa52093c7a1cdb0a74"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/module-memo.py --shards 6 --shard 0",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-1",
+        "name": "module memo equivalence and execution counts, shard 0",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "9b3f15dc14fd7e6ddb299fc368a5c7235fef1e227342d77652ff8d9dde536073"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/body-executor.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-1",
+        "name": "Stateful body executor contracts",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "d65ede59193d81a8e14950da3f16ffda09a0921a17451dec770d01adc46be59b"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/body-scheduler.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-1",
+        "name": "Full-product frozen body scheduler oracle",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b20d0fa82499c1e786514340469f3fe0b42e55a0c9d3fbd28c7a48bc0ed19268"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/module-memo.py --shards 6 --shard 1",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-2",
+        "name": "module memo mutants shard 1",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "6a671070f586e012778a29d75dfb8400343f4e72de4b2e1be6c01ff3fc073d78"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/module-memo.py --shards 6 --shard 2",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-2",
+        "name": "module memo mutants shard 2",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c600bb57e0a941309b9cc932d77991d41b28200b1c4d7fd5540e13b661495f9f"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/identity.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-3",
+        "name": "declaration identity, minting and carry contracts",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "155b68af5ce127f5526f51a1b0d61ac6d2f8c503b240c893a6fd268b517b91e3"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/lsp-module-memo.py --shards 3 --shard 0 --plan scripts/incremental-semantics-contract/lsp-module-memo-plan.json",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-4",
+        "name": "LSP module memo, parse reuse and position resolver contracts, selector 0",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "2febe0f8bf31dca46d8b9d8a21be7b8a2dd9bc6a9e75f56c5dd03391cca68d1b"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/module-memo.py --shards 6 --shard 4",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-5",
+        "name": "module memo mutants shard 4",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e92b11ecfec4e1ddf43b51713d6cf967dd73760e086145cf0813a841ab3f9052"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/cold.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-5",
+        "name": "frozen cold transition reference",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1eb1cda07de46cf7ce11eccf604a92cd75a5f9b289e693cb8f29536b40f87e31"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/module-memo.py --shards 6 --shard 3",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-6",
+        "name": "module memo mutants shard 3",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "dad460264b19a534cbca55b769d5b08f8ef3e799200809bd2a1349eced8bf49b"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/module-memo.py --shards 6 --shard 5",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-6",
+        "name": "module memo mutants shard 5",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "afe0dad0bfe58d30d2669cc44944c0c1dfb49b7cd242c68b24667685491bce8e"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/lsp-module-memo.py --shards 3 --shard 1 --plan scripts/incremental-semantics-contract/lsp-module-memo-plan.json",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-7",
+        "name": "LSP module memo, parse reuse and position resolver contracts, selector 1",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "a47828bd34385ea8349022361b60c40514ba5fbe1d7f15a5abd74e8de69be682"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/lsp-module-memo.py --shards 3 --shard 2 --plan scripts/incremental-semantics-contract/lsp-module-memo-plan.json",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-8",
+        "name": "LSP module memo, parse reuse and position resolver contracts, selector 2",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "4fdc3dcd252ac719f3aa00cf59bbab2792393c4602d7761e23344911020e50aa"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/lsp-module-memo.py --self-test\npython3 scripts/incremental-semantics-contract/lsp-module-memo.py --shards 3 --plan scripts/incremental-semantics-contract/lsp-module-memo-plan.json --check-shards\npython3 scripts/incremental-semantics-contract/lsp-bench.py --self-test\npython3 scripts/incremental-semantics-contract/lsp-configured.py --self-test\npython3 scripts/incremental-semantics-contract/lsp-edit-matrix.py --self-test\npython3 scripts/incremental-semantics-contract/lsp-project-matrix.py --self-test\npython3 scripts/incremental-semantics-contract/lsp_memo_coverage.py --self-test\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "incremental-memo-8",
+        "name": "LSP harness self-tests",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "88132e4697a6e5d728dd4d0f9b276f21ebdbce301e4c8e7ae0aabd173de5e4b9"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-1",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/json-suite.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-1",
+        "name": "JSON suite",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "acaef041b888fc1e7ef961c2eb4dce952adeb6417aec9b96316910d125053cf9"
+      },
+      {
+        "command": "./scripts/table-freight/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-1",
+        "name": "table freight",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1993ba386818be0a661e2b6bcbed97e8b62499155855f7617d414fb8b940e5e8"
+      },
+      {
+        "command": "python3 scripts/trait-capture-contract/run.py --calls-backend native --jobs 4",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-1",
+        "name": "Capture contracts on native",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e7d1aa22bc3a17b8368d7d51980d57a10da2591bd06eaa417ebaa538608bb0de"
+      },
+      {
+        "command": "python3 scripts/call-records-contract/run.py\npython3 scripts/call-records-contract/run.py --samples\npython3 scripts/call-records-contract/mutants.py author\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-1",
+        "name": "Call record contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "d59d8dd9b839812893a85057599beca6f444471c5946b03b08b497a3d9933298"
+      },
+      {
+        "command": "./scripts/bytes-pack-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-1",
+        "name": "Bytes pack contract",
+        "stderr_sha256": "0d891353e3597492a56e97e0d4ff6773c9aae080d2e60fdf4b602ac15efdba6f",
+        "stdout_sha256": "96977bb3abf68c265e9450b0ebad83dddf228c82a3ffb2048c8d31f014708cc7"
+      },
+      {
+        "command": "./scripts/rc-mode-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-1",
+        "name": "RC parameter-mode mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "8b8f7ff597a516d4a79c5c3f68a03bbb625b28004562a8aad08fc4192875f345"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-2",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/hamt-contract/run.sh\n./scripts/pvec-contract/run.sh\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-2",
+        "name": "Collection contracts",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "12a3c0f7540d64e050e50798312e767c0a3536771511a1104d32fa35e0a0fd49"
+      },
+      {
+        "command": "python3 scripts/trait-capture-contract/run.py --calls-backend jvm --calls-shard 1/2 --jobs 1 --coverage-dir \"$RUNNER_TEMP/capture-coverage\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-2",
+        "name": "Capture JVM source cases 1 of 2",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "172184dd3d62b2e8bec30ad0cda1fb13df2ca52d7161574e7addec1c137f0b5f"
+      },
+      {
+        "command": "./scripts/mem-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-2",
+        "name": "I64Buf contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1d37a21de2f98926f2051b39c8fc640da1c289a444f9e658449134e8f8e670e4"
+      },
+      {
+        "command": "./scripts/inflate-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-2",
+        "name": "Inflate contract",
+        "stderr_sha256": "abaf1105b15256445e45cc558b423cdf43138d79d87b9f77ea915121dda185fd",
+        "stdout_sha256": "fe4ce1d478ba3bbb194c13612f4fd316650cbfd5709494efbe41679464bec01e"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/sqlite-contract/run.sh --native --native-jobs 2",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "SQLite native values, lifetimes, transactions and simple FTS",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "16be8071ebd63dee583639f03345efca3db4a2db3351af1d0ef96c3df7aa96a8"
+      },
+      {
+        "command": "./scripts/tea-reconciler-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "tea reconciler contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "343a4b15d0187e89d714dc1d789e4c41135ff0fddc8091bfa43a5a527f1862d4"
+      },
+      {
+        "command": "./scripts/dict-owner-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "dictionary owner contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "4fd5677726ec446e0e861b1ddea1cc76581ba04de22467ec8a354266707d7a1b"
+      },
+      {
+        "command": "./scripts/dtoa-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "dtoa contract (Float rendering vs the JDK)",
+        "stderr_sha256": "1c9aff760ef03d3723c001ad089e355c70c85c5c590000702cab0a836669b9eb",
+        "stdout_sha256": "123b259a3db4412f4f56547470188a2a8adccfd82826720f351c00af9d0b022b"
+      },
+      {
+        "command": "./scripts/path-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "Path contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "cbb2e7671bc036a89f8002eeb944ca18c636deea148e33e97055596cc3a9431e"
+      },
+      {
+        "command": "python3 scripts/dict-owner-contract/shapes.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "dictionary constructor shape contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "82de552c5545a5e4ae36b78390110601868a34e411c43008ea511983f561f056"
+      },
+      {
+        "command": "./scripts/ffi-header-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "ffi header contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "7a2fa2bc159c3d665b5a396f855082da0174f0d2609b6e01027a8610c1656696"
+      },
+      {
+        "command": "./scripts/imm-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-3",
+        "name": "Immediates contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "8d18655a534f9862d7a0e85ed9ce19e29ac13a4fca8f7487dba78b61c11b6b2b"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-4",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/array-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-4",
+        "name": "Array contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "821dfa07dbe48c3cfe384b1663479d81d0640fc23ded7f0679706b399e192f70"
+      },
+      {
+        "command": "./scripts/builtin-decl-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-4",
+        "name": "builtin declaration mirror",
+        "stderr_sha256": "3849f23db339e677b4327b2d2362f5b962a3c6dba556dd5d912d003b6866ee8f",
+        "stdout_sha256": "28df89e8eb3babd0f391a47cf95f43cea92c53e498df4555ab0b7d932d15e95b"
+      },
+      {
+        "command": "python3 scripts/trait-capture-contract/run.py --controls-shard 1/3 --jobs 2 --coverage-dir \"$RUNNER_TEMP/capture-coverage\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-4",
+        "name": "Capture mutations 1 of 3",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "3449dc9f03e1bfb753c7af40827a36c3a3ae405b8390ca5b61009e9833b9f71e"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-5",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "python3 scripts/trait-capture-contract/run.py --controls-shard 2/3 --jobs 2 --coverage-dir \"$RUNNER_TEMP/capture-coverage\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-5",
+        "name": "Capture mutations 2 of 3",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "92a53afc3e93162f0a029cab89a342051638832c20de298a6fb99abc766bb07d"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/intrinsic-parity.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "intrinsic parity (both backends, the same primitives)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "5112647887f2f98642a151c075e1d9f198d1275d5923ad72e23d4f95970176b3"
+      },
+      {
+        "command": "python3 scripts/trait-capture-contract/run.py --calls-backend jvm --calls-shard 2/2 --jobs 1 --coverage-dir \"$RUNNER_TEMP/capture-coverage\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "Capture JVM source cases 2 of 2",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "9f0986891f136c9595ffbb58e14f6bb32aadf9e0205851544555f2721a41262f"
+      },
+      {
+        "command": "./scripts/rc-view-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "RC view contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "0b957c1d4daa420770c09bc63f408edf822b1e315903fbbda9362e14a2bd3070"
+      },
+      {
+        "command": "./scripts/ctl-live-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "ctl-live contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "57437556357527c8bba7ddfa9f967a51d42c4402b87ab7f28c36208aab4fcaa3"
+      },
+      {
+        "command": "./scripts/source-loop-label-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "source loop label contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "9d9e6ff68630f2446f3d4ce43c5652cb0ecff47da9881354f01ae436c340d75a"
+      },
+      {
+        "command": "./scripts/range-bound-order-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "range bound order contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "98ea363b76eff37e4ef66307cf453383008afc43e325461685c490b7cac54423"
+      },
+      {
+        "command": "./scripts/io-prims-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "io primitives contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "139a59e246464ee040f8415c64c88bd5a8f2a1bee9ceec99f999665445de482d"
+      },
+      {
+        "command": "./scripts/map-reuse-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "Map reuse contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "75aa58e6f45bc905ad1be0ae8c9afaefdf9a13b58e79867cb532ffd82bc112a0"
+      },
+      {
+        "command": "./scripts/asm-adapter-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "ASM adapter contract (emitted dawn/rt/Asm vs dawn.tool.AdtClassWriter)",
+        "stderr_sha256": "312e9bd919c699a2f8409f70240177012720c94095f0f4374d44152defc50f7e",
+        "stdout_sha256": "9a3c3445ad1d7d613d67f5967aa4ca9a2c8fd074f3f0eb162520b49326bc8149"
+      },
+      {
+        "command": "rm -rf \"${RUNNER_TEMP:?}/gate-emit\" && mkdir -p \"$RUNNER_TEMP/gate-emit\"\nDAWN_SEED_CHAIN=jar ./bin/dawn __emit selfhost -o \"$RUNNER_TEMP/gate-emit\" > /dev/null\n./scripts/adapter-callsites.py \"$RUNNER_TEMP/gate-emit\"\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-6",
+        "name": "adapter call sites (emitted compiler names dawn/rt/Asm only)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "0951ea54f0feea6049503adbae8e3111a8120a86ea2243c108cfca80e18ccf3d"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-7",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/unicode-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-7",
+        "name": "Unicode contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c9d4a75d85eadd545ffd7b1bd534fe078e2852de05af0b0c91bcab0ec8314975"
+      },
+      {
+        "command": "./scripts/error-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-7",
+        "name": "Error model contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c68f650c5f8f303b982fb04d1a403909f4a58525f3da85c933be4e6efe60a9ee"
+      },
+      {
+        "command": "python3 scripts/trait-capture-contract/run.py --controls-shard 3/3 --jobs 2 --coverage-dir \"$RUNNER_TEMP/capture-coverage\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-7",
+        "name": "Capture mutations 3 of 3",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "d2fd742cf4e7840adc3549fde64117cb2b7f02c7aa7a00fb617b9cb217a65076"
+      },
+      {
+        "command": "./scripts/display-layering-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-7",
+        "name": "display layering contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "130658e4c5da8fb29d4e617ed9b9f78096a1326d3842cd02246cde511750c0f2"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-8",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/classfile-verify/run.sh --without-never-mutants",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-8",
+        "name": "classfile verification",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "9c807cf8a8308a146770ba77f2a09d96f861952b30bbf40019ebd2a5b23abd21"
+      },
+      {
+        "command": "./scripts/rc-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-8",
+        "name": "RC contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "52a798a73838e8553562b37eec2148153903114e99d4feb4594437729cb27633"
+      },
+      {
+        "command": "./scripts/adt-reuse-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-8",
+        "name": "ADT reuse contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "6d96d19c5cd8f8070f06bf4b149d688415ddee12c53b803d789201adcebde0bb"
+      },
+      {
+        "command": "./scripts/opaque-twin/run.sh --self-check\n./scripts/opaque-twin/run.sh\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "contracts-8",
+        "name": "opaque twin (an opaque type behaves as its target)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "7faeb88749df1828b32012228d4c6cb781c2e668eca3a2f50c968bc54ac19233"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-seed-push",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --user pyyaml==6.0.3",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-seed-push",
+        "name": "PyYAML for the native observation shape",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "command": "python3 -B scripts/native-seed-push.py --out \"$RUNNER_TEMP/native-push.json\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-seed-push",
+        "name": "actual locked native launch and selector controls",
+        "stderr_sha256": "4bff7ba7ce82487002fa5e0ec1bd49d337189c353302575f356a7045b61b2ec3",
+        "stdout_sha256": "ad3f64be1d40cae02b01acb1e3e99d4ddabcc0d09a660f86d001a11683fc85c8"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/java-target-classpath-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "check and doc target Java classpaths",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "8090a637d6cf8e91b20522f047b157bfc2bc70cfb76b8672c1071c3eddb052ae"
+      },
+      {
+        "command": "./scripts/bootstrap-guards/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "bootstrap guards (cache generation, seed verification)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "10425ae945ee349729956a7a2350e87b0f3f3e67d27be71180307c505ad1944e"
+      },
+      {
+        "command": "python3 -B scripts/native-seed-lock-test.py\npython3 -B scripts/native-builder-test.py\npython3 -B scripts/native-launcher-test.py --selftest\npython3 -B scripts/seed-consumers-test.py\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "native seed transition and builder receipt controls",
+        "stderr_sha256": "e4eb190b95fd8cbe9cf5b8b884a73965d81be56acf81752ac955d4a909526b6d",
+        "stdout_sha256": "4f7c00a89bfadef197a184b3df71a8b174a31aa2ca7bc039e7f2b94434230c52"
+      },
+      {
+        "command": "python3 -B scripts/native-seed-orchestration-test.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "native seed hosted orchestration and rehearsal controls",
+        "stderr_sha256": "714cb3a4240f0c801b4f14d78aa575ec8d1a4fcc25bc86f91831da75b8682074",
+        "stdout_sha256": "77be2c1d0baa13e1868284f1426c57c245417eb17955cbf85c02c003ada9206a"
+      },
+      {
+        "command": "python3 -B scripts/native-seed-observations-test.py\npython3 -B scripts/native-seed-push-test.py\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "native seed push observation and release reader controls",
+        "stderr_sha256": "7c966be37178d7a64afdc12feec46edd30ed7501d43b54c10d77976062143d95",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "command": "python3 -B scripts/native-seed-base-test.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "native seed event base and evidence tier controls",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "8f27d1ee8a7d7d1e5cd30d89d7ca581378b534feefe24033e6e76334c7c90118"
+      },
+      {
+        "command": "python3 scripts/api-snapshot.py --self-test\npython3 scripts/api-diff.py --self-test\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "pub-API snapshot input contracts",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "0f7c988e2ce68f887ac015c1d0bed339d55802d352febbec6b7b7eeeebbf6b69"
+      },
+      {
+        "command": "./scripts/deploy-guards/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "deploy guards (site and Playground redeploy scripts)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c12e98f4fe91ed49a9d4eb5a239fb4399ecec033b8505d23f4ccd7b84fdc9d46"
+      },
+      {
+        "command": "DAWN_SEED_CHAIN=jar ./bin/dawn lock --check selfhost",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "java-deps lock",
+        "stderr_sha256": "490b189131259f5a9fb57259685dc5c32b3f3cfb7f39d0a2da033c7033891a16",
+        "stdout_sha256": "bd1d04f58e9e55b7e8b669123142c300e9bcbad492934bb939b5459fb81e5adb"
+      },
+      {
+        "command": "./scripts/pkg-origin-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "package cache url/hash guard",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b3cb8a44daf8d6b5893c000134090ca190d3ca05940a5cf26557961ea4c2b639"
+      },
+      {
+        "command": "./scripts/source-plan-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "source plan contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1f2913c18bc03151c272f414ead45c3d6630bf07ffca1d47ec328ad29fe54b39"
+      },
+      {
+        "command": "bash ./scripts/bootstrap-input-manifest-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "bootstrap input manifest contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "8dfbed74459d07559ac8f32c3c4afef3161bb0c539a45ed487c75e41fc5d24c9"
+      },
+      {
+        "command": "./scripts/jsig-lease-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-target-classpath",
+        "name": "target-scoped Java signature leases",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "0e23117e4493775e9c766d3ef83f2002f4eeb7f434ba92f4c002785c0dc22ab2"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "playground-1",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "python3 -I -B playground/test/contract_shards.py --self-test\n./playground/test/contract.sh --shards 2 --plan playground/test/contract-plan.json --check-shards\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "playground-1",
+        "name": "playground selector and coverage refusal controls",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e6dceb1b0f2d56a5a01a65da7b074cb382a31ae635fa791bda03ee3e2dcbc8eb"
+      },
+      {
+        "command": "./playground/test/contract.sh --shards 2 --shard 0 --plan playground/test/contract-plan.json",
+        "executed": true,
+        "exit_code": 0,
+        "job": "playground-1",
+        "name": "playground contract, selector 0",
+        "stderr_sha256": "01f06df8f9474f8edd7e5d016d2e5edcc32090ca15feb5d5747165f25580576e",
+        "stdout_sha256": "7e5fcbf0043ec9fc7c89afa3d44a226e04f6cf98dab1260aa9414e6b00ce335c"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "playground-2",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./playground/test/contract.sh --shards 2 --shard 1 --plan playground/test/contract-plan.json",
+        "executed": true,
+        "exit_code": 0,
+        "job": "playground-2",
+        "name": "playground contract, selector 1",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "0c91d9d558319e88d83057364c84243ad00d5086aed0250329821318d5e2a1c8"
+      },
+      {
+        "command": "./scripts/lsp-std-resolution.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-workspace",
+        "name": "lsp std resolution (cwd independence)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "6ab9d265defdb25cae1b8c81c7401fe547a7567fc995b42b5aeb06f10fc8723b"
+      },
+      {
+        "command": "./scripts/lsp-resolution-coverage.py --mutants",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-workspace",
+        "name": "lsp resolution coverage and mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "342c3bb4295575e1c959fbe85244cecd92cb5f0b302d1ae121cbd596e977f940"
+      },
+      {
+        "command": "./scripts/lsp-references.py --mutants",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-workspace",
+        "name": "lsp references and mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "84ace3ec0f9ae17171405b9d186e2a5ad12b8b27e0ff3d4b56c23be90b51522e"
+      },
+      {
+        "command": "./scripts/lsp-framing.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-references",
+        "name": "lsp framing boundaries and fatal recovery",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "6ee8e0530029250445bee56caf6e02fecc4954f2b5ef8f81bd78f405a27fac42"
+      },
+      {
+        "command": "./scripts/project-plan-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-references",
+        "name": "project plan capture and completion consistency",
+        "stderr_sha256": "8b885267878d361eb0aa2d6a8e705ddaeeb4e400dfa528f185c552f448cd0111",
+        "stdout_sha256": "0199c54c289abd547579d3af9711a2cc86ab86bdfc5d5ed8ec3d76135ac882d2"
+      },
+      {
+        "command": "./scripts/lsp-rename.py --mutants",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-references",
+        "name": "lsp rename and mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b7ea557f573351e8bb2710350bf3fc253a88fb2c9257e010345622397c67b643"
+      },
+      {
+        "command": "./scripts/lsp-workspace-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-workspace-2",
+        "name": "LSP workspace ownership and mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c24038c4cd4eb148b5fd6082bd9e4d5125af1c22abacc57d9896b65fba9cb58b"
+      },
+      {
+        "command": "./scripts/lsp-liveness.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-workspace-2",
+        "name": "lsp liveness (hangup, diagnostics, idle CPU)",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "5ecb62dd1f46d3f74ce7448f64e8791befcf45fb11b69295edfdb4cecdf05b5b"
+      },
+      {
+        "command": "./scripts/lsp-use-completion.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-workspace-2",
+        "name": "lsp use-path completion",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e347f709ac0d76cd6b7ff51252f6ea9ef518a9e15c15da8c3f6942aaa6d63e2a"
+      },
+      {
+        "command": "./scripts/lsp-unused-import-action.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-workspace-2",
+        "name": "lsp unused-import code action",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "08f61ed79bbd5cddbc5594b516bd4237db9c6b7f223ea9c2f3ed33353e739b21"
+      },
+      {
+        "command": "./scripts/lsp-decl-pairing.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-workspace-2",
+        "name": "lsp typed-tree pairing by declaration key",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e64a9b5cfd3d2d5a7db0e0740b6d0d6143c0ce459232a803c4581353c52c2201"
+      },
+      {
+        "command": "./scripts/lsp-lifecycle-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-references-2",
+        "name": "lsp lifecycle sequencing and mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "f9606d56b0b24d6a73182c8ff257b3966638a6e5f07cd567de19f6c06438d397"
+      },
+      {
+        "command": "./scripts/lsp-semantic-tokens.py --mutants",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-references-2",
+        "name": "lsp semantic tokens and mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "70f5b0ad5516f0ff6c42d1e4ef45dee8de91504eaf2239ee7f6858358ae4442a"
+      },
+      {
+        "command": "./scripts/lsp-references-workspace.py --mutants",
+        "executed": true,
+        "exit_code": 0,
+        "job": "lsp-references-2",
+        "name": "lsp workspace references and mutants",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "375ebe0a2eb33ee6987766d9bc34ead49362dee1c4dc624e6ea97f75a04288aa"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "v=34\nsha=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4\nif [ -n \"${WASI_SDK_TARBALL:-}\" ] && [ -f \"$WASI_SDK_TARBALL\" ]; then\n  cp \"$WASI_SDK_TARBALL\" wasi-sdk.tar.gz\nelse\n  curl -fsSL -o wasi-sdk.tar.gz \\\n    \"https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${v}/wasi-sdk-${v}.0-x86_64-linux.tar.gz\"\nfi\necho \"${sha}  wasi-sdk.tar.gz\" | sha256sum -c -\nmkdir -p \"$RUNNER_TEMP/wasi-sdk\"\ntar xzf wasi-sdk.tar.gz -C \"$RUNNER_TEMP/wasi-sdk\" --strip-components=1\nrm -f wasi-sdk.tar.gz\necho \"DAWN_WASM_CC=$RUNNER_TEMP/wasi-sdk/bin/clang\" >>\"$GITHUB_ENV\"\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "the pinned wasi-sdk",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "75da9b49fcea21375528685a8c25ecdb9a4b0a815691fd492c3b286ba4ef2eb0"
+      },
+      {
+        "command": "DAWN_SEED_CHAIN=jar ./bin/dawn __emitc selfhost/src/nmain.dawn --split \"$RUNNER_TEMP/nmain\"\nscripts/cc-units.sh -o \"$RUNNER_TEMP/dawnc\" \"$RUNNER_TEMP/nmain\"\necho \"DAWNC_BIN=$RUNNER_TEMP/dawnc\" >>\"$GITHUB_ENV\"\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "the C driver, once",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "command": "python3 scripts/call-records-contract/run.py --cases --native \"$DAWNC_BIN\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "Call record cases on native",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "26e98de30cc58532cf20a7e8d64c2549af7ef888df5a709fc698af9c866d2924"
+      },
+      {
+        "command": "./scripts/wasm-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "wasm failure contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "30ef056c5d84794632e7e4251ca0e3aa1c40331b1bc1998eb356a3f08efd147f"
+      },
+      {
+        "command": "./scripts/wasm-dom-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "wasm DOM bridge contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "36ea2b368746dcbfd87daf73a7bbb39faeaf86bf3678947311b9bb2b6be26abb"
+      },
+      {
+        "command": "./scripts/ffi-extern-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "C extern syntax, boundaries and backends",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "d5ca8b85ca3d49408aed288e4b3ca3b7d8a8c5073f12e47591c71c892e54e841"
+      },
+      {
+        "command": "./scripts/ffi-sources-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "Package C sources, headers and locked inputs",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b91e8d89d05d6b7d61ce9f1ae27cde3a12aaef70c144a0c2461973b88b91f00e"
+      },
+      {
+        "command": "./scripts/sqlite-contract/run.sh --backends",
+        "executed": true,
+        "exit_code": 0,
+        "job": "wasm-target",
+        "name": "SQLite JVM and WASI unsupported operations and package consumers",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cbf1b5e056482f58256f062470745e4eb1da606004056cf3135c62e3d246af9"
+      },
+      {
+        "command": "./scripts/checker-corpus/run.sh --shards 2 --check-shards",
+        "executed": true,
+        "exit_code": 0,
+        "job": "checker-corpus",
+        "name": "checker selector structure",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "d7e533c02651352a6e3d7e6089ef002fa7eb55a195f8a8db8997d34519eb9654"
+      },
+      {
+        "command": "python3 -I -B scripts/checker-corpus/shards.py --shards 2 --shard 0 --prepare-selector --state-dir .checker-state",
+        "executed": true,
+        "exit_code": 0,
+        "job": "checker-corpus",
+        "name": "validate checker selector 0 and bind its inputs",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "c781ff6b0a9dbf656d2abc5798b9b2dd3895e1bd7b70d037c9fe77f90b01b7f5"
+      },
+      {
+        "command": "./scripts/checker-corpus/run.sh --shards 2 --shard 0 --state-dir .checker-state",
+        "executed": true,
+        "exit_code": 0,
+        "job": "checker-corpus",
+        "name": "checker diagnostic corpus, selector 0",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b677138c5369a7a76172e668ba7e129f4df8413c9174417766f165651c84bf25"
+      },
+      {
+        "command": "python3 -I -B scripts/checker-corpus/shards.py --shards 2 --shard 0 --write-receipt --state-dir .checker-state --coverage-dir coverage",
+        "executed": true,
+        "exit_code": 0,
+        "job": "checker-corpus",
+        "name": "verify the completed checker selector 0 receipt",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1f1cf9b528e3f0f6ab21fb8c35d9185cbb4c5ce5c80b0ea322afc1145a0bd2b9"
+      },
+      {
+        "command": "python3 -I -B scripts/checker-corpus/shards.py --shards 2 --shard 1 --prepare-selector --state-dir .checker-state",
+        "executed": true,
+        "exit_code": 0,
+        "job": "checker-corpus-2",
+        "name": "validate checker selector 1 and bind its inputs",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "30f7cd81247a52bfb74b2127f15b464677ac29a2b5926bd6317781600eb77dc4"
+      },
+      {
+        "command": "./scripts/checker-corpus/run.sh --shards 2 --shard 1 --state-dir .checker-state",
+        "executed": true,
+        "exit_code": 0,
+        "job": "checker-corpus-2",
+        "name": "checker diagnostic corpus, selector 1",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "dff761e4f09c6cce4d011e35a3c5f6afbbb365190b2de46a20acdb03ded0a281"
+      },
+      {
+        "command": "python3 -I -B scripts/checker-corpus/shards.py --shards 2 --shard 1 --write-receipt --state-dir .checker-state --coverage-dir coverage",
+        "executed": true,
+        "exit_code": 0,
+        "job": "checker-corpus-2",
+        "name": "verify the completed checker selector 1 receipt",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "43edefb4f248c774b37b149f724f31380e97598b6fc652171541f25acc8cea61"
+      },
+      {
+        "command": "./scripts/java-narrowing-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-narrowing",
+        "name": "Java narrowing contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "aa7ff5474abaa0c2d8eb41a72e8449f1e140e56694d5bf098d7b7c2dd962f0fa"
+      },
+      {
+        "command": "./scripts/pipe-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "pipe-contract",
+        "name": "general pipe contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "32974ce75d5cbdf3d56426639750f6992b6b7a68811efea44db4768f330eb095"
+      },
+      {
+        "command": "./scripts/java-member-dispatch-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-member-dispatch",
+        "name": "Java member dispatch contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e222060ef3d76f22c605b830c7bfa0b1d2e6a185d6c44e48e7947730dc86f1d9"
+      },
+      {
+        "command": "./scripts/loader-listdir-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "java-member-dispatch",
+        "name": "loader unlistable-directory contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b589ba884470e9e918e8f47b3b9c0d81ef2427b0f682e32b1afaeac7164f79c0"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "docs",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/doc-check.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "docs",
+        "name": "documentation checks",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e7a6b3be66abdcfce1ea3069126e52365e0dad062af3d7c7eb94faa964e3686b"
+      },
+      {
+        "command": "python3 site/gpu-map/record.py --check-call-origin",
+        "executed": true,
+        "exit_code": 0,
+        "job": "docs",
+        "name": "tile helper source ownership survives the deletion control",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "102df7eff2a9485e0be98582a463976443bd6dca475d1ebb2ca3daa0495d69d4"
+      },
+      {
+        "command": "./scripts/pub-doc-check.py --self-test && ./scripts/pub-doc-check.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "docs",
+        "name": "public declarations are documented",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "099714ff3d5b909a05726e6b436b97a6fea3ba99f1ab75c0662fbb0785a2ada2"
+      },
+      {
+        "command": "DAWN_SEED_CHAIN=jar ./bin/dawn test site",
+        "executed": true,
+        "exit_code": 0,
+        "job": "docs",
+        "name": "site tests",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "294c32a766c73882dcdb45f175ab5335db77f4767a3d977d713c4e9dd2112dbb"
+      },
+      {
+        "command": "./scripts/xmap-samples/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "docs",
+        "name": "the starter programs map with no gap",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "f79e7542482831a087b2437cb664e0f1240ab54f2dcda819f73074c0676d57e1"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "site",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./site/cache-keys.sh | tee -a \"${GITHUB_OUTPUT:-/dev/null}\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "site",
+        "name": "site native cache key",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "bd8037a17453de72ffcdf1ea9103e2287127a3c5daca789848bee695023ea4f0"
+      },
+      {
+        "command": "./site/prepare.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "site",
+        "name": "prepare the native site tool and raw Java metadata",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "4819746b65d45dff90590b14f7a860f00c34cfe30b6e8aef6aa06f1fad56c282"
+      },
+      {
+        "command": "python3 site/inputs-selftest.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "site",
+        "name": "site input identity refusal controls",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1a28b56f9124e499b4276586be05450fc6a14065dee1d8b4db994d3d6fb281f9"
+      },
+      {
+        "command": "./site/build.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "site",
+        "name": "site builds end-to-end (incl. the Playground editor bundle)",
+        "stderr_sha256": "b24f9a099f18365fe3d1214ec597572758589d7bfc50a402a812ffb4bf6f305f",
+        "stdout_sha256": "2d38eb3f9ba4b6b79a6a96ba23138e70499213006819f312b9616e0cdeb96205"
+      },
+      {
+        "command": "./site/search-budget-selftest.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "site",
+        "name": "search budget gate negative controls",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "90c2ef8c24c1674b9da7aa765aa9be1cc72b1320b5dcb12d4c9ad18181059d9b"
+      },
+      {
+        "command": "npm test --prefix site/play-ui",
+        "executed": true,
+        "exit_code": 0,
+        "job": "site",
+        "name": "Playground editor selftests",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "eb68e8c5b9e15986f36f40c0747cce4ccf8e2ff0ee67e0b46318d4a66c73ec83"
+      },
+      {
+        "command": "./scripts/site-dist-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "site",
+        "name": "site dist, JVM vs native",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "6221b869298a10f9292322dc649fae9c5d7e9efbbb5acc36ca5ed50405c2fe58"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff-native",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "python3 scripts/native-cli-contract/parallel_test.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff-native",
+        "name": "complete parallel results and recovery controls",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "300d1efa3068556c1a90311bef8305e2db2ed3b5c14b8a63bf6eb5feb12bd411"
+      },
+      {
+        "command": "./scripts/release-native.sh -o dawnc-linux-x86_64",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff-native",
+        "name": "the native release artifact",
+        "stderr_sha256": "4375b5725304b9231676ef29a7f1a834c92d578e85fdb11cd484106b4a9e368f",
+        "stdout_sha256": "09159fb101cd71a24ff092ed774d7bf6264a135af8005950fd3e8728faa777ce"
+      },
+      {
+        "command": "./scripts/native-web-core.sh dawnc-linux-x86_64",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff-native",
+        "name": "packages/web checks and documents natively as a whole",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "21ee765a14f9b29e72681e22116f6b990138a855890aaf4aa523c71e4379269c"
+      },
+      {
+        "command": "DAWNC_BIN=dawnc-linux-x86_64 ./scripts/std-prune-diff.sh --with-web-exchange",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff-native",
+        "name": "complete std and web exchange contracts",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "66cf1a63cf4819a06e287d0b8e0ca73e68e0a6fa545c43e98d9ba3785aa8aabd"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff-native-2",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/release-native.sh -o dawnc-linux-x86_64",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff-native-2",
+        "name": "the native release artifact",
+        "stderr_sha256": "cd1d71b5dfba83b48324509097991142530e378157ad5c9a29b37720a6dffe52",
+        "stdout_sha256": "5405286075b504dd59da30977582c86d2c93a2282254640970324a80f9f9c57a"
+      },
+      {
+        "command": "DAWNC_BIN=dawnc-linux-x86_64 ./scripts/native-cli-diff.sh --parallel",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff-native-2",
+        "name": "driver subcommands on the native backend",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "a61e66abf84c55e730c4d2de6acfb796b3151fbcf51a552c896520cc77738730"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-selfhost-tests",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "DAWN_SEED_CHAIN=jar ./bin/dawn --version > /dev/null\nDAWN_SEED_CHAIN=jar ./bin/dawn __emitc selfhost/src/nmain.dawn --split \"$RUNNER_TEMP/native-selfhost-c\"\nscripts/cc-units.sh -o \"$RUNNER_TEMP/native-selfhost-dawnc\" \"$RUNNER_TEMP/native-selfhost-c\"\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-selfhost-tests",
+        "name": "prepare the shared native test compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "command": "DAWNC_BIN=\"$RUNNER_TEMP/native-selfhost-dawnc\" ./scripts/native-selfhost-tests.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-selfhost-tests",
+        "name": "selfhost tests on the native backend",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "e2a47ba92febdd944b87d8a8efd1ad2f093a853bdd954a4d1b77dbfdbb1b1118"
+      },
+      {
+        "command": "python3 scripts/native-cli-contract/doc_metadata.py --dawnc \"$RUNNER_TEMP/native-selfhost-dawnc\" --out \"$RUNNER_TEMP/native-doc-metadata\"",
+        "executed": true,
+        "exit_code": 0,
+        "job": "native-selfhost-tests",
+        "name": "native doc metadata byte qualification",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "2773e299e6bc6fe54a69400358047b15f0a6d73f3ef6745f843d9862f781e0cb"
+      },
+      {
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 scripts/selfhost-bench-contract/run.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "compiler-weight-contract",
+        "name": "compiler weight schema and synthetic process contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "a57f4ec03be437bdaf9472a200ceaf29cb8d0771eb70bfca320e018bc267d226"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "compiler-weight-contract",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./scripts/atomic-write-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "compiler-weight-contract",
+        "name": "atomic write contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "177ebf0456cd47cb14cc6b845e3acaf21d643db43bdc57b5aede5d82a63d040d"
+      },
+      {
+        "command": "./scripts/list-elems-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "list-elems-contract",
+        "name": "list element contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "a6a25fd3d2e5f1abba9719688d13c8d38fff6471ff9dd4dd158577fc00007b4b"
+      },
+      {
+        "command": "PYTHONDONTWRITEBYTECODE=1 python3 scripts/dependency-heap-contract/run.py",
+        "executed": true,
+        "exit_code": 0,
+        "job": "dependency-heap-contract",
+        "name": "dependency re-exec inherits the effective parent heap",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "ad6999a191fe379a32887ff63b05be01eb3234e816fffcfa2a902b1a37ad09b1"
+      },
+      {
+        "command": "./scripts/std-version-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "std-version",
+        "name": "Std version contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "5b0829b6f8690713996f3c951bc47739b7db64b1c221a66d52c67fb067ffdd3c"
+      },
+      {
+        "command": "./scripts/selfhost-prev-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "N vs N-1 differential",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "4167b5f67a86e87d5dc454632cb193da089029743ef6080524cbc72d2c780153"
+      },
+      {
+        "command": "./scripts/selfhost-run-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "run/test transcript vs N-1",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "17df4cb07cfd4cd0eaf872931db6a8709c6736128fa5880a7374fae5955f3618"
+      },
+      {
+        "command": "./scripts/selfhost-fmt-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "formatter vs N-1",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "f884cfb2701f7bd4b223aa6d65f922ac39a9f57673fcbbd0d4117478d57b022f"
+      },
+      {
+        "command": "./scripts/selfhost-lsp-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "lsp transcript vs N-1",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "9d4e03fe5d697a8a1b23d4982da367c09bea7bbda9f7bf8b3c30294d602e219c"
+      },
+      {
+        "command": "./scripts/selfhost-param-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "std parameter names vs N-1",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b6748565e27a61d049ac8fe4fc534b0b631311a2244aadc44b98dd8307b1749d"
+      },
+      {
+        "command": "EMITCHANGE_MODE=range ./scripts/selfhost-prev-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "N vs change base",
+        "stderr_sha256": "61e8b1a091263f52fbe66aa22621c4ba4bc389266917c131d6bc6197f86e3d3b",
+        "stdout_sha256": "ce6c08039adcca889bc0634231568143bb01ef06584eafd50867953094997d81"
+      },
+      {
+        "command": "EMITCHANGE_MODE=range ./scripts/selfhost-run-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "run/test transcript vs change base",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "f47c8e7d016b4bb06e4d90e9cbe0c2f65100c96ea5f4e14710dcf7ad7ab29874"
+      },
+      {
+        "command": "EMITCHANGE_MODE=range ./scripts/selfhost-fmt-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "formatter vs change base",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "562f9e7f12d248607cc41038f2f048c2dc69c845c0338a6b266655f4f14c65da"
+      },
+      {
+        "command": "EMITCHANGE_MODE=range ./scripts/selfhost-lsp-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "lsp transcript vs change base",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "77204778bb079533463209b920a18cd26d4c4d24dd8a70a1e5241b1e36c1b80b"
+      },
+      {
+        "command": "EMITCHANGE_MODE=range ./scripts/selfhost-param-diff.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "prev-diff",
+        "name": "std parameter names vs change base",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "91969cf321b0da6557db71d78ed261be4d6f6cc669a887f1b7f984a61a152f56"
+      },
+      {
+        "command": "./scripts/export-surface-contract/run.sh --self-test",
+        "executed": true,
+        "exit_code": 0,
+        "job": "export-surface",
+        "name": "the surface harness refuses a drifted mutation",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "244e5db824665d86505a573aa65156aad49c3446d21e8138a9d2eefd699f4ef4"
+      },
+      {
+        "command": "./scripts/export-surface-contract/run.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "export-surface",
+        "name": "public API surface contract",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "2d00099f113c6d08e08f630a9208c9d9ae1c442a2e10af41b85cda765d7bd902"
+      },
+      {
+        "command": "python3 scripts/mutant-coverage/check.py --self-test",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "the coverage checker can refuse",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "a5af05504d39d3eb0c9a99cbac402cbe48b2edf5dea523ad9ff9618d48969c42"
+      },
+      {
+        "command": "flags=\"--exclude-harness tile-golden\"\nran=false\nskipped() { case \" $1 \" in *\" skipped \"*) return 0 ;; esac; return 1; }\nif skipped \"$NATIVE_DIFF\"; then\n  flags=\"$flags --exclude-harness spike-native\"\nelse ran=true; fi\nif skipped \"$SYNTAX\"; then\n  flags=\"$flags --exclude-harness syntax-small-contract\"\n  flags=\"$flags --exclude-harness pattern-or-contract\"\n  flags=\"$flags --exclude-harness for-pattern-contract\"\nelse ran=true; fi\nif skipped \"$BUILTIN_TYPE\"; then\n  flags=\"$flags --exclude-harness builtin-type-contract\"\nelse ran=true; fi\necho \"coverage flags: $flags (any family ran: $ran)\"\necho \"flags=$flags\" >> \"$GITHUB_OUTPUT\"\necho \"ran=$ran\" >> \"$GITHUB_OUTPUT\"\nmemo_ran=false\nif [ \"$LSP_MEMO\" != \"skipped skipped skipped\" ]; then memo_ran=true; fi\nany_ran=$ran\nif [ \"$memo_ran\" = true ]; then any_ran=true; fi\necho \"memo_ran=$memo_ran\" >> \"$GITHUB_OUTPUT\"\nplayground_ran=false\nif [ \"$PLAYGROUND\" != \"skipped skipped\" ]; then playground_ran=true; fi\nif [ \"$playground_ran\" = true ]; then any_ran=true; fi\necho \"playground_ran=$playground_ran\" >> \"$GITHUB_OUTPUT\"\nchecker_ran=false\nif [ \"$CHECKER_CORPUS\" != \"skipped skipped\" ]; then checker_ran=true; fi\nif [ \"$checker_ran\" = true ]; then any_ran=true; fi\necho \"checker_ran=$checker_ran\" >> \"$GITHUB_OUTPUT\"\n# The planner expands any selected Capture job to its complete\n# control family, including inputs of independent companions.\ncapture_ran=false\nif [ \"$CAPTURE\" != \"skipped skipped skipped\" ]; then\n  if [ \"$CAPTURE\" != \"success success success\" ]; then\n    echo \"A Capture selector did not succeed: $CAPTURE\" >&2\n    exit 1\n  fi\n  capture_ran=true\nfi\nif [ \"$capture_ran\" = true ]; then any_ran=true; fi\necho \"capture_ran=$capture_ran\" >> \"$GITHUB_OUTPUT\"\ncapture_jvm_ran=false\nif [ \"$CAPTURE_JVM\" != \"skipped skipped\" ]; then\n  if [ \"$CAPTURE_JVM\" != \"success success\" ]; then\n    echo \"A JVM source selector did not succeed: $CAPTURE_JVM\" >&2\n    exit 1\n  fi\n  capture_jvm_ran=true\nfi\nif [ \"$capture_jvm_ran\" = true ]; then any_ran=true; fi\necho \"capture_jvm_ran=$capture_jvm_ran\" >> \"$GITHUB_OUTPUT\"\necho \"any_ran=$any_ran\" >> \"$GITHUB_OUTPUT\"\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "which shard families this run dispatched",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "59da2afc81113592826be65a803ec3ba053bba2a5ce51303fd878d6e4123714d"
+      },
+      {
+        "command": "python3 -B scripts/trait-capture-contract/controls_shards.py --check-coverage --coverage-dir coverage",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "the Capture union covers every private mutant and ordinary baseline",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "adb9ba5c4cf3efe00c367442df96503830e5fffb1e94c82caf5959a2b5f9f7df"
+      },
+      {
+        "command": "python3 -B scripts/trait-capture-contract/controls_shards.py --check-calls --coverage-dir coverage",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "the JVM source union covers every checked and executed case",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "89ca00d55201bccdb725efe7a9f0767192ce40b6a2c4c9dcd8cbc9430c638246"
+      },
+      {
+        "command": "# $FLAGS is word-split on purpose: it is a list of flag pairs.\npython3 scripts/mutant-coverage/check.py \\\n  --coverage-dir coverage $FLAGS\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "the union of the shards is the whole matrix",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "5bcfa82f354219f1bdb9dc8c0e4545d89319f2a2976ee3e6b22b62b55d05a945"
+      },
+      {
+        "command": "python3 scripts/incremental-semantics-contract/lsp_memo_coverage.py --coverage-dir coverage",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "the LSP memo union covers every complete subject once",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "71ad9454b8e569c98d356e659037880d3fd8b3ccc62f28d5d48259e5077a9fca"
+      },
+      {
+        "command": "python3 -I -B playground/test/contract_shards.py --check-coverage --coverage-dir coverage",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "the playground union covers every complete session once",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "cf9bda800ed41b925ebd87c835bd59c5380265403bac7fedadec8f05661200e2"
+      },
+      {
+        "command": "python3 -I -B scripts/checker-corpus/shards.py --check-coverage --coverage-dir coverage",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "the checker union covers every complete case and bitwise once",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "fd48fdaab49ba94543ab18e168a45d47b4ee0d7ff03bccbb0764ff02d9d04530"
+      },
+      {
+        "command": "./scripts/checker-corpus/coverage.py --selftest\n./scripts/checker-corpus/coverage.py\n",
+        "executed": true,
+        "exit_code": 0,
+        "job": "mutant-shards-complete",
+        "name": "checker global diagnostic coverage after the complete union",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "b8f8e65fed481990c13630eb4c9d26f60da6af9c8c2cc0a320c9567f22d9c981"
+      },
+      {
+        "command": "./scripts/pinned-cc.sh",
+        "executed": true,
+        "exit_code": 0,
+        "job": "play-c-matrix",
+        "name": "the pinned C compiler",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "1cf16e1af7ad3ded7d626d6d75e1d30a7524ee2427abd7755acab3b60167b122"
+      },
+      {
+        "command": "./playground/test/c-only-acceptance.sh matrix",
+        "executed": true,
+        "exit_code": 0,
+        "job": "play-c-matrix",
+        "name": "C-only acceptance matrix",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stdout_sha256": "9550f5edc89a620827c704d22726e71c619214ebc66f3761c5587f2b7801a1ab"
+      }
+    ],
+    "substitutions": [
+      {
+        "replacement": "external-all",
+        "subject": "plan"
+      },
+      {
+        "replacement": "tree-worktree",
+        "subject": "actions/checkout@v4"
+      },
+      {
+        "replacement": "dawn-toolchain-local",
+        "subject": "./.github/actions/dawn-toolchain"
+      },
+      {
+        "replacement": "noop",
+        "subject": "actions/cache@v4"
+      },
+      {
+        "replacement": "artifact-store-local",
+        "subject": "actions/upload-artifact@v4"
+      },
+      {
+        "replacement": "node-host",
+        "subject": "actions/setup-node@v4"
+      },
+      {
+        "replacement": "jdk21-host",
+        "subject": "actions/setup-java@v4"
+      },
+      {
+        "replacement": "artifact-fetch-local",
+        "subject": "actions/download-artifact@v4"
+      },
+      {
+        "replacement": "per-job-directory",
+        "subject": "adjust:runner-temp"
+      },
+      {
+        "replacement": "per-job-directory",
+        "subject": "adjust:tmpdir"
+      },
+      {
+        "replacement": "machine-wide-lock",
+        "subject": "adjust:literal-tmp-paths"
+      },
+      {
+        "replacement": "per-step-files",
+        "subject": "adjust:github-env-files"
+      },
+      {
+        "replacement": "input-pack-tarball",
+        "subject": "adjust:wasi-sdk-tarball"
+      },
+      {
+        "replacement": "input-pack-npm-cache",
+        "subject": "adjust:npm-offline-cache"
+      }
+    ],
+    "toolchain": {
+      "cc": "clang version 18.1.3 (clangdev-feedstock 9d0fad6b23c7f8bf40587b7924996e1cfbdcaffd)",
+      "java": "21.0.2+13-jvmci-23.1-b30",
+      "node": "v20.20.2",
+      "python": "3.12.3",
+      "seed_jar_sha256": "ec4bdde517f910eacff37f41539f99769ee6a06f101002be4d565af9eeaf513e"
+    },
+    "tree": "5a2d5e4137311eba169278e52bda35fb30273a2e"
+  },
+  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgVfg9hCY/JlZycpJnwyjpOcSfoh\nYuWsSGESZJqagAbu4AAAAKZGF3bi1nYXRlcwAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gt\nZWQyNTUxOQAAAECzDtm98QGTUSp6MMI9ABiHM/ui/ZcTQb+H2pOkyzZZVWoXID4rweNbK6\nSHg+dgsRDzcswpTtGMKtIK6OQliCgB\n-----END SSH SIGNATURE-----\n"
+}
