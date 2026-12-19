@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 0f7f2ad63d5e2c60 -->
+<!-- doc-check: translation-of docs/spec.md @ 0f357c5c3941f85a -->
 
 # Dawn Language Specification
 
@@ -3533,6 +3533,8 @@ fn lookup(d: Int) -> Float =
 `comptime { ... }` is an expression: it is evaluated at compile time by the compiler's
 built-in interpreter, and the result is embedded in the output as a constant. The
 right-hand side of a top-level `const` is implicitly in a comptime context.
+
+`comptime assert(cond)` and `comptime assert(cond, msg)` are zero-runtime-overhead compile-time static assertions, allowed both as module top-level declarations (without `pub`/`pub(pkg)`) and as statements inside blocks (not as expressions). The condition `cond` must have type `Bool` and the optional message `msg` must have type `String`, both checked in an isolated pure context (no outer runtime locals, generic type parameters, effects, or `use java`); top-level assertions may reference all `const` declarations and pure functions in the module. Compile-time evaluation reuses the same deterministic interpreter and budgets: a `false` condition reports a compile error at the assertion span (with the evaluated custom message or source condition text; evaluation faults such as division by zero, `panic`, or fuel exhaustion include the comptime call chain); a `true` condition is erased completely during Core lowering with zero runtime code or exported symbols (see `docs/comptime-assert-design.md`).
 
 ### 7.2 Constraints
 

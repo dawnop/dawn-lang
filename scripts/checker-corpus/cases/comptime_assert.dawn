@@ -1,0 +1,18 @@
+# checker.dawn: comptime assert type, isolation, and purity checks
+use std/io
+
+comptime assert(123)
+
+comptime assert(true, 456)
+
+fn bad_io() -> Bool !io = {
+  io.println("hi")
+  true
+}
+
+comptime assert(bad_io())
+
+pub fn runtime_param(x: Int) -> Int = {
+  comptime assert(x > 0)
+  x
+}

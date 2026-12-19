@@ -18,7 +18,7 @@ use compiler_plan/procmem
 use compiler_plan/source
 use compiler_plan/source.{SourcePlan, canon, canon_identity}
 use check/cx.{ModExports, Cx, cx_new}
-use check/checker.{check_module, check_module_headers, check_module_bodies, check_companion_module, ModuleHeaders, exports_of, exported_impl}
+use check/checker.{check_module, check_module_headers, check_module_bodies, check_module_comptime_asserts_into, check_companion_module, ModuleHeaders, exports_of, exported_impl}
 use check/identity
 use check/identity.{Minted, EffectDecl}
 use ir/interp.{eval_comptime_in, CtOut, CtOpts, ct_default, CtWorld, ConstScope, ct_world_add, ct_world_empty, ct_size}
@@ -1833,7 +1833,7 @@ pub(pkg) type DocumentAnalysis = {
 
 fn empty_tmodule() -> TModule = {
   let no_syms: Map[Int, Sym] = map.empty()
-  TModule { fns = [], consts = [], tests = [], syms = no_syms }
+  TModule { fns = [], consts = [], comptime_asserts = [], tests = [], syms = no_syms }
 }
 
 fn empty_ctout() -> CtOut = {
@@ -2041,7 +2041,8 @@ fn check_recovered(cx: Cx, mf: LoadedModule, env: Map[String, ModExports], tests
       spans = spans ++ [l.span]
     }
   }
-  let (cx1, tm) = check_module_bodies(ModuleHeaders { ..headers, recovered = true, damaged = damaged })
+  let (cx0, tm0) = check_module_bodies(ModuleHeaders { ..headers, recovered = true, damaged = damaged })
+  let (cx1, tm) = check_module_comptime_asserts_into(cx0, tm0, mf.m)
   let views = map.insert(map.empty(), mf.mod_path, identity.declaration_spans(mf.m))
   var kept: List[Diag] = []
   for d in cx1.diags {

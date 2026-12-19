@@ -14,7 +14,7 @@ use std/map
 use std/set
 use std/str
 use front/ast.{
-  Module, Decl, DFn, DEffect, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest,
+  Module, Decl, DFn, DEffect, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest, DComptimeAssert,
   TypeRef, Vis, VisPrivate, VisPkg, VisPub, ImportName, import_local, example_spelling
 }
 use check/cx.{Cx, AliasE, ModExports, OLocal, cx_new, cerr_h}
@@ -290,7 +290,7 @@ fn filter_companion_decls(cx0: Cx, m: Module) -> (Cx, Module) = {
           }
           None -> { kept = kept ++ [d] }
         }
-      DUseJava(_, _, _, _, _) | DUseModule(_, _, _, _, _, _, _) -> {
+      DUseJava(_, _, _, _, _) | DUseModule(_, _, _, _, _, _, _) | DComptimeAssert(_, _, _, _, _) -> {
         kept = kept ++ [d]
       }
     }

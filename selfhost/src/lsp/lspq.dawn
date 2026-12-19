@@ -28,8 +28,8 @@ use front/ast.{ScopeSyntax, CaptureArg, t_lo, trait_header, capture_arg_show, TS
   EExtern, EComptime, EBinary, EUnary, EIf, EMatch, MatchArm,
   EBlock, EHandle, OpNeg,
   PBind, POr, PCtor, PRecord, PQual, PQualRecord, PTuple, PList,
-  SLet, SLetPat, SLocalFn, SAssign, SExpr, SAssert, SWhile, SFor,
-  DFn, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest, DEffect,
+  SLet, SLetPat, SLocalFn, SAssign, SExpr, SAssert, SComptimeAssert, SWhile, SFor,
+  DFn, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest, DComptimeAssert, DEffect,
   e_lo, e_hi, pat_lo, pat_hi, t_hi, module_fns, module_impls, module_traits
 }
 use check/tast.{call_source,
@@ -41,7 +41,7 @@ use check/tast.{call_source,
   TListElem, TLEExpr, TLESpread, TLEIf, TModule, TConst,
   XInt, UNeg, XExtern, XComptime, XBinary, XUnary, XIf, XMatch, XBlock, XFloat, WitRef, WForward, WConcrete, WApply,
   TPWild, TPBind, TPLit, TPOr, TPTuple, TPList, TPCtor,
-  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSWhile, TSFor,
+  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert, TSWhile, TSFor,
   x_lo, x_hi, tex_ty
 }
 use check/types.{Ty, TyAdt, TyFn, TyOpaque, RESULT_ID, TyList, TyMap, TySet, TyString, TyBool, Sig, Sym, CtorI,
@@ -289,6 +289,7 @@ pub(pkg) fn decl_span(d: Decl) -> (Int, Int) =
     DUseJava(_, lo, hi, _, _) -> (lo, hi)
     DUseModule(_, _, _, lo, hi, _, _) -> (lo, hi)
     DTest(_, _, lo, hi, _, _, _) -> (lo, hi)
+    DComptimeAssert(_, _, _, lo, hi) -> (lo, hi)
   }
 
 # ---- inlay hints (docs/lsp-hover-design.md §A4) ----
@@ -331,6 +332,7 @@ fn decl_bounds(d: Decl) -> Option[(Int, Int)] =
     DFn(f) -> Some((f.lo, f.hi))
     DTest(_, _, lo, hi, _, _, _) -> Some((lo, hi))
     DConst(_, _, _, _, lo, hi, _, _) -> Some((lo, hi))
+    DComptimeAssert(_, _, _, lo, hi) -> Some((lo, hi))
     DTrait(_, _, _, _, _, _, _, _, lo, hi, _, _, _) -> Some((lo, hi))
     DImpl(_, _, _, _, _, _, _, _, lo, hi, _, _) -> Some((lo, hi))
     _ -> None
@@ -2122,6 +2124,21 @@ fn visit_decl(qc: QCx, q0: Q, d: Decl) -> Q = {
       }
       let tf = tfun_at(qc, [identity.Named(identity.TestDecl, name)])
       q = walk_e(qc, q, body, tf_body(tf))
+    }
+    DComptimeAssert(cond, msg, _, lo, hi) -> {
+      var tcond: Option[TExpr] = None
+      var tmsg: Option[TExpr] = None
+      for ca in qc.entry.tm.comptime_asserts {
+        if ca.lo == lo && ca.hi == hi {
+          tcond = Some(ca.cond)
+          tmsg = ca.msg
+        }
+      }
+      q = walk_e(qc, q, cond, tcond)
+      match msg {
+        Some(m) -> { q = walk_e(qc, q, m, tmsg) }
+        None -> ()
+      }
     }
     DConst(name, _, ann, init, lo, _, nlo, nhi) -> {
       q = visit_written_type(qc, q, ann, WtStorage)
@@ -4466,6 +4483,23 @@ fn visit_stmt(qc: QCx, q0: Q, ps: Stmt, ts: Option[TStmt]) -> Q = {
       match ts {
         Some(TSAssert(t, _, _, _)) -> { q = walk_e(qc, q, cond, Some(t)) }
         _ -> { q = walk_e(qc, q, cond, None) }
+      }
+    SComptimeAssert(cond, msg, _, _, _) ->
+      match ts {
+        Some(TSComptimeAssert(tc, tm, _, _, _)) -> {
+          q = walk_e(qc, q, cond, Some(tc))
+          match msg {
+            Some(m) -> { q = walk_e(qc, q, m, tm) }
+            None -> ()
+          }
+        }
+        _ -> {
+          q = walk_e(qc, q, cond, None)
+          match msg {
+            Some(m) -> { q = walk_e(qc, q, m, None) }
+            None -> ()
+          }
+        }
       }
     SWhile(cond, body, _, _) ->
       match ts {

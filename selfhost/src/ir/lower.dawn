@@ -58,7 +58,7 @@ use check/tast.{CallSource, call_source, witness_application,
   BAdd, BSub, BMul, BDiv, BMod, BConcat, BEq, BNeq, BLt, BLe, BGt, BGe,
   BAnd, BOr, BBand, BBor, BBxor, BShl, BShr, BUshr, UNeg, UNot, UBnot,
   TPWild, TPBind, TPLit, TPOr, TPTuple, TPList, TPCtor,
-  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSWhile, TSFor,
+  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert, TSWhile, TSFor,
   WitRef, WForward, WConcrete, WApply
 }
 use check/exhaustive.{LitV, LInt, LFloat, LBool, LStr}
@@ -5220,6 +5220,7 @@ fn lower_stmt(st: LSt, s: TStmt) -> (LSt, List[CStmt]) =
       (st1, [CSIf(CUnary(CNot, c, TyBool),
         CIntrinsic("panic", [CStr("assertion failed: ${text}")], TyNever, CNoSite), None)])
     }
+    TSComptimeAssert(_, _, _, _, _) -> (st, [])
     TSWhile(cond, body, _, _, _) -> {
       let (st1, lid) = fresh_loop(st)
       # the condition is evaluated outside the loop's own scope but inside
@@ -6425,7 +6426,7 @@ test "the flat module and the grouped functions are one lowering" {
   let no_traits: Traits = map.empty()
   let no_impls: Impls = map.empty()
   let no_sigs: Map[(String, String), Sig] = map.empty()
-  let tm = TModule { fns = [fn_named("f"), fn_named("g")], consts = [], tests = [], syms = syms }
+  let tm = TModule { fns = [fn_named("f"), fn_named("g")], consts = [], comptime_asserts = [], tests = [], syms = syms }
   let lm = lower_module_full("m", tm, no_traits, no_impls, prelude_adts(), no_sigs, false)
 
   # the flat list is the grouped one: sources in source order, then the
@@ -6568,7 +6569,7 @@ test "emitted_core carries the test bodies and what they hoisted" {
   let no_traits: Traits = map.empty()
   let no_impls: Impls = map.empty()
   let no_sigs: Map[(String, String), Sig] = map.empty()
-  let tm = TModule { fns = [src], consts = [], tests = [tst], syms = syms }
+  let tm = TModule { fns = [src], consts = [], comptime_asserts = [], tests = [tst], syms = syms }
   let lm = lower_module_full("m", tm, no_traits, no_impls, prelude_adts(), no_sigs, true)
 
   # `f` and the comparison it hoisted, and nothing of the test
@@ -6664,7 +6665,7 @@ test "a written call's site is measured from its declaration, and a call nobody 
   let no_impls: Impls = map.empty()
   let no_sigs: Map[(String, String), Sig] = map.empty()
   let sites_of = (tf: TFun) => {
-    let tm = TModule { fns = [tf], consts = [], tests = [], syms = map.empty() }
+    let tm = TModule { fns = [tf], consts = [], comptime_asserts = [], tests = [], syms = map.empty() }
     let cf = lower_module_full("m", tm, no_traits, no_impls, prelude_adts(), no_sigs, false).m.fns[0]
     match cf.body {
       CBinary(_, CCall(_, _, _, s1), CCall(_, _, _, s2), _) -> (cf.origin, s1, s2)

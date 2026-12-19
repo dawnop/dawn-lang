@@ -9,7 +9,7 @@ use std/bytes
 use front/parser
 use front/token.{Diag, Note, mk_diag, DiagOwner}
 use front/ast.{parameter_names, ScopeSyntax, ScopeBinder, TScoped, TCaptured, TKindArg, no_scope_syntax, Module, TypeRef, TNamed, TQual, TAssoc, TTuple, TFn, EffArg,
-  DFn, DType, DTrait, DEffect, DConst, DImpl, DTest, DUseModule, DUseJava, e_lo, e_hi }
+  DFn, DType, DTrait, DEffect, DConst, DImpl, DTest, DComptimeAssert, DUseModule, DUseJava, e_lo, e_hi }
 
 pub type Kind =
   | FunctionDecl
@@ -526,6 +526,7 @@ pub fn located(m: Module) -> List[Located] = {
       }
       DUseModule(_, _, _, _, _, _, _) -> ()
       DUseJava(_, _, _, _, _) -> ()
+      DComptimeAssert(_, _, _, _, _) -> ()
     }
     i = i + 1
   }

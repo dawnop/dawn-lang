@@ -44,7 +44,7 @@ use check/tast.{
   XCallBuiltin, XCallFn, XApply, XJava, XLambda, XCtor, XConstRef, XCtorValue,
   XField, XListLit, XTupleLit, XPropagate, XUnwrap, XIndex, XReturn, XBreak,
   XContinue, XExtern, XComptime, XBinary, XUnary, XIf, XMatch, XBlock, XError,
-  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSWhile, TSFor,
+  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert, TSWhile, TSFor,
   tex_ty
 }
 use check/types.{Ty, Eff, TyVar, TyAssoc, TyAdt, TyOpaque, TyList, TyMap, TySet, TyTuple, TyFn,
@@ -511,6 +511,7 @@ fn refusal_s(qc: QCx, lo: Int, hi: Int, s: TStmt, in_fn: Bool, in_loop: Bool) ->
       or_else(local_refusal(qc, lo, hi, sid, name), () => refusal_e(qc, lo, hi, value, in_fn, in_loop))
     TSExpr(x, _, _) -> refusal_e(qc, lo, hi, x, in_fn, in_loop)
     TSAssert(c, _, _, _) -> refusal_e(qc, lo, hi, c, in_fn, in_loop)
+    TSComptimeAssert(_, _, _, _, _) -> None
     TSWhile(c, body, ..) -> all_refusal(qc, lo, hi, [c, body], in_fn, true)
     TSFor(_, _, from, to, w, body, ..) -> {
       let bounds = match to {

@@ -27,7 +27,7 @@ use check/tast.{
   XStr, XCallDyn, XCallBuiltin, XCallFn, XApply, XJava, XCtor, XField, XListLit, XTupleLit,
   XPropagate, XUnwrap, XIndex, XReturn, XBreak, XContinue, XBinary, XUnary, XIf,
   XMatch, XBlock, TSPText, TSPInterp, TLEExpr, TLESpread, TLEIf,
-  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSWhile, TSFor
+  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert, TSWhile, TSFor
 }
 
 ## What evaluating an expression does on the paths that complete normally.
@@ -266,6 +266,7 @@ fn stmt_flow(s: TStmt, me: Me) -> Fl =
     TSAssign(_, _, v, _, _) -> flow(v, me)
     TSExpr(x, _, _) -> flow(x, me)
     TSAssert(c, _, _, _) -> flow(c, me)
+    TSComptimeAssert(_, _, _, _, _) -> free()
     TSWhile(c, body, _, _, _) -> {
       let head = flow(c, me)
       loop_of(head, flow(body, me))

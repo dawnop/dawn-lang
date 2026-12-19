@@ -491,6 +491,7 @@ pub type Stmt =
   | SAssign(name: String, value: Expr, nlo: Int, nhi: Int, lo: Int, hi: Int)
   | SExpr(e: Expr, lo: Int, hi: Int)
   | SAssert(cond: Expr, src: Option[String], lo: Int, hi: Int)
+  | SComptimeAssert(cond: Expr, msg: Option[Expr], src: Option[String], lo: Int, hi: Int)
   | SWhile(cond: Expr, body: Expr, lo: Int, hi: Int)
   | SFor(pat: Pattern, from: Expr, to: Option[Expr], body: Expr, lo: Int, hi: Int)
 
@@ -723,6 +724,7 @@ pub type Decl =
 # which the parser settles. `example_of` is that declaration, and `nlo`/`nhi`
 # then span its name instead of a string.
   | DTest(name: String, body: Expr, lo: Int, hi: Int, nlo: Int, nhi: Int, example_of: Option[ExampleOf])
+  | DComptimeAssert(cond: Expr, msg: Option[Expr], src: Option[String], lo: Int, hi: Int)
 
 pub type Module = { decls: List[Decl] }
 
@@ -1020,6 +1022,27 @@ pub fn module_tests(m: Module) -> List[TestView] = {
     match d {
       DTest(name, body, lo, hi, nlo, nhi, of) -> {
         out = out ++ [TestView { name = name, body = body, lo = lo, hi = hi, nlo = nlo, nhi = nhi, example_of = of }]
+      }
+      _ -> ()
+    }
+  }
+  out
+}
+
+pub type ComptimeAssertView = {
+  cond: Expr,
+  msg: Option[Expr],
+  src: Option[String],
+  lo: Int,
+  hi: Int
+}
+
+pub fn module_comptime_asserts(m: Module) -> List[ComptimeAssertView] = {
+  var out: List[ComptimeAssertView] = []
+  for d in m.decls {
+    match d {
+      DComptimeAssert(cond, msg, src, lo, hi) -> {
+        out = out ++ [ComptimeAssertView { cond = cond, msg = msg, src = src, lo = lo, hi = hi }]
       }
       _ -> ()
     }

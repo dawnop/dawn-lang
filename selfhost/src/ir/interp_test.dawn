@@ -1425,3 +1425,89 @@ test "nested byte results freeze as bytes and Array results remain refused" {
   }
   assert map.get(vals, "TOKEN") == map.get(vals, "RAW")
 }
+
+test "comptime assert evaluates at top level and in blocks, reports failures, and erases to zero runtime Core IR" {
+  # 1. Positive: top-level (before const decl!), in-block, pure helper, power-of-two, nested comptime.
+  let good =
+    "comptime assert(HEAD_DIM % 32 == 0, \"head_dim must divide 128\")\n" ++
+    "comptime assert(is_pow2(BLOCK_M))\n" ++
+    "comptime assert(comptime { 2 + 2 } == 4)\n" ++
+    "const HEAD_DIM: Int = 128\n" ++
+    "const BLOCK_M: Int = 64\n" ++
+    "fn is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0\n" ++
+    "pub fn bump(x: Int) -> Int = {\n" ++
+    "  comptime assert(HEAD_DIM / BLOCK_M == 2, \"tile ratio\")\n" ++
+    "  comptime assert(128 % 32 == 0)\n" ++
+    "  x + 1\n" ++
+    "}\n"
+  let (msgs_ok, vals_ok) = fold_src("m", good, 100000)
+  assert msgs_ok == []
+  assert map.get(vals_ok, "HEAD_DIM") == Some(CVInt(128))
+  assert map.get(vals_ok, "BLOCK_M") == Some(CVInt(64))
+
+  # 2. Negative: default message, custom message, computed message, in-block failure.
+  let (m1, _) = fold_src("m", "comptime assert(false)\n", 10000)
+  assert len(m1) == 1
+  assert m1[0] == "comptime: assertion failed: false"
+
+  let (m2, _) = fold_src("m", "comptime assert(false, \"head_dim must divide 128\")\n", 10000)
+  assert len(m2) == 1
+  assert m2[0] == "comptime: assertion failed: head_dim must divide 128"
+
+  let (m3, _) = fold_src("m", "comptime assert(1 == 2, \"bad: \" ++ to_string(3))\n", 10000)
+  assert len(m3) == 1
+  assert m3[0] == "comptime: assertion failed: bad: 3"
+
+  let (m4, _) = fold_src("m", "pub fn f() -> Int = {\n  comptime assert(false, \"inside fn\")\n  1\n}\n", 10000)
+  assert len(m4) == 1
+  assert m4[0] == "comptime: assertion failed: inside fn"
+
+  # 3. Negative: division by zero and fuel exhaustion report clean comptime diagnostics with call chains.
+  let div0_src =
+    "fn boom(n: Int) -> Int = 10 / n\n" ++
+    "comptime assert(boom(0) == 1)\n"
+  let (dm, dp) = parser.parse_module(div0_src)
+  assert len(dp) == 0
+  let env0: Map[String, ModExports] = map.empty()
+  let (dcx, dtm) = check_module(cx_new(Some("m"), Some("div0.dawn")), dm, env0)
+  assert len(dcx.diags) == 0
+  let no_fns: Map[String, TFun] = map.empty()
+  let owners: Map[String, Map[String, TFun]] = map.empty()
+  let dout = eval_comptime(dtm, no_fns, owners, no_impls(), set.empty(), dcx.adts,
+    dcx.traits, dcx.impl_table, "m", ct_default())
+  assert len(dout.diags) == 1
+  assert str.contains(dout.diags[0].msg, "division by zero")
+  assert str.contains(dout.diags[0].hint, "boom")
+
+  let spin_src =
+    "fn spin(n: Int) -> Int = { var i = 0\n while i < n { i = i + 1 }\n i }\n" ++
+    "comptime assert(spin(10000) == 10000)\n"
+  let (ms_fuel, _) = fold_src("m", spin_src, 200)
+  assert len(ms_fuel) == 1
+  assert str.contains(ms_fuel[0], "fuel exhausted")
+
+  # 4. Zero runtime bytes proof: lowering with top-level and in-block comptime asserts
+  # produces the exact same Core IR function body, function count, and const count as
+  # the identical program without them.
+  let plain_src = "pub fn add1(x: Int) -> Int = {\n  x + 1\n}\n"
+  let with_src =
+    "comptime assert(128 % 32 == 0, \"ok\")\n" ++
+    "pub fn add1(x: Int) -> Int = {\n" ++
+    "  comptime assert(1 + 1 == 2)\n" ++
+    "  comptime assert(4 * 4 == 16, \"sq\")\n" ++
+    "  x + 1\n" ++
+    "}\n"
+  let (pm, pp) = parser.parse_module(plain_src)
+  let (wm, wp) = parser.parse_module(with_src)
+  assert len(pp) == 0 && len(wp) == 0
+  let (pcx, ptm) = check_module(cx_new(Some("z"), Some("z.dawn")), pm, env0)
+  let (wcx, wtm) = check_module(cx_new(Some("z"), Some("z.dawn")), wm, env0)
+  assert len(pcx.diags) == 0 && len(wcx.diags) == 0
+  let p_prog: Map[(String, String), Sig] = map.from([(("z", "add1"), ptm.fns[0].sig)])
+  let w_prog: Map[(String, String), Sig] = map.from([(("z", "add1"), wtm.fns[0].sig)])
+  let p_core = lower.lower_module("z", ptm, pcx.traits, pcx.impl_table, pcx.adts, p_prog)
+  let w_core = lower.lower_module("z", wtm, wcx.traits, wcx.impl_table, wcx.adts, w_prog)
+  assert len(p_core.fns) == len(w_core.fns)
+  assert len(p_core.dicts) == len(w_core.dicts)
+  assert p_core.fns[0].body == w_core.fns[0].body
+}

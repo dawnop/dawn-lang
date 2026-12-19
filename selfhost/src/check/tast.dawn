@@ -329,6 +329,7 @@ pub type TStmt =
   | TSAssign(sym: Int, name: String, value: TExpr, lo: Int, hi: Int)
   | TSExpr(e: TExpr, lo: Int, hi: Int)
   | TSAssert(cond: TExpr, src: Option[String], lo: Int, hi: Int)
+  | TSComptimeAssert(cond: TExpr, msg: Option[TExpr], src: Option[String], lo: Int, hi: Int)
   | TSWhile(cond: TExpr, body: TExpr, has_jumps: Bool, lo: Int, hi: Int)
   | TSFor(
     pat: TPat,
@@ -396,11 +397,23 @@ pub type TFun = {
 ## One checked constant. `decl` as on `TFun`.
 pub type TConst = { name: String, ty: Ty, init: TExpr, lo: Int, hi: Int, decl: String }
 
+## One checked top-level `comptime assert`. Evaluated by the comptime
+## interpreter and erased before lowering (zero runtime code).
+pub type TComptimeAssert = {
+  cond: TExpr,
+  msg: Option[TExpr],
+  src: Option[String],
+  lo: Int,
+  hi: Int,
+  decl: String
+}
+
 ## The checker's product for one module: enough for comptime now and the
 ## `__check` golden; codegen slots (impl tables etc.) join at P4.
 pub type TModule = {
   fns: List[TFun],
   consts: List[TConst],
+  comptime_asserts: List[TComptimeAssert],
   tests: List[TFun],
   # the final symbol table: codegen reads local/dict slot types from here
   syms: Map[Int, Sym]

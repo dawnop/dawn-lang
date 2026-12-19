@@ -44,7 +44,7 @@ use check/tast.{
   XBinary, XUnary, XIf, XMatch, XBlock, XComptime,
   XError, XInt, XFloat,
   TSPText, TSPInterp,
-  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSWhile, TSFor
+  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert, TSWhile, TSFor
 }
 use check/types.{signature_scope_inert, Eff,
   Ty, TyUnit, Sym, Sig, Traits, Impls, Adts, adt_of,
@@ -3089,6 +3089,63 @@ fn fold_block(icx: ICx, fuel: Int, body: TExpr, run: CtRun, lo: Int, hi: Int) ->
   }
 }
 
+## Evaluate one `comptime assert(cond[, msg])` with a fresh fuel budget.
+## Passing assertions leave no retained payload and emit no runtime code.
+## Failing assertions report either the evaluated custom message or the source
+## condition text; faults in evaluating the condition or message preserve their
+## comptime call chain.
+fn eval_comptime_assert(
+  icx: ICx,
+  fuel: Int,
+  cond: TExpr,
+  msg: Option[TExpr],
+  src: Option[String],
+  lo: Int,
+  hi: Int,
+  run: CtRun
+) -> CtRun !io = {
+  let run1 = walk_expr(icx, fuel, cond, run)
+  let icx1 = ICx { ..icx, consts = run1.out.consts, blocks = run1.out.blocks }
+  let (cache1, r) = fold_expr(icx1, fuel, run1.cache, cond, lo, hi)
+  match r {
+    Ok(CVBool(true)) -> CtRun { ..run1, cache = cache1 }
+    Ok(CVBool(false)) ->
+      match msg {
+        None -> {
+          let detail = match src {
+            Some(s) -> "assertion failed: " ++ s
+            None -> "assertion failed"
+          }
+          let d = failure_diag(ct_failure(detail, ""), lo, hi)
+          CtRun { ..run1, out = CtOut { ..run1.out, diags = run1.out.diags ++ [d] }, cache = cache1 }
+        }
+        Some(me) -> {
+          let run2 = walk_expr(icx1, fuel, me, CtRun { ..run1, cache = cache1 })
+          let icx2 = ICx { ..icx1, consts = run2.out.consts, blocks = run2.out.blocks }
+          let (cache2, mr) = fold_expr(icx2, fuel, run2.cache, me, lo, hi)
+          match mr {
+            Ok(CVStr(text)) -> {
+              let d = failure_diag(ct_failure("assertion failed: " ++ text, ""), lo, hi)
+              CtRun { ..run2, out = CtOut { ..run2.out, diags = run2.out.diags ++ [d] }, cache = cache2 }
+            }
+            Ok(_) -> {
+              let d = failure_diag(ct_failure("assertion message did not evaluate to String", ""), lo, hi)
+              CtRun { ..run2, out = CtOut { ..run2.out, diags = run2.out.diags ++ [d] }, cache = cache2 }
+            }
+            Err(md) ->
+              CtRun { ..run2, out = CtOut { ..run2.out, diags = run2.out.diags ++ [md] }, cache = cache2 }
+          }
+        }
+      }
+    Ok(_) -> {
+      let d = failure_diag(ct_failure("assertion condition did not evaluate to Bool", ""), lo, hi)
+      CtRun { ..run1, out = CtOut { ..run1.out, diags = run1.out.diags ++ [d] }, cache = cache1 }
+    }
+    Err(d) ->
+      CtRun { ..run1, out = CtOut { ..run1.out, diags = run1.out.diags ++ [d] }, cache = cache1 }
+  }
+}
+
 ## A fold the checker inserted for a literal fails in the literal's words
 ## (literal-system-design D6): `the literal `300` cannot be a `U8`: <why>`.
 ## No marker on the node is needed to know it is one: `from_int` and
@@ -3237,6 +3294,8 @@ fn walk_stmt(icx: ICx, fuel: Int, s: TStmt, acc: CtRun) -> CtRun !io =
     TSAssign(_, _, value, _, _) -> walk_expr(icx, fuel, value, acc)
     TSExpr(e, _, _) -> walk_expr(icx, fuel, e, acc)
     TSAssert(cond, _, _, _) -> walk_expr(icx, fuel, cond, acc)
+    TSComptimeAssert(cond, msg, src, lo, hi) ->
+      eval_comptime_assert(icx, fuel, cond, msg, src, lo, hi, acc)
     TSWhile(cond, body, _, _, _) -> walk_expr(icx, fuel, body, walk_expr(icx, fuel, cond, acc))
     TSFor(_, _, from, to_opt, _, body, _, _, _) -> {
       var acc1 = walk_expr(icx, fuel, from, acc)
@@ -3468,6 +3527,10 @@ fn eval_module_in(
         run = CtRun { ..run, out = CtOut { ..run.out, diags = run.out.diags ++ [d] }, cache = cache }
       }
     }
+  }
+  for ca in tm.comptime_asserts {
+    run = eval_comptime_assert(ICx { ..base, consts = run.out.consts, blocks = run.out.blocks },
+      fuel, ca.cond, ca.msg, ca.src, ca.lo, ca.hi, run)
   }
   for f in tm.fns {
     run = walk_expr(ICx { ..base, consts = run.out.consts, blocks = run.out.blocks },
