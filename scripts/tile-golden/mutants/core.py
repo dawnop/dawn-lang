@@ -1,0 +1,568 @@
+"""Tile-golden mutation anchors for the core family."""
+
+MUTATIONS = {
+    'combiner-capture-check-dropped': (
+        ('packages/tileir/src/prog.dawn', 'entry || list.any(inputs, h => not list.contains(visible, h))', 'false && (entry || list.any(inputs, h => not list.contains(visible, h)))'),
+    ),
+    'combiner-rank-check-dropped': (
+        ('packages/tileir/src/prog.dawn', 'list.any(shapes, shape => len(shape) != 0)', 'false && list.any(shapes, shape => len(shape) != 0)'),
+    ),
+    'combiner-region-check-dropped': (
+        ('packages/tileir/src/prog.dawn', 'let reason: Option[String] = if nested {', 'let reason: Option[String] = if false && nested {'),
+    ),
+    'dynamic-extent-check-dropped': (
+        ('std/gpu.dawn', '  for u in uses {', '  for u in list.filter(uses, u => u.kind != ExtentI32) {'),
+    ),
+    'dynamic-suffix-check-dropped': (
+        ('std/gpu.dawn', '  for u in uses {', '  for u in list.filter(uses, u => u.kind != SuffixI32) {'),
+    ),
+    'dynamic-metadata-limited-to-i32': (
+        ('std/gpu.dawn', '} else { extent[j] }', '} else { if extent[j] > 2147483647 { return Err("static metadata narrowed to i32") }\n        extent[j] }'),
+    ),
+    'idx-check-dropped': (
+        ('packages/tileir/src/prog.dawn', '        if not fits_i32(value) {', '        if false {'),
+    ),
+    'geometry-check-dropped': (
+        ('packages/tileir/src/prog.dawn', '  if value < 1 || not fits_i32(value) {', '  if false {'),
+    ),
+    'pointer-check-dropped': (
+        ('packages/tileir/src/prog.dawn', '    if not fits_i32(strides[dim]) {', '    if false {'),
+    ),
+    'ceil-div-overflows': (
+        ('packages/tileir/src/prog.dawn', '(extent[dim] - 1) / tile[dim] + 1', '(extent[dim] + tile[dim] - 1) / tile[dim]'),
+    ),
+    'suffix-check-dropped': (
+        ('packages/tileir/src/prog.dawn', '  if suffix_overflows(suffix, extent) {', '  if false && suffix_overflows(suffix, extent) {'),
+    ),
+    'suffix-positive-wrap-accepted': (
+        ('packages/tileir/src/prog.dawn', '  if suffix_overflows(suffix, extent) {', '  if suffix * extent <= 0 || (false && suffix_overflows(suffix, extent)) {'),
+    ),
+    'prefix-check-dropped': (
+        ('packages/tileir/src/prog.dawn', 'let strides = capacity_strides(name, frames, ops, asking, param, extent)', 'let strides = list.map(range(0, len(extent)), j => list.fold(list.drop(extent, j + 1), 1, (a, b) => a * b))'),
+    ),
+    'row-major-check-dropped': (
+        ('packages/tileir/src/dev.dawn', 'd < 1 || acc < 1 || suffix_overflows(acc, d)', 'd < 1 || acc < 1 || (false && suffix_overflows(acc, d))'),
+    ),
+    'idx-lower-check-dropped': (
+        ('packages/tileir/src/lower.dawn', '    if not fits_i32(value) {', '    if false {'),
+    ),
+    'pointer-lower-check-dropped': (
+        ('packages/tileir/src/lower.dawn', '    if not fits_i32(strides[dim]) {', '    if false {'),
+    ),
+    'metadata-limited-to-i32': (
+        ('packages/tileir/src/lower.dawn', '  CellViewOf(dst, param, dtype, align, shape, strides, dyn_shape, dyn_strides) -> {', '  CellViewOf(dst, param, dtype, align, shape, strides, dyn_shape, dyn_strides) -> {\n    if list.any(strides, s => s > 2147483647) { panic("metadata narrowed to i32") } else { () }'),
+    ),
+    'metadata-four-bytes': (
+        ('packages/tileir/src/bytecode.dawn', 'else { put_le(b, d, 8) }', 'else { put_le(b, d, 4) }'),
+    ),
+    'e8m0-lower-no-magnitude': (
+        ('packages/tileir/src/lower.dawn', 'ConstInt(d, i32, 0x7fffffff)', 'ConstInt(d, i32, 0xffffffff)'),
+    ),
+    'e8m0-lower-rne32': (
+        ('packages/tileir/src/lower.dawn', 'if from == "f64" { "ftof_zero" } else { "ftof" }', 'if from == "f64" { "ftof" } else { "ftof" }'),
+    ),
+    'e8m0-lower-low': (
+        ('packages/tileir/src/lower.dawn', 'ConstInt(d, i32, 0x00400000)', 'ConstInt(d, i32, 0x00800000)'),
+    ),
+    'e8m0-lower-high': (
+        ('packages/tileir/src/lower.dawn', 'ConstInt(d, i32, 0x7f000000)', 'ConstInt(d, i32, 0x7e800000)'),
+    ),
+    'e8m0-lower-nan': (
+        ('packages/tileir/src/lower.dawn', 'SelectTile(d, mask, i32, nan, nan_bits, bounded)', 'SelectTile(d, mask, i32, nan, bounded, bounded)'),
+    ),
+    'read-group-axis': (
+        ('packages/tileir/src/prog.dawn', '      let source_axis = axis_number(along[j])', '      let source_axis = if axis_group(along[j]) > 1 { 0 } else { axis_number(along[j]) }'),
+    ),
+    'read-group-zero': (
+        ('packages/tileir/src/prog.dawn', 'BinaryI(d, "divi", "i32", [], ix[j], c)', 'IdxConst(d, 0)'),
+    ),
+    'read-group-div2': (
+        ('packages/tileir/src/prog.dawn', 'IdxConst(c, axis_group(along[j]))', 'IdxConst(c, 2)'),
+    ),
+    'read-group-shift': (
+        ('packages/tileir/src/prog.dawn', 'BinaryI(d, "divi", "i32", [], ix[j], c)', 'BinaryI(d, "shri", "i32", [], ix[j], c)'),
+    ),
+    'read-n-constant': (
+        ('scripts/tile-golden/kernels.dawn', '  let live_keys = idx_of(scalar(n))', '  let _runtime_keys = scalar(n)\n  let live_keys = idx_const(4)'),
+    ),
+    'read-loop-floor': (
+        ('scripts/tile-golden/kernels.dawn', '  for j in d_range(idx_const(0), read_blocks(keys, 1)) {\n    total =', '  let _effective_keys = read_blocks(keys, 1)\n  for j in d_range(idx_const(0), live_keys / idx_const(4)) {\n    total ='),
+    ),
+    'read-view-capacity': (
+        ('packages/tileir/src/prog.dawn', '        ops = ops ++ [CellViewOf(tv, param, dtype, CELL_ALIGN, shape, strides, [limit], []), PartitionViewOf(pv, dtype, tv, tile, range(0, len(tile)), pad)]', '        ops = ops ++ [CellViewOf(tv, param, dtype, CELL_ALIGN, extent, strides, [], []), PartitionViewOf(pv, dtype, tv, tile, range(0, len(tile)), pad)]'),
+    ),
+    'read-live-stride': (
+        ('packages/tileir/src/prog.dawn', '        ops = ops ++ [CellViewOf(tv, param, dtype, CELL_ALIGN, shape, strides, [limit], []), PartitionViewOf(pv, dtype, tv, tile, range(0, len(tile)), pad)]', '        let factor = next\n        let live_stride = next + 1\n        next = mint(name, next, 2)\n        ops = ops ++ [IdxConst(factor, 4), IdxMul(live_stride, limit, factor)]\n        ops = ops ++ [CellViewOf(tv, param, dtype, CELL_ALIGN, shape, [DYN_DIM, 4, 1], [limit], [live_stride]), PartitionViewOf(pv, dtype, tv, tile, range(0, len(tile)), pad)]'),
+    ),
+    'read-no-mask': (
+        ('scripts/tile-golden/kernels.dawn', '    let masked = select(valid, scores, full(tile_shape(scores), math.neg_inf))', '    let _valid = valid\n    let masked = scores'),
+    ),
+    'read-prefix-cache': (
+        ('packages/tileir/src/prog.dawn', '        aims = map.insert(map.insert(aims, tv, param), pv, param)\n        pv', '        aims = map.insert(map.insert(aims, tv, param), pv, param)\n        let cached = match map.get(cell_views, param) { Some(v) -> v, None -> pv }\n        cell_views = map.insert(cell_views, param, cached)\n        cached'),
+    ),
+    'read-drop-squeeze': (
+        ('packages/tileir/src/dev.dawn', '  let ix = t_read_index(position(p), list.map(free, idx_handle))\n  let h: Tile[D] = t_load_view(param_dtype(p), view, ix, [], wire_view(hints))\n  let (storage, squeeze) = t_cell_shape(position(p))\n  if len(squeeze) == 0 { h } else { reshape(h, projected_shape(storage, squeeze)) }', '  let ix = t_read_index(position(p), list.map(free, idx_handle))\n  let h: Tile[D] = t_load_view(param_dtype(p), view, ix, [], wire_view(hints))\n  h'),
+    ),
+    'entry6-map-unrecognized': (
+        ('playground/src/play/tilemap.dawn', 'let arity = list.find([1, 2, 3, 4, 5, 6], k => callee == "trace${k}")', 'let arity = list.find([1, 2, 3, 4, 5], k => callee == "trace${k}")'),
+    ),
+    'entry6-launch-dropped': (
+        ('std/gpu.dawn', 'launch_args(kernel, args, [pair(a), pair(b), pair(c), pair(d), pair(x), pair(y)], grid, geometry, at)', 'launch_args(kernel, args, [pair(a), pair(b), pair(c), pair(d), pair(x)], grid, geometry, at)'),
+    ),
+    'entry6-launch-duplicated': (
+        ('std/gpu.dawn', 'launch_args(kernel, args, [pair(a), pair(b), pair(c), pair(d), pair(x), pair(y)], grid, geometry, at)', 'launch_args(kernel, args, [pair(a), pair(b), pair(c), pair(d), pair(x), pair(x)], grid, geometry, at)'),
+    ),
+    'entry6-n-constant': (
+        ('scripts/tile-golden/kernels.dawn', '  let live = idx_of(scalar(n))', '  let _runtime = scalar(n)\n  let live = idx_const(8)'),
+        ('scripts/tile-golden/kernels.dawn', '  if name == "entry6_dynamic" { entry6_dynamic_check(first) }\n', '    # The dedicated structural mode still checks this recording.\n'),
+    ),
+    'entry6-view-capacity': (
+        ('scripts/tile-golden/kernels.dawn', '  let shape = [Fixed(4), Dyn(live)]', '  let _runtime = live\n  let shape = [Fixed(4), Fixed(32)]'),
+        ('scripts/tile-golden/kernels.dawn', '  if name == "entry6_dynamic" { entry6_dynamic_check(first) }\n', '    # The dedicated structural mode still checks this recording.\n'),
+    ),
+    'entry6-loop-floor': (
+        ('scripts/tile-golden/kernels.dawn', '  for j in d_range(idx_const(0), index_space_dim(vx, 1)) {', '  for j in d_range(idx_const(0), live / idx_const(8)) {'),
+        ('scripts/tile-golden/kernels.dawn', '  if name == "entry6_dynamic" { entry6_dynamic_check(first) }\n', '    # The dedicated structural mode still checks this recording.\n'),
+    ),
+    'entry6-unmarked': (
+        ('packages/tileir/src/prog.dawn', 'pub fn trace6[A, B, C, E, F, G, ^c](name: String, a: Arg[A], b: Arg[B],\n  c: Arg[C], d: Arg[E], e: Arg[F], f: Arg[G],\n  body: fn(Param[A], Param[B], Param[C], Param[E], Param[F], Param[G]) -> Unit !Dev ^{c},\n  hints: ByArch[EntryHints] = [], at: Loc = caller()) -> (TileProg, Entry6[A, B, C, E, F, G]) = {\n  let ctx0 = entry_ctx(name, at)\n  let sigs = [sig_of(a), sig_of(b), sig_of(c), sig_of(d), sig_of(e), sig_of(f)]\n  let args = entry_args(ctx0, sigs)\n  let (prog, geometry) = record_sigs(ctx0, sigs,\n    () => body(param(marker(a), 0), param(marker(b), 1), param(marker(c), 2), param(marker(d), 3),\n      param(marker(e), 4), param(marker(f), 5)), hints)\n  (prog, entry6(name, args[0], args[1], args[2], args[3], args[4], args[5], geometry))\n}\n', 'pub fn trace6[A, B, C, E, F, G, ^c](name: String, a: Arg[A], b: Arg[B],\n  c: Arg[C], d: Arg[E], e: Arg[F], f: Arg[G],\n  body: fn(Param[A], Param[B], Param[C], Param[E], Param[F], Param[G]) -> Unit !Dev ^{c},\n  hints: ByArch[EntryHints] = [], at: Loc = caller()) -> (TileProg, Entry6[A, B, C, E, F, G]) = {\n  let ctx0 = entry_ctx(name, at)\n  let sigs = [sig_of(a), sig_of(b), sig_of(c), sig_of(d), sig_of(e), sig_of(f)]\n  let args = entry_args(ctx0, sigs)\n  let prog = trace_kernel(name, list.map(sigs, kparam_of),\n    () => body(param(marker(a), 0), param(marker(b), 1), param(marker(c), 2), param(marker(d), 3),\n      param(marker(e), 4), param(marker(f), 5)), hints, at = at)\n  (prog, entry6(name, args[0], args[1], args[2], args[3], args[4], args[5], []))\n}\n'),
+    ),
+    'entry6-sixth-as-pointer': (
+        ('packages/tileir/src/prog.dawn', 'let sigs = [sig_of(a), sig_of(b), sig_of(c), sig_of(d), sig_of(e), sig_of(f)]', 'let sigs = [sig_of(a), sig_of(b), sig_of(c), sig_of(d), sig_of(e), Sig { ..sig_of(f), access = Sharing }]'),
+    ),
+    'entry6-erase-projection': (
+        ('packages/tileir/src/prog.dawn', '  let m: Marker = sig_of(a)', '  let s = sig_of(a)\n  let g = match s.g { Grid(e, t, p, along, _sq) -> Grid(e, t, p, along, [])\n    Whole -> Whole }\n  let m: Marker = Sig { ..s, g = g }'),
+    ),
+    'flash-demo-scale-constant': (
+        ('scripts/tile-golden/kernels.dawn', 'mma(tq, load_at(k, [j]).transpose(), 0.0) * scalar(scale)', 'mma(tq, load_at(k, [j]).transpose(), 0.0) * 0.255034863948822'),
+    ),
+    'flash-demo-last-kv': (
+        ('scripts/tile-golden/kernels.dawn', 'for j in d_range(idx_const(0), blocks_of(k, 1)) {', 'for j in d_range(idx_const(0), blocks_of(k, 1) - idx_const(1)) {'),
+    ),
+    'gemm-bias-after-convert': (
+        ('scripts/tile-golden/kernels.dawn', '  max(acc + load_at(bias, [idx_const(0)]), f_const(F32, f32(0.0))).to(BF16)', '  max(acc.to(BF16) + load_at(bias, [idx_const(0)]).to(BF16), f_const(F32, f32(0.0)).to(BF16))'),
+    ),
+    'gemm-relu-before-bias': (
+        ('scripts/tile-golden/kernels.dawn', '  max(acc + load_at(bias, [idx_const(0)]), f_const(F32, f32(0.0))).to(BF16)', '  (max(acc, f_const(F32, f32(0.0))) + load_at(bias, [idx_const(0)])).to(BF16)'),
+    ),
+    'fa-tail-no-mask': (
+        ('scripts/tile-golden/kernels.dawn', '    select(live, s, full(tile_shape(s), math.neg_inf))', '    select(live, s, full(tile_shape(s), math.zero))'),
+    ),
+    'fa-tail-q-roundup': (
+        ('scripts/tile-golden/kernels.dawn', '  let (p, _e) = trace5(name, In(dt, q), In(dt, kv), In(dt, kv), Out(acc_dtype, q), Scalar(acc_dtype),', '  let out = cells([bh, k_blocks(n, c.bq) * c.bq, d], [1, c.bq, d], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])\n  let (p, _e) = trace5(name, In(dt, q), In(dt, kv), In(dt, kv), Out(acc_dtype, out), Scalar(acc_dtype),'),
+    ),
+    'fa-tail-extent-short': (
+        ('scripts/tile-golden/kernels.dawn', 'i_const(tail_n))', 'i_const(tail_n - 1))'),
+    ),
+    'mm-tail-k-floor': (
+        ('scripts/tile-golden/kernels.dawn', 'fn k_blocks(k: Int, tk: Int) -> Int = (k + tk - 1) / tk', 'fn k_blocks(k: Int, tk: Int) -> Int = k / tk'),
+    ),
+    'mm-tail-no-pad': (
+        ('scripts/tile-golden/kernels.dawn', '    let (p, _e) = trace3("matmul_f16",\n      In(dt, cells([shape.m, shape.k], [c.tm, c.tk], along = [Axis(0), Free])),\n      In(dt, cells([shape.k, shape.n], [c.tk, c.tn], along = [Free, Axis(1)])),', '    let (p, _e) = trace3("matmul_f16",\n      In(dt, cells([shape.m, shape.k], [c.tm, c.tk], pad = NoPadding, along = [Axis(0), Free])),\n      In(dt, cells([shape.k, shape.n], [c.tk, c.tn], pad = NoPadding, along = [Free, Axis(1)])),'),
+    ),
+    'mm-tail-out-roundup': (
+        ('scripts/tile-golden/kernels.dawn', '      Out(dt, cells([shape.m, shape.n], [c.tm, c.tn])), mm_f16_kernel(c, shape), hints = hints)', '      Out(dt, cells([(shape.m + c.tm - 1) / c.tm * c.tm, (shape.n + c.tn - 1) / c.tn * c.tn], [c.tm, c.tn])), mm_f16_kernel(c, shape), hints = hints)'),
+    ),
+    'gemm-tail-no-pad': (
+        ('scripts/tile-golden/kernels.dawn', '  let (p, _e) = trace4(name,\n    In(dt, cells([shape.m, shape.k], [c.tm, c.tk], along = [Axis(0), Free])),\n    In(dt, cells([shape.k, shape.n], [c.tk, c.tn], along = [Free, Axis(1)])),\n    extra,', '  let (p, _e) = trace4(name,\n    In(dt, cells([shape.m, shape.k], [c.tm, c.tk], pad = NoPadding, along = [Axis(0), Free])),\n    In(dt, cells([shape.k, shape.n], [c.tk, c.tn], pad = NoPadding, along = [Free, Axis(1)])),\n    extra,'),
+    ),
+    'gemm-tail-out-roundup': (
+        ('scripts/tile-golden/kernels.dawn', '    Out(out, cells([shape.m, shape.n], [c.tm, c.tn])),\n    (a, b, x, o) =>', '    Out(out, cells([(shape.m + c.tm - 1) / c.tm * c.tm, (shape.n + c.tn - 1) / c.tn * c.tn], [c.tm, c.tn])),\n    (a, b, x, o) =>'),
+    ),
+    'gemm-tail-bias-extent-short': (
+        ('scripts/tile-golden/kernels.dawn', 'fn gemm_bias_arg(shape: MmShape, tn: Int) -> Arg[F32] = In(F32, cells([1, shape.n], [1, tn], along = [Free, Axis(1)]))', 'fn gemm_bias_arg(shape: MmShape, tn: Int) -> Arg[F32] = In(F32, cells([1, shape.n - 1], [1, tn], along = [Free, Axis(1)]))'),
+    ),
+    'gemm-scale-dropped': (
+        ('scripts/tile-golden/kernels.dawn', 'fn gemm_scale(acc: Tile[F32], alpha: Param[F32]) -> Tile[F32] !Dev = acc * scalar(alpha)', 'fn gemm_scale(acc: Tile[F32], alpha: Param[F32]) -> Tile[F32] !Dev = acc'),
+    ),
+    'flash-demo-no-rescale': (
+        ('scripts/tile-golden/kernels.dawn', '    l = l * alpha + reduce_sum(p, keepdims = true)\n    acc = mma(p.to(dt), load_at(v, [j]), acc * alpha)', '    l = l + reduce_sum(p, keepdims = true)\n    acc = mma(p.to(dt), load_at(v, [j]), acc)'),
+    ),
+    'flash-output-f64': (
+        ('scripts/tile-golden/kernels.dawn', 'fn flash_attn[D: FloatDtype, A: FloatDtype + ScalarDtype](q: Param[D], k: Param[D], v: Param[D], o: Param[A], scale: Param[A], dt: Dtype[D], math: FaNumerics[A], tail_n: Int = 0) -> Unit !Dev = {\n', 'fn a2_legacy(q: Param[BF16], k: Param[BF16], v: Param[BF16], o: Param[Float], scale: Param[F32]) -> Unit !Dev = {\n  let tq = load_cell(q)\n  let rows = tile_shape(tq)[0]\n  var m: Tile[F32] = full([rows, 1], f32(-INFINITY))\n  var l: Tile[F32] = full([rows, 1], 0.0)\n  var acc: Tile[F32] = full([rows, tile_shape(tq)[1]], 0.0)\n  for j in d_range(idx_const(0), blocks_of(k, 1)) {\n    let s: Tile[F32] = mma(tq, load_at(k, [j]).transpose(), 0.0) * scalar(scale)\n    let m_new = max(m, reduce_max(s, keepdims = true))\n    let p = exp2(s - m_new, ftz = true)\n    let alpha = exp2(m - m_new, ftz = true)\n    l = l * alpha + reduce_sum(p, keepdims = true)\n    acc = mma(p.to(BF16), load_at(v, [j]), acc * alpha)\n    m = m_new\n  }\n  store_cell(o, div(acc, l, approx = true, ftz = true).to(F64))\n}\n\nfn a2_record(arch: Arch, d: Int, n: Int, bh: Int, plan: FaPlan) -> TileProg = {\n  let c = plan.tiles\n  recording_policy(arch, c.bq, plan.hints)\n  let q = cells([bh, n, d], [1, c.bq, d], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])\n  let kv = cells([bh, n, d], [1, c.bk, d], along = [Axis(2), Free, Axis(1)], squeeze = [0])\n  let (p, _e) = trace5("flash_attn_bf16", In(BF16, q), In(BF16, kv), In(BF16, kv), Out(F64, q), Scalar(F32),\n    a2_legacy, hints = plan.hints)\n  p\n}\n\nfn flash_attn[D: FloatDtype, A: FloatDtype + ScalarDtype](q: Param[D], k: Param[D], v: Param[D], o: Param[A], scale: Param[A], dt: Dtype[D], math: FaNumerics[A], tail_n: Int = 0) -> Unit !Dev = {\n'),
+        ('scripts/tile-golden/kernels.dawn', '    fa_record_typed("flash_attn_bf16", arch, BF16, F32, fa_bf16_math(), c, d, n, bh, at = at)', '    a2_record(arch, d, n, bh, c)'),
+        ('scripts/tile-golden/kernels.dawn', '  "flash_attn_bf16" -> {\n    let (p, _e) = trace5("flash_attn_bf16",\n      In(BF16, cells([1, ATT_M, ATT_D], [1, 64, ATT_D], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])),\n      In(BF16, cells([1, ATT_N, ATT_D], [1, 64, ATT_D], along = [Axis(2), Free, Axis(1)], squeeze = [0])),\n      In(BF16, cells([1, ATT_N, ATT_D], [1, 64, ATT_D], along = [Axis(2), Free, Axis(1)], squeeze = [0])),\n      Out(F32, cells([1, ATT_M, ATT_D], [1, 64, ATT_D], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])), Scalar(F32), fa_kernel(BF16, fa_bf16_math()))\n    p\n  }\n', '  "flash_attn_bf16" -> a2_record(Generic, ATT_D, ATT_N, 1, fa_plan(BF16, Generic, ATT_D))\n'),
+    ),
+    'flash-output-one-f64': (
+        ('scripts/tile-golden/kernels.dawn', 'fn flash_attn[D: FloatDtype, A: FloatDtype + ScalarDtype](q: Param[D], k: Param[D], v: Param[D], o: Param[A], scale: Param[A], dt: Dtype[D], math: FaNumerics[A], tail_n: Int = 0) -> Unit !Dev = {\n', 'fn a2_legacy(q: Param[BF16], k: Param[BF16], v: Param[BF16], o: Param[Float], scale: Param[F32]) -> Unit !Dev = {\n  let tq = load_cell(q)\n  let rows = tile_shape(tq)[0]\n  var m: Tile[F32] = full([rows, 1], f32(-INFINITY))\n  var l: Tile[F32] = full([rows, 1], 0.0)\n  var acc: Tile[F32] = full([rows, tile_shape(tq)[1]], 0.0)\n  for j in d_range(idx_const(0), blocks_of(k, 1)) {\n    let s: Tile[F32] = mma(tq, load_at(k, [j]).transpose(), 0.0) * scalar(scale)\n    let m_new = max(m, reduce_max(s, keepdims = true))\n    let p = exp2(s - m_new, ftz = true)\n    let alpha = exp2(m - m_new, ftz = true)\n    l = l * alpha + reduce_sum(p, keepdims = true)\n    acc = mma(p.to(BF16), load_at(v, [j]), acc * alpha)\n    m = m_new\n  }\n  store_cell(o, div(acc, l, approx = true, ftz = true).to(F64))\n}\n\nfn a2_record(arch: Arch, d: Int, n: Int, bh: Int, plan: FaPlan) -> TileProg = {\n  let c = plan.tiles\n  recording_policy(arch, c.bq, plan.hints)\n  let q = cells([bh, n, d], [1, c.bq, d], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])\n  let kv = cells([bh, n, d], [1, c.bk, d], along = [Axis(2), Free, Axis(1)], squeeze = [0])\n  let (p, _e) = trace5("flash_attn_bf16", In(BF16, q), In(BF16, kv), In(BF16, kv), Out(F64, q), Scalar(F32),\n    a2_legacy, hints = plan.hints)\n  p\n}\n\nfn flash_attn[D: FloatDtype, A: FloatDtype + ScalarDtype](q: Param[D], k: Param[D], v: Param[D], o: Param[A], scale: Param[A], dt: Dtype[D], math: FaNumerics[A], tail_n: Int = 0) -> Unit !Dev = {\n'),
+        ('scripts/tile-golden/kernels.dawn', '  "flash_bf16_sm90_d128" -> fa_named("flash_bf16_sm90_d128", Sm90, 128)', '  "flash_bf16_sm90_d128" -> TileProg { ..a2_record(Sm90, 128, 256, 1, fa_plan(BF16, Sm90, 128)), name = "flash_bf16_sm90_d128" }'),
+    ),
+    'flash-output-bf16': (
+        ('scripts/tile-golden/kernels.dawn', 'FloatDtype, wire_entry,', 'FloatDtype, float_dtype, wire_entry,'),
+        ('scripts/tile-golden/kernels.dawn', 'div(x, y, approx = true, ftz = math.div_ftz)', 'div(x, y, approx = true, ftz = math.div_ftz).to(BF16).to(float_dtype())'),
+    ),
+    'flash-exp-swapped': (
+        ('scripts/tile-golden/kernels.dawn', '  if math.base2 { exp2(x, ftz = math.exp_ftz) } else { exp(x) }', '  if not math.base2 { exp2(x, ftz = math.exp_ftz) } else { exp(x) }'),
+    ),
+    'flash-exp-ftz-dropped': (
+        ('scripts/tile-golden/kernels.dawn', '    let p = fa_exp(math, scores - m_new)', '    let p = if math.base2 { exp2(scores - m_new, ftz = false) } else { exp(scores - m_new) }'),
+    ),
+    'flash-div-exact': (
+        ('scripts/tile-golden/kernels.dawn', 'div(x, y, approx = true, ftz = math.div_ftz)', 'div(x, y, approx = false, ftz = false)'),
+    ),
+    'flash-div-ftz-dropped': (
+        ('scripts/tile-golden/kernels.dawn', 'div(x, y, approx = true, ftz = math.div_ftz)', 'div(x, y, approx = true, ftz = false)'),
+    ),
+    'flash-l-rounded': (
+        ('scripts/tile-golden/kernels.dawn', 'FloatDtype, wire_entry,', 'FloatDtype, float_dtype, wire_entry,'),
+        ('scripts/tile-golden/kernels.dawn', 'l = l * alpha + reduce_sum(p, keepdims = true)', 'l = l * alpha + reduce_sum(p.to(dt).to(float_dtype()), keepdims = true)'),
+    ),
+    'flash-p-unrounded': (
+        ('scripts/tile-golden/kernels.dawn', 'FloatDtype, wire_entry,', 'FloatDtype, float_dtype, wire_entry,'),
+        ('scripts/tile-golden/kernels.dawn', '    acc = mma(p.to(dt), load_at(v, [j]), acc * alpha)', '    acc = mma(p, load_at(v, [j]).to(float_dtype()), acc * alpha)'),
+    ),
+    'staged-token-unmerged': (
+        ('packages/tileir/src/prog.dawn', '            tok = if ordered { base + data_count } else { entry_tok }', '            tok = entry_tok'),
+    ),
+    'staged-token-join': (
+        ('packages/tileir/src/prog.dawn', '            ops = outer ++ [If(all_results, cond, true_body, false_body)]', '            ops = outer ++ [If(results, cond, on_true, ops ++ [Yield(yields)])]\n            if ordered { ops = ops ++ [JoinToks(base + data_count, [then_tok, tok])] }'),
+    ),
+    'staged-fork-accepted': (
+        ('packages/tileir/src/prog.dawn', '  If(_results, _cond, on_true, on_false) -> writes_in(defs, on_true) ++ writes_in(defs, on_false)', '  If(_results, _cond, _on_true, _on_false) -> []'),
+    ),
+    'staged-write-leaks': (
+        ('scripts/tile-golden/kernels.dawn', '  if staged_choice(a) { store(o, base, load_cell(a) + 11.0) }', '  store(o, base, load_cell(a) + 11.0)\n  if staged_choice(a) { store(o, base, load_cell(a) + 11.0) }'),
+    ),
+    'staged-rank-accepted': (
+        ('packages/tileir/src/prog.dawn', '        check_rank0(name, frames, ops, held, writer(marks, calls, "if"), "condition", cond, "i1")', '        ()'),
+    ),
+    'staged-dtype-accepted': (
+        ('packages/tileir/src/prog.dawn', '            check_same_rows(name, frames, ops, held, writer(marks, calls, "if"), "yield", then_yields(on_true), yields)', '            ()'),
+    ),
+    'staged-one-arm-accepted': (
+        ('packages/tileir/src/dev.dawn', '  t_result_reset(rs)', '  ()'),
+    ),
+    'staged-eager-arm': (
+        ('packages/tileir/src/dev.dawn', '  let before = carry_gets(cs)\n  t_if_begin(c)', '  let before = carry_gets(cs)\n  on_true()\n  t_if_begin(c)'),
+    ),
+    'staged-invariance': (
+        ('scripts/tile-golden/kernels.dawn', '  if idx_eq(b, idx_const(0)) { () } else { answer = hi.get() - lo.get() }', '  if idx_eq(b, idx_const(1)) { () } else { answer = hi.get() - lo.get() }'),
+    ),
+    'shift-count-unmasked': (
+        ('packages/tileir/src/dev.dawn', '  let count = t_binaryi("andi", dt, shape_of(y), y, limit)', '  let count = y'),
+    ),
+    'shift-witness-mismatch': (
+        ('packages/tileir/src/dev.dawn', '  let dt = dtype_name(d)\n  let mask = match dt', '  let dt = if dtype_name(d) == "i32" { "i16" } else { dtype_name(d) }\n  let mask = match dt'),
+    ),
+    'mask-and-as-andi': (
+        ('packages/tileir/src/dev.dawn', 'dt == "i1" && (op == "andi" || op == "ori")', 'dt == "i1" && op == "ori"'),
+    ),
+    'bits-witness-mismatch': (
+        ('packages/tileir/src/dev.dawn', 'let dt = dtype_name(d)\n  let x: Int = a\n  let y: Int = b', 'let dt = if dtype_name(d) == "i32" { "i16" } else { dtype_name(d) }\n  let x: Int = a\n  let y: Int = b'),
+    ),
+    'drop-store-token': (
+        ('packages/tileir/src/render.dawn', ' token=${name(tok_in)}${hints_attr(hints)} : ${ty(ptr_ty)}, ${ty(val_ty)}${opt_ty(mask, mask_ty)} -> token', '${hints_attr(hints)} : ${ty(ptr_ty)}, ${ty(val_ty)}${opt_ty(mask, mask_ty)} -> token'),
+    ),
+    'load-dtype-f64': (
+        ('packages/tileir/src/dev.dawn', 't_load(position(p), param_dtype(p), i, shape, strides_or_row_major(shape, strides, at),', 't_load(position(p), "f64", i, shape, strides_or_row_major(shape, strides, at),'),
+    ),
+    'make-token-as-iota': (
+        ('packages/tileir/src/bytecode.dawn', 'const OP_MAKE_TOKEN: Int = 0x44', 'const OP_MAKE_TOKEN: Int = 0x3A'),
+    ),
+    'store-token-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit_opt_ref(emit_ref(emit_ref(w1, ptrs), value), mask), tok_in)', 'emit_opt_ref(emit_ref(emit_ref(w1, ptrs), value), mask)'),
+    ),
+    'f64-tag-as-i64': (
+        ('packages/tileir/src/bytecode.dawn', '  "f64" -> 9', '  "f64" -> 4'),
+    ),
+    'loop-token-not-carried': (
+        ('packages/tileir/src/prog.dawn', '            tok = if drop { last(inits) } else { last(results) }\n', '            ()\n'),
+    ),
+    'region-stack-pop': (
+        ('packages/tileir/src/prog.dawn', 'let (outer, inner) = (saved, ops)', 'let (outer, inner) = (ops, saved)'),
+    ),
+    'for-results-not-rolled-back': (
+        ('packages/tileir/src/bytecode.dawn', 'fn roll_back(before: W, after: W) -> W = W { ..after, index = before.index, nvals = before.nvals }', 'fn roll_back(before: W, after: W) -> W = after'),
+    ),
+    'addf-no-rounding': (
+        ('packages/tileir/src/render.dawn', '  "addf" | "subf" | "mulf" | "divf" | "addf_ftz" | "mulf_ftz" -> " rounding<nearest_even>"', '  "addf" | "subf" | "mulf" | "divf" | "addf_ftz" | "mulf_ftz" -> ""'),
+    ),
+    'bf16-tag-as-i16': (
+        ('packages/tileir/src/bytecode.dawn', '  "bf16" -> 6', '  "bf16" -> 2'),
+    ),
+    'load-pad-flag-as-token': (
+        ('packages/tileir/src/bytecode.dawn', 'const LOAD_FLAG_PAD: Int = 8', 'const LOAD_FLAG_PAD: Int = 16'),
+    ),
+    'ftoi-rounds-instead-of-truncates': (
+        ('packages/tileir/src/bytecode.dawn', '  "ftoi" -> [SIGNED, ROUND_INT_TO_ZERO]', '  "ftoi" -> [SIGNED, ROUND_NEAREST_EVEN]'),
+    ),
+    'scan-result-drops-the-dim': (
+        ('packages/tileir/src/bytecode.dawn', '    let w1 = emit(emit(w0, OP_SCAN), len(tys))\n    let w2 = list.fold(tys, w1, (w, t) => {', '    let w1 = emit(emit(w0, OP_SCAN), len(tys))\n    let w2 = list.fold(list.map(tys, rank0_of), w1, (w, t) => {'),
+    ),
+    'atomic-rmw-claims-weak-ordering': (
+        ('packages/tileir/src/bytecode.dawn', '  _ -> (mode, ORDER_RELAXED, SCOPE_DEVICE)', '  _ -> (mode, ORDER_WEAK, SCOPE_DEVICE)'),
+    ),
+    'atomic-cas-writes-an-rmw-mode': (
+        ('packages/tileir/src/bytecode.dawn', '    let w3 = emit(emit(emit(emit(w2, tok), flags), ORDER_RELAXED), SCOPE_DEVICE)\n    emit_ref(emit_opt_ref(emit_ref(emit_ref(emit_ref(w3, ptrs), cmp), val), mask), tok_in)', '    let w3 = emit(emit(emit(emit(emit(w2, tok), flags), ORDER_RELAXED), SCOPE_DEVICE), rmw_mode_value("add"))\n    emit_ref(emit_opt_ref(emit_ref(emit_ref(emit_ref(w3, ptrs), cmp), val), mask), tok_in)'),
+    ),
+    'trig-extra-flags': (
+        ('packages/tileir/src/bytecode.dawn', '    "sin", "cos", "tan", "sinh", "cosh", "atan2", "remf"]))', '    "cos", "tan", "sinh", "cosh", "atan2", "remf"]))'),
+    ),
+    'join-tokens-operand-count-wrong': (
+        ('packages/tileir/src/bytecode.dawn', 'let w1 = emit(emit_op_counted(w0, OP_JOIN_TOKENS, Token), len(toks))', 'let w1 = emit(emit_op_counted(w0, OP_JOIN_TOKENS, Token), len(toks) + 1)'),
+    ),
+    'cat-dim-swapped': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit_ref(emit(emit_op(w0, OP_CAT, to), dim), lhs), rhs)', 'emit_ref(emit_ref(emit(emit_op(w0, OP_CAT, to), 1 - dim), lhs), rhs)'),
+    ),
+    'int-to-ptr-as-ptr-to-int': (
+        ('packages/tileir/src/bytecode.dawn', 'IntToPtrTile(_dst, src, _from, to) -> emit_ref(emit_op(w0, OP_INT_TO_PTR, to), src)', 'IntToPtrTile(_dst, src, _from, to) -> emit_ref(emit_op(w0, OP_PTR_TO_INT, to), src)'),
+    ),
+    'ptr-to-int-as-int-to-ptr': (
+        ('packages/tileir/src/bytecode.dawn', 'PtrToIntTile(_dst, src, _from, to) -> emit_ref(emit_op(w0, OP_PTR_TO_INT, to), src)', 'PtrToIntTile(_dst, src, _from, to) -> emit_ref(emit_op(w0, OP_INT_TO_PTR, to), src)'),
+    ),
+    'ptr-to-ptr-as-bitcast': (
+        ('packages/tileir/src/bytecode.dawn', 'PtrToPtrTile(_dst, src, _from, to) -> emit_ref(emit_op(w0, OP_PTR_TO_PTR, to), src)', 'PtrToPtrTile(_dst, src, _from, to) -> emit_ref(emit_op(w0, OP_BITCAST, to), src)'),
+    ),
+    'i16-tag-as-bf16': (
+        ('packages/tileir/src/bytecode.dawn', '  "i16" -> 2\n', '  "i16" -> 6\n'),
+    ),
+    'i64-payload-four-bytes': (
+        ('packages/tileir/src/bytecode.dawn', '  "i64" -> bytes.freeze(put_le(bytes.buf(), value, 8))', '  "i64" -> bytes.freeze(put_le(bytes.buf(), value, 4))'),
+    ),
+    'i32-tag-as-f32': (
+        ('packages/tileir/src/bytecode.dawn', '  "i32" -> 3', '  "i32" -> 7'),
+    ),
+    'i32-payload-two-bytes': (
+        ('packages/tileir/src/bytecode.dawn', '  "i32" -> bytes.freeze(put_le(bytes.buf(), value, 4))', '  "i32" -> bytes.freeze(put_le(bytes.buf(), value, 2))'),
+    ),
+    'f32-tag-as-tf32': (
+        ('packages/tileir/src/bytecode.dawn', '  "f32" -> 7', '  "f32" -> 8'),
+    ),
+    'f32-payload-two-bytes': (
+        ('packages/tileir/src/bytecode.dawn', '  "f32" -> bytes.freeze(put_le(bytes.buf(), ieee_bits(narrow.round_f32(value), 24, -126, 127), 4))', '  "f32" -> bytes.freeze(put_le(bytes.buf(), ieee_bits(narrow.round_f32(value), 24, -126, 127), 2))'),
+    ),
+    'f16-tag-as-i16': (
+        ('packages/tileir/src/bytecode.dawn', '  "f16" -> 5', '  "f16" -> 2'),
+    ),
+    'f16-payload-one-byte': (
+        ('packages/tileir/src/bytecode.dawn', '  "f16" -> bytes.freeze(put_le(bytes.buf(), narrow.f16_bits(narrow.round_f16(value)), 2))', '  "f16" -> bytes.freeze(put_le(bytes.buf(), narrow.f16_bits(narrow.round_f16(value)), 1))'),
+    ),
+    'i1-tag-as-i8': (
+        ('packages/tileir/src/bytecode.dawn', '  "i1" -> 0', '  "i1" -> 1'),
+    ),
+    'i1-payload-three-bytes': (
+        ('packages/tileir/src/bytecode.dawn', 'bytes.freeze(list.fold(range(0, (n + 7) / 8), bytes.buf(), (b, _k) => bytes.put(b, byte)))', 'bytes.freeze(list.fold(range(0, 3), bytes.buf(), (b, _k) => bytes.put(b, byte)))'),
+    ),
+    'e4m3-tag-as-i8': (
+        ('packages/tileir/src/bytecode.dawn', '  "f8E4M3FN" -> 10\n', '  "f8E4M3FN" -> 1\n'),
+    ),
+    'e8m0-rounding-as-nearest-even': (
+        ('packages/tileir/src/bytecode.dawn', '  if to == "f8E8M0FNU" { ROUND_ZERO } else { ROUND_NEAREST_EVEN }', '  ROUND_NEAREST_EVEN'),
+    ),
+    'e8m0-tag-as-f8e5m2': (
+        ('packages/tileir/src/bytecode.dawn', '  "f8E8M0FNU" -> 18\n', '  "f8E8M0FNU" -> 11\n'),
+    ),
+    'loop-carried-not-rolled-back': (
+        ('packages/tileir/src/bytecode.dawn', '    roll_back(w_block, w_body)', '    w_body'),
+    ),
+    'break-values-missing': (
+        ('packages/tileir/src/bytecode.dawn', '  BreakVals(values, _tys) -> list.fold(values, emit(emit(emit(w0, OP_BREAK), 0), len(values)), emit_ref)', '  BreakVals(_values, _tys) -> emit(emit(emit(w0, OP_BREAK), 0), 0)'),
+    ),
+    'overflow-attr-not-written': (
+        ('packages/tileir/src/bytecode.dawn', '  "addi_nsw" -> [OVERFLOW_NSW]\n  "subi_nuw" -> [OVERFLOW_NUW]\n  "muli_nw" -> [OVERFLOW_NW]', '  "addi_nsw" -> []\n  "subi_nuw" -> []\n  "muli_nw" -> []'),
+    ),
+    'atomic-memory-attrs-swapped': (
+        ('packages/tileir/src/bytecode.dawn', '  "add_acquire_tl_blk" -> ("add", ORDER_ACQUIRE, SCOPE_TL_BLK)\n  "add_release_sys" -> ("add", ORDER_RELEASE, SCOPE_SYS)\n  "add_acq_rel_device" -> ("add", ORDER_ACQ_REL, SCOPE_DEVICE)', '  "add_acquire_tl_blk" -> ("add", SCOPE_TL_BLK, ORDER_ACQUIRE)\n  "add_release_sys" -> ("add", SCOPE_SYS, ORDER_RELEASE)\n  "add_acq_rel_device" -> ("add", SCOPE_DEVICE, ORDER_ACQ_REL)'),
+    ),
+    'rmw-addf-as-add': (
+        ('packages/tileir/src/bytecode.dawn', '  "addf" -> 4', '  "addf" -> 3'),
+    ),
+    'assert-message-tagged': (
+        ('packages/tileir/src/bytecode.dawn', '    emit_ref(emit(emit(w1, OP_ASSERT), si), cond)', '    emit_ref(emit(emit(emit(w1, OP_ASSERT), 5), si), cond)'),
+    ),
+    'print-tko-token-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', '    emit_ref(list.fold(args, emit(emit(w2, si), len(args)), emit_ref), tok_in)', '    list.fold(args, emit(emit(w2, si), len(args)), emit_ref)'),
+    ),
+    'assume-divby-tag-as-same-elements': (
+        ('packages/tileir/src/bytecode.dawn', 'const ATTR_DIV_BY: Int = 8', 'const ATTR_DIV_BY: Int = 9'),
+    ),
+    'assume-same-elements-payload-four-bytes': (
+        ('packages/tileir/src/bytecode.dawn', '  W { ..w, body = list.fold(xs, put_varint(w.body, len(xs)), (b, x) => put_le(b, x, 8)) }', '  W { ..w, body = list.fold(xs, put_varint(w.body, len(xs)), (b, x) => put_le(b, x, 4)) }'),
+    ),
+    'assume-bounded-bounds-swapped': (
+        ('packages/tileir/src/bytecode.dawn', '    emit_opt_signed(emit_opt_signed(w1, lb), ub)', '    emit_opt_signed(emit_opt_signed(w1, ub), lb)'),
+    ),
+    'global-record-alignment-dropped': (
+        ('packages/tileir/src/bytecode.dawn', '    let b4 = put_varint(put_varint(put_varint(put_varint(b, si), ti), ci), g.align)', '    let b4 = put_varint(put_varint(put_varint(b, si), ti), ci)'),
+    ),
+    'global-visibility-omitted-at-13-3': (
+        ('packages/tileir/src/bytecode.dawn', '      put_varint(put_varint(b4, if g.is_private { VIS_PRIVATE } else { VIS_PUBLIC }), if g.constant { 1 } else { 0 })', '      b4'),
+    ),
+    'get-global-symbol-not-written': (
+        ('packages/tileir/src/bytecode.dawn', '    let (w2, si) = str_of(w1, sym)\n    emit(w2, si)', '    let (w2, _si) = str_of(w1, sym)\n    w2'),
+    ),
+    'visibility-private-written-as-public': (
+        ('packages/tileir/src/bytecode.dawn', 'put_varint(put_varint(b4, if g.is_private { VIS_PRIVATE } else { VIS_PUBLIC }), if g.constant { 1 } else { 0 })', 'put_varint(put_varint(b4, VIS_PUBLIC), if g.constant { 1 } else { 0 })'),
+    ),
+    'constant-flag-as-mutable': (
+        ('packages/tileir/src/bytecode.dawn', 'put_varint(put_varint(b4, if g.is_private { VIS_PRIVATE } else { VIS_PUBLIC }), if g.constant { 1 } else { 0 })', 'put_varint(put_varint(b4, if g.is_private { VIS_PRIVATE } else { VIS_PUBLIC }), 0)'),
+    ),
+    'hint-dictionary-count-wrong': (
+        ('packages/tileir/src/bytecode.dawn', 'ATTR_DICTIONARY), len(under))', 'ATTR_DICTIONARY), len(under) + 1)'),
+    ),
+    'hint-tag-as-dictionary': (
+        ('packages/tileir/src/bytecode.dawn', 'const ATTR_OPTIMIZATION_HINTS: Int = 11', 'const ATTR_OPTIMIZATION_HINTS: Int = 10'),
+    ),
+    'hint-flag-bit-misplaced': (
+        ('packages/tileir/src/bytecode.dawn', 'const LOAD_FLAG_HINTS: Int = 2', 'const LOAD_FLAG_HINTS: Int = 1'),
+    ),
+    'hint-entry-flag-dropped': (
+        ('packages/tileir/src/bytecode.dawn', 'const FLAG_HAS_HINTS: Int = 0x04', 'const FLAG_HAS_HINTS: Int = 0x00'),
+    ),
+    'hint-view-flag-bit-misplaced': (
+        ('packages/tileir/src/bytecode.dawn', 'const VIEW_FLAG_HINTS: Int = 2', 'const VIEW_FLAG_HINTS: Int = 1'),
+    ),
+    'hint-view-after-inbounds': (
+        ('packages/tileir/src/bytecode.dawn', '    let w4 = emit(emit_ref(inbounds(emit_hints(w3, hints), flags), view), len(indices))', '    let w4 = emit(emit_ref(emit_hints(inbounds(w3, flags), hints), view), len(indices))'),
+    ),
+    'hint-view-store-flag-dropped': (
+        ('packages/tileir/src/bytecode.dawn', 'OP_STORE_VIEW_TKO), 1), tk), hints_flag(hints, VIEW_FLAG_HINTS) | VIEW_FLAG_TOKEN)', 'OP_STORE_VIEW_TKO), 1), tk), VIEW_FLAG_TOKEN)'),
+    ),
+    'exp-rounding-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', '  } else if op == "exp" && exp_has_rounding() {\n    Some(ROUND_FULL)', '  } else if op == "exp" && false {\n    Some(ROUND_FULL)'),
+    ),
+    'mmaf-flags-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', '    let w2 = if mmaf_has_flags() { emit(w1, MMAF_FLAG_FAST_ACC_UNSET) } else { w1 }', '    let w2 = w1'),
+    ),
+    'header-minor-still-2': (
+        ('packages/tileir/src/bytecode.dawn', 'bytes.put(bytes.put(magic(), BYTECODE_MAJOR), BYTECODE_MINOR)', 'bytes.put(bytes.put(magic(), BYTECODE_MAJOR), 2)'),
+    ),
+    'alloca-flags-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', '    let w1 = emit(emit_op(w0, OP_ALLOCA, t), if shared { ALLOCA_FLAG_GLOBAL } else { 0 })', '    let w1 = emit_op(w0, OP_ALLOCA, t)'),
+    ),
+    'alloca-alignment-as-num-elem': (
+        ('packages/tileir/src/bytecode.dawn', '    emit(emit(w1, num_elem), align)', '    emit(emit(w1, num_elem), num_elem)'),
+    ),
+    'mmaf-scaled-scale-operand-missing': (
+        ('packages/tileir/src/bytecode.dawn', '    emit_ref(emit_ref(emit_ref(emit_ref(emit_ref(w1, lhs), rhs), acc), lhs_scale), rhs_scale)', '    emit_ref(emit_ref(emit_ref(emit_ref(w1, lhs), rhs), acc), lhs_scale)'),
+    ),
+    'mmaf-scaled-writes-a-flags-word': (
+        ('packages/tileir/src/bytecode.dawn', '    let w1 = emit_op(w0, OP_MMAF_SCALED, t)', '    let w1 = emit(emit_op(w0, OP_MMAF_SCALED, t), 0)'),
+    ),
+    'i4-tag-as-i8': (
+        ('packages/tileir/src/bytecode.dawn', '  "i4" -> 22', '  "i4" -> 1'),
+    ),
+    'e2m1-tag-as-i4': (
+        ('packages/tileir/src/bytecode.dawn', '  "f4E2M1FN" -> 19', '  "f4E2M1FN" -> 22'),
+    ),
+    'unpack-as-pack': (
+        ('packages/tileir/src/bytecode.dawn', 'const OP_UNPACK: Int = 0x70', 'const OP_UNPACK: Int = 0x6F'),
+    ),
+    'pack-result-shape-unhalved': (
+        ('packages/tileir/src/prog.dawn', '  [bits / dtype_bits(to)]', '  [lanes_of(shape)]'),
+    ),
+    'tensor-view-tag-as-ptr': (
+        ('packages/tileir/src/bytecode.dawn', 'bytes.put(bytes.buf(), TAG_TENSOR_VIEW)), ei)', 'bytes.put(bytes.buf(), TAG_PTR)), ei)'),
+    ),
+    'partition-view-padding-inline-flag-at-13-3': (
+        ('packages/tileir/src/bytecode.dawn', 'fn partition_view_has_bitfield() -> Bool = at_least(13, 3)', 'fn partition_view_has_bitfield() -> Bool = false'),
+    ),
+    'padding-nan-on-integer-elements': (
+        ('packages/tileir/src/bytecode.dawn', '  PadZero -> Some(PAD_ZERO)', '  PadZero -> Some(PAD_NAN)'),
+    ),
+    'dynamic-dim-written-static': (
+        ('packages/tileir/src/bytecode.dawn', 'if d == DYN_DIM { bytes.put(put_le(b, 0, 7), 0x80) } else { put_le(b, d, 8) }', 'if d == DYN_DIM { put_le(b, 4096, 8) } else { put_le(b, d, 8) }'),
+    ),
+    'tensor-shape-as-index-space-shape': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_shape_query(w0, OP_GET_TENSOR_SHAPE, len(dsts), res_ty, src)', 'emit_shape_query(w0, OP_GET_INDEX_SPACE_SHAPE, len(dsts), res_ty, src)'),
+    ),
+    'index-space-shape-as-tensor-shape': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_shape_query(w0, OP_GET_INDEX_SPACE_SHAPE, len(dsts), res_ty, src)', 'emit_shape_query(w0, OP_GET_TENSOR_SHAPE, len(dsts), res_ty, src)'),
+    ),
+    'make-strided-view-as-partition-view': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit_op(w0, OP_MAKE_STRIDED_VIEW, t), src)', 'emit_ref(emit_op(w0, OP_MAKE_PARTITION_VIEW, t), src)'),
+    ),
+    'make-gather-view-as-strided-view': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit_op(w0, OP_MAKE_GATHER_SCATTER_VIEW, t), src)', 'emit_ref(emit_op(w0, OP_MAKE_STRIDED_VIEW, t), src)'),
+    ),
+    'gather-sparse-dim-and-tensor-view-swapped': (
+        ('packages/tileir/src/bytecode.dawn', 'let b2 = put_varint(put_varint(b1, tvi), sparse_dim)', 'let b2 = put_varint(put_varint(b1, sparse_dim), tvi)'),
+    ),
+    'atomic-red-scope-and-mode-swapped': (
+        ('packages/tileir/src/bytecode.dawn', 'emit(emit(emit(w2, ORDER_RELAXED), scope_value(scope)), red_mode_value(mode))', 'emit(emit(emit(w2, ORDER_RELAXED), red_mode_value(mode)), scope_value(scope))'),
+    ),
+    'atomic-red-value-and-token-swapped': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit_ref(list.fold(indices, w4, emit_ref), value), tok_in)', 'emit_ref(emit_ref(list.fold(indices, w4, emit_ref), tok_in), value)'),
+    ),
+    'ptr-flags-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', 'fn ptr_param_bits(b: bytes.Buf) -> bytes.Buf = if ptr_has_flags() { put_varint(b, 0) } else { b }', 'fn ptr_param_bits(b: bytes.Buf) -> bytes.Buf = b'),
+    ),
+    'ftoi-flags-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', 'fn ftoi_flags(op: String, w: W) -> W = if (op == "ftoi" || op == "ftoi_sat") && ftoi_has_flags() { emit(w, ftoi_flag_word(op)) } else { w }', 'fn ftoi_flags(op: String, w: W) -> W = w'),
+    ),
+    'view-inbounds-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', '    list.fold(flags, emit(w, len(flags)), (v, b) => emit_byte(v, if b { 1 } else { 0 }))', '    w'),
+    ),
+    'view-inbounds-all-true': (
+        ('packages/tileir/src/bytecode.dawn', '(v, b) => emit_byte(v, if b { 1 } else { 0 })', '(v, _b) => emit_byte(v, 1)'),
+    ),
+    'view-inbounds-promise-dropped': (
+        ('packages/tileir/src/bytecode.dawn', '(v, b) => emit_byte(v, if b { 1 } else { 0 })', '(v, _b) => emit_byte(v, 0)'),
+    ),
+    'header-minor-still-3': (
+        ('packages/tileir/src/bytecode.dawn', 'bytes.put(bytes.put(magic(), BYTECODE_MAJOR), BYTECODE_MINOR)', 'bytes.put(bytes.put(magic(), BYTECODE_MAJOR), 3)'),
+    ),
+    'fpowi-exponent-as-float': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit_ref(emit_op(w0, OP_FPOWI, t), base), exp)', 'emit_ref(emit_ref(emit_op(w0, OP_FPOWI, t), base), base)'),
+    ),
+    'fpowi-as-fpowf': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit_ref(emit_op(w0, OP_FPOWI, t), base), exp)', 'emit_ref(emit_ref(emit_op(w0, OP_FPOWF, t), base), exp)'),
+    ),
+    'insert-source-and-destination-swapped': (
+        ('packages/tileir/src/bytecode.dawn', 'list.fold(indices, emit_ref(emit_ref(w1, src), dest), emit_ref)', 'list.fold(indices, emit_ref(emit_ref(w1, dest), src), emit_ref)'),
+    ),
+    'insert-index-dropped': (
+        ('packages/tileir/src/bytecode.dawn', '    let w1 = emit(emit_op_counted(w0, OP_INSERT, to), 2 + len(indices))\n    list.fold(indices, emit_ref(emit_ref(w1, src), dest), emit_ref)', '    let w1 = emit(emit_op_counted(w0, OP_INSERT, to), 1 + len(indices))\n    list.fold(list.drop(indices, 1), emit_ref(emit_ref(w1, src), dest), emit_ref)'),
+    ),
+    'loop-return-as-break': (
+        ('packages/tileir/src/bytecode.dawn', '  Ret -> emit(emit(emit(w0, OP_RETURN), 0), 0)', '  Ret -> emit(emit(emit(w0, OP_BREAK), 0), 0)'),
+    ),
+    'ftof-zero-as-nearest-away': (
+        ('packages/tileir/src/bytecode.dawn', '  "ftof_zero" -> ROUND_ZERO', '  "ftof_zero" -> ROUND_NEAREST_AWAY'),
+    ),
+    'scalar-param-as-ptr': (
+        ('packages/tileir/src/bytecode.dawn', 'use lower.{kparam_ty, Kernel,', 'use lower.{param_ty, Kernel,'),
+        ('packages/tileir/src/bytecode.dawn', 'use prog.{trace2, cells, In, Out, TileProg, ByPtr, ', 'use prog.{trace2, cells, In, Out, TileProg, ByPtr, ByValue, '),
+        ('packages/tileir/src/bytecode.dawn', '    let (w1, pi) = ty(w, kparam_ty(kp))', '    let (w1, pi) = ty(w, param_ty(match kp {\n      ByPtr(d) -> d\n      ByValue(d) -> d\n    }))'),
+    ),
+    'scalar-dtype-as-i32': (
+        ('packages/tileir/src/bytecode.dawn', 'use prog.{trace2, cells, In, Out, TileProg, ByPtr, ', 'use prog.{trace2, cells, In, Out, TileProg, ByPtr, ByValue, '),
+        ('packages/tileir/src/bytecode.dawn', '    let (w1, pi) = ty(w, kparam_ty(kp))', '    let (w1, pi) = ty(w, kparam_ty(match kp {\n      ByPtr(d) -> ByPtr(d)\n      ByValue(_d) -> ByValue("i32")\n    }))'),
+    ),
+    'scalar-arg-index-shifted': (
+        ('packages/tileir/src/lower.dawn', '    bind(l0, dst, Arg(param), num_tile([], dtype))', '    bind(l0, dst, Arg(param + 1), num_tile([], dtype))'),
+    ),
+    'out-along-twice-accepted': (
+        ('packages/tileir/src/prog.dawn', '} else if list.any(range(0, len(along)), j => list.any(range(0, j), i => along[i] == along[j])) {', '} else if false {'),
+    ),
+    'scale-baked-again': (
+        ('scripts/tile-golden/kernels.dawn', 'let s: Tile[A] = mma(tq, load_at(k, [j]).transpose(), 0.0) * scalar(scale)\n', 'let s: Tile[A] = mma(tq, load_at(k, [j]).transpose(), 0.0) * 0.17677669529663687\n'),
+    ),
+    'fence-written-as-gdc-wait': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit_op(w0, OP_MEMORY_FENCE_ALIAS_TKO, Token), tok_in)', 'emit_ref(emit_op(w0, OP_GDC_WAIT_TKO, Token), tok_in)'),
+    ),
+    'gdc-token-flag-unwritten': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit(emit_op(w0, code, Token), GDC_FLAG_TOKEN), tok_in)', 'emit_ref(emit(emit_op(w0, code, Token), 0), tok_in)'),
+    ),
+    'gdc-operand-count-written': (
+        ('packages/tileir/src/bytecode.dawn', 'emit_ref(emit(emit_op(w0, code, Token), GDC_FLAG_TOKEN), tok_in)', 'emit_ref(emit(emit(emit_op(w0, code, Token), GDC_FLAG_TOKEN), 1), tok_in)'),
+    ),
+    'e5m3-tag-as-e8m0': (
+        ('packages/tileir/src/bytecode.dawn', '  "f8E5M3FNU" -> 130', '  "f8E5M3FNU" -> 18'),
+    ),
+    'type-tag-written-as-one-byte': (
+        ('packages/tileir/src/bytecode.dawn', 'fn num_ty(w: W, name: String) -> (W, Int) = ty_of(w, bytes.freeze(put_varint(bytes.buf(), num_tag(name))))', 'fn num_ty(w: W, name: String) -> (W, Int) = ty_of(w, bytes.freeze(bytes.put(bytes.buf(), num_tag(name))))'),
+    ),
+    'producer-index-off-by-one': (
+        ('packages/tileir/src/bytecode.dawn', 'Some(bytes.freeze(put_varint(bytes.buf(), pi)))', 'Some(bytes.freeze(put_varint(bytes.buf(), pi - 1)))'),
+    ),
+    'debug-line-off-by-one': (
+        ('packages/tileir/src/render.dawn', '    out = out ++ [(at, col)] ++ inside', '    out = out ++ [(at + 1, col)] ++ inside'),
+    ),
+    'debug-count-short': (
+        ('packages/tileir/src/bytecode.dawn', 'let b1 = put_varint(put_le(b0, 0, 4), len(ids))', 'let b1 = put_varint(put_le(b0, 0, 4), len(ids) - 1)'),
+    ),
+    'producer-under-13-2-header': (
+        ('packages/tileir/src/bytecode.dawn', 'pub const BYTECODE_MINOR: Int = 4', 'pub const BYTECODE_MINOR: Int = 2'),
+    ),
+}

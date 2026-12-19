@@ -118,8 +118,43 @@ class PreflightError(RuntimeError):
     pass
 
 
-def modes(source, label):
-    """Read public keys from literal registries or explicit CLI dispatch arms."""
+def _literal_dict_keys(source, label):
+    tree = ast.parse(source, filename=label)
+    keys = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "MUTATIONS"
+                for target in node.targets):
+            if not isinstance(node.value, ast.Dict):
+                raise PreflightError(f"{label}: MUTATIONS is no longer a literal registry")
+            for key in node.value.keys:
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                    raise PreflightError(f"{label}: nonliteral mutation key")
+                keys.append(key.value)
+    return keys
+
+
+def modes(source, label, root=None):
+    """Read public keys from literal registries, shard directories, or explicit CLI arms."""
+    if root is not None:
+        mutants_dir = (root / label).parent / "mutants"
+        if mutants_dir.is_dir():
+            shards = sorted(mutants_dir.glob("*.py"))
+            if not shards:
+                raise PreflightError(f"{label}: empty mutants/ directory")
+            seen = set()
+            keys = []
+            for shard in shards:
+                shard_label = str(shard.relative_to(root))
+                shard_keys = _literal_dict_keys(shard.read_text(), shard_label)
+                if not shard_keys:
+                    raise PreflightError(f"{shard_label}: no literal MUTATIONS keys found")
+                for k in shard_keys:
+                    if k in seen:
+                        raise PreflightError(f"{shard_label}: duplicate mutation key {k!r}")
+                    seen.add(k)
+                    keys.append(k)
+            return sorted(keys)
     tree = ast.parse(source, filename=label)
     keys = []
     for node in ast.walk(tree):
@@ -214,7 +249,7 @@ def check(root, overrides=None):
     for name, arguments in ADAPTERS.items():
         label = f"scripts/{name}/mutate.py"
         source = (root / label).read_text()
-        for mode in modes(source, label):
+        for mode in modes(source, label, root=root):
             exercise(root, source, label, mode, arguments, overrides)
             count += 1
     for reader, registry in REGISTRY_READERS.items():

@@ -240,6 +240,10 @@ def preflight_covered(root: pathlib.Path) -> set[str]:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     covered = {f"scripts/{name}/mutate.py" for name in module.ADAPTERS}
+    for name in module.ADAPTERS:
+        mutants_dir = root / "scripts" / name / "mutants"
+        if mutants_dir.is_dir():
+            covered |= {f"scripts/{name}/mutants/{p.name}" for p in mutants_dir.glob("*.py")}
     covered |= {f"scripts/{name}/run.sh" for name in module.SHELL_ADAPTERS}
     # Harnesses that apply a preflighted registry's anchors themselves.
     covered |= {f"scripts/{reader}" for reader in module.REGISTRY_READERS}

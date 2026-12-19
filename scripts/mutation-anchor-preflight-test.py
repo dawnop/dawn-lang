@@ -332,10 +332,21 @@ class PreflightTests(unittest.TestCase):
         literal = old.rstrip("\n").split("\n")[-1]
         stale = literal[::-1].replace(" ", "  ", 1)[::-1]
         self.assertNotEqual(stale, literal)
-        self.assertEqual(source.count(literal), 1)
         p.exercise(p.ROOT, source, label, mode, p.ADAPTERS[name])
-        with self.assertRaisesRegex(p.PreflightError, f"{mode}: mutation anchor"):
-            p.exercise(p.ROOT, source.replace(literal, stale), label, mode, p.ADAPTERS[name])
+        mutants_dir = (p.ROOT / label).parent / "mutants"
+        if mutants_dir.is_dir():
+            hits = [s for s in sorted(mutants_dir.glob("*.py")) if literal in s.read_text()]
+            self.assertEqual(len(hits), 1)
+            shard_rel = str(hits[0].relative_to(p.ROOT))
+            shard_src = hits[0].read_text()
+            self.assertEqual(shard_src.count(literal), 1)
+            with self.assertRaisesRegex(p.PreflightError, f"{mode}: mutation anchor"):
+                p.exercise(p.ROOT, source, label, mode, p.ADAPTERS[name],
+                           overrides={shard_rel: shard_src.replace(literal, stale)})
+        else:
+            self.assertEqual(source.count(literal), 1)
+            with self.assertRaisesRegex(p.PreflightError, f"{mode}: mutation anchor"):
+                p.exercise(p.ROOT, source.replace(literal, stale), label, mode, p.ADAPTERS[name])
 
     def test_classfile_verify_anchor_drift_is_caught(self):
         # #254: these anchors were replace_never_once arguments in run.sh,
