@@ -41,7 +41,61 @@ JOBS="$(detect_jobs)"
 
 OUT=${TMPDIR:-/tmp}/selfhost-run-diff.$$
 mkdir -p "$OUT/c"
+OUT="$(cd "$OUT" && pwd -P)"
 trap 'rm -rf "$OUT"' EXIT
+
+# ---- frozen baseline corpus for evolving repo targets ---------------------
+#
+# Seed feature discipline applies only to the selfhost compiler closure. Repo
+# targets exercised here (site, playground, examples/*, plus their local [deps]
+# and read-only fixture trees such as docs/ and scripts/tile-*) measure N vs
+# N-1 (or N vs base in EMITCHANGE_MODE=range) CLI equivalence on identical
+# inputs. Running those targets from HEAD forces the N-1 seed and its older std
+# to compile evolving packages/site/examples that adopt newly landed stdlib
+# APIs or language features before the next release advances the seed. Extract
+# the baseline snapshot offline via `git archive` (removing std/ so each side
+# uses its own explicit DAWN_STD) and run both PREV and HEAD inside that same
+# directory; fail closed if the baseline ref or any target is missing.
+TAG=$(tr -d ' \n' < scripts/seed-release.txt)
+TAG=${RANGE_TAG:-$TAG}
+if [ "${EMITCHANGE_MODE:-}" = range ]; then
+  if ! git -C "$ROOT" rev-parse -q --verify "$TAG^{commit}" > /dev/null; then
+    echo "FAIL: range base commit $TAG is not available in this clone; cannot extract frozen corpus" >&2
+    exit 1
+  fi
+  CORPUS_REF="$TAG"
+else
+  if ! git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG^{commit}" > /dev/null; then
+    echo "FAIL: seed tag $TAG is not available in this clone; cannot extract frozen corpus" >&2
+    exit 1
+  fi
+  CORPUS_REF="refs/tags/$TAG"
+fi
+
+FROZEN_ROOT="$OUT/frozen-corpus"
+mkdir -p "$FROZEN_ROOT"
+if ! git -C "$ROOT" archive --format=tar "$CORPUS_REF" | tar -xf - -C "$FROZEN_ROOT"; then
+  echo "FAIL: cannot extract frozen corpus from $CORPUS_REF" >&2
+  exit 1
+fi
+rm -rf "$FROZEN_ROOT/std"
+
+FROZEN_TARGETS=(
+  site
+  playground
+  examples/interop/interop.dawn
+  examples/projects/calc.dawn
+  examples/effects/handlers.dawn
+  examples/text/chars.dawn
+  examples/errors/barriers.dawn
+  examples/traits/traits.dawn
+)
+for ft in "${FROZEN_TARGETS[@]}"; do
+  if [ ! -e "$FROZEN_ROOT/$ft" ]; then
+    echo "FAIL: frozen corpus at $CORPUS_REF is missing target $ft" >&2
+    exit 1
+  fi
+done
 
 # the reference CLI = the previous release's jar, wrapped as one executable.
 # It runs from a seed_root: the repo with std/ swapped for the seed's own
@@ -52,13 +106,35 @@ trap 'rm -rf "$OUT"' EXIT
 # same directory there too, and does not inherit the caller's.
 # It runs on bin/dawn's JDK, not PATH's (seedjar.sh seed_java).
 SEEDJAR="$(seed_jar)"
+case "$SEEDJAR" in
+  /*) ;;
+  *) SEEDJAR="$(cd "$(dirname "$SEEDJAR")" && pwd -P)/$(basename "$SEEDJAR")" ;;
+esac
 SEEDJAVA="$(seed_java)"
+SEED_STD="$(seed_std_dir)"
+case "$SEED_STD" in
+  /*) ;;
+  *) SEED_STD="$(cd "$SEED_STD" && pwd -P)" ;;
+esac
 seed_root "$OUT/seed-root"
 printf '#!/bin/sh
 cd "%s" && DAWN_STD="%s" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -XX:+UseSerialGC -jar "%s" "$@"
 ' "$OUT/seed-root" "$OUT/seed-root/std" "$SEEDJAVA" "$SEEDJAR" > "$OUT/seed-cli"
 chmod +x "$OUT/seed-cli"
 DAWN=${DAWN_BIN:-"$OUT/seed-cli"}
+printf '#!/bin/sh
+cd "%s" && DAWN_STD="%s" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -XX:+UseSerialGC -jar "%s" "$@"
+' "$FROZEN_ROOT" "$SEED_STD" "$SEEDJAVA" "$SEEDJAR" > "$OUT/frozen-seed-cli"
+chmod +x "$OUT/frozen-seed-cli"
+if [ -n "${DAWN_BIN:-}" ]; then
+  case "$DAWN_BIN" in
+    /*) FROZEN_DAWN="$DAWN_BIN" ;;
+    */*) FROZEN_DAWN="$(cd "$(dirname "$DAWN_BIN")" && pwd -P)/$(basename "$DAWN_BIN")" ;;
+    *) FROZEN_DAWN="$DAWN_BIN" ;;
+  esac
+else
+  FROZEN_DAWN="$OUT/frozen-seed-cli"
+fi
 # build the HEAD toolchain up front so rebuild chatter stays out of transcripts,
 # then invoke its built JAR directly on bin/dawn's JDK to skip repeating the
 # launcher's full-tree SHA-256 stamp 48 times.
@@ -70,6 +146,11 @@ DAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -X
 ' "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/head-cli"
 chmod +x "$OUT/head-cli"
 SH=("$OUT/head-cli")
+printf '#!/bin/sh
+cd "%s" && DAWN_STD="${DAWN_STD:-%s}" exec "%s" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "%s" "$@"
+' "$FROZEN_ROOT" "$ROOT/std" "$HEAD_JAVA" "$HEAD_JAR" > "$OUT/frozen-head-cli"
+chmod +x "$OUT/frozen-head-cli"
+FROZEN_SH=("$OUT/frozen-head-cli")
 
 . scripts/emitchange.sh
 emitchange_load
@@ -298,6 +379,28 @@ launch_pair() { # id args...
   pool_launch run_head_job "$id" "$@"
 }
 
+run_frozen_ref_job() { # id args...
+  local id="$1"; shift
+  local dir="$OUT/c/$id" k=0
+  mkdir -p "$dir"
+  (cd "$FROZEN_ROOT" && "$FROZEN_DAWN" "$@") > "$dir/k.txt" 2>&1 || k=$?
+  printf '%s\n' "$k" > "$dir/k.rc"
+}
+
+run_frozen_head_job() { # id args...
+  local id="$1"; shift
+  local dir="$OUT/c/$id" d=0
+  mkdir -p "$dir"
+  "${FROZEN_SH[@]}" "$@" > "$dir/d.txt" 2>&1 || d=$?
+  printf '%s\n' "$d" > "$dir/d.rc"
+}
+
+launch_frozen_pair() { # id args...
+  local id="$1"; shift
+  pool_launch run_frozen_ref_job "$id" "$@"
+  pool_launch run_frozen_head_job "$id" "$@"
+}
+
 run_url_warm_and_cold_job() { # warm_id cold_id
   local wid="$1" cid="$2"
   local wdir="$OUT/c/$wid" cdir="$OUT/c/$cid" k=0 d=0 dc=0
@@ -330,20 +433,22 @@ run_add_pair_job() { # id spec...
 }
 
 # Schedule heaviest multi-module suites first (LPT) so tail latency stays tiny.
-launch_pair 08 test site
-launch_pair 09 test playground
+# Evolving repo targets run from the frozen baseline archive so PREV and HEAD
+# execute identical inputs without forcing the N-1 seed onto HEAD stdlib users.
+launch_frozen_pair 08 test site
+launch_frozen_pair 09 test playground
 pool_launch run_url_warm_and_cold_job 10 11
-launch_pair 20 doc site
-launch_pair 03 run examples/interop/interop.dawn -- /p
-launch_pair 04 test examples/interop/interop.dawn
-launch_pair 01 run examples/projects/calc.dawn -- "1 + 2 * 3"
-launch_pair 02 run examples/projects/calc.dawn
-launch_pair 05 run examples/effects/handlers.dawn
-launch_pair 06 run examples/text/chars.dawn
-launch_pair 07 run examples/errors/barriers.dawn
+launch_frozen_pair 20 doc site
+launch_frozen_pair 03 run examples/interop/interop.dawn -- /p
+launch_frozen_pair 04 test examples/interop/interop.dawn
+launch_frozen_pair 01 run examples/projects/calc.dawn -- "1 + 2 * 3"
+launch_frozen_pair 02 run examples/projects/calc.dawn
+launch_frozen_pair 05 run examples/effects/handlers.dawn
+launch_frozen_pair 06 run examples/text/chars.dawn
+launch_frozen_pair 07 run examples/errors/barriers.dawn
 launch_pair 18 test "$OUT/failing.dawn"
 launch_pair 19 doc --builtins
-launch_pair 21 doc examples/traits/traits.dawn
+launch_frozen_pair 21 doc examples/traits/traits.dawn
 launch_pair 22 doc "$OUT/effects_doc.dawn"
 pool_launch run_add_pair_job 14 "../../../greeter-src"
 pool_launch run_add_pair_job 15 "org.ow2.asm:asm:9.7.1"
