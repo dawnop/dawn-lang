@@ -2281,6 +2281,12 @@ fn emit_intrinsic_values(st1: CSt, name: String, args: List[CExpr], ty: Ty, owne
     (st1, of_host(st1, "dawn_io_list_names(" ++ a0 ++ ")"))
   } else if name == "io_run" {
     (st1, "dawn_io_run(" ++ to_host(st1, own0(args, a0)) ++ ", " ++ cargs[1] ++ ", " ++ cargs[2] ++ ")")
+  } else if name == "io_spawn_start" {
+    (st1, "dawn_io_spawn_start(" ++ to_host(st1, own0(args, a0)) ++ ", " ++
+        to_host(st1, dup_expr(cargs[1], cex_ty(args[1]))) ++ ", " ++
+        cargs[2] ++ ", " ++ cargs[3] ++ ", " ++ cargs[4] ++ ", " ++ cargs[5] ++ ", " ++ cargs[6] ++ ")")
+  } else if name == "io_spawn_wait_any" {
+    (st1, "dawn_io_spawn_wait_any(" ++ to_host(st1, own0(args, a0)) ++ ")")
   } else if name == "args" {
     (st1, of_host(st1, "dawn_args()"))
   } else if name == "cursor_slice" {

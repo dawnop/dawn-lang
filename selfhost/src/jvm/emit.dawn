@@ -55,6 +55,7 @@ use jvm/rtclasses.{
   gen_array_class, gen_mem_class, gen_io_class, gen_gpu_class, gen_ctl_class, emitter_rt_methods,
   RtMethod, invoke_rt, rt_scope_new_key, rt_array_new, rt_array_push, rt_array_to_java, rt_array_of_java,
   rt_bytes_concat, rt_bytes_literal, rt_ctl_enter, rt_ctl_yield, rt_io_cast, rt_io_list_names, rt_io_run,
+  rt_io_spawn_start, rt_io_spawn_wait_any,
   rt_show_quote, rt_show_show, rt_strings_code_points, rt_strings_cursor_slice,
   rt_strings_from_code_points, rt_strings_join
 }
@@ -3535,6 +3536,21 @@ fn gen_list_intrinsic(gx: GenCtx, g: Gen, name: String, args: List[CExpr]) -> Op
     to_host(g1.mv)
     g1 = gen_cargs(gx, g1, [args[1], args[2]])
     invoke_rt(g1.mv, rt_io_run())
+    return Some((g1, true))
+  }
+  if name == "io_spawn_start" {
+    var g1 = gen_cargs(gx, g, [args[0]])
+    to_host(g1.mv)
+    g1 = gen_cargs(gx, g1, [args[1]])
+    to_host(g1.mv)
+    g1 = gen_cargs(gx, g1, [args[2], args[3], args[4], args[5], args[6]])
+    invoke_rt(g1.mv, rt_io_spawn_start())
+    return Some((g1, true))
+  }
+  if name == "io_spawn_wait_any" {
+    let g1 = gen_cargs(gx, g, [args[0]])
+    to_host(g1.mv)
+    invoke_rt(g1.mv, rt_io_spawn_wait_any())
     return Some((g1, true))
   }
   if name == "args" {

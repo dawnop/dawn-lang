@@ -673,6 +673,264 @@ pub fn with_proc_real[T, !e](body: fn() -> T !Proc !e) -> T !io = {
   body()
 }
 
+# ---- concurrent child processes as a named effect ----
+#
+# `Proc` above runs one command to completion and answers its exit status.
+# Driving a bounded pool of subprocesses (such as parallel C compilation units)
+# requires starting multiple children, waiting for whichever finishes first,
+# and tearing down any live child on early return or failure.
+#
+# This lives in an orthogonal effect `Spawn` rather than extending `Proc`:
+# existing `with handle Proc` handlers only name `proc_run`, and keeping
+# `Spawn` separate avoids breaking them or requiring a two-release seed bridge.
+#
+# `Stdio` omits pipes intentionally in v1: Dawn is single-threaded, and a bare
+# bidirectional pipe deadlocks once a child fills the OS 64 KiB buffer before
+# the parent drains it. `Inherit`, `Null`, and `File(path)` cover parallel
+# compilers and batch workers without that deadlock class.
+
+## An opaque generational handle to a spawned child process.
+##
+## Equality and hashing come from its underlying opaque representation, so
+## handles can be matched against [`wait_any`] results or stored in a `Map`.
+## External code cannot inspect OS PIDs directly; after a handle is reaped,
+## reusing it returns `Err` with `kind == "proc.already_reaped"`.
+pub opaque type Child = Int
+
+## Construct a [`Child`] handle from an integer tag, for a fake [`Spawn`]
+## handler outside this module (analogous to [`instant_at_ns`]). Passing a
+## synthetic handle to [`with_spawn_real`] fails with `"proc.invalid_handle"`.
+pub fn child_from_id(id: Int) -> Child = id
+
+## Standard stream redirection for a spawned child process.
+pub type Stdio =
+  | Inherit
+  | Null
+  | File(path: String)
+
+## How a spawned child process terminated.
+pub type ExitStatus =
+  | Exited(code: Int)
+  | Signaled(sig: Int)
+
+## Launch configuration for [`spawn`] and [`with_child`].
+##
+## Use [`spawn_spec`] with record update syntax to override individual fields:
+## `SpawnSpec { ..spawn_spec(["cc", "-c", "a.c"]), stderr = File("a.err") }`.
+pub type SpawnSpec = {
+  argv: List[String],
+  stdin: Stdio,
+  stdout: Stdio,
+  stderr: Stdio,
+  cwd: Option[String],
+  env: List[(String, String)]
+}
+
+## Build a default [`SpawnSpec`] for `argv` inheriting all three stdio streams,
+## using the current working directory, and adding no environment overrides.
+pub fn spawn_spec(argv: List[String]) -> SpawnSpec = SpawnSpec {
+  argv = argv,
+  stdin = Inherit,
+  stdout = Inherit,
+  stderr = Inherit,
+  cwd = None,
+  env = []
+}
+
+## Concurrent child-process operations, orthogonal to [`Proc`].
+##
+## Names carry a `spawn_` prefix because `use std/io.{Spawn}` brings every
+## operation into the importing module's namespace (spec §6.5).
+pub effect Spawn {
+  fn spawn_start(spec: SpawnSpec) -> Result[Child, ForeignError]
+  fn spawn_wait(child: Child) -> Result[ExitStatus, ForeignError]
+  fn spawn_wait_any(children: List[Child]) -> Result[(Child, ExitStatus), ForeignError]
+  fn spawn_kill(child: Child) -> Result[Unit, ForeignError]
+}
+
+fn spawn_err(kind: String, message: String) -> ForeignError =
+  ForeignError { kind = kind, message = message, cause = None }
+
+fn check_stdio(s: Stdio) -> Option[ForeignError] =
+  match s {
+    File(p) ->
+      if p == "" {
+        Some(spawn_err("proc.invalid_stdio_path", "io.spawn: File redirection path must not be empty"))
+      } else {
+        None
+      }
+    _ -> None
+  }
+
+fn stdio_mode(s: Stdio) -> Int =
+  match s {
+    Inherit -> 0
+    Null -> 1
+    File(_) -> 2
+  }
+
+fn stdio_path(s: Stdio) -> String =
+  match s {
+    File(p) -> p
+    _ -> ""
+  }
+
+fn decode_exit_status(code: Int) -> ExitStatus =
+  if code < 0 { Signaled(-code) } else { Exited(code) }
+
+## Start a child process without waiting for it to exit.
+##
+## Input validation happens above the [`Spawn`] seam so fake and real handlers
+## report the same structured `ForeignError` kinds (`"io.no_program"`,
+## `"proc.invalid_stdio_path"`, `"proc.invalid_cwd"`, `"proc.invalid_env"`).
+pub fn spawn(spec: SpawnSpec) -> Result[Child, ForeignError] !Spawn = {
+  if len(spec.argv) == 0 {
+    return Err(spawn_err("io.no_program", "io.spawn: argv is empty, so there is no program to run"))
+  }
+  match check_stdio(spec.stdin) {
+    Some(e) -> { return Err(e) }
+    None -> ()
+  }
+  match check_stdio(spec.stdout) {
+    Some(e) -> { return Err(e) }
+    None -> ()
+  }
+  match check_stdio(spec.stderr) {
+    Some(e) -> { return Err(e) }
+    None -> ()
+  }
+  match spec.cwd {
+    Some(d) ->
+      if d == "" {
+        return Err(spawn_err("proc.invalid_cwd", "io.spawn: cwd must not be empty"))
+      }
+    None -> ()
+  }
+  for pair in spec.env {
+    let (k, _v) = pair
+    if k == "" || str.contains(k, "=") {
+      return Err(spawn_err("proc.invalid_env",
+        "io.spawn: environment key must be non-empty and must not contain '='"))
+    }
+  }
+  spawn_start(spec)
+}
+
+## Wait for `child` to exit and reap its generational handle.
+##
+## Waiting on an already-reaped handle returns `Err` with
+## `kind == "proc.already_reaped"`.
+pub fn wait_child(child: Child) -> Result[ExitStatus, ForeignError] !Spawn =
+  spawn_wait(child)
+
+## Wait for any handle in `children` to exit, reap that handle, and return
+## `(child, status)`.
+##
+## An empty list returns `Err` with `kind == "proc.empty_wait_set"` before
+## reaching the handler.
+pub fn wait_any(children: List[Child]) -> Result[(Child, ExitStatus), ForeignError] !Spawn =
+  if len(children) == 0 {
+    Err(spawn_err("proc.empty_wait_set", "io.wait_any: handle list is empty"))
+  } else {
+    spawn_wait_any(children)
+  }
+
+## Request termination of an active child without reaping its handle.
+##
+## On native POSIX this signals the child's process group with `SIGTERM`; on
+## the JVM it calls `Process.destroy()`. Call [`wait_child`] or [`wait_any`]
+## afterwards to reap the child.
+pub fn kill_child(child: Child) -> Result[Unit, ForeignError] !Spawn =
+  spawn_kill(child)
+
+## Run `body` with a spawned child bound to a structured `bracket` scope.
+##
+## On normal return, early `panic`, or `ctl` `discard(k)`, the release hook
+## terminates and reaps the child if `body` did not already wait on it. If
+## `body` already reaped the child, the generational handle table safely
+## answers `"proc.already_reaped"`, preventing PID-reuse mistakes.
+pub fn with_child[T, !e](
+  spec: SpawnSpec,
+  body: fn(Child) -> T !Spawn !e
+) -> Result[T, ForeignError] !Spawn !e =
+  match spawn(spec) {
+    Err(e) -> Err(e)
+    Ok(child) ->
+      Ok(bracket(
+        child,
+        c => {
+          let _k = spawn_kill(c)
+          let _w = spawn_wait(c)
+          ()
+        },
+        body
+      ))
+  }
+
+## Run `body` against real OS child processes.
+##
+## On native POSIX and JVM backends this dispatches to the generational
+## runtime process table; on `wasm32-wasi` each operation answers `Err` with
+## `kind == "io.unsupported_backend"`.
+pub fn with_spawn_real[T, !e](body: fn() -> T !Spawn !e) -> T !io = {
+  with handle Spawn {
+    spawn_start(spec) => {
+      let modes = stdio_mode(spec.stdin) | (stdio_mode(spec.stdout) << 2) | (stdio_mode(spec.stderr) << 4)
+      let cwd_str = match spec.cwd {
+        Some(d) -> d
+        None -> ""
+      }
+      var env_strs: List[String] = []
+      for pair in spec.env {
+        let (k, v) = pair
+        env_strs = env_strs ++ ["${k}=${v}"]
+      }
+      match io_spawn_start(
+        spec.argv,
+        env_strs,
+        cwd_str,
+        modes,
+        stdio_path(spec.stdin),
+        stdio_path(spec.stdout),
+        stdio_path(spec.stderr)
+      ) {
+        Ok(h) -> {
+          let c: Child = h
+          Ok(c)
+        }
+        Err(e) -> Err(e)
+      }
+    }
+    spawn_wait(child) => {
+      let h: Int = child
+      match io_spawn_wait(h) {
+        Ok(code) -> Ok(decode_exit_status(code))
+        Err(e) -> Err(e)
+      }
+    }
+    spawn_wait_any(children) => {
+      var hs: List[Int] = []
+      for c in children {
+        let h: Int = c
+        hs = hs ++ [h]
+      }
+      match io_spawn_wait_any(hs) {
+        Ok(packed) -> {
+          let idx = packed >>> 16
+          let encoded = (packed & 0xFFFF) - 1024
+          Ok((children[idx], decode_exit_status(encoded)))
+        }
+        Err(e) -> Err(e)
+      }
+    }
+    spawn_kill(child) => {
+      let h: Int = child
+      io_spawn_kill(h)
+    }
+  }
+  body()
+}
+
 # ---- the process environment as a named effect ----
 #
 # `cwd` and `getenv` above are the public face of the two operations below, on
@@ -2135,4 +2393,369 @@ test "write_stdout and flush_stdout take bytes without a sound on an empty write
   write_stdout(bytes_utf8(""))
   flush_stdout()
   flush_stdout()
+}
+
+ctl effect SpawnAbort {
+  fn abort_now() -> Unit
+}
+
+test "spawn validation sits above the Spawn seam and with_child always releases" {
+  with handle Spawn {
+    var events: List[String] = []
+    var next_id: Int = 1
+    spawn_start(_spec) => {
+      let id = next_id
+      next_id = next_id + 1
+      events = events ++ ["start:${id}"]
+      Ok(child_from_id(id))
+    }
+    spawn_wait(c) => {
+      let id: Int = c
+      events = events ++ ["wait:${id}"]
+      Ok(Exited(0))
+    }
+    spawn_wait_any(cs) => {
+      let first = cs[0]
+      let id: Int = first
+      events = events ++ ["wait_any:${id}"]
+      Ok((first, Exited(0)))
+    }
+    spawn_kill(c) => {
+      let id: Int = c
+      events = events ++ ["kill:${id}"]
+      Ok(())
+    }
+  }
+  match spawn(spawn_spec([])) {
+    Err(e) -> { assert e.kind == "io.no_program" }
+    Ok(_) -> { assert false }
+  }
+  match spawn(SpawnSpec { ..spawn_spec(["true"]), stdin = File("") }) {
+    Err(e) -> { assert e.kind == "proc.invalid_stdio_path" }
+    Ok(_) -> { assert false }
+  }
+  match spawn(SpawnSpec { ..spawn_spec(["true"]), stdout = File("") }) {
+    Err(e) -> { assert e.kind == "proc.invalid_stdio_path" }
+    Ok(_) -> { assert false }
+  }
+  match spawn(SpawnSpec { ..spawn_spec(["true"]), stderr = File("") }) {
+    Err(e) -> { assert e.kind == "proc.invalid_stdio_path" }
+    Ok(_) -> { assert false }
+  }
+  match spawn(SpawnSpec { ..spawn_spec(["true"]), cwd = Some("") }) {
+    Err(e) -> { assert e.kind == "proc.invalid_cwd" }
+    Ok(_) -> { assert false }
+  }
+  match spawn(SpawnSpec { ..spawn_spec(["true"]), env = [("", "1")] }) {
+    Err(e) -> { assert e.kind == "proc.invalid_env" }
+    Ok(_) -> { assert false }
+  }
+  match spawn(SpawnSpec { ..spawn_spec(["true"]), env = [("A=B", "1")] }) {
+    Err(e) -> { assert e.kind == "proc.invalid_env" }
+    Ok(_) -> { assert false }
+  }
+  match wait_any([]) {
+    Err(e) -> { assert e.kind == "proc.empty_wait_set" }
+    Ok(_) -> { assert false }
+  }
+  # Validation rejections must never reach the handler.
+  assert len(events) == 0
+
+  assert with_child(spawn_spec(["fake"]), _c => 42) == Ok(42)
+  assert events == ["start:1", "kill:1", "wait:1"]
+}
+
+test "with_spawn_real supports stdio redirection, cwd, env overrides, and exit codes" {
+  with_fs_real(() => with_spawn_real(() => {
+    let d = match temp_dir("", "dawn-spawn-basic-") {
+      Ok(p) -> p
+      Err(_) -> ""
+    }
+    assert d != ""
+    let sub = d ++ "/sub"
+    assert mkdirs(sub) == Ok(())
+    let in_f = d ++ "/in.txt"
+    let out_f = d ++ "/out.txt"
+    let err_f = d ++ "/err.txt"
+    assert write_file(in_f, "hello-stdin") == Ok(())
+
+    let spec = SpawnSpec {
+      ..spawn_spec(["sh", "-c", "cat; printf '|%s|%s' \"\$DAWN_SPAWN_ENV\" \"\$(basename \"\$PWD\")\"; printf 'err-line' >&2; exit 42"]),
+      stdin = File(in_f),
+      stdout = File(out_f),
+      stderr = File(err_f),
+      cwd = Some(sub),
+      env = [("DAWN_SPAWN_ENV", "ok=val")]
+    }
+    let c = match spawn(spec) {
+      Ok(h) -> h
+      Err(_) -> {
+        assert false
+        child_from_id(0)
+      }
+    }
+    assert wait_child(c) == Ok(Exited(42))
+    assert read_file(out_f) == Ok("hello-stdin|ok=val|sub")
+    assert read_file(err_f) == Ok("err-line")
+
+    # Null redirection discards output and gives EOF on stdin.
+    let nspec = SpawnSpec {
+      ..spawn_spec(["sh", "-c", "read line && exit 1 || printf ignored; printf ignored >&2; exit 0"]),
+      stdin = Null,
+      stdout = Null,
+      stderr = Null
+    }
+    let nc = match spawn(nspec) {
+      Ok(h) -> h
+      Err(_) -> {
+        assert false
+        child_from_id(0)
+      }
+    }
+    assert wait_child(nc) == Ok(Exited(0))
+
+    # Nonexistent cwd fails cleanly with proc.invalid_cwd.
+    match spawn(SpawnSpec { ..spawn_spec(["true"]), cwd = Some(d ++ "/missing-dir") }) {
+      Err(e) -> { assert e.kind == "proc.invalid_cwd" }
+      Ok(_) -> { assert false }
+    }
+
+    assert delete(in_f) == Ok(Deleted)
+    assert delete(out_f) == Ok(Deleted)
+    assert delete(err_f) == Ok(Deleted)
+    assert delete(sub) == Ok(Deleted)
+    assert delete(d) == Ok(Deleted)
+  }))
+}
+
+test "with_spawn_real runs 4 children concurrently faster than serial time" {
+  with_clock_real(() => with_spawn_real(() => {
+    let t0 = now()
+    var active: List[Child] = []
+    for _i in 0..4 {
+      let c = match spawn(SpawnSpec {
+        ..spawn_spec(["sh", "-c", "sleep 0.30"]),
+        stdin = Null,
+        stdout = Null,
+        stderr = Null
+      }) {
+        Ok(h) -> h
+        Err(_) -> {
+          assert false
+          child_from_id(0)
+        }
+      }
+      active = active ++ [c]
+    }
+    var reaped = 0
+    while len(active) > 0 {
+      let (done, st) = match wait_any(active) {
+        Ok(p) -> p
+        Err(_) -> {
+          assert false
+          (active[0], Exited(1))
+        }
+      }
+      assert st == Exited(0)
+      reaped = reaped + 1
+      var rest: List[Child] = []
+      for c in active {
+        if c != done { rest = rest ++ [c] }
+      }
+      active = rest
+    }
+    let elapsed = elapsed_ns(t0, now())
+    assert reaped == 4
+    # 4 serial sleeps of 0.30 s take >= 1.20 s; concurrent execution finishes far below 1.05 s.
+    assert elapsed < 1_050_000_000
+  }))
+}
+
+test "wait_any reaps out of order and buffers non-member exits without ECHILD" {
+  with_spawn_real(() => {
+    # Out-of-order: fast exits before slow even though slow is listed first.
+    let slow = match spawn(SpawnSpec {
+      ..spawn_spec(["sh", "-c", "sleep 0.30; exit 11"]),
+      stdin = Null,
+      stdout = Null,
+      stderr = Null
+    }) {
+      Ok(h) -> h
+      Err(_) -> {
+        assert false
+        child_from_id(0)
+      }
+    }
+    let fast = match spawn(SpawnSpec {
+      ..spawn_spec(["sh", "-c", "sleep 0.02; exit 22"]),
+      stdin = Null,
+      stdout = Null,
+      stderr = Null
+    }) {
+      Ok(h) -> h
+      Err(_) -> {
+        assert false
+        child_from_id(0)
+      }
+    }
+    let (first, st1) = match wait_any([slow, fast]) {
+      Ok(p) -> p
+      Err(_) -> {
+        assert false
+        (slow, Exited(0))
+      }
+    }
+    assert first == fast
+    assert st1 == Exited(22)
+    let (second, st2) = match wait_any([slow]) {
+      Ok(p) -> p
+      Err(_) -> {
+        assert false
+        (slow, Exited(0))
+      }
+    }
+    assert second == slow
+    assert st2 == Exited(11)
+
+    # Subset buffering: `bg` finishes while we wait only on `[fg]`; `bg`'s status
+    # must be preserved for a later `wait_child(bg)`.
+    let bg = match spawn(SpawnSpec {
+      ..spawn_spec(["sh", "-c", "exit 33"]),
+      stdin = Null,
+      stdout = Null,
+      stderr = Null
+    }) {
+      Ok(h) -> h
+      Err(_) -> {
+        assert false
+        child_from_id(0)
+      }
+    }
+    let fg = match spawn(SpawnSpec {
+      ..spawn_spec(["sh", "-c", "sleep 0.15; exit 44"]),
+      stdin = Null,
+      stdout = Null,
+      stderr = Null
+    }) {
+      Ok(h) -> h
+      Err(_) -> {
+        assert false
+        child_from_id(0)
+      }
+    }
+    let (got_fg, st_fg) = match wait_any([fg]) {
+      Ok(p) -> p
+      Err(_) -> {
+        assert false
+        (fg, Exited(0))
+      }
+    }
+    assert got_fg == fg
+    assert st_fg == Exited(44)
+    assert wait_child(bg) == Ok(Exited(33))
+  })
+}
+
+test "kill_child terminates slow child and generational handles reject reuse and forgery" {
+  with_clock_real(() => with_spawn_real(() => {
+    let t0 = now()
+    let c = match spawn(SpawnSpec {
+      ..spawn_spec(["sleep", "30"]),
+      stdin = Null,
+      stdout = Null,
+      stderr = Null
+    }) {
+      Ok(h) -> h
+      Err(_) -> {
+        assert false
+        child_from_id(0)
+      }
+    }
+    assert kill_child(c) == Ok(())
+    let st = match wait_child(c) {
+      Ok(s) -> s
+      Err(_) -> {
+        assert false
+        Exited(0)
+      }
+    }
+    assert st != Exited(0)
+    assert elapsed_ns(t0, now()) < 5_000_000_000
+
+    # Double wait, post-reap kill, and wait_any with reaped handle must all answer proc.already_reaped.
+    match wait_child(c) {
+      Err(e) -> { assert e.kind == "proc.already_reaped" }
+      Ok(_) -> { assert false }
+    }
+    match kill_child(c) {
+      Err(e) -> { assert e.kind == "proc.already_reaped" }
+      Ok(_) -> { assert false }
+    }
+    match wait_any([c]) {
+      Err(e) -> { assert e.kind == "proc.already_reaped" }
+      Ok(_) -> { assert false }
+    }
+
+    # Forged handles must answer proc.invalid_handle.
+    match wait_child(child_from_id(0)) {
+      Err(e) -> { assert e.kind == "proc.invalid_handle" }
+      Ok(_) -> { assert false }
+    }
+    match kill_child(child_from_id(999_999)) {
+      Err(e) -> { assert e.kind == "proc.invalid_handle" }
+      Ok(_) -> { assert false }
+    }
+  }))
+}
+
+test "with_child reaps real children on normal return, explicit wait, panic, and discard" {
+  with_clock_real(() => with_spawn_real(() => {
+    let slow_spec = SpawnSpec {
+      ..spawn_spec(["sleep", "30"]),
+      stdin = Null,
+      stdout = Null,
+      stderr = Null
+    }
+
+    # 1. Normal return without waiting: bracket kills and reaps promptly.
+    let t1 = now()
+    let r1 = with_child(slow_spec, _c => 123)
+    assert r1 == Ok(123)
+    assert elapsed_ns(t1, now()) < 5_000_000_000
+
+    # 2. Explicit wait inside body: bracket release safely ignores proc.already_reaped.
+    let r2 = with_child(SpawnSpec {
+      ..spawn_spec(["sh", "-c", "exit 7"]),
+      stdin = Null,
+      stdout = Null,
+      stderr = Null
+    }, c => wait_child(c))
+    assert r2 == Ok(Ok(Exited(7)))
+
+    # 3. Panic inside body: bracket kills and reaps before propagating panic.
+    let t3 = now()
+    match catch_panic(() => with_child(slow_spec, _c => {
+      panic("boom-in-with-child")
+      0
+    })) {
+      Err(e) -> { assert str.contains(e.message, "boom-in-with-child") }
+      Ok(_) -> { assert false }
+    }
+    assert elapsed_ns(t3, now()) < 5_000_000_000
+
+    # 4. ctl discard(k) inside body: bracket release kills and reaps before aborting.
+    let t4 = now()
+    let aborted = {
+      with handle SpawnAbort {
+        abort_now() resume k => {
+          discard(k)
+          999
+        }
+      }
+      let _r = with_child(slow_spec, _c => abort_now())
+      0
+    }
+    assert aborted == 999
+    assert elapsed_ns(t4, now()) < 5_000_000_000
+  }))
 }

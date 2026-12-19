@@ -1292,6 +1292,7 @@ pub fn inline_intrinsics() -> List[String] = [
   # List↔Array conversion the emitter wraps around the call, so the plain
   # table entry would promise a call neither emitter can make
   "join", "code_points", "from_code_points", "io_list_names", "io_run",
+  "io_spawn_start", "io_spawn_wait_any",
   # the range check belongs to the emitter on both backends, for opposite
   # reasons -- the JVM runtime answers null and this turns it into the panic,
   # the native runtime panics itself
@@ -1428,12 +1429,12 @@ test "every intrinsic is owned by a runtime module, written inline, removed by l
   # 3. the sizes the comments above quote. A count written in prose is what
   #    went wrong in `internal_intrinsics`, whose comment gave two different
   #    answers for the same list in the same paragraph.
-  assert len(inline) == 49
+  assert len(inline) == 51
   assert len(host) == 2
   assert len(gone) == 23
   assert len(staged) == 0
   # and the five groups account for all declared names, with none left over
-  assert len(map.keys(it)) == 153
+  assert len(map.keys(it)) == 157
   assert len(internal) == 25
 }
 

@@ -966,6 +966,12 @@ dawn_bytes *dawn_io_random_bytes(int64_t n);
 /* argv holds boxed dawn_str and is CONSUMED (an emitter crossing temp, like
  * `from_code_points`); an empty path inherits this process's stream */
 int64_t dawn_io_run(dawn_array *argv, dawn_str *out_path, dawn_str *err_path);
+dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
+                              int64_t stdio_modes, dawn_str *in_path,
+                              dawn_str *out_path, dawn_str *err_path);
+dawn_adt *dawn_io_spawn_wait(int64_t handle);
+dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles);
+dawn_adt *dawn_io_spawn_kill(int64_t handle);
 dawn_array *dawn_args(void);
 
 /* The GPU runtime module behind std/gpu's `with_gpu_real`: the CUDA driver
