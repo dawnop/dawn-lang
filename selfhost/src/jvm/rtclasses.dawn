@@ -2439,6 +2439,7 @@ pub fn gen_io_class(supers: List[String]) -> Bytes !io = {
   gen_io_stdin(cw)
   gen_io_run(cw)
   gen_io_spawn(cw)
+  gen_io_net_stubs(cw)
 
   cw.visitEnd()
   cw.toByteArray().expect("bytes")
@@ -2497,6 +2498,45 @@ fn gen_gpu_refusal(cw: ClassWriter, name: String, desc: String) -> Unit !io = {
   m.visitMethodInsn(OP_INVOKESPECIAL, "Result\$Err", "<init>", "(Ljava/lang/Object;)V", false)
   m.visitInsn(OP_ARETURN)
   close_mv(m)
+  ()
+}
+
+## Non-blocking epoll networking stubs on dawn/rt/Io: native Linux owns the
+## reactor and sockets, and the JVM backend refuses honestly with
+## io.unsupported_backend (docs/reactor-net-design.md).
+fn gen_io_net_refusal(cw: ClassWriter, name: String, desc: String) -> Unit !io = {
+  let m = open_static(cw, name, desc)
+  m.visitTypeInsn(OP_NEW, "Result\$Err")
+  m.visitInsn(OP_DUP)
+  m.visitTypeInsn(OP_NEW, FERR_CLASS)
+  m.visitInsn(OP_DUP)
+  m.visitLdcInsn("io.unsupported_backend")
+  m.visitLdcInsn("${name}: epoll networking is only supported on Linux native targets")
+  m.visitFieldInsn(OP_GETSTATIC, "Option\$None", "INSTANCE", "LOption\$None;")
+  m.visitMethodInsn(OP_INVOKESPECIAL, FERR_CLASS, "<init>",
+    "(Ljava/lang/String;Ljava/lang/String;LOption;)V", false)
+  m.visitMethodInsn(OP_INVOKESPECIAL, "Result\$Err", "<init>", "(Ljava/lang/Object;)V", false)
+  m.visitInsn(OP_ARETURN)
+  close_mv(m)
+  ()
+}
+
+fn gen_io_net_stubs(cw: ClassWriter) -> Unit !io = {
+  let res = "LResult;"
+  gen_io_net_refusal(cw, "io_net_poll_create", "()${res}")
+  gen_io_net_refusal(cw, "io_net_poll_ctl", "(JJJJ)${res}")
+  gen_io_net_refusal(cw, "io_net_poll_wait", "(JJJ)${res}")
+  gen_io_net_refusal(cw, "io_net_tcp_listen", "(Ljava/lang/String;JZ)${res}")
+  gen_io_net_refusal(cw, "io_net_tcp_local_port", "(J)${res}")
+  gen_io_net_refusal(cw, "io_net_tcp_connect", "(Ljava/lang/String;J)${res}")
+  gen_io_net_refusal(cw, "io_net_unix_listen", "(Ljava/lang/String;)${res}")
+  gen_io_net_refusal(cw, "io_net_unix_connect", "(Ljava/lang/String;)${res}")
+  gen_io_net_refusal(cw, "io_net_connect_finish", "(J)${res}")
+  gen_io_net_refusal(cw, "io_net_accept", "(J)${res}")
+  gen_io_net_refusal(cw, "io_net_read", "(JJ)${res}")
+  gen_io_net_refusal(cw, "io_net_write", "(J[BJ)${res}")
+  gen_io_net_refusal(cw, "io_net_shutdown_write", "(J)${res}")
+  gen_io_net_refusal(cw, "io_net_close", "(J)${res}")
   ()
 }
 

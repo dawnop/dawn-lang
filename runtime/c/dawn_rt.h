@@ -972,6 +972,24 @@ dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
 dawn_adt *dawn_io_spawn_wait(int64_t handle);
 dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles);
 dawn_adt *dawn_io_spawn_kill(int64_t handle);
+/* Non-blocking epoll reactor and TCP/Unix socket primitives behind std/net.
+ * Generational handle table prevents ABA/double-close and forgery; non-Linux
+ * and wasm32-wasi return Err(ForeignError { kind = "io.unsupported_backend" }).
+ * Arguments are borrowed; returned Results and payloads are caller-owned. */
+dawn_adt *dawn_io_net_poll_create(void);
+dawn_adt *dawn_io_net_poll_ctl(int64_t poll_h, int64_t op, int64_t target_h, int64_t events);
+dawn_adt *dawn_io_net_poll_wait(int64_t poll_h, int64_t max_events, int64_t timeout_ms);
+dawn_adt *dawn_io_net_tcp_listen(dawn_str *host, int64_t port, bool reuse_port);
+dawn_adt *dawn_io_net_tcp_local_port(int64_t listener_h);
+dawn_adt *dawn_io_net_tcp_connect(dawn_str *host, int64_t port);
+dawn_adt *dawn_io_net_unix_listen(dawn_str *path);
+dawn_adt *dawn_io_net_unix_connect(dawn_str *path);
+dawn_adt *dawn_io_net_connect_finish(int64_t handle);
+dawn_adt *dawn_io_net_accept(int64_t listener_h);
+dawn_adt *dawn_io_net_read(int64_t stream_h, int64_t max_bytes);
+dawn_adt *dawn_io_net_write(int64_t stream_h, const dawn_bytes *data, int64_t offset);
+dawn_adt *dawn_io_net_shutdown_write(int64_t stream_h);
+dawn_adt *dawn_io_net_close(int64_t handle);
 dawn_array *dawn_args(void);
 
 /* The GPU runtime module behind std/gpu's `with_gpu_real`: the CUDA driver

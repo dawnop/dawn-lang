@@ -5397,6 +5397,67 @@ pub fn builtins() -> Map[String, Sig] = {
       bsig("io_spawn_kill", [TyInt], ["handle"], result_ty(TyUnit, foreign_error_ty())),
       EIo
     ),
+    # Non-blocking epoll reactor and TCP/Unix socket primitives behind std/net
+    # (docs/reactor-net-design.md). All !io, all std-only, all returning Result.
+    eff1(bsig("io_net_poll_create", [], [], result_ty(TyInt, foreign_error_ty())), EIo),
+    eff1(
+      bsig("io_net_poll_ctl", [TyInt, TyInt, TyInt, TyInt], ["poll", "op", "handle", "events"],
+        result_ty(TyUnit, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_poll_wait", [TyInt, TyInt, TyInt], ["poll", "max_events", "timeout_ms"],
+        result_ty(ty_array(TyInt), foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_tcp_listen", [TyString, TyInt, TyBool], ["host", "port", "reuse_port"],
+        result_ty(TyInt, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_tcp_local_port", [TyInt], ["listener"], result_ty(TyInt, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_tcp_connect", [TyString, TyInt], ["host", "port"],
+        result_ty(TyInt, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_unix_listen", [TyString], ["path"], result_ty(TyInt, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_unix_connect", [TyString], ["path"], result_ty(TyInt, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_connect_finish", [TyInt], ["handle"], result_ty(TyInt, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_accept", [TyInt], ["listener"], result_ty(TyInt, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_read", [TyInt, TyInt], ["stream", "max_bytes"],
+        result_ty(opt_ty(TyBytes), foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_write", [TyInt, TyBytes, TyInt], ["stream", "data", "offset"],
+        result_ty(TyInt, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_shutdown_write", [TyInt], ["stream"], result_ty(TyUnit, foreign_error_ty())),
+      EIo
+    ),
+    eff1(
+      bsig("io_net_close", [TyInt], ["handle"], result_ty(TyUnit, foreign_error_ty())),
+      EIo
+    ),
     # gpu_*_host intrinsics: the CUDA driver primitives std/gpu's production
     # handler `with_gpu_real` writes over (docs/tile-backend-design.md 4.4).
     # All !io, all std-only, all answering `Result` themselves rather than
@@ -5575,7 +5636,11 @@ pub fn intrinsics() -> Map[String, Intr] = {
     "delete", "rename", "temp_dir", "temp_file", "copy_permissions", "is_symlink", "real_path",
     "read_stdin", "stdin_ready", "clock_wall_ns", "clock_mono_ns",
     "random_bytes", "write_stdout", "flush_stdout", "close_stdout_write", "append_bytes", "read_range", "file_size",
-    "disk_total", "disk_free", "sleep_ns", "spawn_wait", "spawn_kill"]
+    "disk_total", "disk_free", "sleep_ns", "spawn_wait", "spawn_kill",
+    "net_poll_create", "net_poll_ctl", "net_poll_wait",
+    "net_tcp_listen", "net_tcp_local_port", "net_tcp_connect",
+    "net_unix_listen", "net_unix_connect", "net_connect_finish",
+    "net_accept", "net_read", "net_write", "net_shutdown_write", "net_close"]
   for op in io_in_rt {
     rt_of = map.insert(rt_of, "io_${op}", RtIo)
   }
@@ -6502,7 +6567,7 @@ test "builtin table renders signatures" {
     }
     None -> { assert false }
   }
-  assert map_size2(bs) == 157
+  assert map_size2(bs) == 171
 }
 
 test "the reclaim's failure is a value, under the one name left" {

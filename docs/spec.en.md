@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 0f357c5c3941f85a -->
+<!-- doc-check: translation-of docs/spec.md @ ed176bf7aa2c4b00 -->
 
 # Dawn Language Specification
 
@@ -4701,6 +4701,9 @@ two together; one module too many or too few fails it):
 - `std/gpu`: the host side of a GPU, the `Gpu` effect and device buffers (§12.6)
 - `std/memfs`: an in-memory `Fs` handler for tests; the rest of this specification does
   not discuss it, and its design is in [`fs-real-path-design.md`](fs-real-path-design.md)
+- `std/net`: cooperative non-blocking networking and timers (`Fiber`, `Timer`, `Net`, and
+  `with_reactor`) built on the native `epoll` reactor and `ctl` fibers; its design is in
+  [`reactor-net-design.md`](reactor-net-design.md)
 
 `std/hamt` and `std/pvec` are **internal modules** — the representations
 of `Map`/`Set`/`List` (§11). They are bundled along with std and reference each other

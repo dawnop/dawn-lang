@@ -1,0 +1,1565 @@
+## Cooperative non-blocking networking and timers built on native `ctl` fibers
+## and Linux `epoll` (docs/reactor-net-design.md).
+##
+## Programs write direct-style synchronous code against three orthogonal
+## effects ([Fiber], [Timer], [Net]) without `async`/`await` coloring.
+## [with_reactor] runs the root computation and all spawned fibers on a single
+## OS thread (preserving zero atomic RC overhead), taking the non-blocking fast
+## path whenever socket buffers are ready and parking fibers on `epoll` or the
+## monotonic timer heap only when an operation would block.
+##
+## Non-Linux native targets, `wasm32-wasi`, and the JVM backend answer every
+## host networking primitive with `Err(ForeignError { kind = "io.unsupported_backend" })`.
+
+use std/bytes
+use std/io
+use std/map
+
+# ---- opaque generational handles ----
+
+## Generational handle for an active non-blocking TCP listener.
+pub opaque type TcpListener = Int
+
+## Generational handle for an active non-blocking TCP stream.
+pub opaque type TcpStream = Int
+
+## Generational handle for an active non-blocking Unix domain stream listener.
+pub opaque type UnixListener = Int
+
+## Generational handle for an active non-blocking Unix domain stream.
+pub opaque type UnixStream = Int
+
+## Identifier for a cooperative fiber spawned inside a [with_reactor] scope.
+pub opaque type FiberId = Int
+
+## Construct a [TcpListener] handle from a raw integer ID (for fake handlers and tests).
+pub fn tcp_listener_from_id(id: Int) -> TcpListener = id
+
+## Construct a [TcpStream] handle from a raw integer ID (for fake handlers and tests).
+pub fn tcp_stream_from_id(id: Int) -> TcpStream = id
+
+## Construct a [UnixListener] handle from a raw integer ID (for fake handlers and tests).
+pub fn unix_listener_from_id(id: Int) -> UnixListener = id
+
+## Construct a [UnixStream] handle from a raw integer ID (for fake handlers and tests).
+pub fn unix_stream_from_id(id: Int) -> UnixStream = id
+
+## Construct a [FiberId] from a raw integer ID (for fake handlers and tests).
+pub fn fiber_id_from_int(id: Int) -> FiberId = id
+
+fn tcp_listener_raw(l: TcpListener) -> Int = l
+fn tcp_stream_raw(s: TcpStream) -> Int = s
+fn unix_listener_raw(l: UnixListener) -> Int = l
+fn unix_stream_raw(s: UnixStream) -> Int = s
+fn fiber_id_raw(id: FiberId) -> Int = id
+
+# ---- orthogonal effects (zero async/await coloring) ----
+
+## Monotonic cooperative timer and per-fiber deadline operations.
+pub effect Timer {
+  fn sleep_ms(ms: Int) -> Unit
+  fn timer_push_deadline_ms(ms: Int) -> Int
+  fn timer_pop_deadline(token: Int) -> Unit
+  fn timer_deadline_expired() -> Bool
+}
+
+## Non-blocking TCP and Unix domain socket operations.
+pub effect Net {
+  fn net_tcp_listen(host: String, port: Int, reuse_port: Bool) -> Result[TcpListener, ForeignError]
+  fn net_tcp_local_port(listener: TcpListener) -> Result[Int, ForeignError]
+  fn net_tcp_accept(listener: TcpListener) -> Result[TcpStream, ForeignError]
+  fn net_tcp_connect(host: String, port: Int) -> Result[TcpStream, ForeignError]
+  fn net_unix_listen(path: String) -> Result[UnixListener, ForeignError]
+  fn net_unix_accept(listener: UnixListener) -> Result[UnixStream, ForeignError]
+  fn net_unix_connect(path: String) -> Result[UnixStream, ForeignError]
+  fn net_read(stream: TcpStream, max_bytes: Int) -> Result[Bytes, ForeignError]
+  fn net_write(stream: TcpStream, data: Bytes) -> Result[Int, ForeignError]
+  fn net_shutdown_write(stream: TcpStream) -> Result[Unit, ForeignError]
+  fn net_close_stream(stream: TcpStream) -> Unit
+  fn net_close_listener(listener: TcpListener) -> Unit
+  fn net_unix_read(stream: UnixStream, max_bytes: Int) -> Result[Bytes, ForeignError]
+  fn net_unix_write(stream: UnixStream, data: Bytes) -> Result[Int, ForeignError]
+  fn net_unix_shutdown_write(stream: UnixStream) -> Result[Unit, ForeignError]
+  fn net_close_unix_stream(stream: UnixStream) -> Unit
+  fn net_close_unix_listener(listener: UnixListener) -> Unit
+}
+
+## Boxed fiber entry point so [Fiber] can spawn fibers that recursively spawn
+## further fibers under [Fiber], [Timer], and [Net].
+pub type FiberTask = FiberTask(run: fn() -> Unit !Fiber !Timer !Net !io)
+
+## Cooperative fiber scheduling operations.
+pub effect Fiber {
+  fn fiber_spawn_task(task: FiberTask) -> FiberId
+  fn fiber_yield() -> Unit
+  fn fiber_cancel(id: FiberId) -> Bool
+  fn fiber_join(id: FiberId) -> Unit
+}
+
+## Spawn a cooperative fiber running `body` on the active [with_reactor] loop.
+pub fn fiber_spawn(body: fn() -> Unit !Fiber !Timer !Net !io) -> FiberId !Fiber =
+  fiber_spawn_task(FiberTask(body))
+
+# ---- structured resource guards and convenience helpers ----
+
+## Bind a TCP listener, run `body`, and always close the listener on normal
+## return, `panic`, or `ctl` `discard`.
+pub fn with_tcp_listener[T, !e](
+  host: String,
+  port: Int,
+  reuse_port: Bool,
+  body: fn(TcpListener) -> T !Net !e,
+) -> Result[T, ForeignError] !Net !e =
+  match net_tcp_listen(host, port, reuse_port) {
+    Err(e) -> Err(e)
+    Ok(l) -> {
+      with listener <- bracket(l, x => net_close_listener(x))
+      Ok(body(listener))
+    }
+  }
+
+## Open a TCP stream, run `body`, and always close it on exit, `panic`, or `discard`.
+pub fn with_tcp_stream[T, !e](
+  host: String,
+  port: Int,
+  body: fn(TcpStream) -> T !Net !e,
+) -> Result[T, ForeignError] !Net !e =
+  match net_tcp_connect(host, port) {
+    Err(e) -> Err(e)
+    Ok(s) -> {
+      with stream <- bracket(s, x => net_close_stream(x))
+      Ok(body(stream))
+    }
+  }
+
+## Bind a Unix domain listener, run `body`, and always close it on exit.
+pub fn with_unix_listener[T, !e](
+  path: String,
+  body: fn(UnixListener) -> T !Net !e,
+) -> Result[T, ForeignError] !Net !e =
+  match net_unix_listen(path) {
+    Err(e) -> Err(e)
+    Ok(l) -> {
+      with listener <- bracket(l, x => net_close_unix_listener(x))
+      Ok(body(listener))
+    }
+  }
+
+## Connect to a Unix domain listener, run `body`, and always close the stream on exit.
+pub fn with_unix_stream[T, !e](
+  path: String,
+  body: fn(UnixStream) -> T !Net !e,
+) -> Result[T, ForeignError] !Net !e =
+  match net_unix_connect(path) {
+    Err(e) -> Err(e)
+    Ok(s) -> {
+      with stream <- bracket(s, x => net_close_unix_stream(x))
+      Ok(body(stream))
+    }
+  }
+
+## Write every byte of `data` to a TCP stream, looping over short writes.
+pub fn write_all(stream: TcpStream, data: Bytes) -> Result[Unit, ForeignError] !Net = {
+  let total = len(data)
+  var pos = 0
+  var err: Option[ForeignError] = None
+  while pos < total {
+    let chunk = if pos == 0 { data } else { bytes.slice(data, pos, total) }
+    match net_write(stream, chunk) {
+      Ok(n) -> {
+        if n <= 0 {
+          err = Some(ForeignError {
+            kind = "net.write_zero",
+            message = "net.write_all: zero-byte write before completing buffer",
+            cause = None,
+          })
+          break
+        }
+        pos = pos + n
+      }
+      Err(e) -> {
+        err = Some(e)
+        break
+      }
+    }
+  }
+  match err {
+    Some(e) -> Err(e)
+    None -> Ok(())
+  }
+}
+
+## Write every byte of `data` to a Unix stream, looping over short writes.
+pub fn unix_write_all(stream: UnixStream, data: Bytes) -> Result[Unit, ForeignError] !Net = {
+  let total = len(data)
+  var pos = 0
+  var err: Option[ForeignError] = None
+  while pos < total {
+    let chunk = if pos == 0 { data } else { bytes.slice(data, pos, total) }
+    match net_unix_write(stream, chunk) {
+      Ok(n) -> {
+        if n <= 0 {
+          err = Some(ForeignError {
+            kind = "net.write_zero",
+            message = "net.unix_write_all: zero-byte write before completing buffer",
+            cause = None,
+          })
+          break
+        }
+        pos = pos + n
+      }
+      Err(e) -> {
+        err = Some(e)
+        break
+      }
+    }
+  }
+  match err {
+    Some(e) -> Err(e)
+    None -> Ok(())
+  }
+}
+
+## Read up to `want` bytes until exact length is reached or EOF arrives early.
+pub fn read_exact(stream: TcpStream, want: Int) -> Result[Bytes, ForeignError] !Net = {
+  if want <= 0 { return Ok(bytes.utf8("")) }
+  var b = bytes.buf()
+  var got = 0
+  var err: Option[ForeignError] = None
+  while got < want {
+    match net_read(stream, want - got) {
+      Ok(chunk) -> {
+        let n = len(chunk)
+        if n == 0 {
+          err = Some(ForeignError {
+            kind = "net.unexpected_eof",
+            message = "net.read_exact: peer closed before delivering ${to_string(want)} bytes",
+            cause = None,
+          })
+          break
+        }
+        b = bytes.put_bytes(b, chunk)
+        got = got + n
+      }
+      Err(e) -> {
+        err = Some(e)
+        break
+      }
+    }
+  }
+  match err {
+    Some(e) -> Err(e)
+    None -> Ok(bytes.freeze(b))
+  }
+}
+
+ctl effect TimeoutAbort {
+  fn abort_timeout() -> Unit
+}
+
+## Run `body` with a cooperative deadline of `ms` milliseconds.
+##
+## If `body` finishes before the deadline, returns `Some(v)`. If the deadline
+## expires while `body` is sleeping or waiting on I/O, `body` is aborted via
+## `discard(k)` so every `bracket` inside `body` runs its cleanup before
+## returning `None`.
+pub fn with_timeout[T](
+  ms: Int,
+  body: fn() -> T !Fiber !Timer !Net !io,
+) -> Option[T] !Fiber !Timer !Net !io = {
+  let tok = timer_push_deadline_ms(ms)
+  let outcome = catch_panic(() => {
+    with handle TimeoutAbort {
+      abort_timeout() resume k => {
+        discard(k)
+        None
+      }
+    }
+    with handle Timer {
+      sleep_ms(d) => {
+        sleep_ms(d)
+        if timer_deadline_expired() { abort_timeout() }
+      }
+      timer_push_deadline_ms(d) => timer_push_deadline_ms(d)
+      timer_pop_deadline(t) => timer_pop_deadline(t)
+      timer_deadline_expired() => timer_deadline_expired()
+    }
+    with handle Net {
+      net_tcp_listen(h, p, r) => net_tcp_listen(h, p, r)
+      net_tcp_local_port(l) => net_tcp_local_port(l)
+      net_tcp_accept(l) => {
+        let r = net_tcp_accept(l)
+        if timer_deadline_expired() { abort_timeout() }
+        r
+      }
+      net_tcp_connect(h, p) => {
+        let r = net_tcp_connect(h, p)
+        if timer_deadline_expired() { abort_timeout() }
+        r
+      }
+      net_unix_listen(p) => net_unix_listen(p)
+      net_unix_accept(l) => {
+        let r = net_unix_accept(l)
+        if timer_deadline_expired() { abort_timeout() }
+        r
+      }
+      net_unix_connect(p) => {
+        let r = net_unix_connect(p)
+        if timer_deadline_expired() { abort_timeout() }
+        r
+      }
+      net_read(s, n) => {
+        let r = net_read(s, n)
+        if timer_deadline_expired() { abort_timeout() }
+        r
+      }
+      net_write(s, d) => {
+        let r = net_write(s, d)
+        if timer_deadline_expired() { abort_timeout() }
+        r
+      }
+      net_shutdown_write(s) => net_shutdown_write(s)
+      net_close_stream(s) => net_close_stream(s)
+      net_close_listener(l) => net_close_listener(l)
+      net_unix_read(s, n) => {
+        let r = net_unix_read(s, n)
+        if timer_deadline_expired() { abort_timeout() }
+        r
+      }
+      net_unix_write(s, d) => {
+        let r = net_unix_write(s, d)
+        if timer_deadline_expired() { abort_timeout() }
+        r
+      }
+      net_unix_shutdown_write(s) => net_unix_shutdown_write(s)
+      net_close_unix_stream(s) => net_close_unix_stream(s)
+      net_close_unix_listener(l) => net_close_unix_listener(l)
+    }
+    Some(body())
+  })
+  timer_pop_deadline(tok)
+  match outcome {
+    Ok(v) -> v
+    Err(e) -> panic(e.message)
+  }
+}
+
+# ---- internal cooperative scheduler & epoll reactor ----
+
+ctl effect Sched {
+  fn sched_yield() -> Unit
+  fn sched_spawn(task: FiberTask) -> Int
+  fn sched_cancel(fid: Int) -> Bool
+  fn sched_join(fid: Int) -> Unit
+  fn sched_wait_read(handle: Int) -> Bool
+  fn sched_wait_write(handle: Int) -> Bool
+  fn sched_sleep_until(deadline_ns: Int) -> Unit
+  fn sched_push_deadline(deadline_ns: Int) -> Int
+  fn sched_pop_deadline(token: Int) -> Unit
+  fn sched_deadline_expired() -> Bool
+}
+
+type Step[T] =
+  | SDone
+  | SRootOk(val: T)
+  | SRootPanic(err: ForeignError)
+  | SYield(k: fn(Unit) -> Step[T] !io)
+  | SSpawn(task: FiberTask, k: fn(Int) -> Step[T] !io)
+  | SCancel(target: Int, k: fn(Bool) -> Step[T] !io)
+  | SJoin(target: Int, k: fn(Unit) -> Step[T] !io)
+  | SWaitRead(handle: Int, k: fn(Bool) -> Step[T] !io)
+  | SWaitWrite(handle: Int, k: fn(Bool) -> Step[T] !io)
+  | SSleep(deadline_ns: Int, k: fn(Unit) -> Step[T] !io)
+  | SPushDl(deadline_ns: Int, k: fn(Int) -> Step[T] !io)
+  | SPopDl(token: Int, k: fn(Unit) -> Step[T] !io)
+  | SCheckDl(k: fn(Bool) -> Step[T] !io)
+
+# Uniform parked continuation: either resumed with Unit or with a Bool
+# (true = ready/normal, false = deadline expired).
+type Cont[T] =
+  | KUnit(k: fn(Unit) -> Step[T] !io)
+  | KBool(k: fn(Bool) -> Step[T] !io, arg: Bool)
+
+type Waiter[T] = { fid: Int, c: Cont[T] }
+
+type TimerEntry = { deadline_ns: Int, fid: Int, is_dl: Bool }
+
+type SpawnReq = { fid: Int, task: FiberTask }
+
+# Single-threaded reactor state threaded by value (Perceus FBIP updates
+# uniquely owned arrays in place).
+# Fiber status: 0 = done, 1 = live.
+# Wait kind per fid: 0 = running/done, 1 = ready, 2 = read_waiters,
+# 3 = write_waiters, 4 = sleep_waiters, 5 = join_waiters.
+type LoopState[T] = {
+  poll_h: Int,
+  states: Array[Int],
+  ready: Array[Option[Waiter[T]]],
+  ready_head: Int,
+  ready_len: Int,
+  read_waiters: Map[Int, Array[Waiter[T]]],
+  write_waiters: Map[Int, Array[Waiter[T]]],
+  sleep_waiters: Map[Int, Cont[T]],
+  join_waiters: Map[Int, Array[Waiter[T]]],
+  epoll_mask: Map[Int, Int],
+  dirty_fds: Array[Int],
+  timers: Array[Option[TimerEntry]],
+  timers_len: Int,
+  wait_kind: Array[Int],
+  wait_key: Array[Int],
+  deadlines: Map[Int, List[(Int, Int)]],
+  next_dl_tok: Int,
+  spawns: Array[SpawnReq],
+  root_ok: Option[T],
+  root_panic: Option[ForeignError],
+}
+
+fn cont_discard[T: ^{}](c: Cont[T]) -> Unit !io = {
+  let _ = catch_panic(() =>
+      match c {
+        KUnit(k) -> discard(k)
+        KBool(k, _) -> discard(k)
+      }
+  )
+  ()
+}
+
+fn cont_resume[T: ^{}](c: Cont[T]) -> Step[T] !io =
+  match c {
+    KUnit(k) -> k(())
+    KBool(k, b) -> k(b)
+  }
+
+fn set_wait[T: ^{}](st: LoopState[T], fid: Int, kind: Int, key: Int) -> LoopState[T] = {
+  var wk = st.wait_kind
+  var wkey = st.wait_key
+  while array_len(wk) <= fid {
+    wk = array_push(wk, 0)
+    wkey = array_push(wkey, 0)
+  }
+  wk = array_with(wk, fid, kind)
+  wkey = array_with(wkey, fid, key)
+  LoopState { ..st, wait_kind = wk, wait_key = wkey }
+}
+
+fn active_deadline_ns[T: ^{}](st: LoopState[T], fid: Int) -> Option[Int] =
+  match map.get(st.deadlines, fid) {
+    None -> None
+    Some(dls) -> {
+      var best: Option[Int] = None
+      for pair in dls {
+        let (_, dl) = pair
+        best = match best {
+          None -> Some(dl)
+          Some(cur) -> Some(if dl < cur { dl } else { cur })
+        }
+      }
+      best
+    }
+  }
+
+fn timer_push[T: ^{}](st: LoopState[T], entry: TimerEntry) -> LoopState[T] = {
+  var heap = st.timers
+  let n = st.timers_len
+  heap = if n < array_len(heap) { array_with(heap, n, Some(entry)) } else { array_push(heap, Some(entry)) }
+  var i = n
+  while i > 0 {
+    let p = (i - 1) / 2
+    let cur = array_get(heap, i).expect("timer cur")
+    let par = array_get(heap, p).expect("timer par")
+    if cur.deadline_ns < par.deadline_ns {
+      heap = array_with(heap, i, Some(par))
+      heap = array_with(heap, p, Some(cur))
+      i = p
+    } else {
+      break
+    }
+  }
+  LoopState { ..st, timers = heap, timers_len = n + 1 }
+}
+
+fn timer_pop_min[T: ^{}](st: LoopState[T]) -> (LoopState[T], TimerEntry) = {
+  var heap = st.timers
+  let n = st.timers_len - 1
+  let top = array_get(heap, 0).expect("timer top")
+  if n == 0 {
+    heap = array_with(heap, 0, None)
+    return (LoopState { ..st, timers = heap, timers_len = 0 }, top)
+  }
+  let last = array_get(heap, n).expect("timer last")
+  heap = array_with(heap, n, None)
+  heap = array_with(heap, 0, Some(last))
+  var i = 0
+  while true {
+    let l = i * 2 + 1
+    let r = l + 1
+    var sm = i
+    if l < n && array_get(heap, l).expect("tl").deadline_ns < array_get(heap, sm).expect("ts").deadline_ns {
+      sm = l
+    }
+    if r < n && array_get(heap, r).expect("tr").deadline_ns < array_get(heap, sm).expect("ts2").deadline_ns {
+      sm = r
+    }
+    if sm == i { break }
+    let a = array_get(heap, i).expect("ta")
+    let b = array_get(heap, sm).expect("tb")
+    heap = array_with(heap, i, Some(b))
+    heap = array_with(heap, sm, Some(a))
+    i = sm
+  }
+  (LoopState { ..st, timers = heap, timers_len = n }, top)
+}
+
+fn enqueue_ready[T: ^{}](st: LoopState[T], w: Waiter[T]) -> LoopState[T] = {
+  let st1 = set_wait(st, w.fid, 1, 0)
+  var rq = st1.ready
+  let n = st1.ready_len
+  rq = if n < array_len(rq) { array_with(rq, n, Some(w)) } else { array_push(rq, Some(w)) }
+  LoopState { ..st1, ready = rq, ready_len = n + 1 }
+}
+
+fn pop_ready[T: ^{}](st: LoopState[T]) -> (LoopState[T], Option[Waiter[T]]) = {
+  if st.ready_head >= st.ready_len { return (st, None) }
+  let w = array_get(st.ready, st.ready_head)
+  var rq = array_with(st.ready, st.ready_head, None)
+  let next_head = st.ready_head + 1
+  if next_head >= st.ready_len {
+    (LoopState { ..st, ready = array_new(), ready_head = 0, ready_len = 0 }, w)
+  } else {
+    (LoopState { ..st, ready = rq, ready_head = next_head }, w)
+  }
+}
+
+fn has_waiters[T: ^{}](tbl: Map[Int, Array[Waiter[T]]], h: Int) -> Bool =
+  match map.get(tbl, h) {
+    Some(ws) -> array_len(ws) > 0
+    None -> false
+  }
+
+fn push_waiter[T: ^{}](tbl: Map[Int, Array[Waiter[T]]], h: Int, w: Waiter[T]) -> Map[Int, Array[Waiter[T]]] = {
+  let cur = match map.get(tbl, h) {
+    Some(ws) -> ws
+    None -> array_new()
+  }
+  map.insert(tbl, h, array_push(cur, w))
+}
+
+fn enqueue_waiter_array[T: ^{}](st: LoopState[T], ws: Array[Waiter[T]]) -> LoopState[T] = {
+  var st1 = st
+  var i = 0
+  let n = array_len(ws)
+  while i < n {
+    st1 = enqueue_ready(st1, array_get(ws, i))
+    i = i + 1
+  }
+  st1
+}
+
+fn discard_waiter_array[T: ^{}](st: LoopState[T], ws: Array[Waiter[T]]) -> LoopState[T] !io = {
+  var st1 = st
+  var i = 0
+  let n = array_len(ws)
+  while i < n {
+    let w = array_get(ws, i)
+    if array_get(st1.states, w.fid) != 0 {
+      st1 = finish_fiber(st1, w.fid)
+      cont_discard(w.c)
+    }
+    i = i + 1
+  }
+  st1
+}
+
+fn remove_waiter_by_fid[T: ^{}](
+  tbl: Map[Int, Array[Waiter[T]]],
+  h: Int,
+  fid: Int,
+) -> (Map[Int, Array[Waiter[T]]], Option[Waiter[T]]) =
+  match map.get(tbl, h) {
+    None -> (tbl, None)
+    Some(ws) -> {
+      var kept: Array[Waiter[T]] = array_new()
+      var found: Option[Waiter[T]] = None
+      var hit = false
+      var i = 0
+      let n = array_len(ws)
+      while i < n {
+        let w = array_get(ws, i)
+        if w.fid == fid && not hit {
+          found = Some(w)
+          hit = true
+        } else {
+          kept = array_push(kept, w)
+        }
+        i = i + 1
+      }
+      let next = if array_len(kept) == 0 { map.remove(tbl, h) } else { map.insert(tbl, h, kept) }
+      (next, found)
+    }
+  }
+
+fn finish_fiber[T: ^{}](st: LoopState[T], fid: Int) -> LoopState[T] = {
+  let sts = array_with(st.states, fid, 0)
+  var st1 = set_wait(LoopState { ..st, states = sts, deadlines = map.remove(st.deadlines, fid) }, fid, 0, 0)
+  match map.get(st1.join_waiters, fid) {
+    None -> st1
+    Some(ws) -> {
+      st1 = LoopState { ..st1, join_waiters = map.remove(st1.join_waiters, fid) }
+      enqueue_waiter_array(st1, ws)
+    }
+  }
+}
+
+fn sync_epoll_fd[T: ^{}](st: LoopState[T], h: Int) -> LoopState[T] !io = {
+  let r = if has_waiters(st.read_waiters, h) { 1 } else { 0 }
+  let w = if has_waiters(st.write_waiters, h) { 2 } else { 0 }
+  let want = r + w
+  let cur = match map.get(st.epoll_mask, h) {
+    Some(m) -> m
+    None -> 0
+  }
+  if want == cur { return st }
+  if want == 0 {
+    let _ = io_net_poll_ctl(st.poll_h, 3, h, 0)
+    return LoopState { ..st, epoll_mask = map.remove(st.epoll_mask, h) }
+  }
+  let op = if cur == 0 { 1 } else { 2 }
+  match io_net_poll_ctl(st.poll_h, op, h, want) {
+    Ok(_) -> LoopState { ..st, epoll_mask = map.insert(st.epoll_mask, h, want) }
+    Err(_) -> {
+      var st1 = LoopState { ..st, epoll_mask = map.remove(st.epoll_mask, h) }
+      match map.get(st1.read_waiters, h) {
+        Some(ws) -> {
+          st1 = LoopState { ..st1, read_waiters = map.remove(st1.read_waiters, h) }
+          st1 = enqueue_waiter_array(st1, ws)
+        }
+        None -> ()
+      }
+      match map.get(st1.write_waiters, h) {
+        Some(ws) -> {
+          st1 = LoopState { ..st1, write_waiters = map.remove(st1.write_waiters, h) }
+          st1 = enqueue_waiter_array(st1, ws)
+        }
+        None -> ()
+      }
+      st1
+    }
+  }
+}
+
+fn flush_dirty_fds[T: ^{}](st: LoopState[T]) -> LoopState[T] !io = {
+  let fds = st.dirty_fds
+  var st1 = LoopState { ..st, dirty_fds = array_new() }
+  var i = 0
+  let n = array_len(fds)
+  while i < n {
+    st1 = sync_epoll_fd(st1, array_get(fds, i))
+    i = i + 1
+  }
+  st1
+}
+
+fn cancel_fiber[T: ^{}](st: LoopState[T], fid: Int) -> (LoopState[T], Bool) !io = {
+  if fid <= 0 || fid >= array_len(st.states) { return (st, false) }
+  if array_get(st.states, fid) == 0 { return (st, false) }
+  let kind = if fid < array_len(st.wait_kind) { array_get(st.wait_kind, fid) } else { 0 }
+  let key = if fid < array_len(st.wait_key) { array_get(st.wait_key, fid) } else { 0 }
+  if kind == 2 {
+    let (rw1, found) = remove_waiter_by_fid(st.read_waiters, key, fid)
+    var st1 = LoopState { ..st, read_waiters = rw1, dirty_fds = array_push(st.dirty_fds, key) }
+    st1 = finish_fiber(st1, fid)
+    match found {
+      Some(w) -> cont_discard(w.c)
+      None -> ()
+    }
+    return (st1, true)
+  }
+  if kind == 3 {
+    let (ww1, found) = remove_waiter_by_fid(st.write_waiters, key, fid)
+    var st1 = LoopState { ..st, write_waiters = ww1, dirty_fds = array_push(st.dirty_fds, key) }
+    st1 = finish_fiber(st1, fid)
+    match found {
+      Some(w) -> cont_discard(w.c)
+      None -> ()
+    }
+    return (st1, true)
+  }
+  if kind == 4 {
+    let found = map.get(st.sleep_waiters, fid)
+    var st1 = LoopState { ..st, sleep_waiters = map.remove(st.sleep_waiters, fid) }
+    st1 = finish_fiber(st1, fid)
+    match found {
+      Some(c) -> cont_discard(c)
+      None -> ()
+    }
+    return (st1, true)
+  }
+  if kind == 5 {
+    let (jw1, found) = remove_waiter_by_fid(st.join_waiters, key, fid)
+    var st1 = LoopState { ..st, join_waiters = jw1 }
+    st1 = finish_fiber(st1, fid)
+    match found {
+      Some(w) -> cont_discard(w.c)
+      None -> ()
+    }
+    return (st1, true)
+  }
+  # kind == 1 (in ready queue) or unstarted spawn: mark status 2 so pop/spawn discards it.
+  let sts = array_with(st.states, fid, 2)
+  (LoopState { ..st, states = sts }, true)
+}
+
+fn wake_for_deadline[T: ^{}](st: LoopState[T], fid: Int) -> LoopState[T] = {
+  if fid < 0 || fid >= array_len(st.states) || array_get(st.states, fid) != 1 { return st }
+  let kind = if fid < array_len(st.wait_kind) { array_get(st.wait_kind, fid) } else { 0 }
+  let key = if fid < array_len(st.wait_key) { array_get(st.wait_key, fid) } else { 0 }
+  if kind == 2 {
+    let (rw1, found) = remove_waiter_by_fid(st.read_waiters, key, fid)
+    var st1 = LoopState { ..st, read_waiters = rw1, dirty_fds = array_push(st.dirty_fds, key) }
+    match found {
+      Some(w) -> {
+        let c = match w.c {
+          KBool(k, _) -> KBool(k, false)
+          KUnit(k) -> KUnit(k)
+        }
+        st1 = enqueue_ready(st1, Waiter { fid = fid, c = c })
+      }
+      None -> ()
+    }
+    return st1
+  }
+  if kind == 3 {
+    let (ww1, found) = remove_waiter_by_fid(st.write_waiters, key, fid)
+    var st1 = LoopState { ..st, write_waiters = ww1, dirty_fds = array_push(st.dirty_fds, key) }
+    match found {
+      Some(w) -> {
+        let c = match w.c {
+          KBool(k, _) -> KBool(k, false)
+          KUnit(k) -> KUnit(k)
+        }
+        st1 = enqueue_ready(st1, Waiter { fid = fid, c = c })
+      }
+      None -> ()
+    }
+    return st1
+  }
+  if kind == 4 {
+    match map.get(st.sleep_waiters, fid) {
+      Some(c) -> {
+        let st1 = LoopState { ..st, sleep_waiters = map.remove(st.sleep_waiters, fid) }
+        return enqueue_ready(st1, Waiter { fid = fid, c = c })
+      }
+      None -> return st
+    }
+  }
+  st
+}
+
+fn fire_due_timers[T: ^{}](st: LoopState[T], now_ns: Int) -> LoopState[T] = {
+  var st1 = st
+  while st1.timers_len > 0 {
+    let top = array_get(st1.timers, 0).expect("timer top")
+    if top.deadline_ns > now_ns { break }
+    let (st2, entry) = timer_pop_min(st1)
+    st1 = st2
+    if entry.is_dl {
+      st1 = wake_for_deadline(st1, entry.fid)
+    } else {
+      match map.get(st1.sleep_waiters, entry.fid) {
+        Some(c) -> {
+          st1 = LoopState { ..st1, sleep_waiters = map.remove(st1.sleep_waiters, entry.fid) }
+          st1 = enqueue_ready(st1, Waiter { fid = entry.fid, c = c })
+        }
+        None -> ()
+      }
+    }
+  }
+  st1
+}
+
+# Drive one fiber through immediate non-blocking Sched operations (spawn,
+# cancel, deadline push/pop/check) without paying a ready-queue round trip,
+# parking only when it yields, sleeps, joins, or blocks on epoll.
+fn step_fiber[T: ^{}](st: LoopState[T], fid: Int, initial: Step[T]) -> LoopState[T] !io = {
+  var st1 = st
+  var cur = initial
+  while true {
+    match cur {
+      SDone -> {
+        st1 = finish_fiber(st1, fid)
+        break
+      }
+      SRootOk(v) -> {
+        st1 = finish_fiber(LoopState { ..st1, root_ok = Some(v) }, fid)
+        break
+      }
+      SRootPanic(e) -> {
+        st1 = finish_fiber(LoopState { ..st1, root_panic = Some(e) }, fid)
+        break
+      }
+      SYield(k) -> {
+        st1 = enqueue_ready(st1, Waiter { fid = fid, c = KUnit(k) })
+        break
+      }
+      SSpawn(child_task, k) -> {
+        let child_fid = array_len(st1.states)
+        let sts = array_push(st1.states, 1)
+        let sps = array_push(st1.spawns, SpawnReq { fid = child_fid, task = child_task })
+        st1 = set_wait(LoopState { ..st1, states = sts, spawns = sps }, child_fid, 0, 0)
+        cur = k(child_fid)
+      }
+      SCancel(target, k) -> {
+        let (st2, cancelled) = cancel_fiber(st1, target)
+        st1 = st2
+        cur = k(cancelled)
+      }
+      SJoin(target, k) -> {
+        if target < 0 || target >= array_len(st1.states) || array_get(st1.states, target) == 0 {
+          cur = k(())
+        } else {
+          st1 = set_wait(st1, fid, 5, target)
+          st1 = LoopState { ..st1, join_waiters = push_waiter(st1.join_waiters, target, Waiter { fid = fid, c = KUnit(k) }) }
+          break
+        }
+      }
+      SWaitRead(h, k) -> {
+        match active_deadline_ns(st1, fid) {
+          Some(dl) -> {
+            if io_clock_mono_ns() >= dl {
+              cur = k(false)
+              continue
+            }
+            st1 = timer_push(st1, TimerEntry { deadline_ns = dl, fid = fid, is_dl = true })
+          }
+          None -> ()
+        }
+        st1 = set_wait(st1, fid, 2, h)
+        st1 = LoopState {
+          ..st1,
+          read_waiters = push_waiter(st1.read_waiters, h, Waiter { fid = fid, c = KBool(k, true) }),
+          dirty_fds = array_push(st1.dirty_fds, h),
+        }
+        break
+      }
+      SWaitWrite(h, k) -> {
+        match active_deadline_ns(st1, fid) {
+          Some(dl) -> {
+            if io_clock_mono_ns() >= dl {
+              cur = k(false)
+              continue
+            }
+            st1 = timer_push(st1, TimerEntry { deadline_ns = dl, fid = fid, is_dl = true })
+          }
+          None -> ()
+        }
+        st1 = set_wait(st1, fid, 3, h)
+        st1 = LoopState {
+          ..st1,
+          write_waiters = push_waiter(st1.write_waiters, h, Waiter { fid = fid, c = KBool(k, true) }),
+          dirty_fds = array_push(st1.dirty_fds, h),
+        }
+        break
+      }
+      SSleep(dl, k) -> {
+        let eff_dl = match active_deadline_ns(st1, fid) {
+          Some(fdl) -> if fdl < dl { fdl } else { dl }
+          None -> dl
+        }
+        if io_clock_mono_ns() >= eff_dl {
+          cur = k(())
+        } else {
+          st1 = set_wait(st1, fid, 4, 0)
+          st1 = LoopState { ..st1, sleep_waiters = map.insert(st1.sleep_waiters, fid, KUnit(k)) }
+          st1 = timer_push(st1, TimerEntry { deadline_ns = eff_dl, fid = fid, is_dl = false })
+          break
+        }
+      }
+      SPushDl(dl, k) -> {
+        let tok = st1.next_dl_tok
+        let cur_list = match map.get(st1.deadlines, fid) {
+          Some(xs) -> xs
+          None -> []
+        }
+        st1 = LoopState {
+          ..st1,
+          next_dl_tok = tok + 1,
+          deadlines = map.insert(st1.deadlines, fid, cur_list ++ [(tok, dl)]),
+        }
+        cur = k(tok)
+      }
+      SPopDl(tok, k) -> {
+        match map.get(st1.deadlines, fid) {
+          None -> ()
+          Some(xs) -> {
+            var kept: List[(Int, Int)] = []
+            for p in xs {
+              let (t, _) = p
+              if t != tok { kept = kept ++ [p] }
+            }
+            let dls = if len(kept) == 0 { map.remove(st1.deadlines, fid) } else { map.insert(st1.deadlines, fid, kept) }
+            st1 = LoopState { ..st1, deadlines = dls }
+          }
+        }
+        cur = k(())
+      }
+      SCheckDl(k) -> {
+        let expired = match active_deadline_ns(st1, fid) {
+          None -> false
+          Some(dl) -> io_clock_mono_ns() >= dl
+        }
+        cur = k(expired)
+      }
+    }
+  }
+  st1
+}
+
+# Non-blocking Net fast-path helpers: zero fiber switches when kernel buffers are ready.
+fn rt_timeout_err(op: String) -> ForeignError =
+  ForeignError { kind = "net.timeout", message = "${op}: deadline expired", cause = None }
+
+fn rt_accept_loop(listener_h: Int) -> Result[Int, ForeignError] !Sched !io = {
+  var res: Result[Int, ForeignError] = Ok(0)
+  while true {
+    match io_net_accept(listener_h) {
+      Ok(0) -> {
+        if not sched_wait_read(listener_h) {
+          res = Err(rt_timeout_err("net.accept"))
+          break
+        }
+      }
+      Ok(sh) -> {
+        res = Ok(sh)
+        break
+      }
+      Err(e) -> {
+        res = Err(e)
+        break
+      }
+    }
+  }
+  res
+}
+
+fn rt_connect_complete(raw: Int) -> Result[Int, ForeignError] !Sched !io = {
+  if raw > 0 { return Ok(raw) }
+  let h = 0 - raw
+  if not sched_wait_write(h) {
+    let _ = io_net_close(h)
+    return Err(rt_timeout_err("net.connect"))
+  }
+  match io_net_connect_finish(h) {
+    Ok(_) -> Ok(h)
+    Err(e) -> {
+      let _ = io_net_close(h)
+      Err(e)
+    }
+  }
+}
+
+fn rt_read_loop(stream_h: Int, max_bytes: Int) -> Result[Bytes, ForeignError] !Sched !io = {
+  var res: Result[Bytes, ForeignError] = Ok(bytes.utf8(""))
+  while true {
+    match io_net_read(stream_h, max_bytes) {
+      Ok(None) -> {
+        if not sched_wait_read(stream_h) {
+          res = Err(rt_timeout_err("net.read"))
+          break
+        }
+      }
+      Ok(Some(b)) -> {
+        res = Ok(b)
+        break
+      }
+      Err(e) -> {
+        res = Err(e)
+        break
+      }
+    }
+  }
+  res
+}
+
+fn rt_write_loop(stream_h: Int, data: Bytes) -> Result[Int, ForeignError] !Sched !io = {
+  var res: Result[Int, ForeignError] = Ok(0)
+  while true {
+    match io_net_write(stream_h, data, 0) {
+      Ok(n) -> {
+        if n < 0 {
+          if not sched_wait_write(stream_h) {
+            res = Err(rt_timeout_err("net.write"))
+            break
+          }
+        } else {
+          res = Ok(n)
+          break
+        }
+      }
+      Err(e) -> {
+        res = Err(e)
+        break
+      }
+    }
+  }
+  res
+}
+
+fn rt_close_raw(poll_h: Int, h: Int) -> Unit !io = {
+  let _ = io_net_poll_ctl(poll_h, 3, h, 0)
+  let _ = io_net_close(h)
+  ()
+}
+
+fn run_with_handlers[T: ^{}](poll_h: Int, run: fn() -> Step[T] !Fiber !Timer !Net !io) -> Step[T] !io = {
+  with handle Sched {
+    sched_yield() resume k => SYield(k)
+    sched_spawn(b) resume k => SSpawn(b, k)
+    sched_cancel(id) resume k => SCancel(id, k)
+    sched_join(id) resume k => SJoin(id, k)
+    sched_wait_read(h) resume k => SWaitRead(h, k)
+    sched_wait_write(h) resume k => SWaitWrite(h, k)
+    sched_sleep_until(dl) resume k => SSleep(dl, k)
+    sched_push_deadline(dl) resume k => SPushDl(dl, k)
+    sched_pop_deadline(tok) resume k => SPopDl(tok, k)
+    sched_deadline_expired() resume k => SCheckDl(k)
+  }
+  with handle Fiber {
+    fiber_spawn_task(task) => fiber_id_from_int(sched_spawn(task))
+    fiber_yield() => sched_yield()
+    fiber_cancel(id) => sched_cancel(fiber_id_raw(id))
+    fiber_join(id) => sched_join(fiber_id_raw(id))
+  }
+  with handle Timer {
+    sleep_ms(ms) => {
+      if ms <= 0 {
+        sched_yield()
+      } else {
+        sched_sleep_until(io_clock_mono_ns() + ms * 1_000_000)
+      }
+    }
+    timer_push_deadline_ms(ms) => {
+      let d = if ms < 0 { 0 } else { ms }
+      sched_push_deadline(io_clock_mono_ns() + d * 1_000_000)
+    }
+    timer_pop_deadline(tok) => sched_pop_deadline(tok)
+    timer_deadline_expired() => sched_deadline_expired()
+  }
+  with handle Net {
+    net_tcp_listen(host, port, reuse_port) =>
+      match io_net_tcp_listen(host, port, reuse_port) {
+        Ok(h) -> Ok(tcp_listener_from_id(h))
+        Err(e) -> Err(e)
+      }
+    net_tcp_local_port(l) => io_net_tcp_local_port(tcp_listener_raw(l))
+    net_tcp_accept(l) =>
+      match rt_accept_loop(tcp_listener_raw(l)) {
+        Ok(h) -> Ok(tcp_stream_from_id(h))
+        Err(e) -> Err(e)
+      }
+    net_tcp_connect(host, port) =>
+      match io_net_tcp_connect(host, port) {
+        Err(e) -> Err(e)
+        Ok(raw) ->
+          match rt_connect_complete(raw) {
+            Ok(h) -> Ok(tcp_stream_from_id(h))
+            Err(e) -> Err(e)
+          }
+      }
+    net_unix_listen(path) =>
+      match io_net_unix_listen(path) {
+        Ok(h) -> Ok(unix_listener_from_id(h))
+        Err(e) -> Err(e)
+      }
+    net_unix_accept(l) =>
+      match rt_accept_loop(unix_listener_raw(l)) {
+        Ok(h) -> Ok(unix_stream_from_id(h))
+        Err(e) -> Err(e)
+      }
+    net_unix_connect(path) =>
+      match io_net_unix_connect(path) {
+        Err(e) -> Err(e)
+        Ok(raw) ->
+          match rt_connect_complete(raw) {
+            Ok(h) -> Ok(unix_stream_from_id(h))
+            Err(e) -> Err(e)
+          }
+      }
+    net_read(s, max_bytes) => rt_read_loop(tcp_stream_raw(s), max_bytes)
+    net_write(s, data) => rt_write_loop(tcp_stream_raw(s), data)
+    net_shutdown_write(s) => io_net_shutdown_write(tcp_stream_raw(s))
+    net_close_stream(s) => rt_close_raw(poll_h, tcp_stream_raw(s))
+    net_close_listener(l) => rt_close_raw(poll_h, tcp_listener_raw(l))
+    net_unix_read(s, max_bytes) => rt_read_loop(unix_stream_raw(s), max_bytes)
+    net_unix_write(s, data) => rt_write_loop(unix_stream_raw(s), data)
+    net_unix_shutdown_write(s) => io_net_shutdown_write(unix_stream_raw(s))
+    net_close_unix_stream(s) => rt_close_raw(poll_h, unix_stream_raw(s))
+    net_close_unix_listener(l) => rt_close_raw(poll_h, unix_listener_raw(l))
+  }
+  run()
+}
+
+fn drain_spawns[T: ^{}](st: LoopState[T]) -> LoopState[T] !io = {
+  var st1 = st
+  while array_len(st1.spawns) > 0 {
+    let batch = st1.spawns
+    st1 = LoopState { ..st1, spawns = array_new() }
+    var i = 0
+    let n = array_len(batch)
+    while i < n {
+      let req = array_get(batch, i)
+      i = i + 1
+      if array_get(st1.states, req.fid) == 2 {
+        st1 = finish_fiber(st1, req.fid)
+      } else {
+        let initial: Step[T] = run_with_handlers(st1.poll_h, () => {
+          let _ = catch_panic(() => match req.task { FiberTask(f) -> f() })
+          let done: Step[T] = SDone
+          done
+        })
+        st1 = step_fiber(st1, req.fid, initial)
+      }
+    }
+  }
+  st1
+}
+
+fn shutdown_fibers[T: ^{}](st: LoopState[T]) -> LoopState[T] !io = {
+  var st1 = LoopState { ..st, spawns = array_new() }
+  # Discard every remaining ready waiter.
+  while st1.ready_head < st1.ready_len {
+    let (st2, mw) = pop_ready(st1)
+    st1 = st2
+    match mw {
+      Some(w) -> {
+        if array_get(st1.states, w.fid) != 0 {
+          st1 = finish_fiber(st1, w.fid)
+          cont_discard(w.c)
+        }
+      }
+      None -> ()
+    }
+  }
+  # Discard every sleeping fiber.
+  for fid in map.keys(st1.sleep_waiters) {
+    match map.get(st1.sleep_waiters, fid) {
+      Some(c) -> {
+        if array_get(st1.states, fid) != 0 {
+          st1 = finish_fiber(st1, fid)
+          cont_discard(c)
+        }
+      }
+      None -> ()
+    }
+  }
+  # Discard every read, write, and join waiter.
+  for h in map.keys(st1.read_waiters) {
+    match map.get(st1.read_waiters, h) {
+      Some(ws) -> { st1 = discard_waiter_array(st1, ws) }
+      None -> ()
+    }
+  }
+  for h in map.keys(st1.write_waiters) {
+    match map.get(st1.write_waiters, h) {
+      Some(ws) -> { st1 = discard_waiter_array(st1, ws) }
+      None -> ()
+    }
+  }
+  for tid in map.keys(st1.join_waiters) {
+    match map.get(st1.join_waiters, tid) {
+      Some(ws) -> { st1 = discard_waiter_array(st1, ws) }
+      None -> ()
+    }
+  }
+  LoopState {
+    ..st1,
+    read_waiters = map.empty(),
+    write_waiters = map.empty(),
+    sleep_waiters = map.empty(),
+    join_waiters = map.empty(),
+    epoll_mask = map.empty(),
+    timers = array_new(),
+    timers_len = 0,
+  }
+}
+
+fn dispatch_epoll_events[T: ^{}](st: LoopState[T], evs: Array[Int]) -> LoopState[T] = {
+  var st1 = st
+  let en = array_len(evs)
+  var ei = 0
+  while ei + 1 < en {
+    let h = array_get(evs, ei)
+    let rev = array_get(evs, ei + 1)
+    ei = ei + 2
+    var touched = false
+    if (rev & 1) != 0 {
+      match map.get(st1.read_waiters, h) {
+        Some(ws) -> {
+          st1 = LoopState { ..st1, read_waiters = map.remove(st1.read_waiters, h) }
+          st1 = enqueue_waiter_array(st1, ws)
+          touched = true
+        }
+        None -> ()
+      }
+    }
+    if (rev & 2) != 0 {
+      match map.get(st1.write_waiters, h) {
+        Some(ws) -> {
+          st1 = LoopState { ..st1, write_waiters = map.remove(st1.write_waiters, h) }
+          st1 = enqueue_waiter_array(st1, ws)
+          touched = true
+        }
+        None -> ()
+      }
+    }
+    if touched { st1 = LoopState { ..st1, dirty_fds = array_push(st1.dirty_fds, h) } }
+  }
+  st1
+}
+
+## Run `body` inside a single-threaded `epoll` + `ctl` fiber reactor.
+##
+## On Linux native targets, opens an `epoll` instance, handles [Fiber],
+## [Timer], and [Net] cooperatively until `body` completes, then cancels and
+## `discard`s any remaining background fibers so all `bracket` cleanups run
+## before returning. On non-Linux native targets, `wasm32-wasi`, and the JVM
+## backend, returns `Err(ForeignError { kind = "io.unsupported_backend" })`.
+pub fn with_reactor[T: ^{}](
+  body: fn() -> T !Fiber !Timer !Net !io,
+) -> Result[T, ForeignError] !io = {
+  let poll_h = match io_net_poll_create() {
+    Ok(h) -> h
+    Err(e) -> return Err(e)
+  }
+  with _poll <- bracket(poll_h, h => {
+    let _ = io_net_close(h)
+    ()
+  })
+  var st: LoopState[T] = LoopState {
+    poll_h = poll_h,
+    states = array_push(array_new(), 1),
+    ready = array_new(),
+    ready_head = 0,
+    ready_len = 0,
+    read_waiters = map.empty(),
+    write_waiters = map.empty(),
+    sleep_waiters = map.empty(),
+    join_waiters = map.empty(),
+    epoll_mask = map.empty(),
+    dirty_fds = array_new(),
+    timers = array_new(),
+    timers_len = 0,
+    wait_kind = array_push(array_new(), 0),
+    wait_key = array_push(array_new(), 0),
+    deadlines = map.empty(),
+    next_dl_tok = 1,
+    spawns = array_new(),
+    root_ok = None,
+    root_panic = None,
+  }
+
+  let root_initial = run_with_handlers(poll_h, () =>
+      match catch_panic(() => body()) {
+        Ok(v) -> SRootOk(v)
+        Err(e) -> SRootPanic(e)
+      }
+  )
+  st = step_fiber(st, 0, root_initial)
+  st = drain_spawns(st)
+
+  var poll_err: Option[ForeignError] = None
+  while array_get(st.states, 0) != 0 {
+    # 1. Drain ready fibers and any newly spawned fibers.
+    while st.ready_head < st.ready_len && array_get(st.states, 0) != 0 {
+      let (st2, mw) = pop_ready(st)
+      st = st2
+      match mw {
+        None -> ()
+        Some(w) -> {
+          let fst = array_get(st.states, w.fid)
+          if fst == 0 {
+            ()
+          } else if fst == 2 {
+            st = finish_fiber(st, w.fid)
+            cont_discard(w.c)
+          } else {
+            st = set_wait(st, w.fid, 0, 0)
+            let next = cont_resume(w.c)
+            st = step_fiber(st, w.fid, next)
+            st = drain_spawns(st)
+          }
+        }
+      }
+    }
+    if array_get(st.states, 0) == 0 { break }
+
+    # 2. Fire any timers already due.
+    let now_ns = io_clock_mono_ns()
+    st = fire_due_timers(st, now_ns)
+    if st.ready_head < st.ready_len { continue }
+
+    # 3. Flush lazy epoll interest updates before blocking.
+    st = flush_dirty_fds(st)
+    if st.ready_head < st.ready_len { continue }
+
+    # 4. Compute epoll timeout from earliest pending timer.
+    let has_fds = not map.is_empty(st.epoll_mask)
+    let has_timers = st.timers_len > 0
+    if not has_fds && not has_timers {
+      poll_err = Some(ForeignError {
+        kind = "net.deadlock",
+        message = "net.with_reactor: root fiber is parked with no active sockets or timers",
+        cause = None,
+      })
+      break
+    }
+    let timeout_ms =
+      if has_timers {
+        let rem_ns = array_get(st.timers, 0).expect("timer peek").deadline_ns - now_ns
+        if rem_ns <= 0 { 0 } else { (rem_ns + 999_999) / 1_000_000 }
+      } else {
+        -1
+      }
+    match io_net_poll_wait(poll_h, 1024, timeout_ms) {
+      Err(e) -> {
+        poll_err = Some(e)
+        break
+      }
+      Ok(evs) -> {
+        st = dispatch_epoll_events(st, evs)
+        st = fire_due_timers(st, io_clock_mono_ns())
+      }
+    }
+  }
+
+  st = shutdown_fibers(st)
+  match poll_err {
+    Some(e) -> Err(e)
+    None ->
+      match st.root_panic {
+        Some(e) -> panic(e.message)
+        None ->
+          match st.root_ok {
+            Some(v) -> Ok(v)
+            None -> Err(ForeignError {
+              kind = "net.internal",
+              message = "net.with_reactor: root fiber exited without a value",
+              cause = None,
+            })
+          }
+      }
+  }
+}
+
+# ---- tests ----
+
+test "fake Net handler exercises write_all, read_exact, and with_tcp_stream bracket" {
+  let tmp = match io.with_fs_real(() => io.temp_dir("", "dawn-net-fake-")) {
+    Ok(d) -> d
+    Err(_) -> "/tmp"
+  }
+  let log_path = "${tmp}/log.txt"
+  let _ = io.with_fs_real(() => io.write_file(log_path, ""))
+  let append = (entry: String) => {
+    let cur = match io.with_fs_real(() => io.read_file(log_path)) {
+      Ok(s) -> s
+      Err(_) -> ""
+    }
+    let _ = io.with_fs_real(() => io.write_file(log_path, "${cur}${entry},"))
+    ()
+  }
+  with handle Net {
+    net_tcp_listen(_h, _p, _r) => Ok(tcp_listener_from_id(1))
+    net_tcp_local_port(_l) => Ok(9000)
+    net_tcp_accept(_l) => Ok(tcp_stream_from_id(2))
+    net_tcp_connect(_h, _p) => {
+      append("connect")
+      Ok(tcp_stream_from_id(2))
+    }
+    net_unix_listen(_p) => Ok(unix_listener_from_id(3))
+    net_unix_accept(_l) => Ok(unix_stream_from_id(4))
+    net_unix_connect(_p) => Ok(unix_stream_from_id(4))
+    net_read(_s, n) => {
+      if n >= 6 { Ok(bytes.utf8("hel")) } else { Ok(bytes.utf8("lo!")) }
+    }
+    net_write(_s, data) => {
+      let n = len(data)
+      let take = if n > 2 { 2 } else { n }
+      append("w:${to_string(take)}")
+      Ok(take)
+    }
+    net_shutdown_write(_s) => Ok(())
+    net_close_stream(_s) => append("close")
+    net_close_listener(_l) => ()
+    net_unix_read(_s, _n) => Ok(bytes.utf8(""))
+    net_unix_write(_s, data) => Ok(len(data))
+    net_unix_shutdown_write(_s) => Ok(())
+    net_close_unix_stream(_s) => ()
+    net_close_unix_listener(_l) => ()
+  }
+  let res = with_tcp_stream("127.0.0.1", 9000, s => {
+    let _ = write_all(s, bytes.utf8("abcde"))
+    read_exact(s, 6)
+  })
+  assert res == Ok(Ok(bytes.utf8("hello!")))
+  assert io.with_fs_real(() => io.read_file(log_path)) == Ok("connect,w:2,w:2,w:1,close,")
+  let _ = io.with_fs_real(() => io.delete(log_path))
+  let _ = io.with_fs_real(() => io.delete(tmp))
+}
+
+test "with_reactor TCP echo, Unix socket echo, timers, timeout cancel, and bracket cleanup" {
+  match with_reactor(() => {
+    # 1. Cooperative TCP echo server + 32 concurrent client fibers
+    let tcp_ok = with_tcp_listener("127.0.0.1", 0, true, listener => {
+      let port = match net_tcp_local_port(listener) {
+        Ok(p) -> p
+        Err(_) -> 0
+      }
+      assert port > 0
+      let server = fiber_spawn(() => {
+        while true {
+          match net_tcp_accept(listener) {
+            Err(_) -> break
+            Ok(conn) -> {
+              let _ = fiber_spawn(() => {
+                with c <- bracket(conn, x => net_close_stream(x))
+                match net_read(c, 4096) {
+                  Ok(msg) -> {
+                    if len(msg) > 0 {
+                      let _ = write_all(c, msg)
+                    }
+                  }
+                  Err(_) -> ()
+                }
+              })
+            }
+          }
+        }
+      })
+      # Verify 32 concurrent clients over loopback TCP using a shared marker file
+      let tmp_dir = match io.with_fs_real(() => io.temp_dir("", "dawn-net-tcp-")) {
+        Ok(d) -> d
+        Err(_) -> "/tmp"
+      }
+      var clients: List[FiberId] = []
+      var ci = 0
+      while ci < 32 {
+        let idx_s = to_string(ci)
+        let tag = "req-${idx_s}"
+        let mark_path = "${tmp_dir}/ok-${idx_s}"
+        let fid = fiber_spawn(() => {
+          let r = with_tcp_stream("127.0.0.1", port, s => {
+            let payload = bytes.utf8(tag)
+            let _ = write_all(s, payload)
+            let _ = net_shutdown_write(s)
+            read_exact(s, len(payload))
+          })
+          if r == Ok(Ok(bytes.utf8(tag))) {
+            let _ = io.with_fs_real(() => io.write_file(mark_path, "1"))
+          }
+        })
+        clients = clients ++ [fid]
+        ci = ci + 1
+      }
+      for cid in clients { fiber_join(cid) }
+      let _ = fiber_cancel(server)
+      var passed = 0
+      var j = 0
+      while j < 32 {
+        let p = "${tmp_dir}/ok-${to_string(j)}"
+        if io.with_fs_real(() => io.exists(p)) { passed = passed + 1 }
+        let _ = io.with_fs_real(() => io.delete(p))
+        j = j + 1
+      }
+      let _ = io.with_fs_real(() => io.delete(tmp_dir))
+      passed
+    })
+    assert tcp_ok == Ok(32)
+
+    # 2. Unix domain socket echo (keep sun_path well under the 108-byte limit)
+    let utmp = match io.with_fs_real(() => io.temp_dir("/tmp", "dn-")) {
+      Ok(d) -> d
+      Err(_) ->
+        match io.with_fs_real(() => io.temp_dir("", "dn-")) {
+          Ok(d) -> d
+          Err(_) -> "/tmp"
+        }
+    }
+    let sock_path = "${utmp}/s"
+    let unix_ok = with_unix_listener(sock_path, ul => {
+      let u_srv = fiber_spawn(() => {
+        match net_unix_accept(ul) {
+          Ok(conn) -> {
+            with c <- bracket(conn, x => net_close_unix_stream(x))
+            match net_unix_read(c, 1024) {
+              Ok(msg) -> { let _ = unix_write_all(c, msg) }
+              Err(_) -> ()
+            }
+          }
+          Err(_) -> ()
+        }
+      })
+      let r = with_unix_stream(sock_path, s => {
+        let _ = unix_write_all(s, bytes.utf8("unix-ping"))
+        let _ = net_unix_shutdown_write(s)
+        net_unix_read(s, 1024)
+      })
+      fiber_join(u_srv)
+      r
+    })
+    let _ = io.with_fs_real(() => io.delete(sock_path))
+    let _ = io.with_fs_real(() => io.delete(utmp))
+    assert unix_ok == Ok(Ok(Ok(bytes.utf8("unix-ping"))))
+
+    # 3. with_timeout expiry + bracket cleanup via discard(k)
+    let ctmp = match io.with_fs_real(() => io.temp_dir("", "dawn-net-clean-")) {
+      Ok(d) -> d
+      Err(_) -> "/tmp"
+    }
+    let clean_path = "${ctmp}/cleaned"
+    let timed_out = with_timeout(30, () => {
+      with _r <- bracket(clean_path, p => {
+        let _ = io.with_fs_real(() => io.write_file(p, "cleaned"))
+        ()
+      })
+      sleep_ms(5000)
+      99
+    })
+    assert timed_out == None
+    assert io.with_fs_real(() => io.read_file(clean_path)) == Ok("cleaned")
+    let _ = io.with_fs_real(() => io.delete(clean_path))
+    let _ = io.with_fs_real(() => io.delete(ctmp))
+
+    let fast = with_timeout(2000, () => {
+      sleep_ms(10)
+      42
+    })
+    assert fast == Some(42)
+
+    # 4. Generational handle double-close / forgery refusal
+    match io_net_close(0) {
+      Err(e) -> { assert e.kind == "net.invalid_handle" }
+      Ok(_) -> { assert false }
+    }
+    match io_net_close(999_999) {
+      Err(e) -> { assert e.kind == "net.invalid_handle" }
+      Ok(_) -> { assert false }
+    }
+    match io_net_tcp_listen("127.0.0.1", 0, true) {
+      Ok(raw_l) -> {
+        assert io_net_close(raw_l) == Ok(())
+        match io_net_close(raw_l) {
+          Err(e) -> { assert e.kind == "net.closed" }
+          Ok(_) -> { assert false }
+        }
+      }
+      Err(_) -> { assert false }
+    }
+    123
+  }) {
+    Ok(v) -> { assert v == 123 }
+    Err(e) -> {
+      # JVM, non-Linux native, and wasm32-wasi honestly report io.unsupported_backend.
+      assert e.kind == "io.unsupported_backend"
+    }
+  }
+}

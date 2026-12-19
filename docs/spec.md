@@ -3704,6 +3704,8 @@ use java "java.lang.Math"      # Java 互操作（§9），形式不变
 - `std/gpu`：GPU 的宿主层，`Gpu` 效果与设备缓冲（§12.6）
 - `std/memfs`：内存中的 `Fs` handler，供测试用；本规范别处不再讲它，设计见
   [`fs-real-path-design.md`](fs-real-path-design.md)
+- `std/net`：基于原生非阻塞 `epoll` 反应堆与 `ctl` 纤程的协作式网络与定时器效果（`Fiber`、`Timer`、`Net` 与 `with_reactor`），设计见
+  [`reactor-net-design.md`](reactor-net-design.md)
 
 `std/hamt` 与 `std/pvec` 是**内部模块**——`Map`/`Set`/`List` 的表示（§11）。它们随
 std 一起捆绑、在 std 内部互相引用，但 **std 之外 `use std/hamt` / `use std/pvec` 是编译
