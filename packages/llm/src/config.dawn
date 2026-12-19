@@ -1,0 +1,542 @@
+# HuggingFace model configuration parser and fail-closed validator.
+#
+# Parsing config.json up front with `json3` `Duplicates.Reject` guarantees that
+# duplicate JSON keys, unsupported architectures or activations, non-divisible
+# attention head counts, odd RoPE head dimensions, and non-finite or non-positive
+# hyperparameters are rejected before any checkpoint bytes are read or device
+# buffers are allocated.
+#
+# Qwen2 unconditionally enables Q/K/V projection biases and disables O bias,
+# matching HuggingFace `Qwen2Model`. Llama defaults `qkv_bias` to false and
+# fails closed on `attention_bias = true` so an unmodeled O bias is never
+# silently dropped.
+
+use std/float
+use std/io
+use std/io.{Fs}
+use std/map
+use json/parser.{parse as json_parse, Reject}
+use json/value.{Json, JNull, JBool, JInt, JNum, JStr, JObj, error_text as json_error_text}
+
+## Supported decoder-only Transformer architectures.
+pub type ModelArch =
+  | Qwen2
+  | Llama
+derive Show
+
+## Rotary position embedding frequency scaling mode.
+pub type RopeScaling =
+  | Standard
+  | Llama3(
+    factor: Float,
+    low_freq_factor: Float,
+    high_freq_factor: Float,
+    original_max_position_embeddings: Int
+  )
+derive Show
+
+## Validated decoder-only Transformer model configuration.
+pub type ModelConfig = {
+  arch: ModelArch,
+  vocab_size: Int,
+  hidden_size: Int,
+  intermediate_size: Int,
+  num_hidden_layers: Int,
+  num_attention_heads: Int,
+  num_key_value_heads: Int,
+  head_dim: Int,
+  max_position_embeddings: Int,
+  rms_norm_eps: Float,
+  rope_theta: Float,
+  rope_scaling: RopeScaling,
+  tie_word_embeddings: Bool,
+  qkv_bias: Bool,
+} derive Show
+
+## Structured error categories returned when parsing or validating `config.json`.
+pub type ConfigErrorKind =
+  | IoFailure(detail: String)
+  | JsonSyntax(detail: String)
+  | RootNotObject
+  | MissingField(field: String)
+  | InvalidType(field: String)
+  | UnsupportedModelType(model_type: String)
+  | UnsupportedActivation(act: String)
+  | InvalidDimension(detail: String)
+  | InvalidHyperparam(detail: String)
+  | UnsupportedRopeScaling(detail: String)
+derive Show
+
+## Configuration parsing and validation error with machine-readable kind.
+pub type ConfigError = {
+  kind: ConfigErrorKind,
+  message: String,
+} derive Show
+
+## Render a human-readable one-line summary of a `ConfigError`.
+pub fn error_text(e: ConfigError) -> String = e.message
+
+fn mk_err(kind: ConfigErrorKind, message: String) -> ConfigError =
+  ConfigError { kind = kind, message = message }
+
+## Number of query heads sharing each KV head (`num_attention_heads / num_key_value_heads`).
+pub fn gqa_group_size(cfg: ModelConfig) -> Int =
+  cfg.num_attention_heads / cfg.num_key_value_heads
+
+## Total KV projection width (`num_key_value_heads * head_dim`).
+pub fn kv_dim(cfg: ModelConfig) -> Int =
+  cfg.num_key_value_heads * cfg.head_dim
+
+fn req_str(obj: Map[String, Json], field: String) -> Result[String, ConfigError] =
+  match map.get(obj, field) {
+    None -> Err(mk_err(MissingField(field), "missing required config field '${field}'"))
+    Some(JStr(s)) -> Ok(s)
+    Some(_) -> Err(mk_err(InvalidType(field), "config field '${field}' must be a string"))
+  }
+
+fn opt_str(obj: Map[String, Json], field: String, default_val: String) -> Result[String, ConfigError] =
+  match map.get(obj, field) {
+    None -> Ok(default_val)
+    Some(JNull) -> Ok(default_val)
+    Some(JStr(s)) -> Ok(s)
+    Some(_) -> Err(mk_err(InvalidType(field), "config field '${field}' must be a string"))
+  }
+
+fn req_int(obj: Map[String, Json], field: String) -> Result[Int, ConfigError] =
+  match map.get(obj, field) {
+    None -> Err(mk_err(MissingField(field), "missing required config field '${field}'"))
+    Some(JInt(n)) -> Ok(n)
+    Some(_) -> Err(mk_err(InvalidType(field), "config field '${field}' must be an integer"))
+  }
+
+fn opt_int(obj: Map[String, Json], field: String, default_val: Int) -> Result[Int, ConfigError] =
+  match map.get(obj, field) {
+    None -> Ok(default_val)
+    Some(JNull) -> Ok(default_val)
+    Some(JInt(n)) -> Ok(n)
+    Some(_) -> Err(mk_err(InvalidType(field), "config field '${field}' must be an integer"))
+  }
+
+fn req_num(obj: Map[String, Json], field: String) -> Result[Float, ConfigError] =
+  match map.get(obj, field) {
+    None -> Err(mk_err(MissingField(field), "missing required config field '${field}'"))
+    Some(JNum(v)) -> Ok(v)
+    Some(JInt(n)) -> Ok(to_float(n))
+    Some(_) -> Err(mk_err(InvalidType(field), "config field '${field}' must be a number"))
+  }
+
+fn opt_num(obj: Map[String, Json], field: String, default_val: Float) -> Result[Float, ConfigError] =
+  match map.get(obj, field) {
+    None -> Ok(default_val)
+    Some(JNull) -> Ok(default_val)
+    Some(JNum(v)) -> Ok(v)
+    Some(JInt(n)) -> Ok(to_float(n))
+    Some(_) -> Err(mk_err(InvalidType(field), "config field '${field}' must be a number"))
+  }
+
+fn opt_bool(obj: Map[String, Json], field: String, default_val: Bool) -> Result[Bool, ConfigError] =
+  match map.get(obj, field) {
+    None -> Ok(default_val)
+    Some(JNull) -> Ok(default_val)
+    Some(JBool(b)) -> Ok(b)
+    Some(_) -> Err(mk_err(InvalidType(field), "config field '${field}' must be a boolean"))
+  }
+
+fn parse_rope_scaling(obj: Map[String, Json]) -> Result[RopeScaling, ConfigError] =
+  match map.get(obj, "rope_scaling") {
+    None -> Ok(Standard)
+    Some(JNull) -> Ok(Standard)
+    Some(JObj(rs)) -> {
+      let rtype = match map.get(rs, "rope_type") {
+        Some(JStr(s)) -> s
+        Some(_) -> {
+          return Err(mk_err(InvalidType("rope_scaling.rope_type"), "rope_scaling.rope_type must be a string"))
+        }
+        None -> match map.get(rs, "type") {
+          Some(JStr(s)) -> s
+          Some(_) -> {
+            return Err(mk_err(InvalidType("rope_scaling.type"), "rope_scaling.type must be a string"))
+          }
+          None -> {
+            return Err(mk_err(
+              MissingField("rope_scaling.rope_type"),
+              "rope_scaling object must specify 'rope_type' or 'type'"
+            ))
+          }
+        }
+      }
+      if rtype == "default" {
+        Ok(Standard)
+      } else if rtype == "llama3" {
+        let factor = match req_num(rs, "factor") {
+          Ok(v) -> v
+          Err(e) -> { return Err(e) }
+        }
+        let low_f = match req_num(rs, "low_freq_factor") {
+          Ok(v) -> v
+          Err(e) -> { return Err(e) }
+        }
+        let high_f = match req_num(rs, "high_freq_factor") {
+          Ok(v) -> v
+          Err(e) -> { return Err(e) }
+        }
+        let orig_max = match req_int(rs, "original_max_position_embeddings") {
+          Ok(v) -> v
+          Err(e) -> { return Err(e) }
+        }
+        if not float.is_finite(factor) || factor <= 0.0 {
+          return Err(mk_err(
+            InvalidHyperparam("rope_scaling.factor"),
+            "rope_scaling.factor must be finite and positive"
+          ))
+        }
+        if not float.is_finite(low_f) || low_f <= 0.0 {
+          return Err(mk_err(
+            InvalidHyperparam("rope_scaling.low_freq_factor"),
+            "rope_scaling.low_freq_factor must be finite and positive"
+          ))
+        }
+        if not float.is_finite(high_f) || high_f <= low_f {
+          return Err(mk_err(
+            InvalidHyperparam("rope_scaling.high_freq_factor"),
+            "rope_scaling.high_freq_factor must be finite and greater than low_freq_factor"
+          ))
+        }
+        if orig_max <= 0 {
+          return Err(mk_err(
+            InvalidDimension("rope_scaling.original_max_position_embeddings"),
+            "rope_scaling.original_max_position_embeddings must be positive"
+          ))
+        }
+        Ok(Llama3(factor, low_f, high_f, orig_max))
+      } else {
+        Err(mk_err(
+          UnsupportedRopeScaling(rtype),
+          "unsupported rope_scaling type '${rtype}'"
+        ))
+      }
+    }
+    Some(_) -> Err(mk_err(InvalidType("rope_scaling"), "config field 'rope_scaling' must be an object or null"))
+  }
+
+fn check_pos_dim(name: String, v: Int) -> Result[Unit, ConfigError] =
+  if v > 0 {
+    Ok(())
+  } else {
+    Err(mk_err(InvalidDimension(name), "config dimension '${name}' must be positive, got ${v}"))
+  }
+
+## Parse and strictly validate a HuggingFace `config.json` document.
+## Rejects duplicate JSON keys, unsupported architectures or activations,
+## invalid attention head geometry, odd head dimensions, and non-positive
+## or non-finite hyperparameters.
+pub fn parse_config(text: String) -> Result[ModelConfig, ConfigError] = {
+  let root = match json_parse(text, duplicates = Reject) {
+    Ok(v) -> v
+    Err(e) -> {
+      let msg = json_error_text(e)
+      return Err(mk_err(JsonSyntax(msg), "invalid config.json: " ++ msg))
+    }
+  }
+  let obj = match root {
+    JObj(m) -> m
+    _ -> { return Err(mk_err(RootNotObject, "config.json root must be a JSON object")) }
+  }
+
+  let mtype = match req_str(obj, "model_type") {
+    Ok(s) -> s
+    Err(e) -> { return Err(e) }
+  }
+  let arch = if mtype == "qwen2" {
+    Qwen2
+  } else if mtype == "llama" {
+    Llama
+  } else {
+    return Err(mk_err(
+      UnsupportedModelType(mtype),
+      "unsupported model_type '${mtype}', expected 'qwen2' or 'llama'"
+    ))
+  }
+
+  let act = match opt_str(obj, "hidden_act", "silu") {
+    Ok(s) -> s
+    Err(e) -> { return Err(e) }
+  }
+  if act != "silu" {
+    return Err(mk_err(
+      UnsupportedActivation(act),
+      "unsupported hidden_act '${act}', expected 'silu'"
+    ))
+  }
+
+  let vocab_size = match req_int(obj, "vocab_size") {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  let hidden_size = match req_int(obj, "hidden_size") {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  let intermediate_size = match req_int(obj, "intermediate_size") {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  let num_hidden_layers = match req_int(obj, "num_hidden_layers") {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  let num_attention_heads = match req_int(obj, "num_attention_heads") {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  let num_key_value_heads = match opt_int(obj, "num_key_value_heads", num_attention_heads) {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  let max_position_embeddings = match req_int(obj, "max_position_embeddings") {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+
+  match check_pos_dim("vocab_size", vocab_size) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  match check_pos_dim("hidden_size", hidden_size) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  match check_pos_dim("intermediate_size", intermediate_size) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  match check_pos_dim("num_hidden_layers", num_hidden_layers) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  match check_pos_dim("num_attention_heads", num_attention_heads) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  match check_pos_dim("num_key_value_heads", num_key_value_heads) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+  match check_pos_dim("max_position_embeddings", max_position_embeddings) {
+    Err(e) -> { return Err(e) }
+    Ok(_) -> ()
+  }
+
+  if hidden_size % num_attention_heads != 0 {
+    return Err(mk_err(
+      InvalidDimension("hidden_size % num_attention_heads != 0"),
+      "hidden_size (${hidden_size}) must be divisible by num_attention_heads (${num_attention_heads})"
+    ))
+  }
+  if num_attention_heads % num_key_value_heads != 0 {
+    return Err(mk_err(
+      InvalidDimension("num_attention_heads % num_key_value_heads != 0"),
+      "num_attention_heads (${num_attention_heads}) must be divisible by num_key_value_heads (${num_key_value_heads})"
+    ))
+  }
+
+  let derived_head_dim = hidden_size / num_attention_heads
+  let head_dim = match opt_int(obj, "head_dim", derived_head_dim) {
+    Ok(n) -> n
+    Err(e) -> { return Err(e) }
+  }
+  if head_dim != derived_head_dim {
+    return Err(mk_err(
+      InvalidDimension("head_dim mismatch"),
+      "head_dim (${head_dim}) must equal hidden_size / num_attention_heads (${derived_head_dim})"
+    ))
+  }
+  if head_dim % 2 != 0 {
+    return Err(mk_err(
+      InvalidDimension("odd head_dim"),
+      "head_dim (${head_dim}) must be even for half-split RoPE"
+    ))
+  }
+
+  let rms_norm_eps = match req_num(obj, "rms_norm_eps") {
+    Ok(v) -> v
+    Err(e) -> { return Err(e) }
+  }
+  if not float.is_finite(rms_norm_eps) || rms_norm_eps <= 0.0 {
+    return Err(mk_err(
+      InvalidHyperparam("rms_norm_eps"),
+      "rms_norm_eps must be finite and positive"
+    ))
+  }
+
+  let rope_theta = match opt_num(obj, "rope_theta", 10000.0) {
+    Ok(v) -> v
+    Err(e) -> { return Err(e) }
+  }
+  if not float.is_finite(rope_theta) || rope_theta <= 0.0 {
+    return Err(mk_err(
+      InvalidHyperparam("rope_theta"),
+      "rope_theta must be finite and positive"
+    ))
+  }
+
+  let tie_word_embeddings = match opt_bool(obj, "tie_word_embeddings", false) {
+    Ok(b) -> b
+    Err(e) -> { return Err(e) }
+  }
+
+  let qkv_bias = match arch {
+    Qwen2 -> true
+    Llama -> {
+      let attn_bias = match opt_bool(obj, "attention_bias", false) {
+        Ok(b) -> b
+        Err(e) -> { return Err(e) }
+      }
+      if attn_bias {
+        return Err(mk_err(
+          InvalidHyperparam("attention_bias"),
+          "Llama attention_bias=true is unsupported because o_proj bias is not modeled"
+        ))
+      }
+      false
+    }
+  }
+
+  let rope_scaling = match parse_rope_scaling(obj) {
+    Ok(rs) -> rs
+    Err(e) -> { return Err(e) }
+  }
+
+  Ok(ModelConfig {
+    arch = arch,
+    vocab_size = vocab_size,
+    hidden_size = hidden_size,
+    intermediate_size = intermediate_size,
+    num_hidden_layers = num_hidden_layers,
+    num_attention_heads = num_attention_heads,
+    num_key_value_heads = num_key_value_heads,
+    head_dim = head_dim,
+    max_position_embeddings = max_position_embeddings,
+    rms_norm_eps = rms_norm_eps,
+    rope_theta = rope_theta,
+    rope_scaling = rope_scaling,
+    tie_word_embeddings = tie_word_embeddings,
+    qkv_bias = qkv_bias,
+  })
+}
+
+## Read a `config.json` file from the `!Fs` filesystem and validate it with `parse_config`.
+pub fn load_config(path: String) -> Result[ModelConfig, ConfigError] !Fs =
+  match io.read_file(path) {
+    Ok(text) -> parse_config(text)
+    Err(fe) -> Err(mk_err(IoFailure(fe.kind), fe.kind ++ ": " ++ fe.message))
+  }
+
+test "parse_config accepts official Qwen2.5-0.5B and Llama-3.2-1B configs" {
+  let qwen_json = "{\"architectures\":[\"Qwen2ForCausalLM\"],\"hidden_act\":\"silu\",\"hidden_size\":896,\"intermediate_size\":4864,\"max_position_embeddings\":32768,\"model_type\":\"qwen2\",\"num_attention_heads\":14,\"num_hidden_layers\":24,\"num_key_value_heads\":2,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"tie_word_embeddings\":true,\"vocab_size\":151936}"
+  let qwen = match parse_config(qwen_json) {
+    Ok(c) -> c
+    Err(e) -> panic(error_text(e))
+  }
+  assert qwen.arch == Qwen2
+  assert qwen.hidden_size == 896
+  assert qwen.num_hidden_layers == 24
+  assert qwen.num_attention_heads == 14
+  assert qwen.num_key_value_heads == 2
+  assert qwen.head_dim == 64
+  assert gqa_group_size(qwen) == 7
+  assert kv_dim(qwen) == 128
+  assert qwen.intermediate_size == 4864
+  assert qwen.vocab_size == 151936
+  assert qwen.tie_word_embeddings
+  assert qwen.qkv_bias
+  assert qwen.rope_scaling == Standard
+
+  let llama_json = "{\"architectures\":[\"LlamaForCausalLM\"],\"attention_bias\":false,\"head_dim\":64,\"hidden_act\":\"silu\",\"hidden_size\":2048,\"intermediate_size\":8192,\"max_position_embeddings\":131072,\"model_type\":\"llama\",\"num_attention_heads\":32,\"num_hidden_layers\":16,\"num_key_value_heads\":8,\"rms_norm_eps\":1e-5,\"rope_scaling\":{\"factor\":32.0,\"high_freq_factor\":4.0,\"low_freq_factor\":1.0,\"original_max_position_embeddings\":8192,\"rope_type\":\"llama3\"},\"rope_theta\":500000.0,\"tie_word_embeddings\":true,\"vocab_size\":128256}"
+  let llama = match parse_config(llama_json) {
+    Ok(c) -> c
+    Err(e) -> panic(error_text(e))
+  }
+  assert llama.arch == Llama
+  assert llama.hidden_size == 2048
+  assert llama.num_hidden_layers == 16
+  assert llama.num_attention_heads == 32
+  assert llama.num_key_value_heads == 8
+  assert llama.head_dim == 64
+  assert gqa_group_size(llama) == 4
+  assert not llama.qkv_bias
+  assert llama.tie_word_embeddings
+  assert llama.rope_scaling == Llama3(32.0, 1.0, 4.0, 8192)
+}
+
+test "parse_config fails closed on every malformed or unsupported config" {
+  # 1. Duplicate key rejected by json3 Duplicates.Reject
+  let dup = "{\"model_type\":\"qwen2\",\"model_type\":\"qwen2\",\"hidden_size\":64,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":1,\"num_key_value_heads\":2,\"rms_norm_eps\":1e-6,\"vocab_size\":64}"
+  match parse_config(dup) {
+    Err(ConfigError { kind = JsonSyntax(_), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 2. Unsupported model_type
+  let bad_arch = "{\"model_type\":\"gpt2\",\"hidden_size\":64,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-6,\"vocab_size\":64}"
+  match parse_config(bad_arch) {
+    Err(ConfigError { kind = UnsupportedModelType("gpt2"), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 3. Unsupported activation
+  let bad_act = "{\"model_type\":\"qwen2\",\"hidden_act\":\"gelu\",\"hidden_size\":64,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-6,\"vocab_size\":64}"
+  match parse_config(bad_act) {
+    Err(ConfigError { kind = UnsupportedActivation("gelu"), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 4. hidden_size not divisible by num_attention_heads
+  let bad_h = "{\"model_type\":\"qwen2\",\"hidden_size\":65,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-6,\"vocab_size\":64}"
+  match parse_config(bad_h) {
+    Err(ConfigError { kind = InvalidDimension(_), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 5. num_attention_heads not divisible by num_key_value_heads
+  let bad_gqa = "{\"model_type\":\"qwen2\",\"hidden_size\":64,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":8,\"num_key_value_heads\":3,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-6,\"vocab_size\":64}"
+  match parse_config(bad_gqa) {
+    Err(ConfigError { kind = InvalidDimension(_), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 6. Non-positive dimension
+  let zero_layers = "{\"model_type\":\"qwen2\",\"hidden_size\":64,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":0,\"rms_norm_eps\":1e-6,\"vocab_size\":64}"
+  match parse_config(zero_layers) {
+    Err(ConfigError { kind = InvalidDimension("num_hidden_layers"), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 7. Non-positive rope_theta
+  let bad_theta = "{\"model_type\":\"qwen2\",\"hidden_size\":64,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-6,\"rope_theta\":0.0,\"vocab_size\":64}"
+  match parse_config(bad_theta) {
+    Err(ConfigError { kind = InvalidHyperparam("rope_theta"), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 8. Non-positive rms_norm_eps
+  let bad_eps = "{\"model_type\":\"qwen2\",\"hidden_size\":64,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":1,\"rms_norm_eps\":-1e-6,\"vocab_size\":64}"
+  match parse_config(bad_eps) {
+    Err(ConfigError { kind = InvalidHyperparam("rms_norm_eps"), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 9. Odd head_dim breaks half-split RoPE
+  let odd_hd = "{\"model_type\":\"qwen2\",\"hidden_size\":12,\"intermediate_size\":32,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-6,\"vocab_size\":64}"
+  match parse_config(odd_hd) {
+    Err(ConfigError { kind = InvalidDimension("odd head_dim"), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # 10. Unsupported rope_scaling type
+  let bad_rs = "{\"model_type\":\"llama\",\"hidden_size\":64,\"intermediate_size\":128,\"max_position_embeddings\":128,\"num_attention_heads\":4,\"num_hidden_layers\":1,\"rms_norm_eps\":1e-5,\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0},\"vocab_size\":64}"
+  match parse_config(bad_rs) {
+    Err(ConfigError { kind = UnsupportedRopeScaling("yarn"), ..}) -> ()
+    _ -> { assert false }
+  }
+}

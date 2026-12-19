@@ -1,0 +1,503 @@
+# Paged KV-Cache physical block pool and sequence block-table manager.
+#
+# Physical KV-cache memory in N11 PagedAttention and N17 Paged KV-Cache Append
+# is partitioned into fixed-size pages (`page_size` tokens per block), indexed
+# per sequence by a logical `block_table: List[Int]`. Each token appended at
+# logical position `pos` maps to flat slot `block_table[pos / page_size] *
+# page_size + (pos % page_size)`.
+#
+# Modeling `KvPool` as a pure persistent value keeps prefix sharing
+# (`fork_prefix`), tail copy-on-write (`CowCopy`), and capacity checks atomic:
+# if a pool lacks free blocks for a batch prefill or CoW split, `append_tokens`
+# returns `Err(OutOfBlocks)` without mutating any sequence or refcount.
+
+use std/list
+use std/map
+
+## Structured error categories for paged KV-cache pool management.
+pub type KvErrorKind =
+  | InvalidConfig(detail: String)
+  | OutOfBlocks(needed: Int, available: Int)
+  | SequenceNotFound(seq_id: Int)
+  | InvalidTokenCount(count: Int)
+  | DoubleFree(block_id: Int)
+derive Show
+
+## Paged KV-cache management error with machine-readable kind.
+pub type KvError = {
+  kind: KvErrorKind,
+  message: String,
+} derive Show
+
+## Render a human-readable one-line summary of a `KvError`.
+pub fn error_text(e: KvError) -> String = e.message
+
+fn mk_err(kind: KvErrorKind, message: String) -> KvError =
+  KvError { kind = kind, message = message }
+
+## Logical token count and physical block table of one active sequence.
+pub type SequenceState = {
+  seq_id: Int,
+  num_tokens: Int,
+  block_table: List[Int],
+} derive Show
+
+## Copy-on-write instruction emitted when appending into a shared partial tail block.
+## The execution backend must copy `src_block` into `dst_block` before writing new tokens.
+pub type CowCopy = {
+  src_block: Int,
+  dst_block: Int,
+} derive Show
+
+## Physical write plan returned by `append_tokens`, aligned with N11/N17 slot indexing.
+pub type AppendPlan = {
+  cow_copy: Option[CowCopy],
+  new_blocks: List[Int],
+  slots: List[Int],
+  block_table: List[Int],
+  num_tokens: Int,
+} derive Show
+
+## Fixed-page physical KV-cache block pool with reference-counted prefix sharing.
+pub type KvPool = {
+  page_size: Int,
+  num_blocks: Int,
+  refcounts: Map[Int, Int],
+  free_blocks: List[Int],
+  sequences: Map[Int, SequenceState],
+  next_seq_id: Int,
+}
+
+fn pages_for_tokens(num_tokens: Int, page_size: Int) -> Int =
+  if num_tokens == 0 {
+    0
+  } else {
+    (num_tokens + page_size - 1) / page_size
+  }
+
+fn make_initial_free_list(num_blocks: Int) -> List[Int] = {
+  var out: List[Int] = []
+  var i = 0
+  while i < num_blocks {
+    out = out ++ [i]
+    i = i + 1
+  }
+  out
+}
+
+## Create a new paged KV-cache pool with `num_blocks` physical blocks of
+## `page_size` tokens each. Both arguments must be strictly positive.
+pub fn new_pool(num_blocks: Int, page_size: Int) -> Result[KvPool, KvError] = {
+  if num_blocks <= 0 {
+    return Err(mk_err(
+      InvalidConfig("num_blocks"),
+      "num_blocks must be positive, got ${num_blocks}"
+    ))
+  }
+  if page_size <= 0 {
+    return Err(mk_err(
+      InvalidConfig("page_size"),
+      "page_size must be positive, got ${page_size}"
+    ))
+  }
+  Ok(KvPool {
+    page_size = page_size,
+    num_blocks = num_blocks,
+    refcounts = map.empty(),
+    free_blocks = make_initial_free_list(num_blocks),
+    sequences = map.empty(),
+    next_seq_id = 0,
+  })
+}
+
+## Number of currently unallocated physical blocks in `pool`.
+pub fn free_block_count(pool: KvPool) -> Int = len(pool.free_blocks)
+
+## Number of distinct physical blocks currently referenced by at least one sequence.
+pub fn used_block_count(pool: KvPool) -> Int = len(map.keys(pool.refcounts))
+
+## Current reference count of physical block `block_id`, or `None` if out of range.
+pub fn block_refcount(pool: KvPool, block_id: Int) -> Option[Int] =
+  if block_id < 0 || block_id >= pool.num_blocks {
+    None
+  } else {
+    Some(map.get(pool.refcounts, block_id).unwrap_or(0))
+  }
+
+## Look up the logical state and physical block table of `seq_id`.
+pub fn sequence_state(pool: KvPool, seq_id: Int) -> Option[SequenceState] =
+  map.get(pool.sequences, seq_id)
+
+## Allocate a fresh empty sequence in `pool`, returning the updated pool and its `seq_id`.
+pub fn create_sequence(pool: KvPool) -> (KvPool, Int) = {
+  let sid = pool.next_seq_id
+  let st = SequenceState {
+    seq_id = sid,
+    num_tokens = 0,
+    block_table = [],
+  }
+  let next_pool = KvPool {
+    page_size = pool.page_size,
+    num_blocks = pool.num_blocks,
+    refcounts = pool.refcounts,
+    free_blocks = pool.free_blocks,
+    sequences = map.insert(pool.sequences, sid, st),
+    next_seq_id = sid + 1,
+  }
+  (next_pool, sid)
+}
+
+## Fork an existing sequence into a new sequence that zero-copy shares its full
+## physical block table via reference counting. Subsequent writes to a shared
+## partial tail block automatically trigger copy-on-write in `append_tokens`.
+pub fn fork_prefix(pool: KvPool, src_seq_id: Int) -> Result[(KvPool, Int), KvError] = {
+  let src = match map.get(pool.sequences, src_seq_id) {
+    Some(s) -> s
+    None -> {
+      return Err(mk_err(
+        SequenceNotFound(src_seq_id),
+        "cannot fork unknown sequence ${src_seq_id}"
+      ))
+    }
+  }
+  var refs = pool.refcounts
+  for b in src.block_table {
+    let rc = map.get(refs, b).unwrap_or(0)
+    refs = map.insert(refs, b, rc + 1)
+  }
+  let dst_id = pool.next_seq_id
+  let dst = SequenceState {
+    seq_id = dst_id,
+    num_tokens = src.num_tokens,
+    block_table = src.block_table,
+  }
+  let next_pool = KvPool {
+    page_size = pool.page_size,
+    num_blocks = pool.num_blocks,
+    refcounts = refs,
+    free_blocks = pool.free_blocks,
+    sequences = map.insert(pool.sequences, dst_id, dst),
+    next_seq_id = dst_id + 1,
+  }
+  Ok((next_pool, dst_id))
+}
+
+## Reserve physical pages and compute flat slot indices for appending `n_tokens`
+## to `seq_id`. Works uniformly for batch prefill (`n_tokens > 1`) and single-token
+## decode (`n_tokens == 1`), triggering copy-on-write if writing into a shared
+## partial tail page. Fails closed without modifying `pool` if free blocks are
+## insufficient.
+pub fn append_tokens(
+  pool: KvPool,
+  seq_id: Int,
+  n_tokens: Int
+) -> Result[(KvPool, AppendPlan), KvError] = {
+  if n_tokens < 0 {
+    return Err(mk_err(
+      InvalidTokenCount(n_tokens),
+      "cannot append negative token count ${n_tokens}"
+    ))
+  }
+  let seq = match map.get(pool.sequences, seq_id) {
+    Some(s) -> s
+    None -> {
+      return Err(mk_err(
+        SequenceNotFound(seq_id),
+        "cannot append to unknown sequence ${seq_id}"
+      ))
+    }
+  }
+  if n_tokens == 0 {
+    return Ok((
+      pool,
+      AppendPlan {
+        cow_copy = None,
+        new_blocks = [],
+        slots = [],
+        block_table = seq.block_table,
+        num_tokens = seq.num_tokens,
+      }
+    ))
+  }
+
+  let old_tokens = seq.num_tokens
+  let new_tokens = old_tokens + n_tokens
+  let old_pages = pages_for_tokens(old_tokens, pool.page_size)
+  let new_pages = pages_for_tokens(new_tokens, pool.page_size)
+  let extra_pages = new_pages - old_pages
+
+  let has_partial_tail = old_tokens % pool.page_size != 0
+  let cow_needed = if has_partial_tail {
+    let tail_blk = seq.block_table[old_pages - 1]
+    map.get(pool.refcounts, tail_blk).unwrap_or(0) > 1
+  } else {
+    false
+  }
+
+  let needed_blocks = extra_pages + (if cow_needed { 1 } else { 0 })
+  let avail = len(pool.free_blocks)
+  if needed_blocks > avail {
+    return Err(mk_err(
+      OutOfBlocks(needed_blocks, avail),
+      "kv pool exhausted: need ${needed_blocks} block(s), only ${avail} free"
+    ))
+  }
+
+  var free_idx = 0
+  var refs = pool.refcounts
+  var table = seq.block_table
+  var cow_copy: Option[CowCopy] = None
+  var new_blocks: List[Int] = []
+
+  if cow_needed {
+    let src_blk = table[old_pages - 1]
+    let dst_blk = pool.free_blocks[free_idx]
+    free_idx = free_idx + 1
+    let old_rc = map.get(refs, src_blk).unwrap_or(0)
+    if old_rc <= 1 {
+      refs = map.remove(refs, src_blk)
+    } else {
+      refs = map.insert(refs, src_blk, old_rc - 1)
+    }
+    refs = map.insert(refs, dst_blk, 1)
+    var updated_table: List[Int] = []
+    var ti = 0
+    while ti < old_pages - 1 {
+      updated_table = updated_table ++ [table[ti]]
+      ti = ti + 1
+    }
+    updated_table = updated_table ++ [dst_blk]
+    table = updated_table
+    cow_copy = Some(CowCopy { src_block = src_blk, dst_block = dst_blk })
+    new_blocks = new_blocks ++ [dst_blk]
+  }
+
+  var p = 0
+  while p < extra_pages {
+    let blk = pool.free_blocks[free_idx]
+    free_idx = free_idx + 1
+    refs = map.insert(refs, blk, 1)
+    table = table ++ [blk]
+    new_blocks = new_blocks ++ [blk]
+    p = p + 1
+  }
+
+  let remaining_free = list.drop(pool.free_blocks, free_idx)
+
+  var slots: List[Int] = []
+  var pos = old_tokens
+  while pos < new_tokens {
+    let blk = table[pos / pool.page_size]
+    let slot = blk * pool.page_size + (pos % pool.page_size)
+    slots = slots ++ [slot]
+    pos = pos + 1
+  }
+
+  let updated_seq = SequenceState {
+    seq_id = seq_id,
+    num_tokens = new_tokens,
+    block_table = table,
+  }
+  let next_pool = KvPool {
+    page_size = pool.page_size,
+    num_blocks = pool.num_blocks,
+    refcounts = refs,
+    free_blocks = remaining_free,
+    sequences = map.insert(pool.sequences, seq_id, updated_seq),
+    next_seq_id = pool.next_seq_id,
+  }
+  let plan = AppendPlan {
+    cow_copy = cow_copy,
+    new_blocks = new_blocks,
+    slots = slots,
+    block_table = table,
+    num_tokens = new_tokens,
+  }
+  Ok((next_pool, plan))
+}
+
+fn release_blocks(
+  refs_in: Map[Int, Int],
+  free_in: List[Int],
+  blocks: List[Int]
+) -> Result[(Map[Int, Int], List[Int]), KvError] = {
+  var refs = refs_in
+  var free_list = free_in
+  for b in blocks {
+    let rc = map.get(refs, b).unwrap_or(0)
+    if rc <= 0 {
+      return Err(mk_err(
+        DoubleFree(b),
+        "double free detected on kv block ${b}"
+      ))
+    }
+    if rc == 1 {
+      refs = map.remove(refs, b)
+      free_list = free_list ++ [b]
+    } else {
+      refs = map.insert(refs, b, rc - 1)
+    }
+  }
+  Ok((refs, free_list))
+}
+
+## Release all blocks held by `seq_id` (decrementing refcounts and recycling
+## blocks whose refcount reaches zero) and remove `seq_id` from `pool`.
+pub fn free_sequence(pool: KvPool, seq_id: Int) -> Result[KvPool, KvError] = {
+  let seq = match map.get(pool.sequences, seq_id) {
+    Some(s) -> s
+    None -> {
+      return Err(mk_err(
+        SequenceNotFound(seq_id),
+        "cannot free unknown sequence ${seq_id}"
+      ))
+    }
+  }
+  let (refs, free_list) = match release_blocks(pool.refcounts, pool.free_blocks, seq.block_table) {
+    Ok(pair) -> pair
+    Err(e) -> { return Err(e) }
+  }
+  Ok(KvPool {
+    page_size = pool.page_size,
+    num_blocks = pool.num_blocks,
+    refcounts = refs,
+    free_blocks = free_list,
+    sequences = map.remove(pool.sequences, seq_id),
+    next_seq_id = pool.next_seq_id,
+  })
+}
+
+## Release all blocks held by `seq_id` and reset it to zero tokens while keeping
+## the same `seq_id` registered in `pool`.
+pub fn reset_sequence(pool: KvPool, seq_id: Int) -> Result[KvPool, KvError] = {
+  let seq = match map.get(pool.sequences, seq_id) {
+    Some(s) -> s
+    None -> {
+      return Err(mk_err(
+        SequenceNotFound(seq_id),
+        "cannot reset unknown sequence ${seq_id}"
+      ))
+    }
+  }
+  let (refs, free_list) = match release_blocks(pool.refcounts, pool.free_blocks, seq.block_table) {
+    Ok(pair) -> pair
+    Err(e) -> { return Err(e) }
+  }
+  let empty_seq = SequenceState {
+    seq_id = seq_id,
+    num_tokens = 0,
+    block_table = [],
+  }
+  Ok(KvPool {
+    page_size = pool.page_size,
+    num_blocks = pool.num_blocks,
+    refcounts = refs,
+    free_blocks = free_list,
+    sequences = map.insert(pool.sequences, seq_id, empty_seq),
+    next_seq_id = pool.next_seq_id,
+  })
+}
+
+## Clear all sequences and restore every physical block to the free pool.
+pub fn reset_pool(pool: KvPool) -> KvPool =
+  KvPool {
+    page_size = pool.page_size,
+    num_blocks = pool.num_blocks,
+    refcounts = map.empty(),
+    free_blocks = make_initial_free_list(pool.num_blocks),
+    sequences = map.empty(),
+    next_seq_id = pool.next_seq_id,
+  }
+
+test "kvcache allocates across pages, forks prefixes with CoW, and recycles cleanly" {
+  let p0 = match new_pool(5, 4) {
+    Ok(p) -> p
+    Err(e) -> panic(error_text(e))
+  }
+  assert free_block_count(p0) == 5
+  assert used_block_count(p0) == 0
+
+  # Prefill 6 tokens into seq0 -> uses blocks [0, 1], tail block 1 has 2/4 tokens
+  let (p1, s0) = create_sequence(p0)
+  let (p2, plan0) = match append_tokens(p1, s0, 6) {
+    Ok(res) -> res
+    Err(e) -> panic(error_text(e))
+  }
+  assert plan0.cow_copy == None
+  assert plan0.block_table == [0, 1]
+  assert plan0.slots == [0, 1, 2, 3, 4, 5]
+  assert free_block_count(p2) == 3
+  assert used_block_count(p2) == 2
+
+  # Fork prefix into seq1 -> zero blocks allocated, refcounts become 2
+  let (p3, s1) = match fork_prefix(p2, s0) {
+    Ok(res) -> res
+    Err(e) -> panic(error_text(e))
+  }
+  assert free_block_count(p3) == 3
+  assert block_refcount(p3, 0) == Some(2)
+  assert block_refcount(p3, 1) == Some(2)
+
+  # Append 1 decode token to seq1 -> triggers CoW on shared partial tail block 1 -> block 2
+  let (p4, plan1) = match append_tokens(p3, s1, 1) {
+    Ok(res) -> res
+    Err(e) -> panic(error_text(e))
+  }
+  assert plan1.cow_copy == Some(CowCopy { src_block = 1, dst_block = 2 })
+  assert plan1.block_table == [0, 2]
+  assert plan1.slots == [10]
+  assert block_refcount(p4, 0) == Some(2)
+  assert block_refcount(p4, 1) == Some(1)
+  assert block_refcount(p4, 2) == Some(1)
+  assert free_block_count(p4) == 2
+
+  # Append 3 more tokens to seq1 -> fills block 2 (slot 11) and allocates block 3 (slots 12, 13)
+  let (p5, plan2) = match append_tokens(p4, s1, 3) {
+    Ok(res) -> res
+    Err(e) -> panic(error_text(e))
+  }
+  assert plan2.cow_copy == None
+  assert plan2.block_table == [0, 2, 3]
+  assert plan2.slots == [11, 12, 13]
+  assert free_block_count(p5) == 1
+
+  # Out-of-blocks fails closed without altering pool
+  match append_tokens(p5, s0, 12) {
+    Err(KvError { kind = OutOfBlocks(3, 1), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # Free seq0 -> block 1 recycled (rc 1 -> 0), shared block 0 kept (rc 2 -> 1)
+  let p6 = match free_sequence(p5, s0) {
+    Ok(p) -> p
+    Err(e) -> panic(error_text(e))
+  }
+  assert block_refcount(p6, 0) == Some(1)
+  assert block_refcount(p6, 1) == Some(0)
+  assert free_block_count(p6) == 2
+
+  # Double free of seq0 fails closed
+  match free_sequence(p6, s0) {
+    Err(KvError { kind = SequenceNotFound(_), ..}) -> ()
+    _ -> { assert false }
+  }
+
+  # Reset seq1 -> all 5 blocks back in free pool
+  let p7 = match reset_sequence(p6, s1) {
+    Ok(p) -> p
+    Err(e) -> panic(error_text(e))
+  }
+  assert free_block_count(p7) == 5
+  assert used_block_count(p7) == 0
+  assert sequence_state(p7, s1) == Some(SequenceState { seq_id = s1, num_tokens = 0, block_table = [] })
+
+  # Invalid pool config fails closed
+  match new_pool(0, 16) {
+    Err(KvError { kind = InvalidConfig("num_blocks"), ..}) -> ()
+    _ -> { assert false }
+  }
+  match new_pool(4, 0) {
+    Err(KvError { kind = InvalidConfig("page_size"), ..}) -> ()
+    _ -> { assert false }
+  }
+}

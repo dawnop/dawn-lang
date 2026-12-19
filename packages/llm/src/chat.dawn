@@ -1,0 +1,113 @@
+# Chat template formatters for Qwen2.5 ChatML and Llama-3 Instruct.
+#
+# Rather than embedding a general Jinja2 interpreter, this module encodes the
+# exact control-token framing of the two supported model families and leaves
+# message contents verbatim without injecting hidden system prompts. Callers
+# wanting Qwen2.5's default system prompt can pass `default_qwen25_system()`
+# explicitly as the first `System` message.
+
+use config.{ModelArch, Qwen2, Llama}
+
+## Conversation turn role in a chat prompt.
+pub type Role =
+  | System
+  | User
+  | Assistant
+derive Show
+
+## Single conversation turn with role and verbatim UTF-8 content.
+pub type Message = {
+  role: Role,
+  content: String,
+} derive Show
+
+## Supported official chat prompt wire templates.
+pub type ChatTemplate =
+  | Qwen25ChatML
+  | Llama3Instruct
+derive Show
+
+## Select the default chat template corresponding to `arch`.
+pub fn template_for_arch(arch: ModelArch) -> ChatTemplate =
+  match arch {
+    Qwen2 -> Qwen25ChatML
+    Llama -> Llama3Instruct
+  }
+
+## Official default system prompt used by Qwen2.5 Instruct models.
+pub fn default_qwen25_system() -> String =
+  "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+
+fn role_name(r: Role) -> String =
+  match r {
+    System -> "system"
+    User -> "user"
+    Assistant -> "assistant"
+  }
+
+## Format a sequence of chat turns according to `template`.
+## When `add_generation_prompt` is true (default), appends the assistant turn
+## header so the model immediately generates the next assistant response.
+pub fn format_chat(
+  template: ChatTemplate,
+  messages: List[Message],
+  add_generation_prompt: Bool = true
+) -> String =
+  match template {
+    Qwen25ChatML -> {
+      var out = ""
+      for m in messages {
+        out = out ++ "<|im_start|>" ++ role_name(m.role) ++ "\n" ++ m.content ++ "<|im_end|>\n"
+      }
+      if add_generation_prompt {
+        out = out ++ "<|im_start|>assistant\n"
+      }
+      out
+    }
+    Llama3Instruct -> {
+      var out = "<|begin_of_text|>"
+      for m in messages {
+        out = out ++ "<|start_header_id|>" ++ role_name(m.role) ++ "<|end_header_id|>\n\n" ++ m.content ++ "<|eot_id|>"
+      }
+      if add_generation_prompt {
+        out = out ++ "<|start_header_id|>assistant<|end_header_id|>\n\n"
+      }
+      out
+    }
+  }
+
+test "format_chat matches official Qwen2.5 ChatML and Llama-3 Instruct templates character-for-character" {
+  let msgs = [
+    Message { role = System, content = "You are concise." },
+    Message { role = User, content = "Hi" },
+    Message { role = Assistant, content = "Hello!" },
+    Message { role = User, content = "2+2?" },
+  ]
+
+  let qwen = format_chat(Qwen25ChatML, msgs)
+  let qwen_expected =
+    "<|im_start|>system\nYou are concise.<|im_end|>\n"
+    ++ "<|im_start|>user\nHi<|im_end|>\n"
+    ++ "<|im_start|>assistant\nHello!<|im_end|>\n"
+    ++ "<|im_start|>user\n2+2?<|im_end|>\n"
+    ++ "<|im_start|>assistant\n"
+  assert qwen == qwen_expected
+
+  let qwen_no_gen = format_chat(Qwen25ChatML, [Message { role = User, content = "Hi" }], add_generation_prompt = false)
+  assert qwen_no_gen == "<|im_start|>user\nHi<|im_end|>\n"
+
+  let llama = format_chat(Llama3Instruct, msgs)
+  let llama_expected =
+    "<|begin_of_text|>"
+    ++ "<|start_header_id|>system<|end_header_id|>\n\nYou are concise.<|eot_id|>"
+    ++ "<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>"
+    ++ "<|start_header_id|>assistant<|end_header_id|>\n\nHello!<|eot_id|>"
+    ++ "<|start_header_id|>user<|end_header_id|>\n\n2+2?<|eot_id|>"
+    ++ "<|start_header_id|>assistant<|end_header_id|>\n\n"
+  assert llama == llama_expected
+
+  let llama_no_gen = format_chat(Llama3Instruct, [Message { role = User, content = "Hi" }], add_generation_prompt = false)
+  assert llama_no_gen == "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>"
+  assert template_for_arch(Qwen2) == Qwen25ChatML
+  assert template_for_arch(Llama) == Llama3Instruct
+}
