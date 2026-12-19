@@ -1376,15 +1376,37 @@ CASES = {
 }
 
 
+PURE_DAWN_CASES = (
+    "live-overlay",
+    "unsaved-module",
+    "current-module-completion",
+    "source-root-identity",
+    "did-close",
+    "diagnostics-current",
+    "diagnostics-empty",
+    "diagnostics-source-view",
+    "duplicate-canonical",
+    "symlink-identity",
+    "definition-root",
+)
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--case", choices=sorted(CASES))
+    parser.add_argument(
+        "--pure-dawn-only",
+        action="store_true",
+        help="run only pure-Dawn cases and report skipped JVM/Maven-lease cases",
+    )
     parser.add_argument("--repo", required=True)
     parser.add_argument("--fixture-root", required=True)
     parser.add_argument("--maven-repo", required=True)
     parser.add_argument("--cache", required=True)
     parser.add_argument("server", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.case and args.pure_dawn_only:
+        parser.error("--case and --pure-dawn-only are mutually exclusive")
     if args.server[:1] == ["--"]:
         args.server = args.server[1:]
     if not args.server:
@@ -1397,7 +1419,16 @@ def main():
     Path(args.fixture_root).mkdir(parents=True, exist_ok=True)
     fixture = Fixture(args.fixture_root, args.maven_repo, args.cache)
     contract = Contract(fixture, args.server, args.repo)
-    selected = [args.case] if args.case else list(CASES)
+    if args.case:
+        selected = [args.case]
+        skipped = []
+    elif args.pure_dawn_only:
+        pure_set = set(PURE_DAWN_CASES)
+        selected = [name for name in CASES if name in pure_set]
+        skipped = [name for name in CASES if name not in pure_set]
+    else:
+        selected = list(CASES)
+        skipped = []
     failures = 0
     for name in selected:
         try:
@@ -1406,10 +1437,18 @@ def main():
         except (ContractFailure, OSError, ValueError) as error:
             print(f"FAIL  {name}: {error}")
             failures += 1
+    for name in skipped:
+        print(f"SKIP  {name} (requires JVM/Maven lease contract)")
     if failures:
         print(f"lsp-workspace-contract: FAILED ({failures}/{len(selected)} cases)")
         return 1
-    print(f"lsp-workspace-contract: OK ({len(selected)} cases)")
+    if skipped:
+        print(
+            f"lsp-workspace-contract: OK ({len(selected)} pure-Dawn cases; "
+            f"{len(skipped)} JVM/Maven-lease cases skipped)"
+        )
+    else:
+        print(f"lsp-workspace-contract: OK ({len(selected)} cases)")
     return 0
 
 
