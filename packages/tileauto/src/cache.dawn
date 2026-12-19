@@ -1,0 +1,685 @@
+# Dual-layer content-addressed disk cache for Tile IR cubins and autotuning
+# decisions.
+#
+# Why two separate layers instead of one combined cache:
+# Following TorchInductor and TVM MetaSchedule, compiled cubin artifacts depend
+# only on the exact `.tilebc` bytes, assembler version, target architecture,
+# and assembler flags (Layer 1), whereas the winning tuning decision also
+# depends on the specific GPU SKU, problem shape, dtype, and candidate space
+# (Layer 2). Keeping the two layers separate lets different shapes or tuning
+# runs reuse compiled cubins directly while guaranteeing stale tuning entries
+# never cross-pollinate when a candidate space or device changes.
+#
+# Every JSON read uses `json/parser.parse(..., duplicates = Reject)` so malformed
+# or duplicated keys never silently produce partial records, and every disk
+# write goes through a same-directory `temp_file` + `rename` so concurrent
+# readers never observe half-written files.
+
+use std/bytes
+use std/io
+use std/io.{Env, Fs}
+use std/map
+use std/str
+use json/parser
+use json/parser.{Reject}
+use json/render
+use json/value.{Json, JInt, JNum, JStr, JArr, JObj}
+use sha2/sha256
+use tileir/bytecode
+use tileir/prog.{TileProg}
+
+## On-disk cache schema version; bumping it cleanly invalidates older entries.
+pub const CACHE_SCHEMA: Int = 1
+
+## Hardware resource attributes reported for a compiled kernel (matching
+## `cuFuncGetAttribute` local memory, shared memory, and register counts).
+pub type KernelAttrs = {
+  local_size_bytes: Int,
+  shared_size_bytes: Int,
+  num_regs: Int,
+} derive Show
+
+## Metadata stored alongside a cached `.cubin` artifact.
+pub type CubinMeta = {
+  key: String,
+  arch: String,
+  tileiras_ver: String,
+  bc_sha256: String,
+  attrs: KernelAttrs,
+} derive Show
+
+## A validated Layer-1 cubin cache hit.
+pub type CachedCubin = {
+  cubin: Bytes,
+  meta: CubinMeta,
+} derive Show
+
+## Outcome recorded for each candidate evaluated during an autotune run.
+pub type CandidateOutcome =
+  | BenchOk(median_us: Float, min_us: Float, max_us: Float, attrs: KernelAttrs)
+  | PrunedGuardrail(reasons: List[String])
+  | PrunedAssemble(detail: String)
+  | PrunedSpill(attrs: KernelAttrs, limit: Int)
+  | PrunedSmem(attrs: KernelAttrs, limit: Int)
+  | FailedProbe(detail: String)
+derive Show
+
+## One candidate's evaluation record inside a persisted tuning decision.
+pub type CandidateRecord = {
+  config_id: String,
+  outcome: CandidateOutcome,
+} derive Show
+
+## A persisted Layer-2 autotuning decision record.
+pub type TuneRecord = {
+  key: String,
+  op_id: String,
+  arch: String,
+  device_name: String,
+  shape_key: String,
+  dtype: String,
+  tileiras_ver: String,
+  candidate_space_hash: String,
+  winner_id: String,
+  winner_median_us: Float,
+  winner_min_us: Float,
+  winner_max_us: Float,
+  winner_attrs: KernelAttrs,
+  records: List[CandidateRecord],
+} derive Show
+
+## Resolve the cache root directory: explicit path if non-empty, else
+## `$DAWN_TILE_CACHE_DIR`, else `$HOME/.cache/dawn-tile`, else `None`.
+pub fn resolve_cache_root(explicit: Option[String] = None) -> Option[String] !Env = {
+  match explicit {
+    Some(p) -> if not str.is_empty(p) { return Some(p) }
+    None -> ()
+  }
+  match io.getenv("DAWN_TILE_CACHE_DIR") {
+    Some(p) -> if not str.is_empty(p) { return Some(p) }
+    None -> ()
+  }
+  match io.getenv("HOME") {
+    Some(h) -> if not str.is_empty(h) { Some(h ++ "/.cache/dawn-tile") } else { None }
+    None -> None
+  }
+}
+
+## Layer-1 content-addressed key for a compiled `.cubin`:
+## `sha256(prefix || tileiras_ver || arch || flags || len(tilebc) || tilebc)`.
+pub fn cubin_key(
+  tilebc: Bytes,
+  tileiras_ver: String,
+  arch: String,
+  flags: String = ""
+) -> String = {
+  var d = sha256.new()
+  d = sha256.update(
+    d,
+    bytes.utf8(
+      "dawn-tile-cubin-v1\n" ++ tileiras_ver ++ "\n" ++ arch ++ "\n" ++
+        flags ++ "\n" ++ to_string(len(tilebc)) ++ "\n"
+    )
+  )
+  d = sha256.update(d, tilebc)
+  sha256.finish(d)
+}
+
+## Convenience helper computing `cubin_key` directly from a `TileProg`.
+pub fn cubin_key_for_prog(
+  prog: TileProg,
+  tileiras_ver: String,
+  arch: String,
+  flags: String = ""
+) -> String = cubin_key(bytecode.encode(prog), tileiras_ver, arch, flags)
+
+## Layer-2 content-addressed key for an autotuning decision:
+## `sha256(prefix || op_id || arch || device_name || shape_key || dtype || tileiras_ver || candidate_space_hash)`.
+pub fn tune_key(
+  op_id: String,
+  arch: String,
+  device_name: String,
+  shape_key: String,
+  dtype: String,
+  tileiras_ver: String,
+  cand_space_hash: String
+) -> String = {
+  var d = sha256.new()
+  d = sha256.update(
+    d,
+    bytes.utf8(
+      "dawn-tile-tune-v1\n" ++ op_id ++ "\n" ++ arch ++ "\n" ++
+        device_name ++ "\n" ++ shape_key ++ "\n" ++ dtype ++ "\n" ++
+        tileiras_ver ++ "\n" ++ cand_space_hash ++ "\n"
+    )
+  )
+  sha256.finish(d)
+}
+
+fn safe_path_seg(s: String) -> Bool =
+  not str.is_empty(s) && not str.contains(s, "/") && not str.contains(s, "..")
+
+fn cubin_bucket(root: String, arch: String, tileiras_ver: String, key: String) -> String =
+  root ++ "/cubins/" ++ arch ++ "/" ++ tileiras_ver ++ "/" ++ str.take(key, 2)
+
+fn tune_bucket(root: String, arch: String, key: String) -> String =
+  root ++ "/tuning/" ++ arch ++ "/" ++ str.take(key, 2)
+
+fn is_finite_pos(x: Float) -> Bool = (x - x == 0.0) && x > 0.0
+
+fn atomic_write_bytes(bucket: String, prefix: String, dst: String, data: Bytes) -> Result[Unit, String] !Fs = {
+  match io.mkdirs(bucket) {
+    Ok(_) -> ()
+    Err(e) -> return Err("cannot create cache directory `" ++ bucket ++ "`: " ++ e.message)
+  }
+  let tmp = match io.temp_file(bucket, prefix) {
+    Ok(p) -> p
+    Err(e) -> return Err("cannot create temp file in `" ++ bucket ++ "`: " ++ e.message)
+  }
+  match io.write_bytes(tmp, data) {
+    Ok(_) -> ()
+    Err(e) -> {
+      let _ = io.delete(tmp)
+      return Err("cannot write temp file `" ++ tmp ++ "`: " ++ e.message)
+    }
+  }
+  match io.rename(tmp, dst) {
+    Ok(_) -> Ok(())
+    Err(e) -> {
+      let _ = io.delete(tmp)
+      Err("cannot publish `" ++ dst ++ "`: " ++ e.message)
+    }
+  }
+}
+
+fn atomic_write_text(bucket: String, prefix: String, dst: String, text: String) -> Result[Unit, String] !Fs = {
+  match io.mkdirs(bucket) {
+    Ok(_) -> ()
+    Err(e) -> return Err("cannot create cache directory `" ++ bucket ++ "`: " ++ e.message)
+  }
+  let tmp = match io.temp_file(bucket, prefix) {
+    Ok(p) -> p
+    Err(e) -> return Err("cannot create temp file in `" ++ bucket ++ "`: " ++ e.message)
+  }
+  match io.write_file(tmp, text) {
+    Ok(_) -> ()
+    Err(e) -> {
+      let _ = io.delete(tmp)
+      return Err("cannot write temp file `" ++ tmp ++ "`: " ++ e.message)
+    }
+  }
+  match io.rename(tmp, dst) {
+    Ok(_) -> Ok(())
+    Err(e) -> {
+      let _ = io.delete(tmp)
+      Err("cannot publish `" ++ dst ++ "`: " ++ e.message)
+    }
+  }
+}
+
+# ---- JSON serialization helpers ----
+
+fn attrs_to_json(a: KernelAttrs) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "local_size_bytes", JInt(a.local_size_bytes))
+  m = map.insert(m, "shared_size_bytes", JInt(a.shared_size_bytes))
+  m = map.insert(m, "num_regs", JInt(a.num_regs))
+  JObj(m)
+}
+
+fn cubin_meta_to_json(meta: CubinMeta) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "schema", JInt(CACHE_SCHEMA))
+  m = map.insert(m, "key", JStr(meta.key))
+  m = map.insert(m, "arch", JStr(meta.arch))
+  m = map.insert(m, "tileiras_ver", JStr(meta.tileiras_ver))
+  m = map.insert(m, "bc_sha256", JStr(meta.bc_sha256))
+  m = map.insert(m, "attrs", attrs_to_json(meta.attrs))
+  JObj(m)
+}
+
+fn outcome_to_json(out: CandidateOutcome) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  match out {
+    BenchOk(med, lo, hi, a) -> {
+      m = map.insert(m, "status", JStr("ok"))
+      m = map.insert(m, "median_us", JNum(med))
+      m = map.insert(m, "min_us", JNum(lo))
+      m = map.insert(m, "max_us", JNum(hi))
+      m = map.insert(m, "attrs", attrs_to_json(a))
+    }
+    PrunedGuardrail(rs) -> {
+      var js: List[Json] = []
+      for r in rs { js = js ++ [JStr(r)] }
+      m = map.insert(m, "status", JStr("pruned_guardrail"))
+      m = map.insert(m, "reasons", JArr(js))
+    }
+    PrunedAssemble(detail) -> {
+      m = map.insert(m, "status", JStr("pruned_assemble"))
+      m = map.insert(m, "detail", JStr(detail))
+    }
+    PrunedSpill(a, limit) -> {
+      m = map.insert(m, "status", JStr("pruned_spill"))
+      m = map.insert(m, "attrs", attrs_to_json(a))
+      m = map.insert(m, "limit", JInt(limit))
+    }
+    PrunedSmem(a, limit) -> {
+      m = map.insert(m, "status", JStr("pruned_smem"))
+      m = map.insert(m, "attrs", attrs_to_json(a))
+      m = map.insert(m, "limit", JInt(limit))
+    }
+    FailedProbe(detail) -> {
+      m = map.insert(m, "status", JStr("failed_probe"))
+      m = map.insert(m, "detail", JStr(detail))
+    }
+  }
+  JObj(m)
+}
+
+fn tune_record_to_json(rec: TuneRecord) -> Json = {
+  var m: Map[String, Json] = map.empty()
+  m = map.insert(m, "schema", JInt(CACHE_SCHEMA))
+  m = map.insert(m, "key", JStr(rec.key))
+  m = map.insert(m, "op_id", JStr(rec.op_id))
+  m = map.insert(m, "arch", JStr(rec.arch))
+  m = map.insert(m, "device_name", JStr(rec.device_name))
+  m = map.insert(m, "shape_key", JStr(rec.shape_key))
+  m = map.insert(m, "dtype", JStr(rec.dtype))
+  m = map.insert(m, "tileiras_ver", JStr(rec.tileiras_ver))
+  m = map.insert(m, "candidate_space_hash", JStr(rec.candidate_space_hash))
+  m = map.insert(m, "winner_id", JStr(rec.winner_id))
+  m = map.insert(m, "winner_median_us", JNum(rec.winner_median_us))
+  m = map.insert(m, "winner_min_us", JNum(rec.winner_min_us))
+  m = map.insert(m, "winner_max_us", JNum(rec.winner_max_us))
+  m = map.insert(m, "winner_attrs", attrs_to_json(rec.winner_attrs))
+  var recs: List[Json] = []
+  for r in rec.records {
+    var rm: Map[String, Json] = map.empty()
+    rm = map.insert(rm, "config_id", JStr(r.config_id))
+    rm = map.insert(rm, "outcome", outcome_to_json(r.outcome))
+    recs = recs ++ [JObj(rm)]
+  }
+  m = map.insert(m, "records", JArr(recs))
+  JObj(m)
+}
+
+# ---- Strict JSON decoding helpers ----
+
+fn get_str(m: Map[String, Json], field: String) -> Option[String] =
+  match map.get(m, field) {
+    Some(JStr(s)) -> Some(s)
+    _ -> None
+  }
+
+fn get_int(m: Map[String, Json], field: String) -> Option[Int] =
+  match map.get(m, field) {
+    Some(JInt(n)) -> Some(n)
+    _ -> None
+  }
+
+fn get_float(m: Map[String, Json], field: String) -> Option[Float] =
+  match map.get(m, field) {
+    Some(JNum(x)) -> if x - x == 0.0 { Some(x) } else { None }
+    Some(JInt(n)) -> Some(to_float(n))
+    _ -> None
+  }
+
+fn get_obj(m: Map[String, Json], field: String) -> Option[Map[String, Json]] =
+  match map.get(m, field) {
+    Some(JObj(o)) -> Some(o)
+    _ -> None
+  }
+
+fn get_arr(m: Map[String, Json], field: String) -> Option[List[Json]] =
+  match map.get(m, field) {
+    Some(JArr(xs)) -> Some(xs)
+    _ -> None
+  }
+
+fn parse_attrs(m: Map[String, Json]) -> Option[KernelAttrs] = {
+  let loc = get_int(m, "local_size_bytes")?
+  let smem = get_int(m, "shared_size_bytes")?
+  let regs = get_int(m, "num_regs")?
+  if loc < 0 || smem < 0 || regs < 0 { return None }
+  Some(KernelAttrs { local_size_bytes = loc, shared_size_bytes = smem, num_regs = regs })
+}
+
+fn parse_cubin_meta(text: String) -> Option[CubinMeta] = {
+  let root = match parser.parse(text, duplicates = Reject) {
+    Ok(JObj(o)) -> o
+    _ -> return None
+  }
+  let schema = get_int(root, "schema")?
+  if schema != CACHE_SCHEMA { return None }
+  let key = get_str(root, "key")?
+  let arch = get_str(root, "arch")?
+  let ver = get_str(root, "tileiras_ver")?
+  let bc_sha = get_str(root, "bc_sha256")?
+  let aobj = get_obj(root, "attrs")?
+  let attrs = parse_attrs(aobj)?
+  if str.is_empty(key) || str.is_empty(arch) || str.is_empty(ver) || str.is_empty(bc_sha) {
+    return None
+  }
+  Some(CubinMeta { key = key, arch = arch, tileiras_ver = ver, bc_sha256 = bc_sha, attrs = attrs })
+}
+
+fn parse_outcome(j: Json) -> Option[CandidateOutcome] = {
+  let m = match j {
+    JObj(o) -> o
+    _ -> return None
+  }
+  let st = get_str(m, "status")?
+  if st == "ok" {
+    let med = get_float(m, "median_us")?
+    let lo = get_float(m, "min_us")?
+    let hi = get_float(m, "max_us")?
+    let a = parse_attrs(get_obj(m, "attrs")?)?
+    if not is_finite_pos(med) || not is_finite_pos(lo) || not is_finite_pos(hi) || lo > med || med > hi {
+      return None
+    }
+    Some(BenchOk(med, lo, hi, a))
+  } else if st == "pruned_guardrail" {
+    let arr = get_arr(m, "reasons")?
+    var rs: List[String] = []
+    for item in arr {
+      match item {
+        JStr(s) -> { rs = rs ++ [s] }
+        _ -> return None
+      }
+    }
+    Some(PrunedGuardrail(rs))
+  } else if st == "pruned_assemble" {
+    Some(PrunedAssemble(get_str(m, "detail")?))
+  } else if st == "pruned_spill" {
+    let a = parse_attrs(get_obj(m, "attrs")?)?
+    let lim = get_int(m, "limit")?
+    if lim < 0 { return None }
+    Some(PrunedSpill(a, lim))
+  } else if st == "pruned_smem" {
+    let a = parse_attrs(get_obj(m, "attrs")?)?
+    let lim = get_int(m, "limit")?
+    if lim < 0 { return None }
+    Some(PrunedSmem(a, lim))
+  } else if st == "failed_probe" {
+    Some(FailedProbe(get_str(m, "detail")?))
+  } else {
+    None
+  }
+}
+
+fn parse_tune_record(text: String) -> Option[TuneRecord] = {
+  let m = match parser.parse(text, duplicates = Reject) {
+    Ok(JObj(o)) -> o
+    _ -> return None
+  }
+  let schema = get_int(m, "schema")?
+  if schema != CACHE_SCHEMA { return None }
+  let key = get_str(m, "key")?
+  let op_id = get_str(m, "op_id")?
+  let arch = get_str(m, "arch")?
+  let device_name = get_str(m, "device_name")?
+  let shape_key = get_str(m, "shape_key")?
+  let dtype = get_str(m, "dtype")?
+  let tileiras_ver = get_str(m, "tileiras_ver")?
+  let space_hash = get_str(m, "candidate_space_hash")?
+  let winner_id = get_str(m, "winner_id")?
+  let med = get_float(m, "winner_median_us")?
+  let lo = get_float(m, "winner_min_us")?
+  let hi = get_float(m, "winner_max_us")?
+  let attrs = parse_attrs(get_obj(m, "winner_attrs")?)?
+  if str.is_empty(key) || str.is_empty(op_id) || str.is_empty(arch) || str.is_empty(winner_id) {
+    return None
+  }
+  if not is_finite_pos(med) || not is_finite_pos(lo) || not is_finite_pos(hi) || lo > med || med > hi {
+    return None
+  }
+  let arr = get_arr(m, "records")?
+  var recs: List[CandidateRecord] = []
+  for item in arr {
+    let rm = match item {
+      JObj(o) -> o
+      _ -> return None
+    }
+    let cid = get_str(rm, "config_id")?
+    let out_j = match map.get(rm, "outcome") {
+      Some(v) -> v
+      None -> return None
+    }
+    let out = parse_outcome(out_j)?
+    recs = recs ++ [CandidateRecord { config_id = cid, outcome = out }]
+  }
+  Some(TuneRecord {
+    key = key,
+    op_id = op_id,
+    arch = arch,
+    device_name = device_name,
+    shape_key = shape_key,
+    dtype = dtype,
+    tileiras_ver = tileiras_ver,
+    candidate_space_hash = space_hash,
+    winner_id = winner_id,
+    winner_median_us = med,
+    winner_min_us = lo,
+    winner_max_us = hi,
+    winner_attrs = attrs,
+    records = recs,
+  })
+}
+
+# ---- Public Layer-1 & Layer-2 disk operations ----
+
+## Atomically store a compiled `.cubin` and its metadata JSON in Layer 1.
+## The `.cubin` blob is published before `.meta.json` so a concurrent reader
+## that observes `.meta.json` always finds a complete `.cubin`.
+pub fn store_cubin(root: String, cubin: Bytes, meta: CubinMeta) -> Result[Unit, String] !Fs = {
+  if len(cubin) == 0 { return Err("cannot cache an empty cubin") }
+  if len(meta.key) < 2 || not safe_path_seg(meta.key) { return Err("invalid cubin cache key") }
+  if not safe_path_seg(meta.arch) || not safe_path_seg(meta.tileiras_ver) {
+    return Err("invalid cubin cache path segment")
+  }
+  let bucket = cubin_bucket(root, meta.arch, meta.tileiras_ver, meta.key)
+  atomic_write_bytes(bucket, "cubin-", bucket ++ "/" ++ meta.key ++ ".cubin", cubin)?
+  atomic_write_text(
+    bucket,
+    "meta-",
+    bucket ++ "/" ++ meta.key ++ ".meta.json",
+    render.render(cubin_meta_to_json(meta)) ++ "\n"
+  )
+}
+
+## Look up a validated Layer-1 cubin entry. Missing, corrupted, truncated,
+## duplicate-key, wrong-schema, or mismatched entries return `None` cleanly.
+pub fn load_cubin(
+  root: String,
+  key: String,
+  arch: String,
+  tileiras_ver: String
+) -> Option[CachedCubin] !Fs = {
+  if len(key) < 2 || not safe_path_seg(key) || not safe_path_seg(arch) || not safe_path_seg(tileiras_ver) {
+    return None
+  }
+  let bucket = cubin_bucket(root, arch, tileiras_ver, key)
+  let meta_text = match io.read_file(bucket ++ "/" ++ key ++ ".meta.json") {
+    Ok(t) -> t
+    Err(_) -> return None
+  }
+  let meta = parse_cubin_meta(meta_text)?
+  if meta.key != key || meta.arch != arch || meta.tileiras_ver != tileiras_ver {
+    return None
+  }
+  let cubin = match io.read_bytes(bucket ++ "/" ++ key ++ ".cubin") {
+    Ok(b) -> b
+    Err(_) -> return None
+  }
+  if len(cubin) == 0 { return None }
+  Some(CachedCubin { cubin = cubin, meta = meta })
+}
+
+## Atomically persist a Layer-2 autotuning decision record.
+pub fn store_tune(root: String, rec: TuneRecord) -> Result[Unit, String] !Fs = {
+  if len(rec.key) < 2 || not safe_path_seg(rec.key) || not safe_path_seg(rec.arch) {
+    return Err("invalid tune cache key or arch")
+  }
+  let bucket = tune_bucket(root, rec.arch, rec.key)
+  atomic_write_text(
+    bucket,
+    "tune-",
+    bucket ++ "/" ++ rec.key ++ ".json",
+    render.render(tune_record_to_json(rec)) ++ "\n"
+  )
+}
+
+## Look up a validated Layer-2 autotuning decision record. Corrupted, truncated,
+## duplicate-key, wrong-schema, or mismatched entries return `None` cleanly.
+pub fn load_tune(root: String, key: String, arch: String) -> Option[TuneRecord] !Fs = {
+  if len(key) < 2 || not safe_path_seg(key) || not safe_path_seg(arch) {
+    return None
+  }
+  let bucket = tune_bucket(root, arch, key)
+  let text = match io.read_file(bucket ++ "/" ++ key ++ ".json") {
+    Ok(t) -> t
+    Err(_) -> return None
+  }
+  let rec = parse_tune_record(text)?
+  if rec.key != key || rec.arch != arch { return None }
+  Some(rec)
+}
+
+# ---- tests ----
+
+fn rm_tree(path: String) -> Unit !Fs = {
+  if not io.exists(path) { return () }
+  if io.is_dir(path) {
+    match io.list_dir(path) {
+      Ok(names) -> {
+        for n in names { rm_tree(path ++ "/" ++ n) }
+      }
+      Err(_) -> ()
+    }
+  }
+  let _ = io.delete(path)
+  ()
+}
+
+test "cubin_key and tune_key invalidate on single-byte bytecode, version, arch, or space change" {
+  let bc1 = bytes.utf8("TILEBC-PAYLOAD-A")
+  let bc2 = bytes.utf8("TILEBC-PAYLOAD-B")
+  let k1 = cubin_key(bc1, "13.5.37", "sm_90")
+  assert len(k1) == 64
+  assert k1 == cubin_key(bc1, "13.5.37", "sm_90")
+  assert k1 != cubin_key(bc2, "13.5.37", "sm_90")
+  assert k1 != cubin_key(bc1, "13.5.38", "sm_90")
+  assert k1 != cubin_key(bc1, "13.5.37", "sm_100")
+  assert k1 != cubin_key(bc1, "13.5.37", "sm_90", "-O2")
+
+  let tk1 = tune_key("bf16_gemm", "sm_90", "NVIDIA H200", "4096x4096x4096", "bf16", "13.5.37", "spaceA")
+  assert len(tk1) == 64
+  assert tk1 == tune_key("bf16_gemm", "sm_90", "NVIDIA H200", "4096x4096x4096", "bf16", "13.5.37", "spaceA")
+  assert tk1 != tune_key("bf16_gemm", "sm_100", "NVIDIA H200", "4096x4096x4096", "bf16", "13.5.37", "spaceA")
+  assert tk1 != tune_key("bf16_gemm", "sm_90", "NVIDIA H200", "8192x8192x8192", "bf16", "13.5.37", "spaceA")
+  assert tk1 != tune_key("bf16_gemm", "sm_90", "NVIDIA H200", "4096x4096x4096", "bf16", "13.5.37", "spaceB")
+}
+
+test "Layer-1 cubin cache round-trips, overwrites atomically, and recovers from corruption" {
+  io.with_fs_real(() => {
+    let dir = match io.temp_dir("", "tileauto-cubin-") {
+      Ok(d) -> d
+      Err(e) -> panic("temp_dir: " ++ e.message)
+    }
+    with root <- bracket(dir, rm_tree)
+    let bc = bytes.utf8("fake-tilebc-bytes")
+    let key = cubin_key(bc, "13.5.37", "sm_90")
+    let attrs = KernelAttrs { local_size_bytes = 0, shared_size_bytes = 196760, num_regs = 255 }
+    let meta = CubinMeta {
+      key = key, arch = "sm_90", tileiras_ver = "13.5.37",
+      bc_sha256 = sha256.hex(bc), attrs = attrs,
+    }
+    let cubin1 = bytes.utf8("ELF-CUBIN-V1")
+    assert store_cubin(root, cubin1, meta) == Ok(())
+    match load_cubin(root, key, "sm_90", "13.5.37") {
+      Some(hit) -> {
+        assert hit.cubin == cubin1
+        assert hit.meta == meta
+      }
+      None -> { assert false }
+    }
+    # Atomic overwrite updates cleanly
+    let cubin2 = bytes.utf8("ELF-CUBIN-V2")
+    assert store_cubin(root, cubin2, meta) == Ok(())
+    match load_cubin(root, key, "sm_90", "13.5.37") {
+      Some(hit) -> { assert hit.cubin == cubin2 }
+      None -> { assert false }
+    }
+    # Wrong arch or assembler version is a clean miss
+    assert load_cubin(root, key, "sm_100", "13.5.37") == None
+    assert load_cubin(root, key, "sm_90", "13.5.38") == None
+
+    # Corrupt meta JSON (truncated, duplicate key, schema mismatch) returns None instead of panicking
+    let meta_path = cubin_bucket(root, "sm_90", "13.5.37", key) ++ "/" ++ key ++ ".meta.json"
+    let _ = io.write_file(meta_path, "{\"schema\": 1, \"key\": ")
+    assert load_cubin(root, key, "sm_90", "13.5.37") == None
+    let _ = io.write_file(
+      meta_path,
+      "{\"schema\": 1, \"schema\": 1, \"key\": \"" ++ key ++ "\", \"arch\": \"sm_90\", \"tileiras_ver\": \"13.5.37\", \"bc_sha256\": \"aa\", \"attrs\": {\"local_size_bytes\": 0, \"shared_size_bytes\": 0, \"num_regs\": 32}}"
+    )
+    assert load_cubin(root, key, "sm_90", "13.5.37") == None
+    let _ = io.write_file(
+      meta_path,
+      "{\"schema\": 99, \"key\": \"" ++ key ++ "\", \"arch\": \"sm_90\", \"tileiras_ver\": \"13.5.37\", \"bc_sha256\": \"aa\", \"attrs\": {\"local_size_bytes\": 0, \"shared_size_bytes\": 0, \"num_regs\": 32}}"
+    )
+    assert load_cubin(root, key, "sm_90", "13.5.37") == None
+  })
+}
+
+test "Layer-2 tune cache round-trips all outcome kinds and rejects corrupt or duplicate-key JSON" {
+  io.with_fs_real(() => {
+    let dir = match io.temp_dir("", "tileauto-tune-") {
+      Ok(d) -> d
+      Err(e) -> panic("temp_dir: " ++ e.message)
+    }
+    with root <- bracket(dir, rm_tree)
+    let key = tune_key("bf16_gemm", "sm_90", "NVIDIA H200", "4096x4096x4096", "bf16", "13.5.37", "h123")
+    let good_attrs = KernelAttrs { local_size_bytes = 0, shared_size_bytes = 196760, num_regs = 255 }
+    let spill_attrs = KernelAttrs { local_size_bytes = 152, shared_size_bytes = 114792, num_regs = 128 }
+    let smem_attrs = KernelAttrs { local_size_bytes = 0, shared_size_bytes = 300000, num_regs = 255 }
+    let rec = TuneRecord {
+      key = key,
+      op_id = "bf16_gemm",
+      arch = "sm_90",
+      device_name = "NVIDIA H200",
+      shape_key = "4096x4096x4096",
+      dtype = "bf16",
+      tileiras_ver = "13.5.37",
+      candidate_space_hash = "h123",
+      winner_id = "pers1_g8_128x128x64_occ1",
+      winner_median_us = 201.5,
+      winner_min_us = 199.0,
+      winner_max_us = 205.25,
+      winner_attrs = good_attrs,
+      records = [
+        CandidateRecord { config_id = "bad_lat", outcome = PrunedGuardrail(["N20 rule 1"]) },
+        CandidateRecord { config_id = "bad_asm", outcome = PrunedAssemble("rc=5") },
+        CandidateRecord { config_id = "bad_spill", outcome = PrunedSpill(spill_attrs, 0) },
+        CandidateRecord { config_id = "bad_smem", outcome = PrunedSmem(smem_attrs, 232448) },
+        CandidateRecord { config_id = "bad_probe", outcome = FailedProbe("error 716") },
+        CandidateRecord { config_id = "pers1_g8_128x128x64_occ1", outcome = BenchOk(201.5, 199.0, 205.25, good_attrs) },
+      ],
+    }
+    assert store_tune(root, rec) == Ok(())
+    match load_tune(root, key, "sm_90") {
+      Some(loaded) -> { assert loaded == rec }
+      None -> { assert false }
+    }
+    # Duplicate key or truncated JSON is cleanly rejected as a cache miss
+    let p = tune_bucket(root, "sm_90", key) ++ "/" ++ key ++ ".json"
+    let raw = match io.read_file(p) {
+      Ok(t) -> t
+      Err(_) -> ""
+    }
+    let dup = str.replace(raw, "\"schema\":1,", "\"schema\":1,\"schema\":1,")
+    let _ = io.write_file(p, dup)
+    assert load_tune(root, key, "sm_90") == None
+    let _ = io.write_file(p, "{\"schema\":1,\"key\":\"")
+    assert load_tune(root, key, "sm_90") == None
+  })
+}

@@ -51,6 +51,8 @@ Scaled MMA accumulator coverage: [gpu-g31-4-scaled-mma-acc-design.md](gpu-g31-4-
 
 装配器版本身份严格拒绝：[gpu-assemble-version-design.md](gpu-assemble-version-design.md)。
 
+声明式 GPU Autotuner 与双层内容寻址缓存：[gpu-tileauto-design.md](gpu-tileauto-design.md)。
+
 效果来源提案（observe 机制，已拆除）：原设计归档为 [effect-provenance-design.md](history/effect-provenance-design.md)，拆除的理由与留下的东西见 [observe-removal.md](observe-removal.md)。
 
 编译器代写调用记录：[call-records-design.md](call-records-design.md)，效果的 `calls` 子句与 Core 变换，与手写 marks 并存对拍；R4-f0 设计与 R4-f1 实现。

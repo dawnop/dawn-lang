@@ -1,0 +1,805 @@
+# Three-stage declarative GPU autotuner built over `effect TileAutoHost` and
+# the dual-layer content-addressed disk cache (`tileauto/cache`).
+#
+# Why hardware access is modeled as an effect (`TileAutoHost`) instead of direct
+# `std/gpu` calls:
+# 1. Keeping hardware probing, assembly, and timed launches behind an effect
+#    lets the entire guardrail, cache, breaker, and median-selection engine run
+#    identically on both JVM and native backends (and under ASan/UBSan/LSan)
+#    with zero GPU required in unit tests.
+# 2. Production callers install a thin CUDA handler over `std/gpu` and
+#    `tileir/asm` without duplicating any caching or pruning logic.
+
+use std/bytes
+use std/io
+use std/io.{Env, Fs}
+use std/set
+use std/str
+use sha2/sha256
+use config.{
+  OpKind, Bf16Gemm, Elementwise,
+  DeviceCaps, TileConfig, GuardrailPolicy, default_guardrails, tile_config,
+  filter_configs, candidate_space_hash, l2_flush_bytes
+}
+use cache.{
+  KernelAttrs, CubinMeta, CandidateRecord, TuneRecord,
+  BenchOk, PrunedGuardrail, PrunedAssemble, PrunedSpill, PrunedSmem, FailedProbe,
+  cubin_key, tune_key, load_cubin, store_cubin, load_tune, store_tune
+}
+
+## Host operations required by the autotuner. Production GPU runners handle this
+## effect via `tileir/asm` and `std/gpu`; tests supply deterministic in-memory
+## handlers to assert exact per-stage call counts and failure isolation.
+pub effect TileAutoHost {
+  ## Query target GPU topology and shared-memory ceiling.
+  fn device_caps() -> DeviceCaps
+  ## Query the canonical assembler version string (e.g. `"13.5.37"`).
+  fn assembler_version() -> String
+  ## Emit deterministic Tile IR `.tilebc` bytes for one candidate config.
+  fn emit_bc(cfg: TileConfig, dev: DeviceCaps) -> Result[Bytes, String]
+  ## Assemble `.tilebc` into `.cubin` on a Layer-1 cache miss and inspect its
+  ## hardware resource attributes (`local_size_bytes`, `shared_size_bytes`, `num_regs`).
+  fn assemble_and_inspect(bc: Bytes, dev: DeviceCaps, tileiras_ver: String) -> Result[(Bytes, KernelAttrs), String]
+  ## Stage 2: single safety/correctness/timeout probe launch. Returning `Err`
+  ## trips the breaker for this candidate and prevents Stage 3 benchmarking.
+  fn probe_launch(cfg: TileConfig, cubin: Bytes) -> Result[Unit, String]
+  ## Stage 3: single timed launch returning elapsed microseconds after flushing
+  ## at least `flush_bytes` of L2 cache.
+  fn bench_launch_us(cfg: TileConfig, cubin: Bytes, flush_bytes: Int) -> Result[Float, String]
+}
+
+## Operating mode for `autotune` (`DAWN_TILE_AUTOTUNE`).
+pub type TuneMode =
+  | ModeTune
+  | ModeCacheOnly
+  | ModeOff
+derive Show
+
+## Policy parameters controlling all three stages and tie-breaking.
+pub type TunePolicy = {
+  mode: TuneMode,
+  max_local_bytes: Int,
+  warmup_iters: Int,
+  bench_iters: Int,
+  l2_flush_min_mb: Int,
+  tie_break_pct: Float,
+  guardrails: GuardrailPolicy,
+} derive Show
+
+## Input specification for one autotuning invocation.
+pub type TuneRequest = {
+  op_id: String,
+  op_kind: OpKind,
+  shape_key: String,
+  dtype: String,
+  candidates: List[TileConfig],
+  cache_root: Option[String],
+} derive Show
+
+## Outcome of a successful `autotune` call.
+pub type TuneResult = {
+  winner: TileConfig,
+  from_cache: Bool,
+  median_us: Float,
+  min_us: Float,
+  max_us: Float,
+  attrs: KernelAttrs,
+  tune_key: String,
+  records: List[CandidateRecord],
+} derive Show
+
+## Fail-closed errors returned when tuning cannot select a safe candidate.
+pub type TuneError =
+  | EmptyCandidates(op_id: String)
+  | DuplicateConfigId(op_id: String, config_id: String)
+  | InvalidPolicy(detail: String)
+  | CacheMiss(op_id: String, tune_key: String)
+  | NoViableCandidate(op_id: String, records: List[CandidateRecord])
+derive Show
+
+## Default three-stage policy: zero local spill allowed (`max_local_bytes = 0`),
+## 2 warmups, 11 timed cold-L2 rounds (>= 256 MiB or 2 * L2), 1% resource
+## tie-break window, and all four empirical N20 guardrails enabled.
+pub fn default_policy() -> TunePolicy = TunePolicy {
+  mode = ModeTune,
+  max_local_bytes = 0,
+  warmup_iters = 2,
+  bench_iters = 11,
+  l2_flush_min_mb = 256,
+  tie_break_pct = 1.0,
+  guardrails = default_guardrails(),
+}
+
+## Parse `"tune"`, `"cache_only"`, or `"off"` into a `TuneMode`.
+pub fn parse_tune_mode(raw: String) -> Option[TuneMode] = {
+  let s = str.to_lower(str.trim(raw))
+  if s == "tune" {
+    Some(ModeTune)
+  } else if s == "cache_only" {
+    Some(ModeCacheOnly)
+  } else if s == "off" {
+    Some(ModeOff)
+  } else {
+    None
+  }
+}
+
+## Read `DAWN_TILE_AUTOTUNE` from the environment (`ModeTune` when unset/empty;
+## fail-closed `Err` on unknown values).
+pub fn tune_mode_from_env() -> Result[TuneMode, String] !Env =
+  match io.getenv("DAWN_TILE_AUTOTUNE") {
+    None -> Ok(ModeTune)
+    Some(raw) ->
+      if str.is_empty(str.trim(raw)) {
+        Ok(ModeTune)
+      } else {
+        match parse_tune_mode(raw) {
+          Some(m) -> Ok(m)
+          None -> Err("invalid DAWN_TILE_AUTOTUNE value `" ++ raw ++ "`; expected tune, cache_only, or off")
+        }
+      }
+  }
+
+## Human-readable English description of a `TuneError`.
+pub fn explain_error(e: TuneError) -> String =
+  match e {
+    EmptyCandidates(op) -> "tileauto: empty candidate list for op `" ++ op ++ "`"
+    DuplicateConfigId(op, cid) -> "tileauto: duplicate config id `" ++ cid ++ "` for op `" ++ op ++ "`"
+    InvalidPolicy(detail) -> "tileauto: invalid policy: " ++ detail
+    CacheMiss(op, key) -> "tileauto: cache_only miss for op `" ++ op ++ "` (key " ++ key ++ ")"
+    NoViableCandidate(op, recs) ->
+      "tileauto: no viable candidate for op `" ++ op ++ "` (" ++ to_string(len(recs)) ++ " rejected/failed)"
+  }
+
+fn is_finite_pos(x: Float) -> Bool = (x - x == 0.0) && x > 0.0
+
+## Deterministic insertion sort for small finite positive sample lists.
+fn sort_floats(xs: List[Float]) -> List[Float] = {
+  var out: List[Float] = []
+  for x in xs {
+    var inserted = false
+    var next: List[Float] = []
+    for y in out {
+      if not inserted && x < y {
+        next = next ++ [x]
+        inserted = true
+      }
+      next = next ++ [y]
+    }
+    if not inserted { next = next ++ [x] }
+    out = next
+  }
+  out
+}
+
+fn sample_stats(samples: List[Float]) -> (Float, Float, Float) = {
+  let s = sort_floats(samples)
+  let n = len(s)
+  let lo = s[0]
+  let hi = s[n - 1]
+  let med = if n % 2 == 1 {
+    s[n / 2]
+  } else {
+    (s[n / 2 - 1] + s[n / 2]) / 2.0
+  }
+  (med, lo, hi)
+}
+
+fn find_config_by_id(configs: List[TileConfig], target_id: String) -> Option[TileConfig] = {
+  for c in configs {
+    if c.id == target_id { return Some(c) }
+  }
+  None
+}
+
+fn validate_request(req: TuneRequest, policy: TunePolicy) -> Result[Unit, TuneError] = {
+  if len(req.candidates) == 0 { return Err(EmptyCandidates(req.op_id)) }
+  if policy.max_local_bytes < 0 { return Err(InvalidPolicy("max_local_bytes must be >= 0")) }
+  if policy.warmup_iters < 0 { return Err(InvalidPolicy("warmup_iters must be >= 0")) }
+  if policy.bench_iters < 1 { return Err(InvalidPolicy("bench_iters must be >= 1")) }
+  if policy.l2_flush_min_mb < 0 { return Err(InvalidPolicy("l2_flush_min_mb must be >= 0")) }
+  if not (policy.tie_break_pct - policy.tie_break_pct == 0.0) || policy.tie_break_pct < 0.0 {
+    return Err(InvalidPolicy("tie_break_pct must be finite and >= 0.0"))
+  }
+  var seen: Set[String] = set.empty()
+  for c in req.candidates {
+    if set.has(seen, c.id) { return Err(DuplicateConfigId(req.op_id, c.id)) }
+    seen = set.insert(seen, c.id)
+  }
+  Ok(())
+}
+
+type ViableCandidate = {
+  cfg: TileConfig,
+  median_us: Float,
+  min_us: Float,
+  max_us: Float,
+  attrs: KernelAttrs,
+}
+
+fn resolve_cubin(
+  cfg: TileConfig,
+  dev: DeviceCaps,
+  ver: String,
+  cache_root: Option[String]
+) -> Result[(Bytes, KernelAttrs), String] !TileAutoHost !Fs = {
+  let bc = emit_bc(cfg, dev)?
+  let ckey = cubin_key(bc, ver, dev.arch)
+  match cache_root {
+    Some(root) ->
+      match load_cubin(root, ckey, dev.arch, ver) {
+        Some(hit) -> return Ok((hit.cubin, hit.meta.attrs))
+        None -> ()
+      }
+    None -> ()
+  }
+  let (cubin, attrs) = assemble_and_inspect(bc, dev, ver)?
+  match cache_root {
+    Some(root) -> {
+      let meta = CubinMeta {
+        key = ckey,
+        arch = dev.arch,
+        tileiras_ver = ver,
+        bc_sha256 = sha256.hex(bc),
+        attrs = attrs,
+      }
+      # Best-effort persistence: a read-only cache root must not fail tuning.
+      let _ = store_cubin(root, cubin, meta)
+      ()
+    }
+    None -> ()
+  }
+  Ok((cubin, attrs))
+}
+
+fn run_stage3(
+  cfg: TileConfig,
+  cubin: Bytes,
+  flush_bytes: Int,
+  policy: TunePolicy
+) -> Result[(Float, Float, Float), String] !TileAutoHost = {
+  var w = 0
+  while w < policy.warmup_iters {
+    let t = bench_launch_us(cfg, cubin, flush_bytes)?
+    if not is_finite_pos(t) {
+      return Err("non-finite or non-positive warmup latency")
+    }
+    w = w + 1
+  }
+  var samples: List[Float] = []
+  var i = 0
+  while i < policy.bench_iters {
+    let t = bench_launch_us(cfg, cubin, flush_bytes)?
+    if not is_finite_pos(t) {
+      return Err("non-finite or non-positive benchmark latency")
+    }
+    samples = samples ++ [t]
+    i = i + 1
+  }
+  Ok(sample_stats(samples))
+}
+
+fn select_winner(viable: List[ViableCandidate], tie_break_pct: Float) -> ViableCandidate = {
+  var best_med = viable[0].median_us
+  for v in viable {
+    if v.median_us < best_med { best_med = v.median_us }
+  }
+  let cutoff = best_med * (1.0 + tie_break_pct / 100.0)
+  var chosen = viable[0]
+  var have = false
+  for v in viable {
+    if v.median_us <= cutoff {
+      if not have {
+        chosen = v
+        have = true
+      } else if v.attrs.num_regs < chosen.attrs.num_regs {
+        chosen = v
+      } else if v.attrs.num_regs == chosen.attrs.num_regs &&
+        v.attrs.shared_size_bytes < chosen.attrs.shared_size_bytes {
+        chosen = v
+      } else if v.attrs.num_regs == chosen.attrs.num_regs &&
+        v.attrs.shared_size_bytes == chosen.attrs.shared_size_bytes &&
+        v.median_us < chosen.median_us {
+        chosen = v
+      }
+    }
+  }
+  chosen
+}
+
+## Run the declarative three-stage autotuning pipeline:
+##
+## - ModeOff: apply N20 guardrails and return the first accepted config with
+##   zero compilation or GPU execution.
+## - ModeCacheOnly: look up the Layer-2 decision cache and fail closed on miss.
+## - ModeTune: check the Layer-2 decision cache; on miss run Stage 0 (N20
+##   guardrails) -> Stage 1 (Layer-1 cubin cache + `LOCAL_SIZE_BYTES` and
+##   `max_smem_bytes` hard-kill with zero launches) -> Stage 2 (single safety
+##   probe breaker) -> Stage 3 (cold-L2 median timing + resource tie-break),
+##   then persist the winning decision atomically.
+pub fn autotune(
+  req: TuneRequest,
+  policy: TunePolicy = default_policy()
+) -> Result[TuneResult, TuneError] !TileAutoHost !Fs = {
+  validate_request(req, policy)?
+  let dev = device_caps()
+  let ver = assembler_version()
+  let space_hash = candidate_space_hash(req.candidates)
+  let tkey = tune_key(req.op_id, dev.arch, dev.name, req.shape_key, req.dtype, ver, space_hash)
+
+  match policy.mode {
+    ModeOff -> {
+      let filtered = filter_configs(req.op_kind, dev, req.candidates, policy.guardrails)
+      var recs: List[CandidateRecord] = []
+      for r in filtered.rejected {
+        recs = recs ++ [CandidateRecord { config_id = r.config.id, outcome = PrunedGuardrail(r.reasons) }]
+      }
+      if len(filtered.kept) == 0 { return Err(NoViableCandidate(req.op_id, recs)) }
+      let first = filtered.kept[0]
+      return Ok(TuneResult {
+        winner = first,
+        from_cache = false,
+        median_us = 0.0,
+        min_us = 0.0,
+        max_us = 0.0,
+        attrs = KernelAttrs { local_size_bytes = 0, shared_size_bytes = 0, num_regs = 0 },
+        tune_key = tkey,
+        records = recs,
+      })
+    }
+    ModeCacheOnly | ModeTune -> {
+      match req.cache_root {
+        Some(root) ->
+          match load_tune(root, tkey, dev.arch) {
+            Some(rec) ->
+              match find_config_by_id(req.candidates, rec.winner_id) {
+                Some(winner_cfg) ->
+                  return Ok(TuneResult {
+                    winner = winner_cfg,
+                    from_cache = true,
+                    median_us = rec.winner_median_us,
+                    min_us = rec.winner_min_us,
+                    max_us = rec.winner_max_us,
+                    attrs = rec.winner_attrs,
+                    tune_key = tkey,
+                    records = rec.records,
+                  })
+                None -> ()
+              }
+            None -> ()
+          }
+        None -> ()
+      }
+      if policy.mode == ModeCacheOnly {
+        return Err(CacheMiss(req.op_id, tkey))
+      }
+    }
+  }
+
+  # Stage 0: empirical N20 guardrails
+  let filtered = filter_configs(req.op_kind, dev, req.candidates, policy.guardrails)
+  var records: List[CandidateRecord] = []
+  for r in filtered.rejected {
+    records = records ++ [CandidateRecord { config_id = r.config.id, outcome = PrunedGuardrail(r.reasons) }]
+  }
+
+  let flush_bytes = l2_flush_bytes(dev, policy.l2_flush_min_mb)
+  var viable: List[ViableCandidate] = []
+
+  for cfg in filtered.kept {
+    # Stage 1: emit + Layer-1 cubin cache + resource attribute hard-kill
+    match resolve_cubin(cfg, dev, ver, req.cache_root) {
+      Err(msg) -> {
+        records = records ++ [CandidateRecord { config_id = cfg.id, outcome = PrunedAssemble(msg) }]
+      }
+      Ok((cubin, attrs)) ->
+        if attrs.local_size_bytes > policy.max_local_bytes {
+          records = records ++ [
+            CandidateRecord { config_id = cfg.id, outcome = PrunedSpill(attrs, policy.max_local_bytes) }
+          ]
+        } else if dev.max_smem_bytes > 0 && attrs.shared_size_bytes > dev.max_smem_bytes {
+          records = records ++ [
+            CandidateRecord { config_id = cfg.id, outcome = PrunedSmem(attrs, dev.max_smem_bytes) }
+          ]
+        } else {
+          # Stage 2: single safety/correctness breaker probe
+          match probe_launch(cfg, cubin) {
+            Err(msg) -> {
+              records = records ++ [CandidateRecord { config_id = cfg.id, outcome = FailedProbe(msg) }]
+            }
+            Ok(_) ->
+              # Stage 3: cold-L2 multi-round median benchmark
+              match run_stage3(cfg, cubin, flush_bytes, policy) {
+                Err(msg) -> {
+                  records = records ++ [CandidateRecord { config_id = cfg.id, outcome = FailedProbe(msg) }]
+                }
+                Ok((med, lo, hi)) -> {
+                  records = records ++ [
+                    CandidateRecord { config_id = cfg.id, outcome = BenchOk(med, lo, hi, attrs) }
+                  ]
+                  viable = viable ++ [
+                    ViableCandidate {
+                      cfg = cfg,
+                      median_us = med,
+                      min_us = lo,
+                      max_us = hi,
+                      attrs = attrs,
+                    }
+                  ]
+                }
+              }
+          }
+        }
+    }
+  }
+
+  if len(viable) == 0 {
+    return Err(NoViableCandidate(req.op_id, records))
+  }
+
+  let best = select_winner(viable, policy.tie_break_pct)
+  match req.cache_root {
+    Some(root) -> {
+      let rec = TuneRecord {
+        key = tkey,
+        op_id = req.op_id,
+        arch = dev.arch,
+        device_name = dev.name,
+        shape_key = req.shape_key,
+        dtype = req.dtype,
+        tileiras_ver = ver,
+        candidate_space_hash = space_hash,
+        winner_id = best.cfg.id,
+        winner_median_us = best.median_us,
+        winner_min_us = best.min_us,
+        winner_max_us = best.max_us,
+        winner_attrs = best.attrs,
+        records = records,
+      }
+      let _ = store_tune(root, rec)
+      ()
+    }
+    None -> ()
+  }
+
+  Ok(TuneResult {
+    winner = best.cfg,
+    from_cache = false,
+    median_us = best.median_us,
+    min_us = best.min_us,
+    max_us = best.max_us,
+    attrs = best.attrs,
+    tune_key = tkey,
+    records = records,
+  })
+}
+
+# ---- tests ----
+
+use tileir/bytecode
+use tileir/prog.{trace1, cells, Out}
+use tileir/dev.{broadcast, f_const, store_cell}
+use std/dtype.{F64}
+
+fn rm_tree_e(path: String) -> Unit !Fs = {
+  if not io.exists(path) { return () }
+  if io.is_dir(path) {
+    match io.list_dir(path) {
+      Ok(names) -> {
+        for n in names { rm_tree_e(path ++ "/" ++ n) }
+      }
+      Err(_) -> ()
+    }
+  }
+  let _ = io.delete(path)
+  ()
+}
+
+fn test_h200() -> DeviceCaps = DeviceCaps {
+  arch = "sm_90", name = "NVIDIA H200", sm_count = 132,
+  l2_bytes = 60 * 1024 * 1024, max_smem_bytes = 232448,
+}
+
+test "three-stage pipeline enforces guardrails, LOCAL>0 hard-kill, Stage 2 breaker, median selection, and Layer-2/Layer-1 cache hits" {
+  io.with_fs_real(() => {
+    let dir = match io.temp_dir("", "tileauto-eng-") {
+      Ok(d) -> d
+      Err(e) -> panic("temp_dir: " ++ e.message)
+    }
+    with root <- bracket(dir, rm_tree_e)
+
+    let c_guard = tile_config("bad_lat3", 128, 128, 64, group_m = 8, stages = Some(3))
+    let c_spill = tile_config("spill_152", 128, 256, 64, group_m = 8)
+    let c_smem = tile_config("smem_over", 256, 128, 64, group_m = 8)
+    let c_crash = tile_config("probe_716", 128, 128, 64, group_m = 4)
+    let c_slow = tile_config("swiz_g8_128x128x64", 128, 128, 64, group_m = 8)
+    let c_fast = tile_config("pers1_g8_128x128x64_occ1", 128, 128, 64, occ = Some(1), group_m = 8, persistent = true)
+
+    let req = TuneRequest {
+      op_id = "bf16_gemm",
+      op_kind = Bf16Gemm,
+      shape_key = "8192x8192x8192",
+      dtype = "bf16",
+      candidates = [c_guard, c_spill, c_smem, c_crash, c_slow, c_fast],
+      cache_root = Some(root),
+    }
+    let pol = TunePolicy { ..default_policy(), warmup_iters = 1, bench_iters = 5 }
+
+    # Unsorted samples with outliers so median (not mean or first) must win:
+    # slow: warmup + [240.0, 230.0, 999.0, 232.0, 231.0] -> median 232.0
+    # fast: warmup + [195.0, 500.0, 180.0, 190.0, 192.0] -> median 192.0
+    let slow_seq = [250.0, 240.0, 230.0, 999.0, 232.0, 231.0]
+    let fast_seq = [210.0, 195.0, 500.0, 180.0, 190.0, 192.0]
+
+    with handle TileAutoHost {
+      var emit_n: Int = 0
+      var asm_n: Int = 0
+      var probe_n: Int = 0
+      var bench_n: Int = 0
+      var fast_i: Int = 0
+      var slow_i: Int = 0
+      device_caps() => test_h200()
+      assembler_version() => "13.5.37"
+      emit_bc(cfg, _dev) => {
+        emit_n = emit_n + 1
+        # Guardrail-rejected candidate must never reach emit_bc
+        assert cfg.id != "bad_lat3"
+        Ok(bytes.utf8("BC:" ++ cfg.id))
+      }
+      assemble_and_inspect(bc, _dev, _ver) => {
+        asm_n = asm_n + 1
+        let tag = bytes.decode_utf8_lossy(bc)
+        let attrs = if tag == "BC:spill_152" {
+          KernelAttrs { local_size_bytes = 152, shared_size_bytes = 114792, num_regs = 128 }
+        } else if tag == "BC:smem_over" {
+          KernelAttrs { local_size_bytes = 0, shared_size_bytes = 250000, num_regs = 255 }
+        } else {
+          KernelAttrs { local_size_bytes = 0, shared_size_bytes = 196760, num_regs = 255 }
+        }
+        Ok((bytes.utf8("CUBIN:" ++ tag), attrs))
+      }
+      probe_launch(cfg, _cubin) => {
+        probe_n = probe_n + 1
+        # Stage 1 hard-kills (spill and smem overflow) must NEVER be launched
+        assert cfg.id != "spill_152" && cfg.id != "smem_over"
+        if cfg.id == "probe_716" {
+          Err("cudaErrorMisalignedAddress (716)")
+        } else {
+          Ok(())
+        }
+      }
+      bench_launch_us(cfg, _cubin, flush_b) => {
+        bench_n = bench_n + 1
+        assert flush_b == 256 * 1024 * 1024
+        # Stage 2 breaker trip must NEVER reach Stage 3
+        assert cfg.id != "probe_716"
+        if cfg.id == "swiz_g8_128x128x64" {
+          let v = slow_seq[slow_i % len(slow_seq)]
+          slow_i = slow_i + 1
+          Ok(v)
+        } else {
+          let v = fast_seq[fast_i % len(fast_seq)]
+          fast_i = fast_i + 1
+          Ok(v)
+        }
+      }
+    }
+
+    # Cold run: 5 emitted & assembled, 3 probed (spill & smem killed at Stage 1),
+    # 2 benchmarked (probe_716 killed at Stage 2), each 1 warmup + 5 timed = 12 bench calls.
+    match autotune(req, pol) {
+      Ok(res) -> {
+        assert not res.from_cache
+        assert res.winner.id == "pers1_g8_128x128x64_occ1"
+        assert res.median_us == 192.0
+        assert res.min_us == 180.0
+        assert res.max_us == 500.0
+        assert len(res.records) == 6
+      }
+      Err(e) -> panic(explain_error(e))
+    }
+    assert emit_n == 5 && asm_n == 5 && probe_n == 3 && bench_n == 12
+
+    # Second identical run hits Layer-2 tune cache: ZERO host calls!
+    match autotune(req, pol) {
+      Ok(res2) -> {
+        assert res2.from_cache
+        assert res2.winner.id == "pers1_g8_128x128x64_occ1"
+        assert res2.median_us == 192.0
+      }
+      Err(e) -> panic(explain_error(e))
+    }
+    assert emit_n == 5 && asm_n == 5 && probe_n == 3 && bench_n == 12
+
+    # Different shape misses Layer-2 tune cache, but hits Layer-1 cubin cache:
+    # emit_bc runs again (+5), assemble_and_inspect stays at 5 (+0)!
+    let req_other_shape = TuneRequest { ..req, shape_key = "4096x4096x4096" }
+    match autotune(req_other_shape, pol) {
+      Ok(res3) -> {
+        assert not res3.from_cache
+        assert res3.winner.id == "pers1_g8_128x128x64_occ1"
+      }
+      Err(e) -> panic(explain_error(e))
+    }
+    assert emit_n == 10 && asm_n == 5
+  })
+}
+
+test "tie-break prefers lower registers then shared memory, and bad timings or empty survivors fail closed" {
+  io.with_fs_real(() => {
+    let c_heavy = tile_config("heavy_regs", 128, 128, 64, group_m = 8)
+    let c_lean = tile_config("lean_regs", 128, 128, 64, group_m = 4)
+    let c_nan = tile_config("nan_timing", 64, 64, 32, group_m = 4)
+    let req = TuneRequest {
+      op_id = "bf16_gemm",
+      op_kind = Bf16Gemm,
+      shape_key = "2048x2048x2048",
+      dtype = "bf16",
+      candidates = [c_heavy, c_lean, c_nan],
+      cache_root = None,
+    }
+    let pol = TunePolicy { ..default_policy(), warmup_iters = 0, bench_iters = 3, tie_break_pct = 1.0 }
+
+    let res = {
+      with handle TileAutoHost {
+        device_caps() => test_h200()
+        assembler_version() => "13.5.37"
+        emit_bc(cfg, _dev) => Ok(bytes.utf8(cfg.id))
+        assemble_and_inspect(bc, _dev, _ver) => {
+          let id = bytes.decode_utf8_lossy(bc)
+          let regs = if id == "lean_regs" { 168 } else { 255 }
+          Ok((bc, KernelAttrs { local_size_bytes = 0, shared_size_bytes = 120000, num_regs = regs }))
+        }
+        probe_launch(_cfg, _cubin) => Ok(())
+        bench_launch_us(cfg, _cubin, _fl) => {
+          # heavy = 100.0 us, lean = 100.8 us (within 1% tie-break -> lean wins on regs 168 < 255)
+          # nan_timing returns 0.0 (non-positive -> rejected cleanly)
+          if cfg.id == "heavy_regs" {
+            Ok(100.0)
+          } else if cfg.id == "lean_regs" {
+            Ok(100.8)
+          } else {
+            Ok(0.0)
+          }
+        }
+      }
+      autotune(req, pol)
+    }
+    match res {
+      Ok(r) -> { assert r.winner.id == "lean_regs" }
+      Err(e) -> panic(explain_error(e))
+    }
+
+    # ModeCacheOnly fails closed on miss; ModeOff returns first guardrail-valid config with 0 launches;
+    # all-spilling candidates fail closed with NoViableCandidate.
+    let cache_only_res = {
+      with handle TileAutoHost {
+        device_caps() => test_h200()
+        assembler_version() => "13.5.37"
+        emit_bc(_c, _d) => panic("must not emit in cache_only")
+        assemble_and_inspect(_b, _d, _v) => panic("must not assemble in cache_only")
+        probe_launch(_c, _b) => panic("must not probe in cache_only")
+        bench_launch_us(_c, _b, _f) => panic("must not bench in cache_only")
+      }
+      autotune(req, TunePolicy { ..pol, mode = ModeCacheOnly })
+    }
+    match cache_only_res {
+      Err(CacheMiss(op, _)) -> { assert op == "bf16_gemm" }
+      _ -> { assert false }
+    }
+
+    let off_res = {
+      with handle TileAutoHost {
+        device_caps() => test_h200()
+        assembler_version() => "13.5.37"
+        emit_bc(_c, _d) => panic("must not emit in ModeOff")
+        assemble_and_inspect(_b, _d, _v) => panic("must not assemble in ModeOff")
+        probe_launch(_c, _b) => panic("must not probe in ModeOff")
+        bench_launch_us(_c, _b, _f) => panic("must not bench in ModeOff")
+      }
+      autotune(req, TunePolicy { ..pol, mode = ModeOff })
+    }
+    match off_res {
+      Ok(r) -> { assert r.winner.id == "heavy_regs" && not r.from_cache }
+      Err(e) -> panic(explain_error(e))
+    }
+
+    let all_fail = {
+      with handle TileAutoHost {
+        device_caps() => test_h200()
+        assembler_version() => "13.5.37"
+        emit_bc(cfg, _d) => Ok(bytes.utf8(cfg.id))
+        assemble_and_inspect(bc, _d, _v) =>
+          Ok((bc, KernelAttrs { local_size_bytes = 64, shared_size_bytes = 64, num_regs = 64 }))
+        probe_launch(_c, _b) => panic("spilling candidate must not be probed")
+        bench_launch_us(_c, _b, _f) => panic("spilling candidate must not be benched")
+      }
+      autotune(req, pol)
+    }
+    match all_fail {
+      Err(NoViableCandidate(op, recs)) -> {
+        assert op == "bf16_gemm" && len(recs) == 3
+      }
+      _ -> { assert false }
+    }
+
+    # Duplicate config ids fail closed before touching host
+    let dup_req = TuneRequest { ..req, candidates = [c_heavy, c_heavy] }
+    let dup_res = {
+      with handle TileAutoHost {
+        device_caps() => panic("must not query host on duplicate ids")
+        assembler_version() => panic("must not query host on duplicate ids")
+        emit_bc(_c, _d) => panic("must not emit")
+        assemble_and_inspect(_b, _d, _v) => panic("must not assemble")
+        probe_launch(_c, _b) => panic("must not probe")
+        bench_launch_us(_c, _b, _f) => panic("must not bench")
+      }
+      autotune(dup_req, pol)
+    }
+    match dup_res {
+      Err(DuplicateConfigId(op, cid)) -> { assert op == "bf16_gemm" && cid == "heavy_regs" }
+      _ -> { assert false }
+    }
+  })
+}
+
+test "tileir bytecode.encode integrates directly into TileAutoHost emit_bc and Layer-1 cubin_key" {
+  io.with_fs_real(() => {
+    let dir = match io.temp_dir("", "tileauto-tileir-") {
+      Ok(d) -> d
+      Err(e) -> panic("temp_dir: " ++ e.message)
+    }
+    with root <- bracket(dir, rm_tree_e)
+
+    let c1 = tile_config("ew_128", 128, 1, 1)
+    let c2 = tile_config("ew_256", 256, 1, 1)
+    let req = TuneRequest {
+      op_id = "fill_zero",
+      op_kind = Elementwise,
+      shape_key = "1024",
+      dtype = "f64",
+      candidates = [c1, c2],
+      cache_root = Some(root),
+    }
+    let pol = TunePolicy { ..default_policy(), warmup_iters = 0, bench_iters = 3 }
+    let res = {
+      with handle TileAutoHost {
+        device_caps() => test_h200()
+        assembler_version() => "13.5.37"
+        emit_bc(cfg, _dev) => {
+          let (prog, _entry) = trace1(
+            "fill_" ++ to_string(cfg.bm),
+            Out(F64, cells([1024], [cfg.bm])),
+            out => {
+              store_cell(out, broadcast(f_const(F64, 0.0), [cfg.bm]))
+            }
+          )
+          Ok(bytecode.encode(prog))
+        }
+        assemble_and_inspect(bc, _dev, _ver) => {
+          assert len(bc) > 0
+          Ok((bytes.utf8("CUBIN-OK"), KernelAttrs { local_size_bytes = 0, shared_size_bytes = 0, num_regs = 16 }))
+        }
+        probe_launch(_cfg, _cubin) => Ok(())
+        bench_launch_us(cfg, _cubin, _fl) =>
+          Ok(if cfg.bm == 256 { 12.5 } else { 18.0 })
+      }
+      autotune(req, pol)
+    }
+    match res {
+      Ok(r) -> {
+        assert r.winner.id == "ew_256"
+        assert r.median_us == 12.5
+      }
+      Err(e) -> panic(explain_error(e))
+    }
+  })
+}
+
+test "parse_tune_mode handles all modes case-insensitively and rejects unknown values" {
+  assert parse_tune_mode("tune") == Some(ModeTune)
+  assert parse_tune_mode("  CACHE_ONLY ") == Some(ModeCacheOnly)
+  assert parse_tune_mode("OFF") == Some(ModeOff)
+  assert parse_tune_mode("auto") == None
+  assert parse_tune_mode("") == None
+}
