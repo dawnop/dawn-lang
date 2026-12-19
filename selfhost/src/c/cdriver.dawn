@@ -9,6 +9,8 @@
 
 use std/io
 use std/io.{Env, Fs, Proc}
+use std/cursor
+use std/cursor.{Cursor}
 use std/map
 use std/str
 use ir/core.{ConstValue, CFun, CModule, CParam, CMode, COwned, CBorrowed, mode_owned}
@@ -645,6 +647,84 @@ pub(pkg) fn c_test_text(
       ctestrun.runner(tests))
 }
 
+## Cursor positions of one `\n/* dawn:tu ...` marker line in the emitted C text.
+type TuMarker = {
+  nl: Cursor,
+  after_nl: Cursor,
+  after_lead: Cursor,
+  marker_nl: Cursor
+}
+
+## Single-pass cursor scan for every `\n/* dawn:tu ` marker line. Checking
+## `ch == 10` then `'/'` inline avoids calling `cursor.starts_at` at every
+## character of a 30 MB translation unit.
+fn scan_markers(text: String) -> List[TuMarker] = {
+  var out: List[TuMarker] = []
+  var c = cursor.start(text)
+  while true {
+    let ch = cursor.char(text, c)
+    if ch < 0 { break }
+    if ch == 10 {
+      let after_nl = cursor.next(text, c)
+      if cursor.char(text, after_nl) == 47 && cursor.starts_at(text, after_nl, TU_LEAD) {
+        let after_lead = cursor.skip(text, after_nl, TU_LEAD)
+        var mnl = after_lead
+        while true {
+          let mc = cursor.char(text, mnl)
+          if mc < 0 || mc == 10 { break }
+          mnl = cursor.next(text, mnl)
+        }
+        out = out ++ [TuMarker { nl = c, after_nl = after_nl, after_lead = after_lead, marker_nl = mnl }]
+        c = mnl
+      } else {
+        c = after_nl
+      }
+    } else {
+      c = cursor.next(text, c)
+    }
+  }
+  out
+}
+
+fn validate_markers(text: String, ms: List[TuMarker]) -> Result[Unit, String] = {
+  let n = len(ms)
+  var k = 0
+  while k < n {
+    let m = ms[k]
+    let rest = cursor.slice(text, m.after_lead, m.marker_nl)
+    let want = str.strip_prefix(emitc.tu_marker(k, n), TU_LEAD).expect("marker lead")
+    if rest != want {
+      return Err("malformed translation-unit marker `" ++ TU_LEAD ++ rest ++
+          "`, expected `" ++ TU_LEAD ++ want ++ "`")
+    }
+    k = k + 1
+  }
+  Ok(())
+}
+
+fn head_body(text: String, ms: List[TuMarker]) -> String =
+  "#ifndef DAWN_PROG_H\n#define DAWN_PROG_H\n" ++
+  cursor.slice(text, cursor.start(text), ms[0].after_nl) ++ "#endif\n"
+
+fn unit_body(text: String, ms: List[TuMarker], k: Int) -> String = {
+  let n = len(ms)
+  let m = ms[k]
+  if k + 1 < n {
+    let next_m = ms[k + 1]
+    if m.marker_nl == next_m.nl {
+      "#include \"dawn_prog.h\"\n\n"
+    } else {
+      # `next_m.after_nl` is right past the newline preceding the next marker,
+      # so this single slice includes the unit's trailing newline directly.
+      "#include \"dawn_prog.h\"\n" ++ cursor.slice(text, cursor.next(text, m.marker_nl), next_m.after_nl)
+    }
+  } else if cursor.done(text, m.marker_nl) {
+    "#include \"dawn_prog.h\"\n"
+  } else {
+    "#include \"dawn_prog.h\"\n" ++ cursor.slice(text, cursor.next(text, m.marker_nl), cursor.end(text))
+  }
+}
+
 ## The C text `emitc` writes, as the files a build compiles: the shared head
 ## as `dawn_prog.h`, then one `tuNN.c` per translation unit, in order
 ## (docs/c-tu-split-design.md §5.1). The link order is this list's order, which
@@ -661,27 +741,18 @@ pub(pkg) fn c_test_text(
 ## native build and the gate scripts that compile the units in parallel all
 ## take their files from here (or from `--split`, which is this).
 pub fn split(text: String) -> Result[List[(String, String)], String] = {
-  let parts = str.split(text, "\n" ++ TU_LEAD)
-  let n = len(parts) - 1
+  let ms = scan_markers(text)
+  let n = len(ms)
   if n == 0 { return Ok([("main.c", text)]) }
-  var files: List[(String, String)] = [
-    ("dawn_prog.h", "#ifndef DAWN_PROG_H\n#define DAWN_PROG_H\n" ++ parts[0] ++ "\n#endif\n")
-  ]
-  var i = 1
-  while i <= n {
-    let (rest, body) = match str.split_once(parts[i], "\n") {
-      Some(pr) -> pr
-      None -> (parts[i], "")
-    }
-    let want = str.strip_prefix(emitc.tu_marker(i - 1, n), TU_LEAD).expect("marker lead")
-    if rest != want {
-      return Err("malformed translation-unit marker `" ++ TU_LEAD ++ rest ++
-          "`, expected `" ++ TU_LEAD ++ want ++ "`")
-    }
-    # the newline in front of the next marker belongs to this unit's last line
-    let tail = if i < n { "\n" } else { "" }
-    files = files ++ [(unit_file(i - 1), "#include \"dawn_prog.h\"\n" ++ body ++ tail)]
-    i = i + 1
+  match validate_markers(text, ms) {
+    Ok(_) -> ()
+    Err(e) -> return Err(e)
+  }
+  var files: List[(String, String)] = [("dawn_prog.h", head_body(text, ms))]
+  var k = 0
+  while k < n {
+    files = files ++ [(unit_file(k), unit_body(text, ms, k))]
+    k = k + 1
   }
   Ok(files)
 }
@@ -699,9 +770,13 @@ fn unit_file(k: Int) -> String = if k < 10 { "tu0${to_string(k)}.c" } else { "tu
 ## beside this one's; refusing the directory is cheaper than a reader that
 ## has to know which files are current.
 pub fn write_split(dir: String, text: String) -> Result[List[String], String] !Fs = {
-  let files = match split(text) {
-    Ok(fs) -> fs
-    Err(e) -> return Err(e)
+  let ms = scan_markers(text)
+  let n = len(ms)
+  if n > 0 {
+    match validate_markers(text, ms) {
+      Ok(_) -> ()
+      Err(e) -> return Err(e)
+    }
   }
   if io.exists(dir) {
     match io.list_dir(dir) {
@@ -715,14 +790,26 @@ pub fn write_split(dir: String, text: String) -> Result[List[String], String] !F
     Ok(_) -> ()
     Err(e) -> return Err("cannot make " ++ dir ++ ": " ++ e.message)
   }
-  var names: List[String] = []
-  for f in files {
-    let (name, body) = f
-    match io.write_file(dir ++ "/" ++ name, body) {
+  if n == 0 {
+    match io.write_file(dir ++ "/main.c", text) {
+      Ok(_) -> return Ok(["main.c"])
+      Err(e) -> return Err("cannot write " ++ dir ++ "/main.c: " ++ e.message)
+    }
+  }
+  match io.write_file(dir ++ "/dawn_prog.h", head_body(text, ms)) {
+    Ok(_) -> ()
+    Err(e) -> return Err("cannot write " ++ dir ++ "/dawn_prog.h: " ++ e.message)
+  }
+  var names: List[String] = ["dawn_prog.h"]
+  var k = 0
+  while k < n {
+    let name = unit_file(k)
+    match io.write_file(dir ++ "/" ++ name, unit_body(text, ms, k)) {
       Ok(_) -> ()
       Err(e) -> return Err("cannot write " ++ dir ++ "/" ++ name ++ ": " ++ e.message)
     }
     names = names ++ [name]
+    k = k + 1
   }
   Ok(names)
 }
@@ -860,4 +947,19 @@ test "unit_lines puts every unit line where split puts it" {
     }
   }
   assert unit_lines("int main(void) {}\n") == [(0, "main.c", 1, 1)]
+}
+
+test "split handles adjacent empty units and a trailing marker without newline" {
+  let adj = "/* head */\n" ++ emitc.tu_marker(0, 2) ++ "\n" ++ emitc.tu_marker(1, 2) ++ "\nint x = 1;\n"
+  let files = units_of(adj)
+  assert len(files) == 3
+  assert files[0] == ("dawn_prog.h", "#ifndef DAWN_PROG_H\n#define DAWN_PROG_H\n/* head */\n#endif\n")
+  assert files[1] == ("tu00.c", "#include \"dawn_prog.h\"\n\n")
+  assert files[2] == ("tu01.c", "#include \"dawn_prog.h\"\nint x = 1;\n")
+  let eof = "/* head */\n" ++ emitc.tu_marker(0, 1)
+  let ef = units_of(eof)
+  assert ef == [
+    ("dawn_prog.h", "#ifndef DAWN_PROG_H\n#define DAWN_PROG_H\n/* head */\n#endif\n"),
+    ("tu00.c", "#include \"dawn_prog.h\"\n")
+  ]
 }

@@ -73,8 +73,26 @@ fn fn_typed(t: Ty) -> Bool =
 ## Whether this parameter may ever be stamped borrowed.
 fn eligible(p: CParam) -> Bool = is_ref_ty(p.ty) && not fn_typed(p.ty)
 
-## The functions whose call sites are outside the table's jurisdiction, so
-## their parameters must stay owned whatever their bodies do:
+## Whole-program pre-scan result: jurisdiction pins, rebuilt ADT tags per
+## `(owner, name)` and direct/impl callees per keyed function. One exhaustive
+## AST walk collects all three before the fixpoint begins.
+type BodyScan = {
+  pins: Set[(String, String)],
+  built: Set[Int],
+  callees: Set[(String, String)]
+}
+
+type PreScan = {
+  pins: Set[(String, String)],
+  built: Map[(String, String), Set[Int]],
+  callees: Map[(String, String), Set[(String, String)]]
+}
+
+## Collect every jurisdiction pin, every ADT tag each function constructs
+## (`built`, for `proj_demands`), and every keyed callee each function calls
+## (for the reverse call-graph worklist) in one pass over the lowered program.
+##
+## Jurisdiction pins are functions whose call sites stay outside the table:
 ##
 ##   * the three `std/pvec` boundary spellings the C emitter writes itself
 ##     (`reach.list_boundary_roots`: literal/host `from_array`, `to_array`,
@@ -88,135 +106,175 @@ fn eligible(p: CParam) -> Bool = is_ref_ty(p.ty) && not fn_typed(p.ty)
 ##     is wrapped by `lower.lift_fn_value`, so the pin lands on the lifted
 ##     wrapper and the wrapped function's own row still applies to the
 ##     direct call inside.)
-fn pinned(ms: List[CModule]) -> Set[(String, String)] = {
-  var out: Set[(String, String)] = set.empty()
-  for pr in reach.list_boundary_roots() { out = set.insert(out, pr) }
+##
+## `built` rows are keyed by `(f.owner, f.name)` so a name shared by a plain
+## function and an impl method accumulates both bodies' tags rather than
+## letting one win. Merging can only widen the set, and a wider set only
+## demands more containers owned, which is the safe direction.
+fn pre_scan(ms: List[CModule]) -> PreScan = {
+  var pins: Set[(String, String)] = set.empty()
+  for pr in reach.list_boundary_roots() { pins = set.insert(pins, pr) }
+  var built: Map[(String, String), Set[Int]] = map.empty()
+  var callees: Map[(String, String), Set[(String, String)]] = map.empty()
   for m in ms {
     for d in m.dicts {
       for s in d.slots {
         match s {
-          CSlotFn(owner, name) -> { out = set.insert(out, (owner, name)) }
+          CSlotFn(owner, name) -> { pins = set.insert(pins, (owner, name)) }
           CSlotDefault(_, _) -> ()
         }
       }
     }
     for f in m.fns {
-      out = clo_expr(f.body, out)
+      let built0 = match map.get(built, (f.owner, f.name)) {
+        Some(s) -> s
+        None -> set.empty()
+      }
+      let cs0 = match keyed(f) {
+        Some(k) ->
+          match map.get(callees, k) {
+            Some(s) -> s
+            None -> set.empty()
+          }
+        None -> set.empty()
+      }
+      let bs = scan_expr(f.body, BodyScan { pins = pins, built = built0, callees = cs0 })
+      pins = bs.pins
+      built = map.insert(built, (f.owner, f.name), bs.built)
+      match keyed(f) {
+        Some(k) -> { callees = map.insert(callees, k, bs.callees) }
+        None -> ()
+      }
     }
   }
-  out
+  PreScan { pins = pins, built = built, callees = callees }
 }
 
-## Every function a `CClosure` in `e` names. Enumerated rather than
-## wildcarded, for `rc.fv_expr`'s reason: a Core node added later with a
-## child this walk cannot see must come back as a compile error, because a
-## missed closure reference here is a function called all-owned while its
-## callee stops releasing -- a leak.
-fn clo_expr(e: CExpr, acc: Set[(String, String)]) -> Set[(String, String)] =
+## Exhaustive body scan collecting `CClosure` pins, constructed ADT tags and
+## direct/impl callee keys in one walk. Enumerated rather than wildcarded, for
+## `rc.fv_expr`'s reason: a Core node added later with a child this walk
+## cannot see must come back as a compile error, because a missed closure
+## reference here is a function called all-owned while its callee stops
+## releasing, and a missed call edge would omit a caller from the worklist.
+fn scan_expr(e: CExpr, s: BodyScan) -> BodyScan =
   match e {
     CClosure(fn_name, owner, caps, _) ->
-      clo_list(caps, set.insert(acc, (owner, fn_name))),
+      scan_list(caps, BodyScan { ..s, pins = set.insert(s.pins, (owner, fn_name)) }),
     CCall(callee, args, _, _) -> {
-      let a1 = match callee {
-        CDynamic(t) -> clo_expr(t, acc)
-        CMethod(d, _, _, _, _) -> clo_expr(d, acc)
-        _ -> acc
+      let s1 = match callee {
+        CDynamic(t) -> scan_expr(t, s)
+        CMethod(d, _, _, _, _) -> scan_expr(d, s)
+        _ -> s
       }
-      clo_list(args, a1)
+      let s2 = match callee_mode_key(callee) {
+        Some(k) -> BodyScan { ..s1, callees = set.insert(s1.callees, k) }
+        None -> s1
+      }
+      scan_list(args, s2)
     }
-    CExtern(_, args, fb, _, _) -> clo_list(extern_operands(args, fb), acc)
-    CIntrinsic(_, args, _, _) -> clo_list(args, acc)
-    CCtor(_, _, args, _) -> clo_list(args, acc)
-    CUpdate(base, adt, ci, fields, ty) -> clo_expr(update_as_ctor(base, adt, ci, fields, ty), acc)
-    CField(t, _, _, _, _) -> clo_expr(t, acc)
-    CIsCtor(t, _, _) -> clo_expr(t, acc)
-    CTagOf(t, _) -> clo_expr(t, acc)
-    CDictApply(_, args, _) -> clo_list(args, acc)
-    CDictArg(d, _, _, _, _) -> clo_expr(d, acc)
-    CTuple(elems, _) -> clo_list(elems, acc)
-    CTupleGet(t, _, _) -> clo_expr(t, acc)
-    CBox(inner, _) -> clo_expr(inner, acc)
-    CUnbox(inner, _) -> clo_expr(inner, acc)
-    CBinary(_, l, r, _) -> clo_expr(r, clo_expr(l, acc))
-    CUnary(_, x, _) -> clo_expr(x, acc)
+    CExtern(_, args, fb, _, _) -> scan_list(extern_operands(args, fb), s)
+    CIntrinsic(_, args, _, _) -> scan_list(args, s)
+    CCtor(adt, _, args, _) ->
+      scan_list(args, BodyScan { ..s, built = set.insert(s.built, adt) }),
+    CUpdate(base, adt, _, fields, _) -> {
+      var s1 = scan_expr(base, BodyScan { ..s, built = set.insert(s.built, adt) })
+      for uf in fields {
+        match uf.value {
+          Some(v) -> { s1 = scan_expr(v, s1) }
+          None -> ()
+        }
+      }
+      s1
+    }
+    CField(t, _, _, _, _) -> scan_expr(t, s)
+    CIsCtor(t, _, _) -> scan_expr(t, s)
+    CTagOf(t, _) -> scan_expr(t, s)
+    CDictApply(_, args, _) -> scan_list(args, s)
+    CDictArg(d, _, _, _, _) -> scan_expr(d, s)
+    CTuple(elems, _) -> scan_list(elems, s)
+    CTupleGet(t, _, _) -> scan_expr(t, s)
+    CBox(inner, _) -> scan_expr(inner, s)
+    CUnbox(inner, _) -> scan_expr(inner, s)
+    CBinary(_, l, r, _) -> scan_expr(r, scan_expr(l, s))
+    CUnary(_, x, _) -> scan_expr(x, s)
     CIf(cond, thn, els, _) -> {
-      let a1 = clo_expr(thn, clo_expr(cond, acc))
+      let s1 = scan_expr(thn, scan_expr(cond, s))
       match els {
-        None -> a1
-        Some(x) -> clo_expr(x, a1)
+        None -> s1
+        Some(x) -> scan_expr(x, s1)
       }
     }
     CBlock(stmts, tail, _) -> {
-      let a1 = clo_stmts(stmts, acc)
+      let s1 = scan_stmts(stmts, s)
       match tail {
-        None -> a1
-        Some(t) -> clo_expr(t, a1)
+        None -> s1
+        Some(t) -> scan_expr(t, s1)
       }
     }
-    CListLit(elems, _) -> clo_list(elems, acc)
+    CListLit(elems, _) -> scan_list(elems, s)
     CReturn(v) ->
       match v {
-        None -> acc
-        Some(x) -> clo_expr(x, acc)
+        None -> s
+        Some(x) -> scan_expr(x, s)
       },
-    CDup(inner, _) | CSteal(inner, _) -> clo_expr(inner, acc)
-    CReset(inner, _, _) -> clo_expr(inner, acc)
-    CReuse(tok, ctor, _) -> clo_expr(ctor, clo_expr(tok, acc))
+    CDup(inner, _) | CSteal(inner, _) -> scan_expr(inner, s)
+    CReset(inner, _, _) -> scan_expr(inner, s)
+    CReuse(tok, ctor, _) -> scan_expr(ctor, scan_expr(tok, s))
     CForeign(j, _, _) -> {
-      let a1 = match j.target {
-        None -> acc
-        Some(t) -> clo_expr(t, acc)
+      let s1 = match j.target {
+        None -> s
+        Some(t) -> scan_expr(t, s)
       }
-      clo_list(sam_ev_exprs(j), clo_list(j.args, a1))
+      scan_list(sam_ev_exprs(j), scan_list(j.args, s1))
     }
-    CInt(_) -> acc
-    CFloat(_) -> acc
-    CBool(_) -> acc
-    CStr(_) -> acc
-    CUnit -> acc
-    CLocal(_, _) -> acc
+    CInt(_) -> s
+    CFloat(_) -> s
+    CBool(_) -> s
+    CStr(_) -> s
+    CUnit -> s
+    CLocal(_, _) -> s
     # a bare CFnRef does not survive lowering (emitc panics on one), so
     # there is nothing to pin here; the wrapper's CClosure was the pin
-    CFnRef(_, _, _) -> acc
-    CDictRef(_, _, _, _) -> acc
-    CConstRef(_, _, _) -> acc
-    CComptime(_, _, _) -> acc
-    CBreak(_) -> acc
-    CContinue(_) -> acc
+    CFnRef(_, _, _) -> s
+    CDictRef(_, _, _, _) -> s
+    CConstRef(_, _, _) -> s
+    CComptime(_, _, _) -> s
+    CBreak(_) -> s
+    CContinue(_) -> s
   }
 
-fn clo_list(es: List[CExpr], acc: Set[(String, String)]) -> Set[(String, String)] = {
-  var a = acc
-  for e in es { a = clo_expr(e, a) }
+fn scan_list(es: List[CExpr], s: BodyScan) -> BodyScan = {
+  var a = s
+  for e in es { a = scan_expr(e, a) }
   a
 }
 
-fn clo_stmts(stmts: List[CStmt], acc: Set[(String, String)]) -> Set[(String, String)] = {
-  var a = acc
-  for s in stmts { a = clo_stmt(s, a) }
+fn scan_stmts(stmts: List[CStmt], s: BodyScan) -> BodyScan = {
+  var a = s
+  for st in stmts { a = scan_stmt(st, a) }
   a
 }
 
-fn clo_stmt(s: CStmt, acc: Set[(String, String)]) -> Set[(String, String)] =
-  match s {
-    CSLet(_, _, init) -> clo_expr(init, acc)
-    CSAssign(_, v) -> clo_expr(v, acc)
-    CSDiscard(x) -> clo_expr(x, acc)
+fn scan_stmt(st: CStmt, s: BodyScan) -> BodyScan =
+  match st {
+    CSLet(_, _, init) -> scan_expr(init, s)
+    CSAssign(_, v) -> scan_expr(v, s)
+    CSDiscard(x) -> scan_expr(x, s)
     CSLoop(_, body, step) -> {
-      let a1 = clo_expr(body, acc)
+      let s1 = scan_expr(body, s)
       match step {
-        None -> a1
-        Some(x) -> clo_expr(x, a1)
+        None -> s1
+        Some(x) -> scan_expr(x, s1)
       }
     }
     CSIf(cond, thn, els) -> {
-      let a1 = clo_expr(thn, clo_expr(cond, acc))
+      let s1 = scan_expr(thn, scan_expr(cond, s))
       match els {
-        None -> a1
-        Some(x) -> clo_expr(x, a1)
+        None -> s1
+        Some(x) -> scan_expr(x, s1)
       }
     }
-    CSDrop(_) -> acc
+    CSDrop(_) -> s
   }
 
 # ---- demands ----
@@ -235,12 +293,8 @@ type Dm = {
   # the call-site table as inferred so far: a `CDirect` argument's k is the
   # callee's current mode at that position
   modes: Map[(String, String), List[CMode]],
-  # the ADTs this body constructs (`rebuilt_adts`), read by the projection
-  # rule below; empty while that pre-pass is the walk being run
-  built: Set[Int],
-  # filled by every `CCtor` the walk meets, so the pre-pass can hand the
-  # finished set to the real one
-  built_acc: Set[Int]
+  # the ADTs this body constructs (`pre_scan`), read by the projection rule
+  built: Set[Int]
 }
 
 fn dm_mark(d: Dm, sym: Int) -> Dm = Dm { ..d, owned = set.insert(d.owned, sym) }
@@ -272,38 +326,6 @@ fn dm_mark(d: Dm, sym: Int) -> Dm = Dm { ..d, owned = set.insert(d.owned, sym) }
 ## Owned is the safe direction (see the header), so this rule can only cost a
 ## dup, never a free: it is a performance judgement all the way down.
 fn proj_demands(d: Dm, k: Bool, adt: Int) -> Bool = k && set.has(d.built, adt)
-
-## Every function's `built` set, collected once for the whole program.
-##
-## This is `dm_expr` run for its `built_acc` alone. It has to be a separate
-## walk because a projection can textually precede the construction that
-## licenses it (`let root = m.root` before `Hamt { .. }`), so the set must be
-## complete before the rule above may read it. It is hoisted out of the
-## fixpoint because it does not depend on the mode table: recomputing it once
-## per round would be that walk run for nothing, several times over.
-##
-## Rows are keyed the way the mode table is, and a name shared by a plain
-## function and an impl method accumulates both bodies' tags rather than
-## letting one win. Merging can only widen the set, and a wider set only
-## demands more containers owned, which is the direction that costs a dup and
-## never a free.
-fn rebuilt_adts(ms: List[CModule]) -> Map[(String, String), Set[Int]] = {
-  var out: Map[(String, String), Set[Int]] = map.empty()
-  for m in ms {
-    for f in m.fns {
-      let acc = match map.get(out, (f.owner, f.name)) {
-        Some(s) -> s
-        None -> set.empty()
-      }
-      let d = Dm {
-        owned = set.empty(), modes = map.empty(), built = set.empty(),
-        built_acc = acc
-      }
-      out = map.insert(out, (f.owner, f.name), dm_expr(d, f.body, true).built_acc)
-    }
-  }
-  out
-}
 
 ## Whether `rc.rw` consumes `e` when it stands in a borrow position.
 ##
@@ -405,10 +427,9 @@ fn dm_expr(d: Dm, e: CExpr, k: Bool) -> Dm =
       d1
     }
 
-    # stored: the structure keeps the reference. The tag is also what
-    # `proj_demands` matches a projection against, so record it.
-    CCtor(adt, _, args, _) ->
-      dm_list(Dm { ..d, built_acc = set.insert(d.built_acc, adt) }, args, true),
+    # stored: the structure keeps the reference (ADT tags were already
+    # collected in `pre_scan` so `dm_expr` allocates nothing for them here)
+    CCtor(_, _, args, _) -> dm_list(d, args, true)
     # an update constructs the record whole on this backend (rc.rw), and it
     # demands what that constructor would, kept-field projections included
     CUpdate(base, adt, ci, fields, ty) -> dm_expr(d, update_as_ctor(base, adt, ci, fields, ty), k)
@@ -618,16 +639,17 @@ fn seed(ms: List[CModule], pin: Set[(String, String)]) -> Map[(String, String), 
 pub fn infer_modes(ms: List[CModule]) -> Map[(String, String), List[CMode]] =
   infer_modes_forced(ms, [])
 
-## The same fixpoint with `forced` positions held at their given mode --
-## seeded there, exempt from demand flips, and (for a forced borrowed) from
-## the jurisdiction pins. Real compiles force nothing; the mutant harness's
-## `both` shape lives here.
-pub fn infer_modes_forced(
-  ms: List[CModule],
+type InferCand = {
+  f: CFun,
+  key: (String, String),
+  built: Set[Int]
+}
+
+fn apply_forced(
+  table0: Map[(String, String), List[CMode]],
   forced: List[ForcedMode]
-) -> Map[(String, String), List[CMode]] = {
-  var table = seed(ms, pinned(ms))
-  let built = rebuilt_adts(ms)
+) -> (Map[(String, String), List[CMode]], Set[(String, String, Int)]) = {
+  var table = table0
   var fixed: Set[(String, String, Int)] = set.empty()
   for fm in forced {
     var row: List[CMode] = []
@@ -650,64 +672,176 @@ pub fn infer_modes_forced(
     table = map.insert(table, (fm.owner, fm.name), row2)
     fixed = set.insert(fixed, (fm.owner, fm.name, fm.idx))
   }
-  var changed = true
-  while changed {
-    changed = false
-    for m in ms {
-      for f in m.fns {
-        let key = match keyed(f) {
-          Some(k) -> k
-          None -> ("", "")
+  (table, fixed)
+}
+
+fn has_open_borrowed(
+  row: List[CMode],
+  key: (String, String),
+  fixed: Set[(String, String, Int)]
+) -> Bool = {
+  let (k_owner, k_name) = key
+  var i = 0
+  for mo in row {
+    if not mode_owned(mo) && not set.has(fixed, (k_owner, k_name, i)) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn eval_cand(
+  cand: InferCand,
+  table: Map[(String, String), List[CMode]],
+  fixed: Set[(String, String, Int)]
+) -> Option[List[CMode]] =
+  match map.get(table, cand.key) {
+    None -> None
+    Some(row) -> {
+      if not has_open_borrowed(row, cand.key, fixed) { return None }
+      let (k_owner, k_name) = cand.key
+      let dm = dm_expr(
+        Dm { owned = set.empty(), modes = table, built = cand.built },
+        cand.f.body,
+        # the body's tail is the function's result: consuming
+        true
+      )
+      var row2: List[CMode] = []
+      var i = 0
+      var diff = false
+      for p in cand.f.params {
+        let keep = row[i]
+        if not mode_owned(keep) && set.has(dm.owned, p.sym) &&
+          not set.has(fixed, (k_owner, k_name, i)) {
+          row2 = row2 ++ [COwned]
+          diff = true
+        } else {
+          row2 = row2 ++ [keep]
         }
-        let (k_owner, k_name) = key
-        match map.get(table, key) {
-          None -> ()
-          Some(row) -> {
-            let mine = match map.get(built, (f.owner, f.name)) {
+        i = i + 1
+      }
+      for _d in cand.f.dicts {
+        row2 = row2 ++ [row[i]]
+        i = i + 1
+      }
+      for p in cand.f.evs {
+        let keep = row[i]
+        if not mode_owned(keep) && set.has(dm.owned, p.sym) &&
+          not set.has(fixed, (k_owner, k_name, i)) {
+          row2 = row2 ++ [COwned]
+          diff = true
+        } else {
+          row2 = row2 ++ [keep]
+        }
+        i = i + 1
+      }
+      if diff { Some(row2) } else { None }
+    }
+  }
+
+fn build_worklist_graph(
+  ms: List[CModule],
+  table: Map[(String, String), List[CMode]],
+  pre: PreScan
+) -> (List[InferCand], Map[(String, String), List[Int]]) = {
+  var cands: List[InferCand] = []
+  var rev: Map[(String, String), List[Int]] = map.empty()
+  for m in ms {
+    for f in m.fns {
+      match keyed(f) {
+        None -> ()
+        Some(key) ->
+          if map.has(table, key) {
+            let idx = len(cands)
+            let mine = match map.get(pre.built, (f.owner, f.name)) {
               Some(s) -> s
               None -> set.empty()
             }
-            let dm = dm_expr(
-              Dm {
-                owned = set.empty(), modes = table,
-                built = mine, built_acc = set.empty()
-              },
-              f.body,
-              # the body's tail is the function's result: consuming
-              true
-            )
-            var row2: List[CMode] = []
-            var i = 0
-            var diff = false
-            for p in f.params {
-              let keep = row[i]
-              if not mode_owned(keep) && set.has(dm.owned, p.sym) &&
-                not set.has(fixed, (k_owner, k_name, i)) {
-                row2 = row2 ++ [COwned]
-                diff = true
-              } else {
-                row2 = row2 ++ [keep]
+            cands = cands ++ [InferCand { f = f, key = key, built = mine }]
+            match map.get(pre.callees, key) {
+              None -> ()
+              Some(cs) -> {
+                for ck in set.to_list(cs) {
+                  if map.has(table, ck) {
+                    let prev = match map.get(rev, ck) {
+                      Some(xs) -> xs
+                      None -> []
+                    }
+                    rev = map.insert(rev, ck, prev ++ [idx])
+                  }
+                }
               }
-              i = i + 1
             }
-            for _d in f.dicts {
-              row2 = row2 ++ [row[i]]
-              i = i + 1
-            }
-            for p in f.evs {
-              let keep = row[i]
-              if not mode_owned(keep) && set.has(dm.owned, p.sym) &&
-                not set.has(fixed, (k_owner, k_name, i)) {
-                row2 = row2 ++ [COwned]
-                diff = true
-              } else {
-                row2 = row2 ++ [keep]
+          }
+      }
+    }
+  }
+  (cands, rev)
+}
+
+## The same fixpoint with `forced` positions held at their given mode --
+## seeded there, exempt from demand flips, and (for a forced borrowed) from
+## the jurisdiction pins. Real compiles force nothing; the mutant harness's
+## `both` shape lives here.
+##
+## Solved with a reverse call-graph worklist: after one initial pass over the
+## candidate list, only callers of a function whose row actually flipped
+## borrowed -> owned are re-evaluated. Because `dm_expr` reads `d.modes` only
+## at `CCall` sites and rows change monotonically, this reaches the exact same
+## least fixpoint as whole-program iteration.
+pub fn infer_modes_forced(
+  ms: List[CModule],
+  forced: List[ForcedMode]
+) -> Map[(String, String), List[CMode]] = {
+  let pre = pre_scan(ms)
+  let (table0, fixed) = apply_forced(seed(ms, pre.pins), forced)
+  var table = table0
+  let (cands, rev) = build_worklist_graph(ms, table, pre)
+  var q: List[Int] = []
+  var in_q: Set[Int] = set.empty()
+  var ci = 0
+  while ci < len(cands) {
+    let cand = cands[ci]
+    match eval_cand(cand, table, fixed) {
+      None -> ()
+      Some(row2) -> {
+        table = map.insert(table, cand.key, row2)
+        match map.get(rev, cand.key) {
+          None -> ()
+          Some(callers) -> {
+            for caller in callers {
+              # Candidates strictly after `ci` have not run round 1 yet and
+              # will read the updated row when the loop reaches them.
+              if caller <= ci && not set.has(in_q, caller) {
+                q = q ++ [caller]
+                in_q = set.insert(in_q, caller)
               }
-              i = i + 1
             }
-            if diff {
-              table = map.insert(table, key, row2)
-              changed = true
+          }
+        }
+      }
+    }
+    ci = ci + 1
+  }
+  var qh = 0
+  while qh < len(q) {
+    let idx = q[qh]
+    qh = qh + 1
+    in_q = set.remove(in_q, idx)
+    let cand = cands[idx]
+    match eval_cand(cand, table, fixed) {
+      None -> ()
+      Some(row2) -> {
+        table = map.insert(table, cand.key, row2)
+        match map.get(rev, cand.key) {
+          None -> ()
+          Some(callers) -> {
+            for caller in callers {
+              if not set.has(in_q, caller) {
+                q = q ++ [caller]
+                in_q = set.insert(in_q, caller)
+              }
             }
           }
         }
@@ -978,4 +1112,57 @@ test "a forced position survives the fixpoint in both directions" {
   let t2 = infer_modes_forced([t_mod("m", [r])],
     [ForcedMode { owner = "m", name = "r", arity = 1, idx = 0, mode = COwned }])
   assert len(t_row(t2, "m", "r")) == 0
+}
+
+test "worklist propagates transitive flips across reverse order and mutual recursion" {
+  let lst = ty_list(TyInt)
+  # Chain a -> b -> c -> d placed in reverse caller-first order so every hop
+  # must be woken through the reverse call-graph worklist; e stays independent
+  # and borrowed throughout.
+  let a = t_fn("m", "a", [CParam { sym = 1, ty = lst, mode = COwned }], lst,
+    CCall(CDirect("m", "b"), [CLocal(1, lst)], lst, CNoSite))
+  let b = t_fn("m", "b", [CParam { sym = 2, ty = lst, mode = COwned }], lst,
+    CCall(CDirect("m", "c"), [CLocal(2, lst)], lst, CNoSite))
+  let c = t_fn("m", "c", [CParam { sym = 3, ty = lst, mode = COwned }], lst,
+    CCall(CDirect("m", "d"), [CLocal(3, lst)], lst, CNoSite))
+  let d = t_fn("m", "d", [CParam { sym = 4, ty = lst, mode = COwned }], lst,
+    CLocal(4, lst))
+  let e = t_fn("m", "e", [CParam { sym = 5, ty = lst, mode = COwned }], TyInt,
+    CIntrinsic("len", [CLocal(5, lst)], TyInt, CNoSite))
+  let t1 = infer_modes([t_mod("m", [a, b, c, d, e])])
+  assert len(t_row(t1, "m", "a")) == 0
+  assert len(t_row(t1, "m", "b")) == 0
+  assert len(t_row(t1, "m", "c")) == 0
+  assert len(t_row(t1, "m", "d")) == 0
+  assert not mode_owned(t_row(t1, "m", "e")[0])
+
+  # Mutual recursion: p(x, y) swaps into q(y, x); q(x, y) forwards (x, y) into
+  # p(x, y) and consumes y. This forces a 4-hop propagation:
+  # q[1] owned -> wakes p (p[0] owned) -> wakes q (q[0] owned) -> wakes p (p[1] owned).
+  let ps = [CParam { sym = 1, ty = lst, mode = COwned }, CParam { sym = 2, ty = lst, mode = COwned }]
+  let p = t_fn("m", "p", ps, lst,
+    CCall(CDirect("m", "q"), [CLocal(2, lst), CLocal(1, lst)], lst, CNoSite))
+  let q = t_fn("m", "q", ps, lst,
+    CIf(CBool(true),
+      CLocal(2, lst),
+      Some(CCall(CDirect("m", "p"), [CLocal(1, lst), CLocal(2, lst)], lst, CNoSite)),
+      lst))
+  let t2 = infer_modes([t_mod("m", [p, q])])
+  assert len(t_row(t2, "m", "p")) == 0
+  assert len(t_row(t2, "m", "q")) == 0
+
+  # Symmetric swap cycle: p2(x, y) = q2(y, x) and q2(x, y) consumes y or calls
+  # p2(y, x), so p2[0]/q2[1] flip owned while p2[1]/q2[0] stay borrowed.
+  let p2 = t_fn("m", "p2", ps, lst,
+    CCall(CDirect("m", "q2"), [CLocal(2, lst), CLocal(1, lst)], lst, CNoSite))
+  let q2 = t_fn("m", "q2", ps, lst,
+    CIf(CBool(true),
+      CLocal(2, lst),
+      Some(CCall(CDirect("m", "p2"), [CLocal(2, lst), CLocal(1, lst)], lst, CNoSite)),
+      lst))
+  let t3 = infer_modes([t_mod("m", [p2, q2])])
+  let p2r = t_row(t3, "m", "p2")
+  let q2r = t_row(t3, "m", "q2")
+  assert len(p2r) == 2 && mode_owned(p2r[0]) && not mode_owned(p2r[1])
+  assert len(q2r) == 2 && not mode_owned(q2r[0]) && mode_owned(q2r[1])
 }
