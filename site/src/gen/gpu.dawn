@@ -808,6 +808,17 @@ fn flash_source(src: String) -> Cut = {
   Cut { ..last, first = first.first, text = join(list.take(list.drop(str.split(src, "\n"), first.first - 1), last.last - first.first + 1), "\n") }
 }
 
+fn read_device_harness() -> String !Fs = {
+  var parts: List[String] = [must_read("scripts/tile-gpu-diff/run.sh")]
+  let fam_dir = "scripts/tile-gpu-diff/families"
+  for f in must_list(fam_dir) {
+    if str.ends_with(f, ".sh") {
+      parts = parts ++ [must_read("${fam_dir}/${f}")]
+    }
+  }
+  join(parts, "\n")
+}
+
 ## Everything the page states, read from the tile gates' files in place.
 ## `flash_attn` has to line up: a recording, a kernels.dawn or a golden it no
 ## longer lines up with stops the build.
@@ -825,7 +836,7 @@ pub fn load_facts() -> Facts !Fs = {
       Err(e) -> panic("cannot read ${path}: ${e}")
     }
   let rows = read_rows()
-  let (muts, _lost) = place_mutants(must_read("scripts/tile-golden/run.sh"), must_read("scripts/tile-gpu-diff/run.sh"), rows)
+  let (muts, _lost) = place_mutants(must_read("scripts/tile-golden/run.sh"), read_device_harness(), rows)
   Facts {
     tables = read_tables(),
     rows = rows,
@@ -2017,7 +2028,7 @@ test "the facts beside the map are the map's and the files' numbers" {
 test "every mutant is placed at the gate its harness proves" {
   with_fs_real(() => {
     let golden_run = must_read("scripts/tile-golden/run.sh")
-    let (ms, lost) = place_mutants(golden_run, must_read("scripts/tile-gpu-diff/run.sh"), read_rows())
+    let (ms, lost) = place_mutants(golden_run, read_device_harness(), read_rows())
     assert lost == []
     let names = map(ms, m => m.name)
     assert len(names) == len(list.unique(names))
