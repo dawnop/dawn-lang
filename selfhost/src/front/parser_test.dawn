@@ -2519,3 +2519,38 @@ test "module-qualified record literals and updates parse symmetrically with unqu
   let out_chain = rendered("fn f() -> Int = a.b.P { x = 1 }")
   assert not str.contains(out_chain, "QualRecord")
 }
+
+test "comptime assert parses at top level and in blocks and refuses invalid forms" {
+  let ok =
+    "comptime assert(128 % 32 == 0)\n" ++
+    "comptime assert(128 % 32 == 0, \"head_dim must divide 128\")\n" ++
+    "fn f(x: Int) -> Int = {\n" ++
+    "  comptime assert(\n" ++
+    "    1 + 1 == 2,\n" ++
+    "    \"ok\"\n" ++
+    "  )\n" ++
+    "  comptime assert(true)\n" ++
+    "  x + 1\n" ++
+    "}\n"
+  let (m, ds) = parse_module(ok)
+  assert len(ds) == 0
+  assert len(m.decls) == 3
+  let out = rendered(ok)
+  assert str.contains(out, "ComptimeAssert src=128 % 32 == 0")
+  assert str.contains(out, "ComptimeAssert src=true")
+
+  # pub comptime assert is refused
+  let (_, dp) = parse_module("pub comptime assert(true)\n")
+  assert len(dp) == 1
+  assert str.contains(dp[0].msg, "comptime assert declarations cannot be pub")
+
+  # expression position is refused
+  let (_, de) = parse_module("fn f() -> Unit = { let x = comptime assert(true)\n x }\n")
+  assert len(de) >= 1
+  assert str.contains(de[0].msg, "not an expression")
+
+  # missing parentheses is refused
+  let (_, dnp) = parse_module("comptime assert true\n")
+  assert len(dnp) >= 1
+  assert str.contains(dnp[0].msg, "expected `(` after `comptime assert`")
+}

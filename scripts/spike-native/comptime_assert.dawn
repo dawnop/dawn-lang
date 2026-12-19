@@ -1,0 +1,35 @@
+# End-to-end dual-backend verification of `comptime assert` at module top level
+# and inside function blocks: arithmetic, divisibility, pure helper calls,
+# power-of-two checks, forward const visibility, and zero-runtime erasure.
+use std/io
+
+comptime assert(HEAD_DIM % 32 == 0, "head_dim must divide 128")
+comptime assert(is_pow2(BLOCK_M))
+comptime assert(is_pow2(BLOCK_N), "block_n must be a power of two")
+comptime assert(HEAD_DIM / BLOCK_M == 2)
+comptime assert(comptime { 6 * 7 } == 42)
+
+const HEAD_DIM: Int = 128
+const BLOCK_M: Int = 64
+const BLOCK_N: Int = 32
+
+fn is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn tile_sum(x: Int) -> Int = {
+  comptime assert(BLOCK_M % BLOCK_N == 0, "BLOCK_M must be a multiple of BLOCK_N")
+  comptime assert(128 % 32 == 0)
+  let base = if x > 0 {
+    comptime assert(HEAD_DIM == 128)
+    x + BLOCK_M
+  } else {
+    comptime assert(BLOCK_N == 32, "expected 32")
+    BLOCK_N
+  }
+  base
+}
+
+pub fn main() -> Unit !io = {
+  comptime assert(HEAD_DIM + BLOCK_M + BLOCK_N == 224)
+  io.println("t1=" ++ to_string(tile_sum(10)))
+  io.println("t2=" ++ to_string(tile_sum(0)))
+}

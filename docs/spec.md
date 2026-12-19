@@ -2813,6 +2813,8 @@ fn lookup(d: Int) -> Float =
 `comptime { ... }` 是表达式：编译期由编译器内置解释器求值，
 结果作为常量嵌入产物。顶层 `const` 的右侧隐式处于 comptime 上下文。
 
+`comptime assert(cond)` 与 `comptime assert(cond, msg)` 是零运行时开销的编译期静态断言，既可作为模块顶层声明（禁止 `pub`/`pub(pkg)`），也可作为任意块内语句（不可用作表达式）。条件 `cond` 须为 `Bool`，可选消息 `msg` 须为 `String`，两者均在隔离纯上下文中检查（不可引用外层运行时局部变量、泛型类型参数、效果或 `use java`）；顶层形式可引用同模块全部 `const` 与纯函数。编译期求值复用同一确定性解释器与预算：条件为 `false` 时在源位置报错（带自定义消息或源码条件文本；求值期除零、`panic` 或燃料耗尽附调用链）；条件为 `true` 时在 Core 降级阶段彻底擦除，不产生任何运行时代码或导出符号（详见 `docs/comptime-assert-design.md`）。
+
 ### 7.2 约束
 
 1. comptime 在**隔离上下文**执行普通纯 Dawn 表达式（可调用本模块与依赖模块的纯函数，

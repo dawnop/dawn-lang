@@ -66,7 +66,7 @@ use front/lexer.{line_starts_of, view_of, SourceView, slice_cps, SourceSnapshot,
 use front/diag.{utf16_len}
 use check/types.{Sig, builtins, sig_render, sig_render_parts, PkgRoot}
 use front/ast.{
-  Module, Decl, DFn, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest, DEffect, module_uses
+  Module, Decl, DFn, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest, DComptimeAssert, DEffect, module_uses
 }
 use front/token.{Diag, Note, mk_diag}
 use front/fmt
@@ -4633,6 +4633,7 @@ fn decl_symbol(analysed: Option[QCx], d: DocText, dc: Decl) -> Option[Json] !io 
       Some((nm, false, lo, hi, nlo, nhi))
     }
     DTest(name, _, lo, hi, nlo, nhi, _) -> Some((name, false, lo, hi, nlo, nhi))
+    DComptimeAssert(_, _, _, _, _) -> None
   }
   match info {
     Some(k) -> {

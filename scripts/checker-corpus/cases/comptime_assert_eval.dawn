@@ -1,0 +1,14 @@
+# interp.dawn: comptime assert evaluation failures (default msg, custom msg, in-block, call chain)
+
+comptime assert(false)
+
+comptime assert(false, "head_dim must divide 128")
+
+fn div_zero() -> Int = 10 / 0
+
+comptime assert(div_zero() == 0)
+
+pub fn in_block() -> Int = {
+  comptime assert(false, "block invariant failed")
+  1
+}

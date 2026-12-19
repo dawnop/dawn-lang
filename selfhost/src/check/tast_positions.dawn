@@ -40,14 +40,14 @@ use std/map
 use std/str
 use check/types.{Sym, TyInt, TyNever, ty_loc}
 use check/tast.{CallSource,
-  NO_NAME, TExpr, TStmt, TFun, TDefault, TJavaCall, TStrPart, TArm, TListElem, TListIfArm, TConst,
+  NO_NAME, TExpr, TStmt, TFun, TDefault, TJavaCall, TStrPart, TArm, TListElem, TListIfArm, TConst, TComptimeAssert,
   TSPText, TSPInterp, TLEExpr, TLESpread, TLEIf,
   XInt, XChar, XFloat, XBool, XUnit, XStr, XLocal, XEvRead, XFnValue,
   XCallDyn, XCallBuiltin, XCallFn, XApply, XJava, XLambda, XCtor, XConstRef,
   XCtorValue, XField, XListLit, XTupleLit, XPropagate, XUnwrap, XIndex,
   XReturn, XBreak, XContinue, XExtern, XComptime, XBinary, XUnary,
   XIf, XMatch, XBlock, XError,
-  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSWhile, TSFor, BAdd,
+  TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert, TSWhile, TSFor, BAdd,
   x_lo, x_hi
 }
 
@@ -382,6 +382,8 @@ pub fn stmt(r: Resolver, s: TStmt) -> TStmt =
       }
       TSAssert(expr(r, cond), sited, start, at(r, hi))
     }
+    TSComptimeAssert(cond, msg, src, lo, hi) ->
+      TSComptimeAssert(expr(r, cond), opt_expr(r, msg), src, at(r, lo), at(r, hi))
     TSWhile(cond, body, jumps, lo, hi) ->
       TSWhile(expr(r, cond), expr(r, body), jumps, at(r, lo), at(r, hi))
     TSFor(pat, item_ty, from, to, wit, body, jumps, lo, hi) ->
@@ -404,6 +406,10 @@ pub fn function(r: Resolver, f: TFun) -> TFun =
 
 pub fn constant(r: Resolver, c: TConst) -> TConst =
   TConst { ..c, init = expr(r, c.init), lo = at(r, c.lo), hi = at(r, c.hi) }
+
+pub fn comptime_assert(r: Resolver, c: TComptimeAssert) -> TComptimeAssert =
+  TComptimeAssert { ..c, cond = expr(r, c.cond), msg = opt_expr(r, c.msg),
+    lo = at(r, c.lo), hi = at(r, c.hi) }
 
 ## The declaration's own symbols, named by the identifier interval the
 ## scheduler minted them in. A symbol's declaring span is measured from the

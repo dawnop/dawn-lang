@@ -51,7 +51,7 @@ use std/map
 use std/set
 use front/ast.{parameter_names,
   TypeRef, TNamed, ScopeBinder, ScopeSyntax, no_scope_syntax, Module,
-  module_fns, module_types, module_consts, module_traits,
+  module_fns, module_types, module_consts, module_comptime_asserts, module_traits,
   module_impls, module_tests, TestView,
   TraitMethod, Expr,
   FnDecl, Param, EBool, EVar, EInt, EChar,
@@ -66,7 +66,7 @@ use front/ast.{parameter_names,
   EListLit, ETupleLit, EBinary, EUnary, EPropagate, EUnwrap, EIndex, EReturn,
   ListElem, LeExpr, LeSpread, LeIf, le_lo, le_hi,
   EExtern, EComptime, Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr,
-  SAssert, SWhile, SFor, LambdaParam, ConstView,
+  SAssert, SComptimeAssert, SWhile, SFor, LambdaParam, ConstView,
   EHandle, HandlerArm, HandlerCell, module_effects,
   VisPub, VisPkg, vis_exported
 }
@@ -80,8 +80,8 @@ use check/tast.{CallSource, call_source,
   UNeg, UNot, UBnot, TStrPart, TSPText, TSPInterp, TArm, TJavaCall,
   TListElem, TLEExpr, TLESpread, TLEIf, TListIfArm,
   TPat, TPWild, TPBind, TPLit, TPOr, TPTuple, TPList, TPCtor,
-  TStmt, TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSWhile, TSFor,
-  TFun, TDefault, TConst, TModule, WitRef, WForward, WConcrete, WApply, x_lo, x_hi
+  TStmt, TSLet, TSLetPat, TSLocalFn, TSAssign, TSExpr, TSAssert, TSComptimeAssert, TSWhile, TSFor,
+  TFun, TDefault, TConst, TComptimeAssert, TModule, WitRef, WForward, WConcrete, WApply, x_lo, x_hi
 }
 use check/jsig.{JClass, JMethod, JCtor, JField, Jsig, jsig_refused}
 use check/exhaustive.{
@@ -4623,6 +4623,14 @@ fn stmt_name_refs(s: Stmt, out: Set[String], sc: RefScope) -> (Set[String], RefS
     SAssign(_, value, _, _, _, _) -> (name_refs(value, out, sc), sc)
     SExpr(e, _, _) -> (name_refs(e, out, sc), sc)
     SAssert(cond, _, _, _) -> (name_refs(cond, out, sc), sc)
+    SComptimeAssert(cond, msg, _, _, _) -> {
+      var o = name_refs(cond, out, sc)
+      match msg {
+        Some(m) -> { o = name_refs(m, o, sc) }
+        None -> ()
+      }
+      (o, sc)
+    }
     SWhile(cond, body, _, _) -> (name_refs(body, name_refs(cond, out, sc), sc), sc)
     SFor(pat, from, to, body, _, _) -> {
       var o = name_refs(from, out, sc)
@@ -7798,6 +7806,92 @@ fn check_comptime(
   }
 }
 
+## Check the condition (Bool) and optional message (String) of a `comptime assert`
+## inside an isolated pure frame. Both top-level declarations and in-block
+## statements share this helper; enclosing generic type parameters, capture
+## parameters, and effect variables are temporarily cleared so an assertion
+## inside a generic function cannot leak an uninstantiated type variable into
+## the comptime interpreter.
+fn check_comptime_assert_parts(
+  cx: Cx,
+  cond: Expr,
+  msg: Option[Expr],
+  lo: Int,
+  hi: Int
+) -> (Cx, TExpr, Option[TExpr]) !io = {
+  let saved_tparams = cx.current_tparams
+  let saved_capture = cx.current_capture_params
+  let saved_effs = cx.current_eff_vars
+  let empty_tp: Map[String, Ty] = map.empty()
+  let empty_ev: Map[String, Eff] = map.empty()
+  let cleared = Cx {
+    ..cx,
+    current_tparams = empty_tp,
+    current_capture_params = capture.empty_params(),
+    current_eff_vars = empty_ev
+  }
+  let (cx1, frame) = enter_isolated(cleared)
+  let (cx2, ct, cnx) = check_expr(cx1, cond, Some(TyBool))
+  var cx3 = cx2
+  if ct != TyBool && not is_errorish(ct) {
+    let text = ty_show(cx3.adts, ct)
+    cx3 = cerr(cx3, "`comptime assert` condition must be Bool, got " ++ text, e_lo(cond), e_hi(cond))
+  }
+  let (cx4, mx) = match msg {
+    None -> {
+      let none: Option[TExpr] = None
+      (cx3, none)
+    }
+    Some(m) -> {
+      let (cxm, mt, mnx) = check_expr(cx3, m, Some(TyString))
+      var cxm1 = cxm
+      if mt != TyString && not is_errorish(mt) {
+        let text = ty_show(cxm1.adts, mt)
+        cxm1 = cerr(cxm1, "`comptime assert` message must be String, got " ++ text, e_lo(m), e_hi(m))
+      }
+      (cxm1, Some(mnx))
+    }
+  }
+  let cx5 = leave_isolated(cx4, frame, "comptime assertions", lo, hi)
+  let restored = Cx {
+    ..cx5,
+    current_tparams = saved_tparams,
+    current_capture_params = saved_capture,
+    current_eff_vars = saved_effs
+  }
+  (restored, cnx, mx)
+}
+
+fn check_comptime_assert_stmt(
+  cx: Cx,
+  cond: Expr,
+  msg: Option[Expr],
+  src: Option[String],
+  lo: Int,
+  hi: Int
+) -> (Cx, TStmt) !io = {
+  let (cx1, cnx, mx) = check_comptime_assert_parts(cx, cond, msg, lo, hi)
+  (cx1, TSComptimeAssert(cnx, mx, src, owner_off(cx, lo), owner_off(cx, hi)))
+}
+
+fn check_module_comptime_asserts(cx: Cx, m: Module) -> (Cx, List[TComptimeAssert]) !io = {
+  var cx1 = cx
+  var out: List[TComptimeAssert] = []
+  for d in module_comptime_asserts(m) {
+    let (cxa, cnx, mx) = check_comptime_assert_parts(cx1, d.cond, d.msg, d.lo, d.hi)
+    cx1 = cxa
+    out = out ++ [TComptimeAssert {
+      cond = cnx,
+      msg = mx,
+      src = d.src,
+      lo = owner_off(cx1, d.lo),
+      hi = owner_off(cx1, d.hi),
+      decl = ""
+    }]
+  }
+  (cx1, out)
+}
+
 ## The `EFieldAcc` arm of `check_expr_at`: `x.f` read in order as a qualified
 ## function, a qualified constant, a qualified constructor, a Java static field,
 ## and only then a field of a value.
@@ -8867,6 +8961,8 @@ fn cell_occurrences_stmt(s: Stmt, name: String) -> Int =
       (if n == name { 1 } else { 0 }) + cell_occurrences(value, name)
     SExpr(e, _, _) -> cell_occurrences(e, name)
     SAssert(cond, _, _, _) -> cell_occurrences(cond, name)
+    SComptimeAssert(cond, msg, _, _, _) ->
+      cell_occurrences(cond, name) + match msg { Some(m) -> cell_occurrences(m, name), None -> 0 }
     SWhile(cond, body, _, _) ->
       cell_repeated(cell_occurrences(cond, name) + cell_occurrences(body, name))
     SFor(_, from, to, body, _, _) -> {
@@ -9813,6 +9909,7 @@ fn check_stmt(cx: Cx, s: Stmt) -> (Cx, TStmt) !io =
       }
       (cx1, TSAssert(cnx, src, owner_off(cx, lo), owner_off(cx, hi)))
     }
+    SComptimeAssert(cond, msg, src, lo, hi) -> check_comptime_assert_stmt(cx, cond, msg, src, lo, hi)
     SWhile(cond, body, lo, hi) -> check_while(cx, cond, body, lo, hi)
     SFor(pat, from, to_opt, body, lo, hi) -> check_for(cx, pat, from, to_opt, body, lo, hi)
   }
@@ -16814,6 +16911,7 @@ fn extern_stmt_java(s: TStmt) -> Bool = match s {
   TSLet(_, _, e, ..) | TSLetPat(_, e, ..) | TSAssign(_, _, e, ..) | TSExpr(e, ..) -> extern_has_java(e)
   TSLocalFn(_, _, _, _, body, _, _, _) -> extern_has_java(body)
   TSAssert(e, _, ..) -> extern_has_java(e)
+  TSComptimeAssert(c, m, _, _, _) -> extern_has_java(c) || extern_opt_java(m)
   TSWhile(c, body, ..) -> extern_has_java(c) || extern_has_java(body)
   TSFor(_, _, iter, to, _, body, ..) -> extern_any_java([iter, body]) || extern_opt_java(to)
 }
@@ -17148,8 +17246,10 @@ fn no_tfun() -> Option[TFun] = None
 ## passes 0–4 register declarations, pass 5 checks bodies — inferred functions
 ## first in call-dependency order, then consts, annotated fns, impl methods,
 ## trait defaults, tests.
-pub(pkg) fn check_module(cx: Cx, m: Module, env: Map[String, ModExports], tests: Bool = true) -> (Cx, TModule) !io =
-  check_module_bodies(check_module_headers(cx, m, env, tests))
+pub(pkg) fn check_module(cx: Cx, m: Module, env: Map[String, ModExports], tests: Bool = true) -> (Cx, TModule) !io = {
+  let (cx0, tm0) = check_module_bodies(check_module_headers(cx, m, env, tests))
+  check_module_comptime_asserts_into(cx0, tm0, m)
+}
 
 ## Check a sibling companion white-box test file (`foo.test.dawn`,
 ## docs/companion-test-file-design.md) against its main module's post-check
@@ -17172,7 +17272,7 @@ pub(pkg) fn check_companion_module(base_cx: Cx, m: Module, env: Map[String, ModE
   let (cxc, sigs) = pass_fn_signatures(cxb, cm)
   let (cxd, const_tys) = pass_const_decls(cxc, cm)
   cx1 = leave_decl_owner(cxd)
-  check_module_bodies(ModuleHeaders {
+  let (cx0, tm0) = check_module_bodies(ModuleHeaders {
     syntax = cm,
     cx = cx1,
     sigs = sigs,
@@ -17182,6 +17282,7 @@ pub(pkg) fn check_companion_module(base_cx: Cx, m: Module, env: Map[String, ModE
     recovered = false,
     damaged = set.empty()
   })
+  check_module_comptime_asserts_into(cx0, tm0, cm)
 }
 
 ## A same-revision stage product. Syntax and the header tables travel
@@ -17288,6 +17389,11 @@ pub(pkg) type ModuleBodies = {
 
 pub(pkg) fn check_module_bodies(headers: ModuleHeaders) -> (Cx, TModule) !io =
   assemble_module_bodies(check_module_body_products(headers))
+
+pub(pkg) fn check_module_comptime_asserts_into(cx0: Cx, tm0: TModule, m: Module) -> (Cx, TModule) !io = {
+  let (cx1, tasserts) = check_module_comptime_asserts(cx0, m)
+  (cx1, TModule { ..tm0, comptime_asserts = tasserts })
+}
 
 ## Preserve the cold pipeline's body-entry lookup, including discarded
 ## diagnostics. Registered impl metadata is not a replacement for this view
@@ -18011,7 +18117,8 @@ pub(pkg) fn assemble_module_bodies(products: ModuleBodies) -> (Cx, TModule) = {
     }
   }
   fns_out = fns_out ++ synth ++ products.impl_methods ++ products.trait_defaults
-  (cx1, TModule { fns = fns_out, consts = products.constants, tests = products.tests, syms = cx1.syms })
+  (cx1, TModule { fns = fns_out, consts = products.constants,
+    comptime_asserts = [], tests = products.tests, syms = cx1.syms })
 }
 
 ## The diagnostics of one source, in order.
@@ -19265,6 +19372,8 @@ fn tstmt_prims(s: TStmt) -> List[String] =
     TSAssign(_, _, value, _, _) -> tast_prims(value)
     TSExpr(e, _, _) -> tast_prims(e)
     TSAssert(cond, _, _, _) -> tast_prims(cond)
+    TSComptimeAssert(cond, msg, _, _, _) ->
+      tast_prims(cond) ++ match msg { Some(m) -> tast_prims(m), None -> [] }
     _ -> []
   }
 

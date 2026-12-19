@@ -25,12 +25,12 @@ use std/str
 use check/cx.{Cx, cerr_h, effect_of}
 use check/types.{adt_of}
 use front/ast.{TScoped, TCaptured, TKindArg,
-  Module, Decl, DFn, DEffect, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest,
+  Module, Decl, DFn, DEffect, DType, DConst, DTrait, DImpl, DUseJava, DUseModule, DTest, DComptimeAssert,
   FnDecl, Param, LambdaParam, TypeParamDecl, TypeRef, TNamed, TQual, TAssoc, TTuple, TFn, EffArg,
   Expr, EVar, EApply, EMethod, ELambda, ECtor, ERecord, EQualRecord, EFieldAcc, EListLit, ETupleLit, EPropagate,
   EUnwrap, EIndex, EReturn, EStr, EExtern, EComptime, EBinary, EUnary, EIf, EMatch, EBlock,
   EHandle, SPInterp, LeExpr, LeSpread, LeIf, Arg, Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr,
-  SAssert, SWhile, SFor, Pattern, PLit, PBind, POr, PCtor, PRecord, PQual, PQualRecord, PTuple, PList, PatArg,
+  SAssert, SComptimeAssert, SWhile, SFor, Pattern, PLit, PBind, POr, PCtor, PRecord, PQual, PQualRecord, PTuple, PList, PatArg,
   ImportName, import_local
 }
 
@@ -291,6 +291,14 @@ fn walk_stmt(w: Walk, bound: Set[String], s: Stmt) -> (Walk, Set[String]) =
     SAssign(_, value, _, _, _, _) -> (walk_expr(w, bound, value), bound)
     SExpr(e, _, _) -> (walk_expr(w, bound, e), bound)
     SAssert(cond, _, _, _) -> (walk_expr(w, bound, cond), bound)
+    SComptimeAssert(cond, msg, _, _, _) -> {
+      var o = walk_expr(w, set.empty(), cond)
+      match msg {
+        Some(m) -> { o = walk_expr(o, set.empty(), m) }
+        None -> ()
+      }
+      (o, bound)
+    }
     SWhile(cond, body, _, _) -> (walk_expr(walk_expr(w, bound, cond), bound, body), bound)
     SFor(pat, from, to, body, _, _) -> {
       var o = walk_expr(w, bound, from)
@@ -446,6 +454,13 @@ fn walk_decl(w: Walk, d: Decl) -> Walk =
     DUseJava(_, _, _, _, _) -> w
     DUseModule(_, _, _, _, _, _, _) -> w
     DTest(_, body, _, _, _, _, _) -> walk_expr(w, set.empty(), body)
+    DComptimeAssert(cond, msg, _, _, _) -> {
+      var o = walk_expr(w, set.empty(), cond)
+      match msg {
+        Some(m) -> walk_expr(o, set.empty(), m)
+        None -> o
+      }
+    }
   }
 
 ## Everything the module spells outside its imports, tests included: a

@@ -43,9 +43,9 @@ use front/ast.{no_scope_syntax,
   EUnwrap, EIndex, EReturn, EBreak, EContinue, EExtern, EComptime,
   EBinary, EUnary, EIf, EMatch, EBlock, EHandle, HandlerArm, HandlerCell,
   PatArg, Pattern, PLit, PBind, PWild, POr, PCtor, PRecord, PQual, PQualRecord, PTuple, PList,
-  Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr, SAssert, SWhile, SFor,
+  Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr, SAssert, SComptimeAssert, SWhile, SFor,
   TraitMethod, FnDecl, TypeDeclR, Decl, DFn, DType, DConst, DTrait, DImpl,
-  DUseJava, DUseModule, DTest, DEffect, EffectDeclR, EffectOp, CallsDecl, CallHook, Module, ParseMarks, ExampleOf, example_spelling,
+  DUseJava, DUseModule, DTest, DComptimeAssert, DEffect, EffectDeclR, EffectOp, CallsDecl, CallHook, Module, ParseMarks, ExampleOf, example_spelling,
   Vis, VisPrivate, VisPkg, VisPub,
   e_lo, e_hi, t_lo, t_hi, pat_lo, pat_hi
 }
@@ -86,6 +86,7 @@ type TopDeclKind =
   | HEffect
   | HUse
   | HTest
+  | HComptimeAssert
   | HOpaqueType
   | HBadOpaque
   | HCtlEffect
@@ -921,6 +922,7 @@ fn classify_top_decl(p: P, st: St) -> Option[TopDeclHead] = {
     else if k == EFFECT { Some(HEffect) }
     else if k == USE { Some(HUse) }
     else if is_word(p, st0, 0, "test") { Some(HTest) }
+    else if k == COMPTIME && is_word(p, st0, 1, "assert") { Some(HComptimeAssert) }
     else if is_word(p, st0, 0, "opaque") {
       if kind_ahead(p, st0, 1) == TYPE { Some(HOpaqueType) } else { Some(HBadOpaque) }
     }
@@ -1057,6 +1059,12 @@ fn top_decl(p: P, st: St) -> PR[Decl] =
           Err((head.st, perr(p, head.st, "test blocks cannot be pub")))
         } else {
           test_decl(p, head.st)
+        }
+      HComptimeAssert ->
+        if head.vis != VisPrivate {
+          Err((head.st, perr(p, head.st, "comptime assert declarations cannot be pub")))
+        } else {
+          comptime_assert_decl(p, head.st)
         }
       HUse ->
         if head.vis != VisPrivate {
@@ -2620,6 +2628,8 @@ fn statement(p: P, st: St) -> PR[Stmt] = {
     while_stmt(p, st)
   } else if k == FOR {
     for_stmt(p, st)
+  } else if k == COMPTIME && is_word(p, st, 1, "assert") {
+    comptime_assert_stmt(p, st)
   } else if is_word(p, st, 0, "assert") && starts_expr(kind_ahead(p, st, 1)) {
     # `assert` is contextual: it opens an assertion only when an expression
     # follows it, which as a plain name it never legally could (two operands
@@ -2814,6 +2824,42 @@ fn assert_stmt(p: P, st: St) -> PR[Stmt] = {
     Some(cps) -> Some(slice_cps(cps, e_lo(cond), e_hi(cond)))
   }
   Ok((st2, SAssert(cond, src, kw.lo, e_hi(cond))))
+}
+
+fn comptime_assert_parts(p: P, st: St) -> PR[(Expr, Option[Expr], Option[String], Int, Int)] = {
+  let (st1, kw) = adv(p, st)
+  let st2 = adv1(p, st1)
+  let (st3, _) = want(p, st2, LPAREN, "`(` after `comptime assert`")?
+  let st3b = skip_nl(p, st3)
+  let (st4, cond) = expression(p, st3b, false)?
+  let src: Option[String] = match p.cps {
+    None -> None
+    Some(cps) -> Some(slice_cps(cps, e_lo(cond), e_hi(cond)))
+  }
+  let st4b = skip_nl(p, st4)
+  if at_kind(p, st4b, COMMA) {
+    let st5 = skip_nl(p, adv1(p, st4b))
+    let (st6, msg) = expression(p, st5, false)?
+    let st6b = skip_nl(p, st6)
+    let (st7, close) = want(p, st6b, RPAREN, "`)` to close `comptime assert`")?
+    Ok((st7, (cond, Some(msg), src, kw.lo, close.hi)))
+  } else {
+    let (st7, close) = want(p, st4b, RPAREN, "`)` or `,` in `comptime assert`")?
+    let none: Option[Expr] = None
+    Ok((st7, (cond, none, src, kw.lo, close.hi)))
+  }
+}
+
+fn comptime_assert_decl(p: P, st: St) -> PR[Decl] = {
+  let (st1, parts) = comptime_assert_parts(p, st)?
+  let (cond, msg, src, lo, hi) = parts
+  Ok((st1, DComptimeAssert(cond, msg, src, lo, hi)))
+}
+
+fn comptime_assert_stmt(p: P, st: St) -> PR[Stmt] = {
+  let (st1, parts) = comptime_assert_parts(p, st)?
+  let (cond, msg, src, lo, hi) = parts
+  Ok((st1, SComptimeAssert(cond, msg, src, lo, hi)))
 }
 
 # ---- expressions (by precedence) ----
@@ -3402,6 +3448,11 @@ fn primary_expr(p: P, st: St, nb: Bool) -> PR[Expr] = {
       "write `(x) => e`, or `x => e` for a single unannotated parameter")))
   } else if k == COMPTIME {
     let st1 = adv1(p, st)
+    if is_word(p, st1, 0, "assert") {
+      return Err((st1, perr_h(p, st1,
+        "`comptime assert` is a declaration or statement, not an expression",
+        "write `comptime assert(...)` at module top level or as a statement inside a block")))
+    }
     let (st2, b) = block_expr(p, st1)?
     Ok((st2, EComptime(b, t.lo, e_hi(b))))
   } else if k == TYPEIDENT {

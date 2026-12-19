@@ -21,9 +21,9 @@ use front/ast.{capture_arg_show, trait_args_show, ScopeSyntax, no_scope_syntax, 
   EUnwrap, EIndex, EReturn, EBreak, EContinue, EExtern, EComptime,
   EBinary, EUnary, EIf, EMatch, EBlock, EHandle,
   PatArg, Pattern, PLit, PBind, PWild, POr, PCtor, PRecord, PQual, PQualRecord, PTuple, PList,
-  Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr, SAssert, SWhile, SFor,
+  Stmt, SLet, SLetPat, SLocalFn, SAssign, SExpr, SAssert, SComptimeAssert, SWhile, SFor,
   TraitMethod, FnDecl, TypeDeclR, Decl, DFn, DType, DConst, DTrait, DImpl,
-  DUseJava, DUseModule, DTest, DEffect, EffectDeclR, Module, example_spelling,
+  DUseJava, DUseModule, DTest, DComptimeAssert, DEffect, EffectDeclR, Module, example_spelling,
   Vis, VisPrivate, VisPkg, VisPub,
   pat_lo, pat_hi
 }
@@ -159,6 +159,18 @@ fn dump_decl(out: List[String], d: Int, decl: Decl) -> List[String] =
       let o = out ++ [ind(d) ++ "Test " ++ esc(name) ++ named ++ " name" ++ sp(nlo, nhi) ++ " " ++
           sp(lo, hi)]
       dump_expr(o, d + 1, body)
+    }
+    DComptimeAssert(cond, msg, src, lo, hi) -> {
+      let srcs = match src {
+        Some(v) -> esc(v)
+        None -> "_"
+      }
+      var o = out ++ [ind(d) ++ "ComptimeAssert src=" ++ srcs ++ " " ++ sp(lo, hi)]
+      o = dump_expr(o, d + 1, cond)
+      match msg {
+        Some(m) -> dump_expr(o, d + 1, m)
+        None -> o
+      }
     }
   }
 
@@ -405,6 +417,18 @@ fn dump_stmt(out: List[String], d: Int, s: Stmt) -> List[String] =
       }
       let o = out ++ [ind(d) ++ "Assert src=" ++ srcs ++ " " ++ sp(lo, hi)]
       dump_expr(o, d + 1, cond)
+    }
+    SComptimeAssert(cond, msg, src, lo, hi) -> {
+      let srcs = match src {
+        Some(v) -> esc(v)
+        None -> "_"
+      }
+      var o = out ++ [ind(d) ++ "ComptimeAssert src=" ++ srcs ++ " " ++ sp(lo, hi)]
+      o = dump_expr(o, d + 1, cond)
+      match msg {
+        Some(m) -> dump_expr(o, d + 1, m)
+        None -> o
+      }
     }
     SWhile(cond, body, lo, hi) -> {
       var o = out ++ [ind(d) ++ "While " ++ sp(lo, hi)]
