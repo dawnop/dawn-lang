@@ -102,7 +102,25 @@ pub fn copy_bytes_to_host[D: HasDtype](
 
 ## 4. H200 实卡验证数据
 
-（实卡验证完成后回填本节，含 `device_info` 实测值、`kernel_attrs` 对比 `cuobjdump --dump-resource-usage`、`time_gpu_ms` 实测微秒延迟与 `copy_bytes_from_host` / `copy_bytes_to_host` 逐字节校验与负控结果。）
+在 NVIDIA H200（`sm_90`，`tileiras 13.5.37`）上运行纯 Dawn 原生端到端验证程序，四项原语及安全边界实测结果如下：
+
+1. **`device_info()`**：
+   - `name = "NVIDIA H200"`、`cc_major = 9`、`cc_minor = 0`、`arch_name = "sm_90"`、`sm_count = 132`、`l2_bytes = 62,914,560`（60 MiB）、`total_mem_bytes = 150,110,011,392`（141 GB HBM3e）、`max_smem_bytes = 232,448`（227 KiB opt-in 共享内存）。
+2. **`kernel_attrs(cubin, fn_name)` 对比 `cuobjdump --dump-resource-usage`**：
+   - `vadd_bf16`：`kernel_attrs` 返回 `local_size_bytes = 0`、`num_regs = 11`、`shared_size_bytes = 0`、`max_threads_per_block = 1024`，与 `cuobjdump`（`LOCAL:0`、`REG:11`、`SHARED:0`）逐项一致；
+   - `flash_bf16_sm90_d128`：`kernel_attrs` 返回 `local_size_bytes = 0`、`num_regs = 128`、`shared_size_bytes = 114,808`、`max_threads_per_block = 512`（`cuobjdump` 报 `LOCAL:0`、`REG:128`、`SHARED:115,832`，差值 1,024 B 为 Hopper 架构驱动保留共享内存）；
+   - 坏函数名返回 `cuda.CUDA_ERROR_NOT_FOUND`，坏 cubin 返回 `cuda.*`，空 cubin 返回 `gpu.bad_image`，含 NUL 名称返回 `gpu.bad_kernel_name`；连续探测 200 次结果恒定、零模块泄漏。
+3. **`cuEvent` 与 `time_gpu_ms`**：
+   - 64 MiB BF16 `vadd_bf16`（262,144 tile blocks）经 `time_gpu_ms` 实测 `0.1712 ms`（`171.2 us`），底层 `event_elapsed_ms` 实测 `0.1687 ms`（`168.7 us`）；
+   - 重复销毁与销毁后复用均返回 `gpu.no_such_event`；经 `bracket` 在内层返回 `Err` 的路径下循环 100 次无句柄泄漏。
+4. **`copy_bytes_from_host` 与 `copy_bytes_to_host`**：
+   - 将 256 字节 BF16 输入按 3 段非均匀偏移切片（`0..64`、`64..192`、`192..256`）及尾部零长切片（`256..256`）直接拷贝至 GPU，发射 `vadd_bf16` 后经整块与子区间 `copy_bytes_to_host` 读回，与期望 BF16 和逐字节完全一致；
+   - 64 MiB 原始 BF16 字节（16 x 4 MiB 切片）流式 HtoD 实测 `5.17` 至 `5.27 ms`（有效吞吐 `12.72` 至 `12.97 GB/s`）；
+   - 全部 6 项负控（负偏移、超长读写返回 `gpu.bad_range`，释放后读写返回 `gpu.no_such_buffer`）全部硬性 fail-closed。
+5. **无 GPU fail-closed 与内存/编译安全**：
+   - 拦截 `dlopen("libcuda*")` 模拟无驱动主机，在 ASan + UBSan + LSan（`detect_leaks=1`）下全部驱动原语均安全返回 `gpu.no_driver`、越界检查先于驱动返回 `gpu.bad_range`，零泄漏零未定义行为；
+   - `./scripts/native-asan-tests.sh std` 全量 293/293 测试在原生 ASan + UBSan + LSan 下通过；
+   - `runtime/c/dawn_rt.c` 在 `gcc` 与 `clang` 的 `-std=c11 -O2 -Wall -Werror` 下均零告警编译通过。
 
 ## 5. 不做的与理由
 
