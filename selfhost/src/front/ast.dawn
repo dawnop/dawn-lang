@@ -50,12 +50,29 @@ pub fn parameter_names(types: List[TypeParamDecl], scope: ScopeSyntax) -> List[S
 ## One trait bound (or derive) with its span: the Ord in `[T: Ord]`.
 pub type CaptureArg = { members: List[String], named: Bool, lo: Int, hi: Int }
 pub type Bound = { name: String, args: List[CaptureArg], lo: Int, hi: Int }
+pub type SuperBound = {
+  name: String,
+  subject: String,
+  args: List[CaptureArg],
+  lo: Int,
+  hi: Int,
+  nlo: Int,
+  nhi: Int,
+  slo: Int,
+  shi: Int
+}
 
 pub fn capture_arg_show(argument: CaptureArg) -> String =
   if argument.named { argument.members[0] } else { "^{" ++ join(argument.members, ", ") ++ "}" }
 
 pub fn trait_args_show(arguments: List[CaptureArg]) -> String =
   if len(arguments) == 0 { "" } else { "[" ++ join(map(arguments, a => capture_arg_show(a)), ", ") ++ "]" }
+
+pub fn super_bound_show(sb: SuperBound) -> String = {
+  var items = [sb.subject]
+  for arg in sb.args { items = items ++ [capture_arg_show(arg)] }
+  sb.name ++ "[" ++ join(items, ", ") ++ "]"
+}
 
 pub fn trait_header(name: String, subject: String, scope: ScopeSyntax) -> String = {
   var upper = ""
@@ -68,6 +85,20 @@ pub fn trait_header(name: String, subject: String, scope: ScopeSyntax) -> String
     params = params ++ ["^" ++ binder.name ++ bound]
   }
   "trait " ++ name ++ "[" ++ join(params, ", ") ++ "]"
+}
+
+pub fn trait_header_with_supers(
+  name: String,
+  subject: String,
+  scope: ScopeSyntax,
+  supers: List[SuperBound]
+) -> String = {
+  let base = trait_header(name, subject, scope)
+  if len(supers) == 0 {
+    base
+  } else {
+    base ++ ": " ++ join(map(supers, sb => super_bound_show(sb)), " + ")
+  }
 }
 
 pub type TypeParamDecl = { name: String, bounds: List[Bound], lo: Int, hi: Int }
@@ -688,6 +719,7 @@ pub type Decl =
     assoc: List[AssocDecl],
     eff_assoc: List[EffAssocDecl],
     vis: Vis,
+    supers: List[SuperBound],
     lo: Int,
     hi: Int,
     nlo: Int,
@@ -927,6 +959,7 @@ pub fn module_consts(m: Module) -> List[ConstView] = {
 
 pub type TraitView = {
   scope: ScopeSyntax,
+  supers: List[SuperBound],
   name: String,
   tp: String,
   tplo: Int,
@@ -945,8 +978,9 @@ pub fn module_traits(m: Module) -> List[TraitView] = {
   var out: List[TraitView] = []
   for d in m.decls {
     match d {
-      DTrait(name, tp, tplo, tphi, methods, assoc, effa, vis, lo, hi, nlo, nhi, scope) -> {
+      DTrait(name, tp, tplo, tphi, methods, assoc, effa, vis, supers, lo, hi, nlo, nhi, scope) -> {
         out = out ++ [TraitView { scope = scope,
+          supers = supers,
           name = name,
           tp = tp,
           tplo = tplo,

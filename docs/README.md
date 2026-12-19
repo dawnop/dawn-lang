@@ -32,6 +32,8 @@ prints how many there are on every run.
 
 | [derive-product-design.md](derive-product-design.md) | current | 领域中立结构化积协议 `derive Product`（prelude `HNil`/`HCons`/`Product`）与放宽条件 `impl` 关联类型投影及终止性守卫。 |
 
+| [supertrait-design.md](supertrait-design.md) | current | 轻量静态 Supertrait 蕴含约束（`trait Sub[T]: Super1[T] + Super2[T]`）：DAG 环检测、impl 完备性、闭包展开与零运行时字典布局变更。 |
+
 ## 权威规范
 
 | 文档 | 生命周期 | 说明 |

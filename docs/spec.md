@@ -832,7 +832,13 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
 ```
 
 - trait 恰有一个 Type 主体参数，可附零个或多个 Capture 参数，如
-  `trait Measure[T: ^{c}, ^c]`。主体只允许捕获上界，不开放 supertrait；binder 同时可见。
+  `trait Measure[T: ^{c}, ^c]`。方括号内主体只允许捕获上界，binder 同时可见；
+  可在方括号之后、`{` 之前声明一个或多个直接 supertrait，如 `trait Sub[T]: Super1[T] + Super2[T] { ... }`
+  或 `trait Sub[T: ^{c}, ^c]: Super[T, c] { ... }`（完整设计见 [supertrait-design.md](supertrait-design.md)）。
+  supertrait 关系必须构成有向无环图（直接自环与传递环均在检查期拒绝）；对具名主体或条件 `impl` 实现 `Sub` 时，
+  编译器静态要求其全部传递祖先 trait 在同一主体与约束下均有合法 impl；泛型约束 `[T: Sub]` 与子 trait 默认方法自动传递蕴含全部祖先 trait
+  （可直接调用祖先方法、传给 `[U: Super]` 函数及投影祖先关联类型与关联效果），编译期展开为平面擦除字典参数，不引入动态向上转型或嵌套虚表；
+  带 supertrait 的 trait 允许空方法体（分组/标记 trait），公开 trait 的 supertrait 必须对相同受众可见。
   impl 写完整应用 `Measure[I64Buf@s, ^{s}]`，普通参数 bound 省去主体，写
   `T: Measure[c] + ^{c}`。实参必须显式给全且按不变性比较；同主体的同 trait 不同实参 bound
   拒绝，coherence 仍按 trait 与主体 head 唯一。方法进入模块函数命名空间（可直呼、可 UFCS、可管道）。

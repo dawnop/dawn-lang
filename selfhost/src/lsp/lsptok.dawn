@@ -250,9 +250,12 @@ fn decl_index(decls: List[Decl]) -> Map[Int, Kind] = {
         }
       }
       DConst(_, _, _, _, _, _, nlo, _) -> { ix = map.insert(ix, nlo, kind(T_VARIABLE, M_READONLY)) }
-      DTrait(_, _, _, _, methods, _, _, _, _, _, nlo, _, scope) -> {
+      DTrait(_, _, _, _, methods, _, _, _, supers, _, _, nlo, _, scope) -> {
         ix = map.insert(ix, nlo, kind(T_INTERFACE, 0))
         for binder in scope.binders { ix = map.insert(ix, binder.lo + 1, kind(T_TYPE_PARAMETER, 0)) }
+        for sb in supers {
+          ix = map.insert(ix, sb.nlo, Kind { ty = T_INTERFACE, mods = 0, declares = false })
+        }
         for tm in methods {
           ix = map.insert(ix, tm.nlo, kind(T_METHOD, 0))
           ix = index_params(ix, tm.params)

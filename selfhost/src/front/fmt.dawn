@@ -1594,6 +1594,20 @@ test "an empty row in trait and impl members keeps its space" {
   assert fmt_of("impl P[A] {\n  effect E = !()\n  fn run(x: A) -> Int!() = x.v\n}\n") == im
 }
 
+test "supertrait clauses format idempotently" {
+  let single = "trait Sub[T]: Super[T] {\n  fn run(x: T) -> Int\n}\n"
+  assert fmt_of(single) == single
+  assert fmt_of("trait Sub[T] : Super[T]{\n  fn run(x: T) -> Int\n}\n") == single
+  let multi = "trait Sub[T]: Super1[T] + Super2[T] {\n  fn run(x: T) -> Int\n}\n"
+  assert fmt_of(multi) == multi
+  assert fmt_of("trait Sub[T]: Super1[T]+Super2[T] {\n  fn run(x: T) -> Int\n}\n") == multi
+  let cap = "trait Sub[T: ^{c}, ^c]: Super[T, c] {\n  fn run(x: T) -> Int\n}\n"
+  assert fmt_of(cap) == cap
+  let marker = "trait Both[T]: Eq[T] + Ord[T] { }\n"
+  assert fmt_of(marker) == marker
+  assert fmt_of("trait Both[T]: Eq[T] + Ord[T] {}\n") == marker
+}
+
 test "a scope-indexed effect atom in a union keeps the bang an effect marker" {
   let row = "fn f[@s](a: Int) -> Int !(Mem[s] | e) = a\n"
   assert fmt_of(row) == row

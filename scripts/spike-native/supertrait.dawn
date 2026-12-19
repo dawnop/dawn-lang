@@ -1,0 +1,198 @@
+# End-to-end dual-backend verification of lightweight static supertrait
+# entailment: single, multiple, 3-level transitive, diamond, marker subtraits,
+# inherited associated types and effects, conditional impls with default
+# methods dispatched through one-dictionary bridges, structural Eq supertraits,
+# and heap-allocated values for ASan/LSan verification.
+use std/io
+
+# ---- 1. Single supertrait + default method calling supertrait + helper ----
+
+trait Base[T] {
+  fn base_val(x: T) -> Int
+  fn base_tag(x: T) -> String
+}
+
+fn base_helper[U: Base](u: U) -> String = "helper:" ++ base_tag(u)
+
+trait Derived[T]: Base[T] {
+  fn derived_score(x: T) -> Int = base_val(x) * 10 + len(base_tag(x))
+  fn derived_desc(x: T) -> String = base_helper(x) ++ "=" ++ to_string(base_val(x))
+}
+
+type Item = { id: Int, label: String }
+
+# Subtrait impl declared before supertrait impl in the same module.
+impl Derived[Item] { }
+
+impl Base[Item] {
+  fn base_val(x: Item) -> Int = x.id
+  fn base_tag(x: Item) -> String = x.label
+}
+
+fn poly_derived[T: Derived](x: T) -> String =
+  to_string(derived_score(x)) ++ "|" ++ derived_desc(x) ++ "|" ++ base_helper(x)
+
+# ---- 2. Multiple supertraits + marker (empty-body) subtrait ----
+
+trait Named[T] {
+  fn get_name(x: T) -> String
+}
+
+trait Scored[T] {
+  fn get_score(x: T) -> Int
+}
+
+trait Tagged[T]: Named[T] + Scored[T] { }
+
+type Player = { name: String, pts: Int }
+
+impl Named[Player] {
+  fn get_name(x: Player) -> String = x.name
+}
+
+impl Scored[Player] {
+  fn get_score(x: Player) -> Int = x.pts
+}
+
+impl Tagged[Player] { }
+
+fn render_tagged[T: Tagged](x: T) -> String = get_name(x) ++ ":" ++ to_string(get_score(x))
+
+# ---- 3. 3-level transitive chain + diamond + inherited assoc type ----
+
+trait Root[T] {
+  type Out
+  fn root_out(x: T) -> T.Out
+  fn root_num(x: T) -> Int
+}
+
+trait Left[T]: Root[T] {
+  fn left_num(x: T) -> Int = root_num(x) + 1
+}
+
+trait Right[T]: Root[T] {
+  fn right_num(x: T) -> Int = root_num(x) + 2
+}
+
+trait Diamond[T]: Left[T] + Right[T] {
+  fn diamond_sum(x: T) -> Int = left_num(x) + right_num(x) + root_num(x)
+  fn diamond_out(x: T) -> T.Out = root_out(x)
+}
+
+type Node = { n: Int, msg: String }
+
+impl Root[Node] {
+  type Out = String
+  fn root_out(x: Node) -> String = "node:" ++ x.msg
+  fn root_num(x: Node) -> Int = x.n
+}
+
+impl Left[Node] { }
+
+impl Right[Node] { }
+
+impl Diamond[Node] { }
+
+fn use_diamond[T: Diamond](x: T) -> (Int, T.Out) =
+  (diamond_sum(x) + root_num(x), diamond_out(x))
+
+# ---- 4. Inherited associated effect ----
+
+effect Tick {
+  fn tick(n: Int) -> Int
+}
+
+trait EffBase[T] {
+  effect E = !()
+  fn run_base(x: T) -> Int !T.E
+}
+
+trait EffSub[T]: EffBase[T] {
+  fn run_twice(x: T) -> Int !T.E = run_base(x) + run_base(x)
+}
+
+type PureTok = { v: Int }
+
+impl EffBase[PureTok] {
+  fn run_base(x: PureTok) -> Int = x.v
+}
+
+impl EffSub[PureTok] { }
+
+type TickTok = { delta: Int }
+
+impl EffBase[TickTok] {
+  effect E = !Tick
+  fn run_base(x: TickTok) -> Int !Tick = tick(x.delta)
+}
+
+impl EffSub[TickTok] { }
+
+fn poly_eff[T: EffSub](x: T) -> Int !T.E = run_twice(x) + run_base(x)
+
+# ---- 5. Conditional impl + default bridge with heap values ----
+
+type Box[A] = { inner: A }
+
+impl[A: Base] Base[Box[A]] {
+  fn base_val(b: Box[A]) -> Int = base_val(b.inner) + 100
+  fn base_tag(b: Box[A]) -> String = "[" ++ base_tag(b.inner) ++ "]"
+}
+
+impl[A: Derived] Derived[Box[A]] { }
+
+fn call_box_poly[T: Derived](x: T) -> String = poly_derived(x)
+
+fn wrap_box_poly[A: Derived](a: A) -> String = poly_derived(Box { inner = a })
+
+# ---- 6. Structural Eq as a supertrait ----
+
+trait Keyed[T]: Eq[T] {
+  fn key_id(x: T) -> Int
+}
+
+type Key = { id: Int, tag: String }
+
+impl Keyed[Key] {
+  fn key_id(x: Key) -> Int = x.id
+}
+
+fn same_key[T: Keyed](a: T, b: T) -> Bool = a == b && key_id(a) == key_id(b)
+
+pub fn main() -> Unit !io = {
+  let it = Item { id = 7, label = "alpha" }
+  io.println("direct:" ++ to_string(derived_score(it)) ++ "|" ++ derived_desc(it))
+  io.println("poly:" ++ poly_derived(it))
+
+  let pl = Player { name = "ada", pts = 42 }
+  io.println("tagged:" ++ render_tagged(pl))
+
+  let nd = Node { n = 10, msg = "leaf" }
+  let (dsum, dout) = use_diamond(nd)
+  io.println("diamond:" ++ to_string(dsum) ++ "|" ++ dout ++ "|" ++ to_string(diamond_sum(nd)))
+
+  let pt = PureTok { v = 5 }
+  io.println("eff-pure:" ++ to_string(poly_eff(pt)))
+
+  let tt = TickTok { delta = 3 }
+  let tick_res = {
+    with handle Tick {
+      tick(n) => n * 2 + 1
+    }
+    poly_eff(tt)
+  }
+  io.println("eff-tick:" ++ to_string(tick_res))
+
+  let boxed = Box { inner = it }
+  io.println("box-direct:" ++ to_string(derived_score(boxed)) ++ "|" ++ derived_desc(boxed))
+  io.println("box-poly:" ++ call_box_poly(boxed))
+
+  let nested = Box { inner = boxed }
+  io.println("box-nested:" ++ call_box_poly(nested))
+  io.println("box-nonground:" ++ wrap_box_poly(it))
+
+  let k1 = Key { id = 9, tag = "x" }
+  let k2 = Key { id = 9, tag = "x" }
+  let k3 = Key { id = 9, tag = "y" }
+  io.println("eq:" ++ to_string(same_key(k1, k2)) ++ "|" ++ to_string(same_key(k1, k3)))
+}

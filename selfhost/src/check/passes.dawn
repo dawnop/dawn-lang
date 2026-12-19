@@ -18,7 +18,7 @@ use check/types.{ty_adt, ty_fn, signature_scope_inert, ty_scope_refs, eff_scopes
   reduce_eff_via_bindings, reduce_ty_effs_via_bindings,
   EffectI, EffectCalls, CallPlan, ev_record_name, erased_ev_ty,
   Adts, AdtI, CtorI, FieldI,
-  TraitI, ImplI, Sig, MethodSig, adt_of, trait_of, no_eparam_names, ty_show, fn_return_show,
+  TraitI, ImplI, Sig, MethodSig, adt_of, trait_of, supertrait_closure, no_eparam_names, ty_show, fn_return_show,
   sig_render, subst, assoc_effect_advice,
   reduce_via_bindings, ty_named, builtin_type_at, builtin_type_name_reserved,
   hard_reserved_builtin_type_name, peel_opaque,
@@ -39,9 +39,9 @@ use std/set
 use front/effect_name
 
 use front/ast.{parameter_names, TScoped, TCaptured, TKindArg, no_scope_syntax,
-  TypeRef, TNamed, TQual, TAssoc, TTuple, TFn, Bound, TypeParamDecl, EffParamDecl, EffArg,
+  TypeRef, TNamed, TQual, TAssoc, TTuple, TFn, Bound, SuperBound, TypeParamDecl, EffParamDecl, EffArg,
   Module,
-  module_java_uses, module_fns, module_types, module_consts, module_traits,
+  module_java_uses, module_fns, module_types, module_consts, module_traits, TraitView,
   module_impls, module_uses, DType, TypeDeclR, CtorDecl, FieldDecl, DTrait, TraitMethod,
   Param, Expr, Decl, DImpl, ImplView, FnDecl, EBool, DFn, EVar, EApply, DConst, EInt, module_effects,
   DEffect, EffectDeclR, CallHook, AssocBind, ImportName, import_local,
@@ -1498,10 +1498,149 @@ fn resolve_ground_row(cx: Cx, atoms: List[String], nlo: Int, nhi: Int) -> (Cx, O
   if bad { (cx1, None) } else { (cx1, Some(row)) }
 }
 
+type TraitShell = {
+  decl: TraitView,
+  tid: Int,
+  tvar: Ty,
+  scope_params: capture.Params,
+  assoc_bounds: List[(String, capture.Capture)],
+  assoc_names: List[String],
+  eff_assoc_names: List[String],
+  eff_defaults: List[(String, Eff)],
+  injects: Bool
+}
+
+fn find_super_cycle(
+  traits: Map[Int, TraitI],
+  target: Int,
+  cur: Int,
+  path: List[Int],
+  seen: Set[Int]
+) -> Option[List[Int]] = {
+  if cur == target { return Some(path ++ [target]) }
+  if set.has(seen, cur) { return None }
+  let tr = match map.get(traits, cur) {
+    Some(t) -> t
+    None -> return None
+  }
+  let seen1 = set.insert(seen, cur)
+  for sup in tr.supers {
+    match find_super_cycle(traits, target, sup.id, path ++ [cur], seen1) {
+      Some(cycle) -> return Some(cycle)
+      None -> ()
+    }
+  }
+  None
+}
+
+fn resolve_trait_supers(cx: Cx, shells: List[TraitShell]) -> (Cx, Map[Int, List[(Int, Int, Int)]]) = {
+  var cx1 = cx
+  var spans_by_trait: Map[Int, List[(Int, Int, Int)]] = map.empty()
+  for sh in shells {
+    let d = sh.decl
+    if len(d.supers) == 0 { continue }
+    cx1 = enter_decl_owner(cx1, [Named(TraitDecl, d.name)], d.nlo, d.nhi)
+    let saved_capture = cx1.current_capture_params
+    let saved_types = cx1.current_tparams
+    let tv_scope = map.insert(map.empty(), d.tp, sh.tvar)
+    cx1 = Cx { ..cx1, current_tparams = tv_scope, current_capture_params = sh.scope_params }
+    var supers: List[capture.TraitApplication] = []
+    var sspans: List[(Int, Int, Int)] = []
+    for sb in d.supers {
+      if sb.subject != d.tp {
+        cx1 = cerr_h(cx1, "supertrait `" ++ sb.name ++ "[" ++ sb.subject ++ "]` must apply to `" ++
+            d.tp ++ "`", sb.slo, sb.shi,
+          "write `" ++ sb.name ++ "[" ++ d.tp ++ "]`")
+        continue
+      }
+      match map.get(cx1.traits_by_name, sb.name) {
+        None -> {
+          let hint = match suggest.hint(sb.name, map.keys(cx1.traits_by_name)) {
+            Some(h) -> h
+            None -> "declare `trait " ++ sb.name ++ "[T] { ... }` or import it first"
+          }
+          cx1 = cerr_h(cx1, "unknown supertrait: ${sb.name}", sb.nlo, sb.nhi, hint)
+        }
+        Some(stid) -> {
+          if list.any(supers, s => s.id == stid) {
+            cx1 = cerr(cx1, "duplicate supertrait `" ++ sb.name ++ "` on trait `" ++ d.name ++ "`",
+              sb.nlo, sb.nhi)
+            continue
+          }
+          let (checked, app) = resolve_trait_application(cx1, stid, sb.args, sb.nlo, sb.nhi)
+          cx1 = checked
+          let super_tr = trait_of(cx1.traits, stid)
+          match trait_contract.subject_upper(super_tr, app) {
+            Some(upper) -> if not data_capture.permits(cx1.adts, sh.scope_params, sh.tvar, upper) {
+              cx1 = cerr(cx1, "trait `" ++ d.name ++ "` subject exceeds supertrait `" ++
+                  super_tr.name ++ "` capture upper bound", sb.nlo, sb.nhi)
+            }
+            None -> ()
+          }
+          supers = supers ++ [app]
+          sspans = sspans ++ [(stid, sb.nlo, sb.nhi)]
+        }
+      }
+    }
+    let cur_tr = trait_of(cx1.traits, sh.tid)
+    cx1 = Cx {
+      ..cx1,
+      traits = map.insert(cx1.traits, sh.tid, TraitI { ..cur_tr, supers = supers }),
+      current_tparams = saved_types,
+      current_capture_params = saved_capture
+    }
+    spans_by_trait = map.insert(spans_by_trait, sh.tid, sspans)
+  }
+  # Detect cycles after every local trait has its supertraits attached, then
+  # drop cyclic edges so downstream passes always traverse a DAG.
+  for sh in shells {
+    let d = sh.decl
+    let cur_tr = trait_of(cx1.traits, sh.tid)
+    if len(cur_tr.supers) == 0 { continue }
+    let sspans = map.get(spans_by_trait, sh.tid).unwrap_or([])
+    var kept: List[capture.TraitApplication] = []
+    var stripped = false
+    for sup in cur_tr.supers {
+      var slo = d.nlo
+      var shi = d.nhi
+      for sp in sspans {
+        let (sid, a, b) = sp
+        if sid == sup.id {
+          slo = a
+          shi = b
+        }
+      }
+      match find_super_cycle(cx1.traits, sh.tid, sup.id, [sh.tid], set.empty()) {
+        Some(cycle) -> {
+          stripped = true
+          if sup.id == sh.tid {
+            cx1 = cerr_h(cx1, "trait `" ++ d.name ++ "` cannot be its own supertrait", slo, shi,
+              "remove `" ++ d.name ++ "` from its supertrait list")
+          } else {
+            let ts = cx1.traits
+            let names = map(cycle, id => trait_of(ts, id).name)
+            cx1 = cerr_h(cx1, "supertrait cycle: " ++ join(names, " -> "), slo, shi,
+              "break the cycle so supertraits form a DAG")
+          }
+        }
+        None -> { kept = kept ++ [sup] }
+      }
+    }
+    if stripped {
+      cx1 = Cx {
+        ..cx1,
+        traits = map.insert(cx1.traits, sh.tid, TraitI { ..cur_tr, supers = kept })
+      }
+    }
+  }
+  (cx1, spans_by_trait)
+}
+
 ## Pass 2.3: register trait headers and method signatures; methods enter the
 ## fn namespace (the Kotlin registerTraits).
 pub(pkg) fn pass_register_traits(cx: Cx, m: Module) -> Cx !io = {
   var cx1 = cx
+  var shells: List[TraitShell] = []
   for d in module_traits(m) {
     cx1 = enter_decl_owner(cx1, [Named(TraitDecl, d.name)], d.nlo, d.nhi)
     if alias_shadows(cx1, d.name) {
@@ -1603,6 +1742,7 @@ pub(pkg) fn pass_register_traits(cx: Cx, m: Module) -> Cx !io = {
     cx1 = Cx {
       ..cx1,
       traits = map.insert(cx1.traits, tid, TraitI { scope_params = scope_params, assoc_bounds = assoc_bounds,
+        supers = [],
         id = tid,
         name = d.name,
         tvar = tvar,
@@ -1616,21 +1756,48 @@ pub(pkg) fn pass_register_traits(cx: Cx, m: Module) -> Cx !io = {
         # a declared trait always injects: there is no surface syntax for
         # opting out (docs/prelude-namespace-design.md §4.2)
         injects = true
-      })
+      }),
+      traits_by_name = map.insert(cx1.traits_by_name, d.name, tid),
+      local_traits = cx1.local_traits ++ [d.name],
+      current_tparams = saved_types,
+      current_capture_params = saved_capture
     }
+    shells = shells ++ [TraitShell {
+      decl = d,
+      tid = tid,
+      tvar = tvar,
+      scope_params = scope_params,
+      assoc_bounds = assoc_bounds,
+      assoc_names = assoc_names,
+      eff_assoc_names = eff_assoc_names,
+      eff_defaults = eff_defaults,
+      injects = true
+    }]
+  }
+  let (cx_sup, _) = resolve_trait_supers(cx1, shells)
+  cx1 = cx_sup
+  for sh in shells {
+    let d = sh.decl
+    let tid = sh.tid
+    let tvar = sh.tvar
+    let scope_params = sh.scope_params
+    let injects = sh.injects
+    cx1 = enter_decl_owner(cx1, [Named(TraitDecl, d.name)], d.nlo, d.nhi)
+    let saved_capture = cx1.current_capture_params
+    let saved_types = cx1.current_tparams
     let tvid = match tvar {
       TyVar(_, id) -> id
       _ -> -1
     }
+    let self_app = trait_contract.application(trait_of(cx1.traits, tid))
+    let entailed = [self_app] ++ supertrait_closure(cx1.traits, self_app)
     cx1 = Cx {
       ..cx1,
-      current_tparam_bounds = map.insert(cx1.current_tparam_bounds, tvid, [trait_contract.application(trait_of(cx1.traits, tid))])
+      current_capture_params = scope_params,
+      current_tparam_bounds = map.insert(cx1.current_tparam_bounds, tvid, entailed)
     }
     cx1 = with_capture_premises(cx1)
     var methods: List[(String, MethodSig)] = []
-    # whether this trait's method names take a slot in the fn namespace; a
-    # declared trait is always injecting, so the guards below never fire today
-    let injects = trait_of(cx1.traits, tid).injects
     var tp: Map[String, Ty] = map.empty()
     tp = map.insert(tp, d.tp, tvar)
     let saved_tp = cx1.current_tparams
@@ -1670,7 +1837,7 @@ pub(pkg) fn pass_register_traits(cx: Cx, m: Module) -> Cx !io = {
         let identity_param_tys: List[Ty] = ptys
         let identity_ret: Ty = ret
         let identity_eff: Eff = eff
-        let identity_constraints: List[List[capture.TraitApplication]] = [[trait_contract.application(trait_of(cx1.traits, tid))]]
+        let identity_constraints: List[List[capture.TraitApplication]] = [entailed]
         Sig { scope_params = identity_scope_params,
           name = me.name,
           param_tys = identity_param_tys,
@@ -1710,24 +1877,11 @@ pub(pkg) fn pass_register_traits(cx: Cx, m: Module) -> Cx !io = {
       }
       methods = methods ++ [(me.name, MethodSig { sig = sig, has_default = has_default })]
     }
-    let info = TraitI { scope_params = scope_params, assoc_bounds = assoc_bounds,
-      id = tid,
-      name = d.name,
-      tvar = tvar,
-      audience = vis_audience(cx1, d.vis),
-      owner = cx1.owner_class,
-      src_path = cx1.src_path,
-      methods = methods,
-      assoc = assoc_names,
-      eff_assoc = eff_assoc_names,
-      eff_defaults = eff_defaults,
-      injects = injects
-    }
+    let cur_tr = trait_of(cx1.traits, tid)
+    let info = TraitI { ..cur_tr, methods = methods }
     cx1 = Cx {
       ..cx1,
       traits = map.insert(cx1.traits, tid, info),
-      traits_by_name = map.insert(cx1.traits_by_name, d.name, tid),
-      local_traits = cx1.local_traits ++ [d.name],
       current_tparams = saved_types, current_capture_params = saved_capture
     }
   }
@@ -1749,7 +1903,7 @@ test "trait registration puts methods in the fn namespace" {
     hi = 38,
     nlo = 17,
     nhi = 20
-  }], [], [], VisPrivate, 0, 40, 6, 9, no_scope_syntax())] }
+  }], [], [], VisPrivate, [], 0, 40, 6, 9, no_scope_syntax())] }
   var cx = seed_prelude(test_cx())
   cx = pass_register_traits(cx, m)
   assert len(cx.diags) == 0
@@ -1770,7 +1924,7 @@ test "trait registration puts methods in the fn namespace" {
     hi = 38,
     nlo = 17,
     nhi = 20
-  }], [], [], VisPrivate, 0, 40, 6, 9, no_scope_syntax())] }
+  }], [], [], VisPrivate, [], 0, 40, 6, 9, no_scope_syntax())] }
   let cx2 = pass_register_traits(cx, m2)
   assert len(cx2.diags) == 1
   assert str.contains(cx2.diags[0].msg, "already a method of trait `Eq2`")
@@ -1780,11 +1934,66 @@ test "every prelude trait name is refused as a redefinition" {
   # the guard used to name three of the five by hand, so `trait Show` and
   # `trait Iter` came out as "defined twice" on a file that declares them once
   for name in prelude_trait_names() {
-    let m = Module { decls = [DTrait(name, "T", 10, 11, [], [], [], VisPrivate, 0, 40, 6, 9, no_scope_syntax())] }
+    let m = Module { decls = [DTrait(name, "T", 10, 11, [], [], [], VisPrivate, [], 0, 40, 6, 9, no_scope_syntax())] }
     let cx = pass_register_traits(seed_prelude(test_cx()), m)
     assert len(cx.diags) == 1
     assert cx.diags[0].msg == "`" ++ name ++ "` is a prelude trait and cannot be redefined"
   }
+}
+
+test "supertrait registration supports forward refs, transitive closure, cycle rejection, and concise sig_render" {
+  let sb = (n: String, subj: String, lo: Int) =>
+    SuperBound { name = n, subject = subj, args = [], lo = lo, hi = lo + 4, nlo = lo, nhi = lo + 1, slo = lo + 2, shi = lo + 3 }
+  let mk_method = (mname: String, lo: Int) => TraitMethod {
+    name = mname,
+    params = [Param { name = "x", tref = TNamed("T", [], [], lo, lo + 1), default = None, default_src = None, lo = lo, hi = lo + 1 }],
+    ret = TNamed("Int", [], [], lo + 2, lo + 5),
+    effs = [],
+    body = no_body(),
+    lo = lo,
+    hi = lo + 6,
+    nlo = lo,
+    nhi = lo + 2
+  }
+  # Forward declaration + diamond: D -> B, C; B -> A; C -> A (D declared first)
+  let m = Module { decls = [
+    DTrait("D", "T", 1, 2, [mk_method("fd", 10)], [], [], VisPrivate, [sb("B", "T", 3), sb("C", "T", 6)], 0, 20, 0, 1, no_scope_syntax()),
+    DTrait("B", "T", 21, 22, [mk_method("fb", 30)], [], [], VisPrivate, [sb("A", "T", 23)], 20, 40, 20, 21, no_scope_syntax()),
+    DTrait("C", "T", 41, 42, [mk_method("fc", 50)], [], [], VisPrivate, [sb("A", "T", 43)], 40, 60, 40, 41, no_scope_syntax()),
+    DTrait("A", "T", 61, 62, [mk_method("fa", 70)], [], [], VisPrivate, [], 60, 80, 60, 61, no_scope_syntax())
+  ] }
+  let cx = pass_register_traits(seed_prelude(test_cx()), m)
+  assert len(cx.diags) == 0
+  let tid_d = map.get(cx.traits_by_name, "D").expect("D")
+  let tid_b = map.get(cx.traits_by_name, "B").expect("B")
+  let tid_c = map.get(cx.traits_by_name, "C").expect("C")
+  let tid_a = map.get(cx.traits_by_name, "A").expect("A")
+  let closure = supertrait_closure(cx.traits, capture.closed_trait(tid_d))
+  assert map(closure, c => c.id) == [tid_b, tid_a, tid_c]
+  # Trait method signature carries expanded constraints, while sig_render elides entailed ancestors.
+  let sd = map.get(cx.fns, "fd").expect("fd")
+  assert len(sd.constraints) == 1 && len(sd.constraints[0]) == 4
+  assert sig_render(cx.adts, cx.traits, sd) == "fn fd[T: D + ^{}](x: T) -> Int"
+
+  # Direct self-cycle is rejected and stripped.
+  let m_self = Module { decls = [
+    DTrait("Loop", "T", 1, 2, [mk_method("fl", 10)], [], [], VisPrivate, [sb("Loop", "T", 5)], 0, 20, 0, 4, no_scope_syntax())
+  ] }
+  let cx_self = pass_register_traits(seed_prelude(test_cx()), m_self)
+  assert len(cx_self.diags) == 1
+  assert str.contains(cx_self.diags[0].msg, "cannot be its own supertrait")
+  let tid_loop = map.get(cx_self.traits_by_name, "Loop").expect("Loop")
+  assert len(trait_of(cx_self.traits, tid_loop).supers) == 0
+
+  # Indirect 3-node cycle is rejected and closure terminates safely.
+  let m_cyc = Module { decls = [
+    DTrait("X", "T", 1, 2, [], [], [], VisPrivate, [sb("Y", "T", 3)], 0, 20, 0, 1, no_scope_syntax()),
+    DTrait("Y", "T", 21, 22, [], [], [], VisPrivate, [sb("Z", "T", 23)], 20, 40, 20, 21, no_scope_syntax()),
+    DTrait("Z", "T", 41, 42, [], [], [], VisPrivate, [sb("X", "T", 43)], 40, 60, 40, 41, no_scope_syntax())
+  ] }
+  let cx_cyc = pass_register_traits(seed_prelude(test_cx()), m_cyc)
+  assert len(cx_cyc.diags) >= 1
+  assert str.contains(cx_cyc.diags[0].msg, "supertrait cycle:")
 }
 
 ## The subject-shape restriction (trait-v2-design §3.2, Haskell 98's instance
@@ -2714,7 +2923,7 @@ test "impl registration enforces coherence and signature matching" {
     nhi = 3
   }], [], [], lo, lo + 20, no_scope_syntax(), [])
   let m = Module { decls = [
-    DTrait("Eq4", "T", 10, 11, [tm], [], [], VisPrivate, 0, 40, 6, 9, no_scope_syntax()),
+    DTrait("Eq4", "T", 10, 11, [tm], [], [], VisPrivate, [], 0, 40, 6, 9, no_scope_syntax()),
     good_impl(50),
     good_impl(80)
   ] }
@@ -2728,7 +2937,7 @@ test "impl registration enforces coherence and signature matching" {
   assert len(cx.local_impls) == 1
   # a missing method reports with the expected render
   let m2 = Module { decls = [
-    DTrait("Eq5", "T", 10, 11, [TraitMethod { ..tm, name = "eq5" }], [], [], VisPrivate, 0, 40, 6, 9, no_scope_syntax()),
+    DTrait("Eq5", "T", 10, 11, [TraitMethod { ..tm, name = "eq5" }], [], [], VisPrivate, [], 0, 40, 6, 9, no_scope_syntax()),
     DImpl([], "Eq5", 50, 53, TNamed("Int", [], [], 54, 57), no_fn_decls(), [], [], 50, 70, no_scope_syntax(), [])
   ] }
   var cx2 = seed_prelude(test_cx())
@@ -2785,7 +2994,22 @@ pub(pkg) fn resolve_bounds(cx: Cx, tparams: List[TypeParamDecl]) -> (Cx, List[Li
         }
       }
     }
-    out = out ++ [ids]
+    var expanded: List[capture.TraitApplication] = []
+    for app in ids {
+      for cur in [app] ++ supertrait_closure(cx1.traits, app) {
+        var found = false
+        for x in expanded {
+          if x.id == cur.id {
+            found = true
+            if not capture.trait_equal(x, cur) {
+              cx1 = cerr(cx1, "conflicting Capture arguments for the same trait bound", tp.lo, tp.hi)
+            }
+          }
+        }
+        if not found { expanded = expanded ++ [cur] }
+      }
+    }
+    out = out ++ [expanded]
   }
   (cx1, out)
 }
@@ -3904,6 +4128,7 @@ fn surface_trait(
   root: Audience,
   name: String,
   methods: List[TraitMethod],
+  supers: List[SuperBound],
   nlo: Int,
   nhi: Int
 ) -> Cx = {
@@ -3913,6 +4138,20 @@ fn surface_trait(
   }
   let tr = trait_of(cx.traits, id)
   var cx1 = cx
+  var super_leaks = no_leaks()
+  for sup in tr.supers {
+    let str_tr = trait_of(cx1.traits, sup.id)
+    let a = trait_audience(str_tr)
+    if not audience_covers(a, root) {
+      var sspan = plain_span(nlo, nhi)
+      for sb in supers {
+        if sb.name == str_tr.name { sspan = plain_span(sb.nlo, sb.nhi) }
+      }
+      super_leaks = super_leaks ++ [leak_at("trait", str_tr.name, a,
+        "trait `" ++ name ++ "` supertrait", sspan)]
+    }
+  }
+  cx1 = surface_report(cx1, root_word(root) ++ " trait `" ++ name ++ "`", super_leaks)
   for entry in tr.methods {
     let (mname, ms) = entry
     if sig_poisoned(ms.sig) { continue }
@@ -3926,8 +4165,9 @@ fn surface_trait(
         mret = Some(pm.ret)
       }
     }
+    let method_sig = Sig { ..ms.sig, constraints = [] }
     cx1 = surface_report(cx1, root_word(root) ++ " trait `" ++ name ++ "` method `" ++ mname ++ "`",
-      surface_sig_leaks(cx1, root, ms.sig, no_tparam_decls(), mparams, mret,
+      surface_sig_leaks(cx1, root, method_sig, no_tparam_decls(), mparams, mret,
         "trait `" ++ name ++ "` method `" ++ mname ++ "`", fb))
   }
   cx1
@@ -4025,8 +4265,8 @@ pub(pkg) fn pass_export_surface(cx: Cx, m: Module) -> Cx = {
         Some(r) -> { cx1 = surface_effect(cx1, r, e) }
         None -> ()
       }
-      DTrait(name, _, _, _, methods, _, _, vis, _, _, nlo, nhi, _) -> match vis_root(cx1, root, vis) {
-        Some(r) -> { cx1 = surface_trait(cx1, r, name, methods, nlo, nhi) }
+      DTrait(name, _, _, _, methods, _, _, vis, supers, _, _, nlo, nhi, _) -> match vis_root(cx1, root, vis) {
+        Some(r) -> { cx1 = surface_trait(cx1, r, name, methods, supers, nlo, nhi) }
         None -> ()
       }
       # an impl has no `pub` to read: observability is decided from its head.

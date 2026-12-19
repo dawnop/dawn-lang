@@ -427,8 +427,9 @@ fn walk_decl(w: Walk, d: Decl) -> Walk =
       walk_opt_tref(o, t.alias_target)
     }
     DConst(_, _, ann, init, _, _, _, _) -> walk_expr(walk_tref(w, ann), set.empty(), init)
-    DTrait(_, _, _, _, methods, _, eff_assoc, _, _, _, _, _, _) -> {
+    DTrait(_, _, _, _, methods, _, eff_assoc, _, supers, _, _, _, _, _) -> {
       var o = w
+      for sb in supers { o = note_spelled(o, sb.name) }
       for m in methods {
         o = note_all(walk_tref(walk_params(o, set.empty(), m.params), m.ret), m.effs)
         match m.body {

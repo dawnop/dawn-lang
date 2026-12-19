@@ -51,6 +51,7 @@ pub fn applied(tr: TraitI, app: TraitApplication) -> TraitI = {
   TraitI { ..tr,
     assoc_bounds = map(tr.assoc_bounds, b => { let (name, upper) = b
       (name, capture.subst(upper, map.empty(), cm)) }),
+    supers = map(tr.supers, s => capture.trait_subst(s, map.empty(), cm)),
     methods = map(tr.methods, entry => { let (name, method) = entry
       (name, MethodSig { ..method, sig = scope_infer.contract(method.sig, map.empty(), cm) }) }) }
 }

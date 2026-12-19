@@ -4615,7 +4615,7 @@ fn decl_symbol(analysed: Option[QCx], d: DocText, dc: Decl) -> Option[Json] !io 
     DFn(f) -> Some((f.name, true, f.lo, f.hi, f.nlo, f.nhi))
     DType(t) -> Some((t.name, false, t.lo, t.hi, t.nlo, t.nhi))
     DConst(name, _, _, _, lo, hi, nlo, nhi) -> Some((name, false, lo, hi, nlo, nhi))
-    DTrait(name, _, _, _, _, _, _, _, lo, hi, nlo, nhi, _) -> Some((name, false, lo, hi, nlo, nhi))
+    DTrait(name, _, _, _, _, _, _, _, _, lo, hi, nlo, nhi, _) -> Some((name, false, lo, hi, nlo, nhi))
     DEffect(e) -> Some((e.name, false, e.lo, e.hi, e.nlo, e.nhi))
     DImpl(_, trait_name, tlo, thi, _, _, _, _, lo, hi, _, _) -> Some((trait_name, false, lo, hi, tlo, thi))
     DUseJava(fqcn, lo, hi, nlo, nhi) -> {
@@ -8857,5 +8857,50 @@ test "companion LSP reports orphan and multi-segment companion diagnostics" {
         let st2 = LspState { ..base, docs = map.insert(base.docs, multi_uri, m_doc) }
         let m_ds = diagnostics_for_uri(st2, multi_uri)
         assert len(m_ds) > 0 && str.contains(ostr(m_ds[0], "message"), "is not a valid companion test file name segment")
+      })))
+}
+
+test "supertrait LSP hover, go-to-definition, and entailed dot completion" {
+  let root = memfs.BASE ++ "/supertrait_lsp"
+  let main_path = root ++ "/src/main.dawn"
+  let uri = path_to_uri(main_path)
+  let text = join([
+    "trait Base[T] {",
+    "  fn base_v(x: T) -> Int",
+    "}",
+    "trait Child[T]: Base[T] {",
+    "  fn child_v(x: T) -> Int = base_v(x) + 1",
+    "}",
+    "fn use_child[T: Child](x: T) -> Int = x.base_v()",
+    ""
+  ], "\n")
+  var files = fsmem.mem_std(memfs.BASE)
+  files = memfs.put(files, root ++ "/dawn.toml", "schema = 1\nname = \"supertrait_lsp\"\n")
+  files = memfs.put(files, main_path, text)
+  let _ = memfs.with_fs(files, () => io.with_proc_real(() =>
+      envmem.with_env_table(memfs.BASE, [], () => {
+        let std = match load_std(fsmem.mem_std_dir(memfs.BASE)) {
+          Ok(s) -> s
+          Err(e) -> panic(std_load_error_text(e))
+        }
+        let base = def_probe_state(std)
+        let doc = standalone_doc(base, uri, Some(main_path), Some(main_path), text, 1, None)
+        let st = LspState { ..base, docs = map.insert(base.docs, uri, doc) }
+        let ds = diagnostics_for_uri(st, uri)
+        assert len(ds) == 0
+
+        # Hover on `Child` shows the supertrait clause.
+        let p_sub = def_probe_at(st, doc, text, "trait Child[T]: Base[T]", 6)
+        assert str.contains(p_sub.hover, "trait Child[T]: Base[T]")
+
+        # Hover and definition on `Base` inside `trait Child[T]: Base[T]` resolve to `trait Base[T]`.
+        let p_sup = def_probe_at(st, doc, text, "trait Child[T]: Base[T]", 16)
+        assert str.contains(p_sup.hover, "trait Base[T]")
+        assert p_sup.def != None
+
+        # Hover on `use_child` shows concise `[T: Child + ^{}]` without redundant `+ Base`.
+        let p_fn = def_probe_at(st, doc, text, "fn use_child[T: Child]", 3)
+        assert str.contains(p_fn.hover, "fn use_child[T: Child")
+        assert not str.contains(p_fn.hover, "Base")
       })))
 }

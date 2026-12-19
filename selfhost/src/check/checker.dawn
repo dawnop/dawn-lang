@@ -20,7 +20,7 @@ use check/types.{ty_adt, ty_list, ty_map, ty_array, ty_opaque, ty_tuple, ty_fn, 
   ev_label_name, ev_assoc_name, ev_var_name,
   EV_PACK_ID, ev_pack_ty, ty_loc,
   AdtI, CtorI, FieldI, EffectI, TraitI, ImplI, Sym, Sig,
-  ty_show, ctor_render, fn_return_show, eff_ctl_labels, is_mem_effect, eff_names_mem, adt_of, trait_of, sig_render, subst, subst_eff, eff_show,
+  ty_show, ctor_render, fn_return_show, eff_ctl_labels, is_mem_effect, eff_names_mem, adt_of, trait_of, supertrait_closure, sig_render, subst, subst_eff, eff_show,
   assoc_effect_advice,
   no_eparam_names, fn_max_params,
   ty_mentions_var, ty_map_children, ty_any_child,
@@ -17257,6 +17257,65 @@ pub(pkg) fn check_module(cx: Cx, m: Module, env: Map[String, ModExports], tests:
 ## representations of the main module, isolates its own `use` table completely,
 ## refuses forbidden declarations (`pub`, `pub(pkg)`, `impl`, `trait`, `effect`,
 ## `test decl`), and never writes back to the main module's exports or impls.
+## Verify that every local impl of a trait with supertraits also satisfies
+## every transitive supertrait on the same subject under the impl's own
+## parameters, bounds, and Capture contract. Runs after all local impls
+## (including derives) have entered `cx.impl_table` so declaration order
+## within a module does not matter.
+fn check_impl_supertraits(cx: Cx, m: Module) -> Cx = {
+  var cx1 = cx
+  let impl_decls = module_impls(m)
+  for imp in cx1.local_impls {
+    let tr = trait_of(cx1.traits, imp.trait_id)
+    if len(tr.supers) == 0 { continue }
+    let app = TraitApplication { id = imp.trait_id, args = imp.trait_args }
+    let supers = supertrait_closure(cx1.traits, app)
+    if len(supers) == 0 { continue }
+    var tlo = imp.lo
+    var thi = imp.hi
+    for d in impl_decls {
+      if d.lo == imp.lo && d.hi == imp.hi {
+        tlo = d.tlo
+        thi = d.thi
+      }
+    }
+    let dummy_sig = {
+      let identity_scope_params: capture.Params = imp.scope_params
+      let identity_param_tys: List[Ty] = []
+      let identity_ret: Ty = TyUnit
+      let identity_eff: Eff = EPure
+      let identity_constraints: List[List[capture.TraitApplication]] = imp.constraints
+      Sig { scope_params = identity_scope_params,
+        name = tr.name,
+        param_tys = identity_param_tys,
+        param_names = [],
+        param_defaults = [],
+        caller_params = [],
+        ret = identity_ret,
+        eff = identity_eff,
+        is_builtin = false,
+        tparams = imp.tparams,
+        constraints = identity_constraints,
+        eparams = [],
+        owner = imp.owner,
+        trait_id = None,
+        op_of = None,
+        inferring = false,
+        calls = None,
+        scope_inert = signature_scope_inert(identity_scope_params, identity_constraints, identity_param_tys, identity_ret, identity_eff) }
+    }
+    let env0 = enter_fn(cx1, dummy_sig, tlo, thi)
+    let requirer = "impl `" ++ tr.name ++ "[" ++ ty_show(cx1.adts, imp.subject) ++ "]`"
+    var env = env0
+    for sup in supers {
+      let (env_next, _) = resolve_application(env, sup, imp.subject, tlo, thi, requirer)
+      env = env_next
+    }
+    cx1 = Cx { ..cx1, diags = env.diags }
+  }
+  cx1
+}
+
 pub(pkg) fn check_companion_module(base_cx: Cx, m: Module, env: Map[String, ModExports]) -> (Cx, TModule) !io = {
   let prep = companion.prepare_companion(base_cx, m, env)
   var cx1 = Cx { ..prep.cx, record_ty_spans = false }
@@ -17269,7 +17328,8 @@ pub(pkg) fn check_companion_module(base_cx: Cx, m: Module, env: Map[String, ModE
   cx1 = Cx { ..cx1, adts = data_capture.settle_owned(cx1.adts, cx1.owner_class), summaries_pending = false }
   cx1 = discharge_capture_obligations(cx1)
   let (cxb, impl_sigs) = pass_register_impls(cx1, cm, shells)
-  let (cxc, sigs) = pass_fn_signatures(cxb, cm)
+  let cxb2 = check_impl_supertraits(cxb, cm)
+  let (cxc, sigs) = pass_fn_signatures(cxb2, cm)
   let (cxd, const_tys) = pass_const_decls(cxc, cm)
   cx1 = leave_decl_owner(cxd)
   let (cx0, tm0) = check_module_bodies(ModuleHeaders {
@@ -17353,7 +17413,7 @@ pub(pkg) fn check_module_headers(cx: Cx, m: Module, env: Map[String, ModExports]
   cx1 = discharge_capture_obligations(cx1)
   cx1 = pass_register_traits(cx1, m)
   let (cxb, impl_sigs) = pass_register_impls(cx1, m, shells)
-  cx1 = cxb
+  cx1 = check_impl_supertraits(cxb, m)
   let (cxc, sigs) = pass_fn_signatures(cx1, m)
   cx1 = cxc
   let (cxd, const_tys) = pass_const_decls(cx1, m)

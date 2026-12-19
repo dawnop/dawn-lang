@@ -2554,3 +2554,34 @@ test "comptime assert parses at top level and in blocks and refuses invalid form
   assert len(dnp) >= 1
   assert str.contains(dnp[0].msg, "expected `(` after `comptime assert`")
 }
+
+test "supertrait clauses parse with single, multiple, capture args, and marker bodies" {
+  let out1 = rendered("trait Sub[T]: Super[T] {\n  fn run(x: T) -> Int\n}")
+  assert str.contains(out1, "Super Super[T]")
+
+  let out2 = rendered("trait Sub[T]: Super1[T] + Super2[T] {\n  fn run(x: T) -> Int\n}")
+  assert str.contains(out2, "Super Super1[T]")
+  assert str.contains(out2, "Super Super2[T]")
+
+  let out3 = rendered("trait Sub[T: ^{c}, ^c]: Super[T, c] {\n  fn run(x: T) -> Int\n}")
+  assert str.contains(out3, "Super Super[T, c]")
+
+  # Empty marker/grouping trait is allowed when supertraits are declared.
+  let (_, dm) = parse_module("trait Both[T]: Eq[T] + Ord[T] {}")
+  assert dm == []
+
+  # Empty trait without supertraits is still rejected.
+  let (_, de) = parse_module("trait Empty[T] {}")
+  assert len(de) == 1
+  assert str.contains(de[0].msg, "a trait must declare at least one method")
+
+  # Writing supertrait inside brackets guides the author to place it after `]`.
+  let (_, db) = parse_module("trait Sub[T: Super] { fn run(x: T) -> Int }")
+  assert len(db) >= 1
+  assert str.contains(db[0].hint, "trait Sub[T]: Super[T]")
+
+  # Omitting `[T]` after a supertrait name is rejected clearly.
+  let (_, dn) = parse_module("trait Sub[T]: Super { fn run(x: T) -> Int }")
+  assert len(dn) > 0
+  assert str.contains(dn[0].msg, "`[`")
+}
