@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 
-from cold import ROOT, HERE, OWNER, apply, edit, install_probe, java_bin, owned, run, run_in_slots
+from cold import ROOT, HERE, OWNER, apply, detect_heavy_jobs, edit, install_probe, java_bin, owned, run, run_in_slots
 
 
 def owning_assertion(output):
@@ -165,42 +165,59 @@ def main():
             driver.write_text(driver.read_text() + "\n" + ref_loop)
             return slot_root, fixture
 
-        leg_tasks = []
-        for idx, (name, path, source) in enumerate(subjects):
-            leg_tasks.append(("semantic", idx, name, path, source))
-            leg_tasks.append(("counts", idx, name, path, source))
+        # Run the single-JVM semantic build+snapshot legs first across the full
+        # worker pool, then reuse the initialized slot trees for the multi-JVM
+        # `dawn test module_memo.dawn` legs under the bounded heavy-job cap
+        # (2 on 4-vCPU runners) with C2 enabled so 4-vCPU runners never crowd
+        # 8 concurrent JVMs into the 300s per-leg timeout.
+        subject_items = [(idx, name, path, source) for idx, (name, path, source) in enumerate(subjects)]
 
-        def run_leg(ctx, item):
+        def run_semantic(ctx, item):
             slot_root, fixture = ctx
-            kind, idx, name, path, source = item
+            idx, _name, path, source = item
             leg_started = time.monotonic()
             jar_path = slot_root / "subject.jar"
             try:
                 (slot_root / path).write_text(source)
-                if kind == "semantic":
-                    status, output = run("build", fixture, "-o", jar_path)
-                    if status:
-                        return kind, idx, "build_failed", status, output, time.monotonic() - leg_started
-                    result = subprocess.run(
-                        [java_bin(), "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1",
-                         "-Xss64m", "-Xmx2g", "-XX:+UseSerialGC",
-                         "-cp", str(oracle) + os.pathsep + str(jar_path),
-                         "contract.SemanticSnapshot"],
-                        cwd=ROOT, text=True,
-                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
-                    return kind, idx, "ok", result.returncode, result.stdout, time.monotonic() - leg_started
-                counts = slot_root / "selfhost/src/contract/module_memo.dawn"
-                status, output = run("test", counts)
-                return kind, idx, "ok", status, output, time.monotonic() - leg_started
+                status, output = run("build", fixture, "-o", jar_path)
+                if status:
+                    return idx, "build_failed", status, output, time.monotonic() - leg_started
+                result = subprocess.run(
+                    [java_bin(), "-XX:-UsePerfData", "-XX:TieredStopAtLevel=1",
+                     "-Xss64m", "-Xmx2g", "-XX:+UseSerialGC",
+                     "-cp", str(oracle) + os.pathsep + str(jar_path),
+                     "contract.SemanticSnapshot"],
+                    cwd=ROOT, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+                return idx, "ok", result.returncode, result.stdout, time.monotonic() - leg_started
             finally:
                 (slot_root / path).write_text(originals[path])
                 if jar_path.exists():
                     jar_path.unlink()
 
-        leg_results = run_in_slots(base, leg_tasks, run_leg, slot_init=init_slot)
+        def run_counts(slot_root, item):
+            idx, _name, path, source = item
+            leg_started = time.monotonic()
+            try:
+                (slot_root / path).write_text(source)
+                counts = slot_root / "selfhost/src/contract/module_memo.dawn"
+                status, output = run("test", counts, tiered_c1=False)
+                return idx, "ok", status, output, time.monotonic() - leg_started
+            finally:
+                (slot_root / path).write_text(originals[path])
+
         by_idx = {}
-        for kind, idx, phase, rc, out, dt in leg_results:
-            by_idx.setdefault(idx, {})[kind] = (phase, rc, out, dt)
+        for idx, phase, rc, out, dt in run_in_slots(base, subject_items, run_semantic, slot_init=init_slot):
+            by_idx.setdefault(idx, {})["semantic"] = (phase, rc, out, dt)
+
+        for idx, (name, _path, _source) in enumerate(subjects):
+            sem_phase, _sem_rc, sem_out, _sem_dt = by_idx[idx]["semantic"]
+            if sem_phase == "build_failed":
+                raise RuntimeError(f"{name} did not compile\n{sem_out}")
+
+        count_jobs = detect_heavy_jobs(len(subject_items))
+        for idx, phase, rc, out, dt in run_in_slots(base, subject_items, run_counts, jobs=count_jobs):
+            by_idx.setdefault(idx, {})["counts"] = (phase, rc, out, dt)
 
         for idx, (name, _path, _source) in enumerate(subjects):
             sem_phase, sem_rc, sem_out, sem_dt = by_idx[idx]["semantic"]
