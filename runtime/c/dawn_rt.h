@@ -1012,6 +1012,18 @@ dawn_adt *dawn_gpu_module_global_host(int64_t module, dawn_str *name); /* Result
 dawn_adt *dawn_gpu_free_host(int64_t devptr);
 dawn_adt *dawn_gpu_sync_host(void);
 dawn_unit dawn_gpu_close_host(void); /* releases the context and the library; idempotent */
+dawn_adt *dawn_gpu_device_name_host(void);     /* Result[String, _] */
+dawn_adt *dawn_gpu_device_attrs_host(void);    /* Result[Array[Int], _] */
+dawn_adt *dawn_gpu_kernel_attrs_host(const dawn_bytes *cubin, dawn_str *kernel); /* Result[Array[Int], _] */
+dawn_adt *dawn_gpu_event_create_host(void);    /* Result[Int, _] */
+dawn_adt *dawn_gpu_event_record_host(int64_t ev);
+dawn_adt *dawn_gpu_event_sync_host(int64_t ev);
+dawn_adt *dawn_gpu_event_elapsed_ms_host(int64_t start, int64_t stop); /* Result[Float, _] */
+dawn_adt *dawn_gpu_event_destroy_host(int64_t ev);
+dawn_unit dawn_gpu_track_buf_host(int64_t handle, int64_t devptr, int64_t nbytes);
+dawn_unit dawn_gpu_untrack_buf_host(int64_t handle);
+dawn_adt *dawn_gpu_memcpy_htod_offset_host(int64_t handle, int64_t dst_byte_offset, const dawn_bytes *data);
+dawn_adt *dawn_gpu_memcpy_dtoh_offset_host(int64_t handle, int64_t src_byte_offset, int64_t nbytes); /* Result[Bytes, _] */
 
 /* `f` returns an erased slot, so one cast serves whatever `T` is -- the same
  * reason the JVM hands these an `Fn0` whose `apply` returns `Object`.

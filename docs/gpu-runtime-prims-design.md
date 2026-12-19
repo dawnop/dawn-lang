@@ -29,7 +29,7 @@ pub type DeviceInfo = {
   total_mem_bytes: Int,
   max_smem_bytes: Int,
 }
-derive Show, Eq
+derive Show
 
 pub fn arch_name(info: DeviceInfo) -> String
 pub fn device_info() -> Result[DeviceInfo, ForeignError] !io
@@ -47,7 +47,7 @@ pub type KernelAttrs = {
   shared_size_bytes: Int,
   max_threads_per_block: Int,
 }
-derive Show, Eq
+derive Show
 
 pub fn kernel_attrs(cubin: Bytes, fn_name: String) -> Result[KernelAttrs, ForeignError] !io
 ```
