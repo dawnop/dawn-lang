@@ -1,0 +1,15 @@
+# LayerNorm factories only offer BF16, F16, and F32 input impls.
+# Unsupported F64 or integer inputs must fail in the type checker before any
+# recording or assembly runs.
+use std/dtype.{F64}
+use std/int/i32.{I32}
+use std/narrow.{F32}
+use kernels.{Generic, LayerNormShape, layernorm_record, residual_layernorm_record}
+
+pub fn no_i32_layernorm() -> Unit = {
+  let _p = layernorm_record("ln", I32, F32, Generic, LayerNormShape { rows = 4, dim = 128 })
+}
+
+pub fn no_f64_residual_layernorm() -> Unit = {
+  let _p = residual_layernorm_record("rln", F64, F32, Generic, LayerNormShape { rows = 4, dim = 128 })
+}

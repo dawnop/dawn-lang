@@ -1,0 +1,373 @@
+# Standalone FP8 (E4M3) Block-Scaled and OCP MXFP8 Tensor Core GEMM factory (GPU P0 N12).
+# Lives under scripts/tile-golden/families/fp8_gemm/ per L0-b so adding or
+# modifying FP8 GEMM kernels never invalidates shared_base_hash or other families.
+use std/list
+use std/fmt
+use std/io.{with_fs_real, write_bytes}
+use std/gpu.{Axis, Free}
+use std/dtype.{Dtype, dtype_name}
+use std/narrow.{F32, BF16, F16, F8E4M3FN, F8E8M0FNU, f32}
+use tileir/dev.{Dev, Param, Tile, Idx, wire_entry, block_id, mma, full, transpose,
+  to, mul, fma, f_const, idx_const, mma_scaled, ByArch, EntryHints, ViewHints,
+  view_hints, for_arch, PadZero, load_at, store_cell, d_range, idx_div }
+use tileir/prog.{TileProg, trace5, cells, In, Out}
+use tileir/render.{render}
+use tileir/bytecode.{encode, bytecode_version}
+
+pub type Arch = Generic | Sm86 | Sm90 | Sm100 | Sm120
+
+fn arch_from_name(name: String) -> Arch = match name {
+  "sm_86" -> Sm86
+  "sm_90" -> Sm90
+  "sm_100" -> Sm100
+  "sm_120" -> Sm120
+  _ -> Generic
+}
+
+fn arch_name(arch: Arch) -> String = match arch {
+  Generic -> "default"
+  Sm86 -> "sm_86"
+  Sm90 -> "sm_90"
+  Sm100 -> "sm_100"
+  Sm120 -> "sm_120"
+}
+
+fn recording_policy(arch: Arch, row_tile: Int, hints: ByArch[EntryHints], at: Loc = caller()) -> Unit = {
+  let wire = wire_entry(hints)
+  let empty: List[(String, Int)] = []
+  let fallback = list.fold(wire, empty, (found, pair) => {
+    let (target, value) = pair
+    if target == "default" { value } else { found }
+  })
+  let selected = list.fold(wire, fallback, (found, pair) => {
+    let (target, value) = pair
+    if target == arch_name(arch) { value } else { found }
+  })
+  let cga = list.fold(selected, 1, (found, pair) => {
+    let (key, value) = pair
+    if key == "num_cta_in_cga" { value } else { found }
+  })
+  if row_tile <= 0 { panic("recording policy: row_tile must be positive, got ${row_tile}", at = at) }
+  if cga == 2 && row_tile < 128 {
+    panic("recording policy: cga=2 requires row_tile >= 128, got ${row_tile}", at = at)
+  }
+  if arch == Sm90 && row_tile == 256 && cga != 2 {
+    panic("recording policy: sm_90 row_tile=256 requires cga=2", at = at)
+  }
+}
+
+fn fp8_is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn fp8_parse_int(s: String, what: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("fp8_gemm: invalid integer for ${what}: ${s}")
+}
+
+pub type Fp8BlockGemmShape = { m: Int, n: Int, k: Int }
+
+pub type Fp8BlockGemmPlan = { tm: Int, tn: Int, tk: Int, hints: ByArch[EntryHints] }
+
+fn fp8_blk_default_plan(_arch: Arch) -> Fp8BlockGemmPlan =
+  Fp8BlockGemmPlan { tm = 128, tn = 64, tk = 128, hints = [] }
+
+fn fp8_mxfp8_default_plan(_arch: Arch) -> Fp8BlockGemmPlan =
+  Fp8BlockGemmPlan { tm = 128, tn = 128, tk = 128, hints = [] }
+
+fn fp8_blk_domain(arch: Arch, selected: Fp8BlockGemmPlan, s: Fp8BlockGemmShape, at: Loc) -> Unit = {
+  recording_policy(arch, selected.tm, selected.hints, at = at)
+  if s.m <= 0 || s.n <= 0 || s.k <= 0 {
+    panic("fp8_blk_gemm: shape dimensions m, n, k must be positive", at = at)
+  } else { () }
+  if not fp8_is_pow2(selected.tm) || selected.tm < 64 || selected.tm > 256 {
+    panic("fp8_blk_gemm: tm must be a power of two in [64, 256]", at = at)
+  } else { () }
+  if selected.tn != 64 && selected.tn != 128 {
+    panic("fp8_blk_gemm: tn must be 64 or 128 (dividing BN_SCALE = 128)", at = at)
+  } else { () }
+  if selected.tk != 128 {
+    panic("fp8_blk_gemm: tk must be 128 (matching DeepSeek-V3 1x128 / 128x128 scale block)", at = at)
+  } else { () }
+}
+
+fn fp8_mxfp8_domain(arch: Arch, selected: Fp8BlockGemmPlan, s: Fp8BlockGemmShape, at: Loc) -> Unit = {
+  recording_policy(arch, selected.tm, selected.hints, at = at)
+  if s.m <= 0 || s.n <= 0 || s.k <= 0 {
+    panic("fp8_mxfp8_gemm: shape dimensions m, n, k must be positive", at = at)
+  } else { () }
+  if not fp8_is_pow2(selected.tm) || selected.tm < 32 || selected.tm > 256 {
+    panic("fp8_mxfp8_gemm: tm must be a power of two in [32, 256]", at = at)
+  } else { () }
+  if not fp8_is_pow2(selected.tn) || selected.tn < 32 || selected.tn > 256 {
+    panic("fp8_mxfp8_gemm: tn must be a power of two in [32, 256]", at = at)
+  } else { () }
+  if selected.tk < 32 || selected.tk % 32 != 0 || not fp8_is_pow2(selected.tk) {
+    panic("fp8_mxfp8_gemm: tk must be a power of two >= 32 (MXFP8 V = 32)", at = at)
+  } else { () }
+}
+
+# Single-anchor helpers targeted by scripts/tile-golden/mutants/fp8_gemm.py for N12.
+fn fp8_blk_scale_kb(kb: Idx) -> Idx !Dev = kb
+
+fn fp8_blk_sb_col() -> Idx !Dev = idx_div(block_id(1), idx_const(2))
+
+fn fp8_blk_load_sa(sa: Param[F32], kb: Idx) -> Tile[F32] !Dev =
+  load_at(sa, [fp8_blk_scale_kb(kb)])
+
+fn fp8_blk_load_sb(sb: Param[F32], kb: Idx, tn: Int) -> Tile[F32] !Dev =
+  if tn == 128 { load_at(sb, [fp8_blk_scale_kb(kb)]) } else { load_at(sb, [fp8_blk_scale_kb(kb), fp8_blk_sb_col()]) }
+
+fn fp8_blk_mma_sq(ta: Tile[F8E4M3FN], tb: Tile[F8E4M3FN], init: Tile[F32]) -> Tile[F32] !Dev =
+  mma(ta, tb, init)
+
+fn fp8_blk_mma(ta: Tile[F8E4M3FN], tb: Tile[F8E4M3FN], init: Tile[F32], tm: Int, tn: Int) -> Tile[F32] !Dev =
+  if tm == tn { fp8_blk_mma_sq(ta, tb, init) } else { mma(ta, tb, init) }
+
+fn fp8_blk_step(ta: Tile[F8E4M3FN], tb: Tile[F8E4M3FN], scale: Tile[F32],
+  acc: Tile[F32], zero_tile: Tile[F32], tm: Int, tn: Int) -> Tile[F32] !Dev = {
+  let tile_acc = fp8_blk_mma(ta, tb, zero_tile, tm, tn)
+  fma(tile_acc, scale, acc)
+}
+
+fn fp8_blk_body[O](out_dt: Dtype[O], s: Fp8BlockGemmShape, sel: Fp8BlockGemmPlan,
+  a: Param[F8E4M3FN], b: Param[F8E4M3FN], sa: Param[F32], sb: Param[F32], out: Param[O]) -> Unit !Dev = {
+  let k_blocks = (s.k + 127) / 128
+  let lat = if sel.tn == 128 { 2 } else { 3 }
+  let vh: ByArch[ViewHints] = if k_blocks >= 8 { [for_arch("sm_90", view_hints(latency = Some(lat)))] } else { [] }
+  let zero_tile = full([sel.tm, sel.tn], f32(0.0))
+  var acc: Tile[F32] = zero_tile
+  for kb in d_range(idx_const(0), idx_const(k_blocks)) {
+    let ta = load_at(a, [kb], hints = vh)
+    let tb = load_at(b, [kb], hints = vh)
+    let s_a = fp8_blk_load_sa(sa, kb)
+    let s_b = fp8_blk_load_sb(sb, kb, sel.tn)
+    let scale = mul(s_a, s_b)
+    acc = fp8_blk_step(ta, tb, scale, acc, zero_tile, sel.tm, sel.tn)
+  }
+  store_cell(out, acc.to(out_dt))
+}
+
+pub fn fp8_block_gemm_record[O](name: String, out: Dtype[O], arch: Arch, shape: Fp8BlockGemmShape,
+  plan: Option[Fp8BlockGemmPlan] = None, at: Loc = caller()) -> TileProg = {
+  let sel = match plan { Some(p) -> p
+    None -> fp8_blk_default_plan(arch) }
+  fp8_blk_domain(arch, sel, shape, at)
+  let k_blocks = (shape.k + 127) / 128
+  let n_blocks = (shape.n + 127) / 128
+  let sb_cells = if sel.tn == 128 {
+    cells([k_blocks, n_blocks], [1, 1], along = [Free, Axis(1)], pad = PadZero)
+  } else {
+    cells([k_blocks, n_blocks], [1, 1], along = [Free, Free], pad = PadZero)
+  }
+  let (p, _e) = trace5(name,
+    In(F8E4M3FN, cells([shape.m, shape.k], [sel.tm, 128], along = [Axis(0), Free], pad = PadZero)),
+    In(F8E4M3FN, cells([shape.k, shape.n], [128, sel.tn], along = [Free, Axis(1)], pad = PadZero)),
+    In(F32, cells([shape.m, k_blocks], [sel.tm, 1], along = [Axis(0), Free], pad = PadZero)),
+    In(F32, sb_cells),
+    Out(out, cells([shape.m, shape.n], [sel.tm, sel.tn])),
+    (a, b, sa, sb, o) => fp8_blk_body(out, shape, sel, a, b, sa, sb, o),
+    hints = sel.hints)
+  p
+}
+
+fn fp8_mxfp8_scale_kb(kb: Idx) -> Idx !Dev = kb
+
+fn fp8_mxfp8_mma_sq(ta: Tile[F8E4M3FN], tb: Tile[F8E4M3FN], acc: Tile[F32],
+  tsa: Tile[F8E8M0FNU], tsb: Tile[F8E8M0FNU]) -> Tile[F32] !Dev =
+  mma_scaled(ta, tb, acc, tsa, tsb)
+
+fn fp8_mxfp8_step(ta: Tile[F8E4M3FN], tb: Tile[F8E4M3FN], acc: Tile[F32],
+  tsa: Tile[F8E8M0FNU], tsb: Tile[F8E8M0FNU], tm: Int, tn: Int) -> Tile[F32] !Dev =
+  if tm == tn { fp8_mxfp8_mma_sq(ta, tb, acc, tsa, tsb) } else { mma_scaled(ta, tb, acc, tsa, tsb) }
+
+fn fp8_mxfp8_body[O](out_dt: Dtype[O], s: Fp8BlockGemmShape, sel: Fp8BlockGemmPlan,
+  a: Param[F8E4M3FN], b: Param[F8E4M3FN], sa: Param[F8E8M0FNU], sb: Param[F8E8M0FNU],
+  out: Param[O]) -> Unit !Dev = {
+  let k_tiles = (s.k + sel.tk - 1) / sel.tk
+  var acc: Tile[F32] = full([sel.tm, sel.tn], f32(0.0))
+  for kb in d_range(idx_const(0), idx_const(k_tiles)) {
+    let ta = load_at(a, [kb])
+    let tb = load_at(b, [kb])
+    let tsa = load_at(sa, [fp8_mxfp8_scale_kb(kb)])
+    let tsb = load_at(sb, [kb])
+    acc = fp8_mxfp8_step(ta, tb, acc, tsa, tsb, sel.tm, sel.tn)
+  }
+  store_cell(out, acc.to(out_dt))
+}
+
+pub fn fp8_mxfp8_gemm_record[O](name: String, out: Dtype[O], arch: Arch, shape: Fp8BlockGemmShape,
+  plan: Option[Fp8BlockGemmPlan] = None, at: Loc = caller()) -> TileProg = {
+  let sel = match plan { Some(p) -> p
+    None -> fp8_mxfp8_default_plan(arch) }
+  fp8_mxfp8_domain(arch, sel, shape, at)
+  let ks_total = (shape.k + 31) / 32
+  let ks_tile = sel.tk / 32
+  let (p, _e) = trace5(name,
+    In(F8E4M3FN, cells([shape.m, shape.k], [sel.tm, sel.tk], along = [Axis(0), Free], pad = PadZero)),
+    In(F8E4M3FN, cells([shape.k, shape.n], [sel.tk, sel.tn], along = [Free, Axis(1)], pad = PadZero)),
+    In(F8E8M0FNU, cells([shape.m, ks_total], [sel.tm, ks_tile], along = [Axis(0), Free], pad = PadZero)),
+    In(F8E8M0FNU, cells([ks_total, shape.n], [ks_tile, sel.tn], along = [Free, Axis(1)], pad = PadZero)),
+    Out(out, cells([shape.m, shape.n], [sel.tm, sel.tn])),
+    (a, b, sa, sb, o) => fp8_mxfp8_body(out, shape, sel, a, b, sa, sb, o),
+    hints = sel.hints)
+  p
+}
+
+pub fn fp8_gemm_shapes() -> List[Fp8BlockGemmShape] = [
+  Fp8BlockGemmShape { m = 128, n = 128, k = 256 },
+  Fp8BlockGemmShape { m = 256, n = 256, k = 512 },
+  Fp8BlockGemmShape { m = 131, n = 195, k = 259 },
+  Fp8BlockGemmShape { m = 64, n = 64, k = 2048 },
+  Fp8BlockGemmShape { m = 1024, n = 4096, k = 4096 },
+  Fp8BlockGemmShape { m = 128, n = 128, k = 256 },
+  Fp8BlockGemmShape { m = 131, n = 195, k = 259 },
+  Fp8BlockGemmShape { m = 1024, n = 4096, k = 4096 },
+]
+
+fn trace(name: String) -> TileProg = match name {
+  "fp8_blk_gemm_sq_f32" -> fp8_block_gemm_record("fp8_blk_gemm_sq_f32", F32, Sm90, fp8_gemm_shapes()[0])
+  "fp8_blk_gemm_tn128_bf16" -> fp8_block_gemm_record("fp8_blk_gemm_tn128_bf16", BF16, Sm90, fp8_gemm_shapes()[1],
+    plan = Some(Fp8BlockGemmPlan { tm = 64, tn = 128, tk = 128, hints = [] }))
+  "fp8_blk_gemm_tail_f32" -> fp8_block_gemm_record("fp8_blk_gemm_tail_f32", F32, Sm90, fp8_gemm_shapes()[2])
+  "fp8_blk_gemm_longk_f32" -> fp8_block_gemm_record("fp8_blk_gemm_longk_f32", F32, Sm90, fp8_gemm_shapes()[3],
+    plan = Some(Fp8BlockGemmPlan { tm = 64, tn = 64, tk = 128, hints = [] }))
+  "fp8_blk_gemm_llm_bf16" -> fp8_block_gemm_record("fp8_blk_gemm_llm_bf16", BF16, Sm90, fp8_gemm_shapes()[4])
+  "fp8_mxfp8_gemm_sq_f32" -> fp8_mxfp8_gemm_record("fp8_mxfp8_gemm_sq_f32", F32, Sm100, fp8_gemm_shapes()[5])
+  "fp8_mxfp8_gemm_tail_f32" -> fp8_mxfp8_gemm_record("fp8_mxfp8_gemm_tail_f32", F32, Sm100, fp8_gemm_shapes()[6])
+  "fp8_mxfp8_gemm_llm_bf16" -> fp8_mxfp8_gemm_record("fp8_mxfp8_gemm_llm_bf16", BF16, Sm100, fp8_gemm_shapes()[7])
+  _ -> panic("fp8_gemm: unknown kernel `${name}`")
+}
+
+fn trace_twice(name: String) -> TileProg = {
+  let first = trace(name)
+  let second = trace(name)
+  if first != second { panic("fp8_gemm: `${name}` traced twice gave two different programs") } else { () }
+  first
+}
+
+fn fp8_write_prog(dir: String, name: String, p: TileProg) -> Unit !io =
+  match with_fs_real(() => write_bytes("${dir}/${name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(_e) -> panic("fp8_gemm: cannot write ${dir}/${name}.tilebc")
+  }
+
+fn fp8_gemm_emit[O](dir: String, track: String, id: String, out: Dtype[O], arch: Arch,
+  s: Fp8BlockGemmShape, sel: Fp8BlockGemmPlan) -> Unit !io = {
+  let p = if track == "block" {
+    fp8_block_gemm_record(id, out, arch, s, plan = Some(sel))
+  } else {
+    fp8_mxfp8_gemm_record(id, out, arch, s, plan = Some(sel))
+  }
+  fp8_write_prog(dir, id, p)
+  println("kernel ${track} ${id} ${s.m} ${s.n} ${s.k} ${sel.tm} ${sel.tn} ${sel.tk} ${dtype_name(out)}")
+}
+
+fn fp8_gemm_records(track: String, arch: Arch, dir: String) -> Unit !io = {
+  let ss = fp8_gemm_shapes()
+  let blk_def = fp8_blk_default_plan(arch)
+  let blk_tn128 = Fp8BlockGemmPlan { tm = 64, tn = 128, tk = 128, hints = [] }
+  let blk_sq64 = Fp8BlockGemmPlan { tm = 64, tn = 64, tk = 128, hints = [] }
+  let mx_def = fp8_mxfp8_default_plan(arch)
+  var cnt = 0
+  if track == "all" || track == "block" {
+    fp8_gemm_emit(dir, "block", "fp8_blk_g1_sq_f32", F32, arch, ss[0], blk_def)
+    fp8_gemm_emit(dir, "block", "fp8_blk_g2_tn128_bf16", BF16, arch, ss[1], blk_tn128)
+    fp8_gemm_emit(dir, "block", "fp8_blk_g3_tail_f32", F32, arch, ss[2], blk_def)
+    fp8_gemm_emit(dir, "block", "fp8_blk_g4_longk_f32", F32, arch, ss[3], blk_sq64)
+    fp8_gemm_emit(dir, "block", "fp8_blk_g5_oddn_f32", F32, arch, Fp8BlockGemmShape { m = 131, n = 190, k = 259 }, blk_def)
+    cnt = cnt + 5
+  }
+  if track == "all" || track == "mxfp8" {
+    fp8_gemm_emit(dir, "mxfp8", "fp8_mx_g6_sq_f32", F32, arch, ss[5], mx_def)
+    fp8_gemm_emit(dir, "mxfp8", "fp8_mx_g7_tail_f32", F32, arch, ss[6], mx_def)
+    fp8_gemm_emit(dir, "mxfp8", "fp8_mx_g8_bf16", BF16, arch, Fp8BlockGemmShape { m = 256, n = 256, k = 512 }, mx_def)
+    cnt = cnt + 3
+  }
+  println("kernels ${cnt}")
+}
+
+fn fp8_gemm_bench_emit(track: String, arch: Arch, dir: String, id: String,
+  s: Fp8BlockGemmShape, tm: Int, tn: Int, tk: Int, out_dt: String) -> Unit !io = {
+  let sel = Fp8BlockGemmPlan { tm = tm, tn = tn, tk = tk, hints = [] }
+  match out_dt {
+    "bf16" -> fp8_gemm_emit(dir, track, id, BF16, arch, s, sel)
+    "f32" -> fp8_gemm_emit(dir, track, id, F32, arch, s, sel)
+    "f16" -> fp8_gemm_emit(dir, track, id, F16, arch, s, sel)
+    _ -> panic("fp8_gemm: unsupported bench output dtype ${out_dt}")
+  }
+}
+
+fn fp8_gemm_domain_probe(which: String) -> Unit = match which {
+  "blk_zero_m" -> {
+    let _p = fp8_block_gemm_record("p", F32, Sm90, Fp8BlockGemmShape { m = 0, n = 128, k = 128 })
+  }
+  "blk_zero_k" -> {
+    let _p = fp8_block_gemm_record("p", F32, Sm90, Fp8BlockGemmShape { m = 128, n = 128, k = 0 })
+  }
+  "blk_bad_tn" -> {
+    let _p = fp8_block_gemm_record("p", F32, Sm90, Fp8BlockGemmShape { m = 128, n = 128, k = 256 },
+      plan = Some(Fp8BlockGemmPlan { tm = 128, tn = 256, tk = 128, hints = [] }))
+  }
+  "blk_bad_tk" -> {
+    let _p = fp8_block_gemm_record("p", F32, Sm90, Fp8BlockGemmShape { m = 128, n = 128, k = 256 },
+      plan = Some(Fp8BlockGemmPlan { tm = 128, tn = 64, tk = 64, hints = [] }))
+  }
+  "blk_bad_tm" -> {
+    let _p = fp8_block_gemm_record("p", F32, Sm90, Fp8BlockGemmShape { m = 128, n = 128, k = 256 },
+      plan = Some(Fp8BlockGemmPlan { tm = 96, tn = 64, tk = 128, hints = [] }))
+  }
+  "mx_zero_n" -> {
+    let _p = fp8_mxfp8_gemm_record("p", F32, Sm100, Fp8BlockGemmShape { m = 128, n = 0, k = 128 })
+  }
+  "mx_tk_small" -> {
+    let _p = fp8_mxfp8_gemm_record("p", F32, Sm100, Fp8BlockGemmShape { m = 128, n = 128, k = 256 },
+      plan = Some(Fp8BlockGemmPlan { tm = 128, tn = 128, tk = 16, hints = [] }))
+  }
+  "mx_tk_non_pow2" -> {
+    let _p = fp8_mxfp8_gemm_record("p", F32, Sm100, Fp8BlockGemmShape { m = 128, n = 128, k = 256 },
+      plan = Some(Fp8BlockGemmPlan { tm = 128, tn = 128, tk = 96, hints = [] }))
+  }
+  "mx_tk_not_32" -> {
+    let _p = fp8_mxfp8_gemm_record("p", F32, Sm100, Fp8BlockGemmShape { m = 128, n = 128, k = 256 },
+      plan = Some(Fp8BlockGemmPlan { tm = 128, tn = 128, tk = 48, hints = [] }))
+  }
+  "ok_all" -> {
+    let _a = fp8_block_gemm_record("a", F32, Sm90, fp8_gemm_shapes()[0])
+    let _b = fp8_block_gemm_record("b", BF16, Sm90, fp8_gemm_shapes()[1],
+      plan = Some(Fp8BlockGemmPlan { tm = 128, tn = 128, tk = 128, hints = [] }))
+    let _c = fp8_mxfp8_gemm_record("c", F32, Sm100, fp8_gemm_shapes()[5])
+    let _d = fp8_mxfp8_gemm_record("d", BF16, Sm100, fp8_gemm_shapes()[7])
+  }
+  _ -> panic("unknown fp8_gemm domain probe: ${which}")
+}
+
+pub fn main() -> Unit !io = match args() {
+  ["--fp8-gemm-record", arch, dir] -> fp8_gemm_records("all", arch_from_name(arch), dir)
+  ["--fp8-gemm-record-track", track, arch, dir] -> fp8_gemm_records(track, arch_from_name(arch), dir)
+  ["--fp8-gemm-domain-probe", which] -> fp8_gemm_domain_probe(which)
+  ["--fp8-gemm-bench-record", track, arch, dir, id, m_s, n_s, k_s, tm_s, tn_s, tk_s, out_dt] -> {
+    let sh = Fp8BlockGemmShape {
+      m = fp8_parse_int(m_s, "m"),
+      n = fp8_parse_int(n_s, "n"),
+      k = fp8_parse_int(k_s, "k"),
+    }
+    fp8_gemm_bench_emit(track, arch_from_name(arch), dir, id, sh,
+      fp8_parse_int(tm_s, "tm"), fp8_parse_int(tn_s, "tn"), fp8_parse_int(tk_s, "tk"), out_dt)
+  }
+  ["--bytecode-version"] -> println(bytecode_version())
+  [name] -> print(render(trace_twice(name)))
+  [name, "--bytecode-bare", path] -> {
+    let bytes = encode(TileProg { ..trace_twice(name), producer = None, debug = None })
+    match with_fs_real(() => write_bytes(path, bytes)) {
+      Ok(_) -> ()
+      Err(_e) -> panic("tile-golden: cannot write the bytecode to `${path}`")
+    }
+  }
+  [name, "--bytecode", path] -> {
+    let bytes = encode(trace_twice(name))
+    match with_fs_real(() => write_bytes(path, bytes)) {
+      Ok(_) -> ()
+      Err(_e) -> panic("tile-golden: cannot write the bytecode to `${path}`")
+    }
+  }
+  _ -> panic("usage: fp8_gemm <name> [--bytecode <path>] | --fp8-gemm-record <arch> <dir> | --fp8-gemm-domain-probe <which>")
+}

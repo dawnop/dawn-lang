@@ -1,0 +1,445 @@
+# Standalone PagedAttention / Block-Table Indexed Split-KV GQA Decode factory (GPU P0 N11).
+# Lives under scripts/tile-golden/families/paged_attn/ per L0-b so adding or
+# modifying PagedAttention kernels never invalidates shared_base_hash or other families.
+use std/list
+use std/fmt
+use std/io.{with_fs_real, write_bytes}
+use std/gpu.{Axis, Free, Grouped}
+use std/dtype.{Dtype, dtype_name}
+use std/int/i32.{I32}
+use std/narrow.{F32, BF16, F16, f32}
+use std/float.{INFINITY}
+use tileir/dev.{Dev, Param, Tile, Idx, FloatDtype, wire_entry, block_id, coord,
+  mma, full, transpose, to, div, max, f_const, select, idx_const, exp2, log2,
+  i_const, add_i, mul_i, div_i, rem_i, min_i, lt_i, ByArch, EntryHints,
+  entry_hints, for_arch, idx_of, broadcast, idx_as_tile, load_cell, load_at,
+  store_cell, reduce_sum, reduce_max, d_range, tile_shape }
+use tileir/prog.{TileProg, Cells, trace3, trace6, cells, In, Out}
+use tileir/render.{render}
+use tileir/bytecode.{encode, bytecode_version}
+
+pub type Arch = Generic | Sm86 | Sm90 | Sm100 | Sm120
+
+fn arch_from_name(name: String) -> Arch = match name {
+  "sm_86" -> Sm86
+  "sm_90" -> Sm90
+  "sm_100" -> Sm100
+  "sm_120" -> Sm120
+  _ -> Generic
+}
+
+fn arch_name(arch: Arch) -> String = match arch {
+  Generic -> "default"
+  Sm86 -> "sm_86"
+  Sm90 -> "sm_90"
+  Sm100 -> "sm_100"
+  Sm120 -> "sm_120"
+}
+
+fn recording_policy(arch: Arch, row_tile: Int, hints: ByArch[EntryHints], at: Loc = caller()) -> Unit = {
+  let wire = wire_entry(hints)
+  let empty: List[(String, Int)] = []
+  let fallback = list.fold(wire, empty, (found, pair) => {
+    let (target, value) = pair
+    if target == "default" { value } else { found }
+  })
+  let selected = list.fold(wire, fallback, (found, pair) => {
+    let (target, value) = pair
+    if target == arch_name(arch) { value } else { found }
+  })
+  let cga = list.fold(selected, 1, (found, pair) => {
+    let (key, value) = pair
+    if key == "num_cta_in_cga" { value } else { found }
+  })
+  if row_tile <= 0 { panic("recording policy: row_tile must be positive, got ${row_tile}", at = at) }
+  if cga == 2 && row_tile < 128 {
+    panic("recording policy: cga=2 requires row_tile >= 128, got ${row_tile}", at = at)
+  }
+  if arch == Sm90 && row_tile == 256 && cga != 2 {
+    panic("recording policy: sm_90 row_tile=256 requires cga=2", at = at)
+  }
+}
+
+fn pa_is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn pa_parse_int(s: String, what: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("paged_attn: invalid integer for ${what}: ${s}")
+}
+
+pub type SplitKvShape = { batch: Int, hq: Int, hkv: Int, cap_kv: Int, d: Int, num_splits: Int }
+pub type SplitKvPlan = { bm: Int, bk: Int, part_hints: ByArch[EntryHints], combine_hints: ByArch[EntryHints] }
+
+pub trait SplitKvElem[D] {
+  fn split_kv_dtype() -> Dtype[D]
+}
+
+impl SplitKvElem[BF16] {
+  fn split_kv_dtype() -> Dtype[BF16] = BF16
+}
+
+impl SplitKvElem[F16] {
+  fn split_kv_dtype() -> Dtype[F16] = F16
+}
+
+fn split_kv_default_scale(d: Int) -> Float =
+  if d == 64 { 0.125 } else { 0.08838834764831845 }
+
+fn split_kv_eff_scale(d: Int, scale: Option[Float], at: Loc) -> Float = match scale {
+  Some(sc) ->
+    if sc <= 0.0 || sc != sc || sc == INFINITY || sc == 0.0 - INFINITY {
+      panic("split_kv: scale must be positive and finite", at = at)
+    } else { sc }
+  None -> split_kv_default_scale(d)
+}
+
+fn split_kv_combine_body[O](out_dt: Dtype[O], s: SplitKvShape, bm: Int,
+  o_part: Param[F32], lse_part: Param[F32], o: Param[O]) -> Unit !Dev = {
+  let base_s = block_id(2) * idx_const(s.num_splits)
+  var lse_max: Tile[F32] = full([bm, 1], f32(-INFINITY))
+  for sp in d_range(idx_const(0), idx_const(s.num_splits)) {
+    let slot = idx_of(add_i(idx_as_tile(base_s), idx_as_tile(sp)))
+    let lse_s = load_at(lse_part, [slot])
+    lse_max = max(lse_max, lse_s)
+  }
+  var w_sum: Tile[F32] = full([bm, 1], f32(0.0))
+  var o_acc: Tile[F32] = full([bm, s.d], f32(0.0))
+  for sp in d_range(idx_const(0), idx_const(s.num_splits)) {
+    let slot = idx_of(add_i(idx_as_tile(base_s), idx_as_tile(sp)))
+    let lse_s = load_at(lse_part, [slot])
+    let o_s = load_at(o_part, [slot])
+    let w = exp2(lse_s - lse_max, ftz = true)
+    w_sum = w_sum + w
+    o_acc = o_acc + o_s * w
+  }
+  store_cell(o, div(o_acc, w_sum, approx = true, ftz = true).to(out_dt))
+}
+
+pub fn split_kv_combine_record[O](name: String, out: Dtype[O], arch: Arch,
+  shape: SplitKvShape, plan: Option[SplitKvPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> SplitKvPlan { bm = 16, bk = 64, part_hints = [], combine_hints = [] } }
+  recording_policy(arch, selected.bm, selected.combine_hints, at = at)
+  let bhkv = shape.batch * shape.hkv
+  let bhkv_s = bhkv * shape.num_splits
+  let g = shape.hq / shape.hkv
+  let (p, _e) = trace3(name,
+    In(F32, cells([bhkv_s, g, shape.d], [1, selected.bm, shape.d], along = [Free, Axis(0), Axis(1)], squeeze = [0])),
+    In(F32, cells([bhkv_s, g, 1], [1, selected.bm, 1], along = [Free, Axis(0), Axis(1)], squeeze = [0])),
+    Out(out, cells([bhkv, g, shape.d], [1, selected.bm, shape.d], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])),
+    (op, lp, o) => split_kv_combine_body(out, shape, selected.bm, op, lp, o),
+    hints = selected.combine_hints)
+  p
+}
+
+pub type PagedSplitKvShape = {
+  batch: Int,
+  hq: Int,
+  hkv: Int,
+  num_pages: Int,
+  max_blocks: Int,
+  page_size: Int,
+  d: Int,
+  num_splits: Int,
+}
+
+pub type PagedSplitKvPlan = {
+  bm: Int,
+  bk: Int,
+  part_hints: ByArch[EntryHints],
+  combine_hints: ByArch[EntryHints],
+}
+
+fn paged_kv_default_plan(arch: Arch, page_size: Int) -> PagedSplitKvPlan = {
+  let bk = if page_size >= 64 { 64 } else { page_size }
+  # Match N8 split_kv_default_plan: keep occupancy(2) on Hopper sm_90, omit on
+  # Blackwell sm_100 where occupancy(2) triggers a tileiras barrier deadlock.
+  let hints = match arch {
+    Sm90 -> [for_arch(arch_name(arch), entry_hints(occupancy = Some(2)))]
+    _ -> []
+  }
+  PagedSplitKvPlan { bm = 16, bk = bk, part_hints = hints, combine_hints = [] }
+}
+
+fn paged_kv_domain(arch: Arch, selected: PagedSplitKvPlan, s: PagedSplitKvShape, at: Loc) -> Unit = {
+  recording_policy(arch, selected.bm, selected.part_hints, at = at)
+  recording_policy(arch, selected.bm, selected.combine_hints, at = at)
+  if s.batch <= 0 || s.hq <= 0 || s.hkv <= 0 || s.num_pages <= 0 || s.max_blocks <= 0 || s.num_splits <= 0 {
+    panic("paged_kv: shape dimensions and num_splits must be positive", at = at)
+  } else { () }
+  if s.hq % s.hkv != 0 {
+    panic("paged_kv: hq must be a multiple of hkv", at = at)
+  } else { () }
+  if s.page_size != 16 && s.page_size != 32 && s.page_size != 64 && s.page_size != 128 {
+    panic("paged_kv: page_size must be 16, 32, 64, or 128", at = at)
+  } else { () }
+  if s.d != 64 && s.d != 128 {
+    panic("paged_kv: head dimension d must be 64 or 128", at = at)
+  } else { () }
+  if not pa_is_pow2(selected.bm) || selected.bm < 16 || selected.bm > 64 {
+    panic("paged_kv: bm must be a power of two in [16, 64]", at = at)
+  } else { () }
+  if not pa_is_pow2(selected.bk) || selected.bk < 16 || selected.bk > 64 || s.page_size % selected.bk != 0 {
+    panic("paged_kv: bk must be a power of two in [16, 64] dividing page_size", at = at)
+  } else { () }
+  let limit = 2147483647
+  let group = s.hq / s.hkv
+  let bhkv = if s.batch > limit / s.hkv { panic("paged_kv: batch * hkv overflows I32", at = at) } else { s.batch * s.hkv }
+  let bhkv_s = if bhkv > limit / s.num_splits { panic("paged_kv: batch * hkv * num_splits overflows I32", at = at) } else { bhkv * s.num_splits }
+  if s.num_pages > limit / (2 * s.hkv) || s.max_blocks > limit / s.page_size
+    || group > limit / s.d || bhkv_s > limit / (group * s.d) {
+    panic("paged_kv: index bound exceeds I32", at = at)
+  } else { () }
+}
+
+# Single-anchor helpers targeted by scripts/tile-golden/mutants/paged_attn.py.
+fn paged_kv_btable_cells(batch: Int, max_blocks: Int, hkv: Int, num_splits: Int) -> Cells =
+  cells([batch, max_blocks], [1, 1], along = [Grouped(2, hkv * num_splits), Free], squeeze = [0, 1])
+
+fn paged_kv_effective_len(seq_lens: Param[I32], _max_kv: Int) -> Tile[I32] !Dev =
+  load_cell(seq_lens)
+
+fn paged_kv_phys_page(block_table: Param[I32], logical_page: Idx) -> Tile[I32] !Dev =
+  load_at(block_table, [logical_page])
+
+fn paged_kv_hkv(bhkv_id: Tile[I32], hkv: Int) -> Tile[I32] !Dev =
+  rem_i(bhkv_id, i_const(hkv))
+
+fn paged_kv_v_slice(k_slice: Tile[I32], num_pages: Int, hkv: Int) -> Tile[I32] !Dev =
+  add_i(k_slice, i_const(num_pages * hkv))
+
+fn paged_kv_sub_blk(j: Idx, sub_per_page: Int) -> Idx !Dev =
+  if sub_per_page == 1 { idx_const(0) } else { idx_of(rem_i(idx_as_tile(j), i_const(sub_per_page))) }
+
+fn paged_kv_tail_mask(scores: Tile[F32], tok_cols: Tile[I32], eff_kv: Tile[I32]) -> Tile[F32] !Dev =
+  select(lt_i(tok_cols, eff_kv), scores, full(tile_shape(scores), f32(-INFINITY)))
+
+fn paged_kv_log2_scale(eff_scale: Float) -> Tile[F32] !Dev =
+  f_const(F32, f32(eff_scale * 1.4426950408889634))
+
+fn paged_kv_finalize_o(has_work: Tile[Bool], acc: Tile[F32], l: Tile[F32], bm: Int, d: Int) -> Tile[F32] !Dev = {
+  let safe_l = select(has_work, l, full([bm, 1], f32(1.0)))
+  select(broadcast(has_work, [bm, d]), div(acc, safe_l, approx = true, ftz = true), full([bm, d], f32(0.0)))
+}
+
+fn paged_kv_finalize_lse(has_work: Tile[Bool], m: Tile[F32], l: Tile[F32], bm: Int) -> Tile[F32] !Dev = {
+  let safe_l = select(has_work, l, full([bm, 1], f32(1.0)))
+  select(has_work, m + log2(safe_l), full([bm, 1], f32(-INFINITY)))
+}
+
+fn paged_split_kv_part_body[D: FloatDtype](dt: Dtype[D], s: PagedSplitKvShape, eff_scale: Float, bm: Int, bk: Int,
+  q: Param[D], kv_pool: Param[D], block_table: Param[I32], seq_lens: Param[I32],
+  o_part: Param[F32], lse_part: Param[F32]) -> Unit !Dev = {
+  let tq = load_cell(q)
+  let log2_scale = paged_kv_log2_scale(eff_scale)
+  let bid2 = idx_as_tile(block_id(2))
+  let bhkv_id = div_i(bid2, i_const(s.num_splits))
+  let split_id = rem_i(bid2, i_const(s.num_splits))
+  let h_kv = paged_kv_hkv(bhkv_id, s.hkv)
+  let eff_kv = paged_kv_effective_len(seq_lens, s.max_blocks * s.page_size)
+  let total_blocks = div_i(add_i(eff_kv, i_const(bk - 1)), i_const(bk))
+  let blocks_per_split = div_i(add_i(total_blocks, i_const(s.num_splits - 1)), i_const(s.num_splits))
+  let blk_start = min_i(mul_i(split_id, blocks_per_split), total_blocks)
+  let blk_end = min_i(add_i(blk_start, blocks_per_split), total_blocks)
+  let sub_per_page = s.page_size / bk
+  var m: Tile[F32] = full([bm, 1], f32(-INFINITY))
+  var l: Tile[F32] = full([bm, 1], f32(0.0))
+  var acc: Tile[F32] = full([bm, s.d], f32(0.0))
+  for j in d_range(idx_of(blk_start), idx_of(blk_end)) {
+    let logical_page = if sub_per_page == 1 { j } else { idx_of(div_i(idx_as_tile(j), i_const(sub_per_page))) }
+    let sub_blk = paged_kv_sub_blk(j, sub_per_page)
+    let phys_page = paged_kv_phys_page(block_table, logical_page)
+    let k_slice = add_i(mul_i(phys_page, i_const(s.hkv)), h_kv)
+    let v_slice = paged_kv_v_slice(k_slice, s.num_pages, s.hkv)
+    let tk = load_at(kv_pool, [idx_of(k_slice), sub_blk])
+    let tv = load_at(kv_pool, [idx_of(v_slice), sub_blk])
+    let raw: Tile[F32] = mma(tq, tk.transpose(), 0.0)
+    let scores = raw * log2_scale
+    let tok_cols = coord(j * idx_const(bk), [bm, bk], 1, 1)
+    let masked = paged_kv_tail_mask(scores, tok_cols, eff_kv)
+    let m_new = max(m, reduce_max(masked, keepdims = true))
+    let p = exp2(masked - m_new, ftz = true)
+    let alpha = exp2(m - m_new, ftz = true)
+    let l_scaled = l * alpha
+    l = l_scaled + reduce_sum(p, keepdims = true)
+    acc = mma(p.to(dt), tv, acc * alpha)
+    m = m_new
+  }
+  let has_work = broadcast(lt_i(blk_start, blk_end), [bm, 1])
+  store_cell(o_part, paged_kv_finalize_o(has_work, acc, l, bm, s.d))
+  store_cell(lse_part, paged_kv_finalize_lse(has_work, m, l, bm))
+}
+
+pub fn paged_split_kv_part_record[D: SplitKvElem + FloatDtype](name: String, dt: Dtype[D], arch: Arch,
+  shape: PagedSplitKvShape, scale: Option[Float] = None, plan: Option[PagedSplitKvPlan] = None,
+  at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> paged_kv_default_plan(arch, shape.page_size) }
+  paged_kv_domain(arch, selected, shape, at)
+  let eff_scale = split_kv_eff_scale(shape.d, scale, at)
+  let bhkv = shape.batch * shape.hkv
+  let bhkv_s = bhkv * shape.num_splits
+  let g = shape.hq / shape.hkv
+  let (p, _e) = trace6(name,
+    In(dt, cells([bhkv, g, shape.d], [1, selected.bm, shape.d], along = [Grouped(2, shape.num_splits), Axis(0), Axis(1)], squeeze = [0])),
+    In(dt, cells([2 * shape.num_pages * shape.hkv, shape.page_size, shape.d], [1, selected.bk, shape.d], along = [Free, Free, Axis(1)], squeeze = [0])),
+    In(I32, paged_kv_btable_cells(shape.batch, shape.max_blocks, shape.hkv, shape.num_splits)),
+    In(I32, cells([shape.batch], [1], along = [Grouped(2, shape.hkv * shape.num_splits)], squeeze = [0])),
+    Out(F32, cells([bhkv_s, g, shape.d], [1, selected.bm, shape.d], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])),
+    Out(F32, cells([bhkv_s, g, 1], [1, selected.bm, 1], along = [Axis(2), Axis(0), Axis(1)], squeeze = [0])),
+    (q, pool, bt, sl, op, lp) => paged_split_kv_part_body(dt, shape, eff_scale, selected.bm, selected.bk, q, pool, bt, sl, op, lp),
+    hints = selected.part_hints)
+  p
+}
+
+pub fn paged_split_kv_decode_record[D: SplitKvElem + FloatDtype, O](part_name: String, combine_name: String,
+  dt: Dtype[D], out: Dtype[O], arch: Arch, shape: PagedSplitKvShape,
+  scale: Option[Float] = None, plan: Option[PagedSplitKvPlan] = None, at: Loc = caller()) -> (TileProg, TileProg) = {
+  let selected = match plan { Some(p) -> p
+    None -> paged_kv_default_plan(arch, shape.page_size) }
+  let c_shape = SplitKvShape {
+    batch = shape.batch, hq = shape.hq, hkv = shape.hkv,
+    cap_kv = 1, d = shape.d, num_splits = shape.num_splits,
+  }
+  let c_plan = SplitKvPlan {
+    bm = selected.bm, bk = selected.bk,
+    part_hints = selected.part_hints, combine_hints = selected.combine_hints,
+  }
+  (paged_split_kv_part_record(part_name, dt, arch, shape, scale = scale, plan = Some(selected), at = at),
+    split_kv_combine_record(combine_name, out, arch, c_shape, plan = Some(c_plan), at = at))
+}
+
+pub fn paged_kv_shapes() -> List[PagedSplitKvShape] = [
+  PagedSplitKvShape { batch = 2, hq = 8, hkv = 2, num_pages = 32, max_blocks = 8, page_size = 16, d = 64, num_splits = 4 },
+  PagedSplitKvShape { batch = 4, hq = 32, hkv = 8, num_pages = 128, max_blocks = 16, page_size = 16, d = 128, num_splits = 8 },
+  PagedSplitKvShape { batch = 2, hq = 28, hkv = 4, num_pages = 64, max_blocks = 8, page_size = 32, d = 128, num_splits = 4 },
+  PagedSplitKvShape { batch = 1, hq = 64, hkv = 8, num_pages = 64, max_blocks = 32, page_size = 64, d = 128, num_splits = 16 },
+  PagedSplitKvShape { batch = 2, hq = 8, hkv = 2, num_pages = 16, max_blocks = 4, page_size = 128, d = 64, num_splits = 4 },
+  PagedSplitKvShape { batch = 1, hq = 32, hkv = 1, num_pages = 16, max_blocks = 8, page_size = 32, d = 64, num_splits = 4 },
+  PagedSplitKvShape { batch = 2, hq = 4, hkv = 4, num_pages = 16, max_blocks = 4, page_size = 16, d = 64, num_splits = 8 },
+  PagedSplitKvShape { batch = 2, hq = 8, hkv = 2, num_pages = 32, max_blocks = 8, page_size = 16, d = 128, num_splits = 4 },
+]
+
+fn trace(name: String) -> TileProg = match name {
+  "paged_kv_gqa_p16_d64_bf16" -> paged_split_kv_part_record("paged_kv_gqa_p16_d64_bf16", BF16, Generic, paged_kv_shapes()[0])
+  "paged_kv_gqa_p16_d128_bf16" -> paged_split_kv_part_record("paged_kv_gqa_p16_d128_bf16", BF16, Generic, paged_kv_shapes()[1])
+  "paged_kv_gqa_p32_d128_f32" -> paged_split_kv_part_record("paged_kv_gqa_p32_d128_f32", BF16, Generic, paged_kv_shapes()[2])
+  "paged_kv_gqa_p64_d128_bf16" -> paged_split_kv_part_record("paged_kv_gqa_p64_d128_bf16", BF16, Generic, paged_kv_shapes()[3])
+  "paged_kv_p128_subblk_bf16" -> paged_split_kv_part_record("paged_kv_p128_subblk_bf16", BF16, Generic, paged_kv_shapes()[4])
+  "paged_kv_mqa_wide_g32_bf16" -> paged_split_kv_part_record("paged_kv_mqa_wide_g32_bf16", BF16, Generic, paged_kv_shapes()[5])
+  "paged_kv_empty_splits_bf16" -> paged_split_kv_part_record("paged_kv_empty_splits_bf16", BF16, Generic, paged_kv_shapes()[6])
+  "paged_kv_gqa_p16_d128_f16" -> paged_split_kv_part_record("paged_kv_gqa_p16_d128_f16", F16, Generic, paged_kv_shapes()[7])
+  _ -> panic("paged_attn: unknown kernel `${name}`")
+}
+
+fn trace_twice(name: String) -> TileProg = {
+  let first = trace(name)
+  let second = trace(name)
+  if first != second { panic("paged_attn: `${name}` traced twice gave two different programs") } else { () }
+  first
+}
+
+fn pa_write_prog(dir: String, name: String, p: TileProg) -> Unit !io =
+  match with_fs_real(() => write_bytes("${dir}/${name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(_e) -> panic("paged_attn: cannot write ${dir}/${name}.tilebc")
+  }
+
+fn paged_kv_emit[D: SplitKvElem + FloatDtype, O](dir: String, id: String, dt: Dtype[D], out: Dtype[O],
+  arch: Arch, s: PagedSplitKvShape) -> Unit !io = {
+  let sel = paged_kv_default_plan(arch, s.page_size)
+  let part_name = "${id}_part"
+  let combine_name = "${id}_combine"
+  let (pp, pc) = paged_split_kv_decode_record(part_name, combine_name, dt, out, arch, s, plan = Some(sel))
+  pa_write_prog(dir, part_name, pp)
+  pa_write_prog(dir, combine_name, pc)
+  println("pair ${id} ${part_name} ${combine_name} ${s.batch} ${s.hq} ${s.hkv} ${s.num_pages} ${s.max_blocks} ${s.page_size} ${s.d} ${s.num_splits} ${sel.bm} ${sel.bk} ${dtype_name(dt)} ${dtype_name(out)}")
+}
+
+fn paged_kv_records(arch: Arch, dir: String) -> Unit !io = {
+  let ss = paged_kv_shapes()
+  let g1_s1 = PagedSplitKvShape { ..ss[0], num_splits = 1 }
+  paged_kv_emit(dir, "paged_g1_bf16_bf16", BF16, BF16, arch, ss[0])
+  paged_kv_emit(dir, "paged_g1_s1_bf16_f32", BF16, F32, arch, g1_s1)
+  paged_kv_emit(dir, "paged_g1_s4_bf16_f32", BF16, F32, arch, ss[0])
+  paged_kv_emit(dir, "paged_g2_bf16_bf16", BF16, BF16, arch, ss[1])
+  paged_kv_emit(dir, "paged_g3_bf16_f32", BF16, F32, arch, ss[2])
+  paged_kv_emit(dir, "paged_g4_bf16_bf16", BF16, BF16, arch, ss[3])
+  paged_kv_emit(dir, "paged_g5_p128_bf16_f32", BF16, F32, arch, ss[4])
+  paged_kv_emit(dir, "paged_g6_mqa_bf16_f32", BF16, F32, arch, ss[5])
+  paged_kv_emit(dir, "paged_g7_empty_bf16_f32", BF16, F32, arch, ss[6])
+  paged_kv_emit(dir, "paged_g8_f16_f16", F16, F16, arch, ss[7])
+  println("pairs 10")
+}
+
+fn paged_kv_bench_emit(arch: Arch, dir: String, id: String, s: PagedSplitKvShape,
+  in_dt: String, out_dt: String) -> Unit !io =
+  match (in_dt, out_dt) {
+    ("bf16", "bf16") -> paged_kv_emit(dir, id, BF16, BF16, arch, s)
+    ("bf16", "f32") -> paged_kv_emit(dir, id, BF16, F32, arch, s)
+    ("f16", "f16") -> paged_kv_emit(dir, id, F16, F16, arch, s)
+    ("f16", "f32") -> paged_kv_emit(dir, id, F16, F32, arch, s)
+    _ -> panic("paged_kv: unsupported bench dtype pair ${in_dt} -> ${out_dt}")
+  }
+
+fn paged_kv_domain_probe(which: String) -> Unit = match which {
+  "zero_batch" -> {
+    let _p = paged_split_kv_part_record("p", BF16, Generic, PagedSplitKvShape { ..paged_kv_shapes()[0], batch = 0 })
+  }
+  "bad_group" -> {
+    let _p = paged_split_kv_part_record("p", BF16, Generic, PagedSplitKvShape { ..paged_kv_shapes()[0], hq = 7, hkv = 2 })
+  }
+  "bad_page_size" -> {
+    let _p = paged_split_kv_part_record("p", BF16, Generic, PagedSplitKvShape { ..paged_kv_shapes()[0], page_size = 24 })
+  }
+  "bad_d" -> {
+    let _p = paged_split_kv_part_record("p", BF16, Generic, PagedSplitKvShape { ..paged_kv_shapes()[0], d = 96 })
+  }
+  "bad_bk_div" -> {
+    let _p = paged_split_kv_part_record("p", BF16, Generic, paged_kv_shapes()[0],
+      plan = Some(PagedSplitKvPlan { bm = 16, bk = 32, part_hints = [], combine_hints = [] }))
+  }
+  "bad_scale" -> {
+    let _p = paged_split_kv_part_record("p", BF16, Generic, paged_kv_shapes()[0], scale = Some(-0.1))
+  }
+  "ok_all" -> {
+    let (_a, _b) = paged_split_kv_decode_record("ap", "ac", BF16, BF16, Generic, paged_kv_shapes()[0])
+    let (_c, _d) = paged_split_kv_decode_record("cp", "cc", F16, F16, Generic, paged_kv_shapes()[7])
+  }
+  _ -> panic("unknown paged_kv domain probe: ${which}")
+}
+
+pub fn main() -> Unit !io = match args() {
+  ["--paged-attn-record", arch, dir] -> paged_kv_records(arch_from_name(arch), dir)
+  ["--paged-attn-domain-probe", which] -> paged_kv_domain_probe(which)
+  ["--paged-attn-bench-record", arch, dir, id, b_s, hq_s, hkv_s, p_s, m_s, ps_s, d_s, sp_s, in_dt, out_dt] -> {
+    let sh = PagedSplitKvShape {
+      batch = pa_parse_int(b_s, "batch"),
+      hq = pa_parse_int(hq_s, "hq"),
+      hkv = pa_parse_int(hkv_s, "hkv"),
+      num_pages = pa_parse_int(p_s, "num_pages"),
+      max_blocks = pa_parse_int(m_s, "max_blocks"),
+      page_size = pa_parse_int(ps_s, "page_size"),
+      d = pa_parse_int(d_s, "d"),
+      num_splits = pa_parse_int(sp_s, "num_splits"),
+    }
+    paged_kv_bench_emit(arch_from_name(arch), dir, id, sh, in_dt, out_dt)
+  }
+  ["--bytecode-version"] -> println(bytecode_version())
+  [name] -> print(render(trace_twice(name)))
+  [name, "--bytecode-bare", path] -> {
+    let bytes = encode(TileProg { ..trace_twice(name), producer = None, debug = None })
+    match with_fs_real(() => write_bytes(path, bytes)) {
+      Ok(_) -> ()
+      Err(_e) -> panic("tile-golden: cannot write the bytecode to `${path}`")
+    }
+  }
+  [name, "--bytecode", path] -> {
+    let bytes = encode(trace_twice(name))
+    match with_fs_real(() => write_bytes(path, bytes)) {
+      Ok(_) -> ()
+      Err(_e) -> panic("tile-golden: cannot write the bytecode to `${path}`")
+    }
+  }
+  _ -> panic("usage: paged_attn <name> [--bytecode <path>] | --paged-attn-record <arch> <dir> | --paged-attn-domain-probe <which>")
+}

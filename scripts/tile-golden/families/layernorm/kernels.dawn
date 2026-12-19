@@ -1,0 +1,432 @@
+# Standalone LayerNorm and Fused Residual+LayerNorm kernel factory (GPU P0 N10).
+# Lives under scripts/tile-golden/families/layernorm/ per L0-b so adding or
+# modifying LayerNorm kernels never invalidates shared_base_hash or other families.
+use std/list
+use std/str
+use std/fmt
+use std/io.{with_fs_real, write_bytes}
+use std/gpu.{Axis, Free}
+use std/dtype.{Dtype, dtype_name}
+use std/narrow.{F32, BF16, F16, f32}
+use tileir/dev.{Dev, Param, Tile, Idx, wire_entry, coord, full, to, f_const, gt, select,
+  idx_const, sqrt, rsqrt, i_const, sub_i, mul_i, min_i, lt_i, int_to_float,
+  scalar, ByArch, EntryHints, PadZero, reshape, idx_as_tile, load_at,
+  store_cell, store_sub, reduce_sum, d_range }
+use tileir/prog.{TileProg, Cells, trace4, trace5, trace6, cells, In, Out, Scalar}
+use tileir/render.{render}
+use tileir/bytecode.{encode, bytecode_version}
+
+pub type Arch = Generic | Sm86 | Sm90 | Sm100 | Sm120
+
+fn arch_from_name(name: String) -> Arch = match name {
+  "sm_86" -> Sm86
+  "sm_90" -> Sm90
+  "sm_100" -> Sm100
+  "sm_120" -> Sm120
+  _ -> Generic
+}
+
+fn arch_name(arch: Arch) -> String = match arch {
+  Generic -> "default"
+  Sm86 -> "sm_86"
+  Sm90 -> "sm_90"
+  Sm100 -> "sm_100"
+  Sm120 -> "sm_120"
+}
+
+fn recording_policy(arch: Arch, row_tile: Int, hints: ByArch[EntryHints], at: Loc = caller()) -> Unit = {
+  let wire = wire_entry(hints)
+  let empty: List[(String, Int)] = []
+  let fallback = list.fold(wire, empty, (found, pair) => {
+    let (target, value) = pair
+    if target == "default" { value } else { found }
+  })
+  let selected = list.fold(wire, fallback, (found, pair) => {
+    let (target, value) = pair
+    if target == arch_name(arch) { value } else { found }
+  })
+  let cga = list.fold(selected, 1, (found, pair) => {
+    let (key, value) = pair
+    if key == "num_cta_in_cga" { value } else { found }
+  })
+  if row_tile <= 0 { panic("recording policy: row_tile must be positive, got ${row_tile}", at = at) }
+  if cga == 2 && row_tile < 128 {
+    panic("recording policy: cga=2 requires row_tile >= 128, got ${row_tile}", at = at)
+  }
+  if arch == Sm90 && row_tile == 256 && cga != 2 {
+    panic("recording policy: sm_90 row_tile=256 requires cga=2", at = at)
+  }
+}
+
+fn k_blocks(k: Int, tk: Int) -> Int = (k + tk - 1) / tk
+
+fn ln_parse_int(s: String, what: String) -> Int = match fmt.parse_int(s) {
+  Some(v) -> v
+  None -> panic("layernorm: invalid integer for ${what}: ${s}")
+}
+
+pub type LayerNormShape = { rows: Int, dim: Int }
+pub type LayerNormPlan = { block: Int, hints: ByArch[EntryHints] }
+
+pub trait LayerNormElem[D] {
+  fn ln_dtype() -> Dtype[D]
+  fn ln_plan(dt: Dtype[D], arch: Arch, dim: Int) -> LayerNormPlan
+}
+
+fn ln_ceil_pow2(n: Int) -> Int =
+  list.fold(range(0, 20), 1, (v, _i) => if v >= n { v } else { v * 2 })
+
+fn ln_is_pow2(n: Int) -> Bool = n > 0 && ln_ceil_pow2(n) == n
+
+fn ln_default_block(dim: Int) -> Int = {
+  let p = ln_ceil_pow2(dim)
+  if p < 64 { 64 } else if p > 1024 { 1024 } else { p }
+}
+
+fn ln_default_plan(dim: Int) -> LayerNormPlan =
+  LayerNormPlan { block = ln_default_block(dim), hints = [] }
+
+fn ln_out_tile(dim: Int, block: Int) -> Int = {
+  let p = ln_ceil_pow2(dim)
+  if p > block { p } else { block }
+}
+
+impl LayerNormElem[BF16] {
+  fn ln_dtype() -> Dtype[BF16] = BF16
+  fn ln_plan(_dt: Dtype[BF16], _arch: Arch, dim: Int) -> LayerNormPlan = ln_default_plan(dim)
+}
+
+impl LayerNormElem[F16] {
+  fn ln_dtype() -> Dtype[F16] = F16
+  fn ln_plan(_dt: Dtype[F16], _arch: Arch, dim: Int) -> LayerNormPlan = ln_default_plan(dim)
+}
+
+impl LayerNormElem[F32] {
+  fn ln_dtype() -> Dtype[F32] = F32
+  fn ln_plan(_dt: Dtype[F32], _arch: Arch, dim: Int) -> LayerNormPlan = ln_default_plan(dim)
+}
+
+fn ln_domain(arch: Arch, selected: LayerNormPlan, shape: LayerNormShape, at: Loc) -> Unit = {
+  recording_policy(arch, 1, selected.hints, at = at)
+  if shape.rows <= 0 || shape.dim <= 0 {
+    panic("layernorm: rows and dim must be positive", at = at)
+  } else { () }
+  if shape.dim > 16384 {
+    panic("layernorm: dim exceeds the 16384 single-CTA limit", at = at)
+  } else { () }
+  if not ln_is_pow2(selected.block) || selected.block < 64 || selected.block > 2048 {
+    panic("layernorm: block must be a power of two in [64, 2048]", at = at)
+  } else { () }
+}
+
+# Each arithmetic and geometry decision lives in one helper so the negative
+# controls in scripts/tile-golden/mutants/layernorm.py target a single anchor.
+fn ln_in_cells(rows: Int, dim: Int, block: Int) -> Cells =
+  cells([rows, dim], [1, block], along = [Axis(0), Free], pad = PadZero)
+
+fn ln_param_cells(dim: Int, block: Int) -> Cells =
+  cells([1, dim], [1, block], along = [Free, Free], pad = PadZero)
+
+fn ln_out_cells(rows: Int, dim: Int, out_tile: Int) -> Cells =
+  cells([rows, dim], [1, out_tile])
+
+fn ln_denom(dim: Int, _out_tile: Int) -> Tile[F32] !Dev =
+  f_const(F32, f32(to_float(dim)))
+
+fn ln_residual[D](x: Tile[D], res: Tile[D]) -> Tile[F32] !Dev =
+  x.to(F32) + res.to(F32)
+
+fn ln_var_tail_mask(diff: Tile[F32], k: Idx, block: Int, dim: Int) -> Tile[F32] !Dev = {
+  let cols = coord(k * idx_const(block), [1, block], 1, 1)
+  select(lt_i(cols, i_const(dim)), diff, full([1, block], f32(0.0)))
+}
+
+fn ln_chunk_count(k: Idx, block: Int, dim: Int) -> Tile[F32] !Dev =
+  int_to_float(min_i(i_const(block), sub_i(i_const(dim), mul_i(idx_as_tile(k), i_const(block)))), F32)
+
+fn ln_chunk_m2(h: Tile[F32], mean_k: Tile[F32], _n_k: Tile[F32], k: Idx, block: Int, dim: Int) -> Tile[F32] !Dev = {
+  let diff = ln_var_tail_mask(h - mean_k, k, block, dim)
+  reduce_sum(reshape(diff * diff, [block]), dim = 0)
+}
+
+fn ln_welford_m2_merge(m2_acc: Tile[F32], m2_k: Tile[F32], delta: Tile[F32],
+  n_acc: Tile[F32], n_k: Tile[F32], n_new: Tile[F32]) -> Tile[F32] !Dev =
+  select(gt(n_acc, f_const(F32, f32(0.0))),
+    m2_acc + m2_k + delta * delta * (n_acc * n_k / n_new),
+    m2_k)
+
+fn ln_var_eps(var_t: Tile[F32], eps: Param[F32]) -> Tile[F32] !Dev =
+  var_t + scalar(eps)
+
+fn ln_std(var_t: Tile[F32], eps: Param[F32]) -> Tile[F32] !Dev =
+  sqrt(ln_var_eps(var_t, eps))
+
+fn ln_center(h: Tile[F32], mean: Tile[F32]) -> Tile[F32] !Dev =
+  h - mean
+
+fn ln_div_std(centered: Tile[F32], std: Tile[F32]) -> Tile[F32] !Dev =
+  centered / std
+
+fn ln_scale_gamma(norm: Tile[F32], g: Tile[F32]) -> Tile[F32] !Dev =
+  norm * g
+
+fn ln_add_beta(scaled: Tile[F32], b: Tile[F32]) -> Tile[F32] !Dev =
+  scaled + b
+
+fn ln_load_h[D](x: Param[D], res: Option[Param[D]], k: Idx) -> Tile[F32] !Dev =
+  match res {
+    Some(r) -> ln_residual(load_at(x, [k]), load_at(r, [k]))
+    None -> load_at(x, [k]).to(F32)
+  }
+
+fn ln_apply(h: Tile[F32], mean: Tile[F32], std: Tile[F32], gamma: Param[F32],
+  beta: Option[Param[F32]], k: Idx) -> Tile[F32] !Dev = {
+  let z = idx_const(0)
+  let scaled = ln_scale_gamma(ln_div_std(ln_center(h, mean), std), load_at(gamma, [z, k]))
+  match beta {
+    Some(b) -> ln_add_beta(scaled, load_at(b, [z, k]))
+    None -> scaled
+  }
+}
+
+fn ln_body[D: LayerNormElem, O](_dt: Dtype[D], out_dt: Dtype[O], shape: LayerNormShape, block: Int, out_tile: Int,
+  x: Param[D], res: Option[Param[D]], gamma: Param[F32], beta: Option[Param[F32]],
+  eps: Param[F32], out: Param[O]) -> Unit !Dev = {
+  let chunks = k_blocks(shape.dim, block)
+  if chunks == 1 {
+    let z = idx_const(0)
+    let h = ln_load_h(x, res, z)
+    let denom = ln_denom(shape.dim, out_tile)
+    let mean = reduce_sum(reshape(h, [block]), dim = 0) / denom
+    let m2 = ln_chunk_m2(h, mean, denom, z, block, shape.dim)
+    let std = ln_std(m2 / denom, eps)
+    let y = ln_apply(h, mean, std, gamma, beta, z)
+    store_cell(out, y.to(out_dt))
+  } else {
+    var n_acc = f_const(F32, f32(0.0))
+    var mean_acc = f_const(F32, f32(0.0))
+    var m2_acc = f_const(F32, f32(0.0))
+    for k in d_range(0, chunks) {
+      let h = ln_load_h(x, res, k)
+      let n_k = ln_chunk_count(k, block, shape.dim)
+      let mean_k = reduce_sum(reshape(h, [block]), dim = 0) / n_k
+      let m2_k = ln_chunk_m2(h, mean_k, n_k, k, block, shape.dim)
+      let n_new = n_acc + n_k
+      let delta = mean_k - mean_acc
+      let next_mean = select(gt(n_acc, f_const(F32, f32(0.0))),
+        mean_acc + delta * (n_k / n_new),
+        mean_k)
+      m2_acc = ln_welford_m2_merge(m2_acc, m2_k, delta, n_acc, n_k, n_new)
+      mean_acc = next_mean
+      n_acc = n_new
+    }
+    let std = ln_std(m2_acc / ln_denom(shape.dim, out_tile), eps)
+    for j in range(0, chunks) {
+      let k = idx_const(j)
+      let h = ln_load_h(x, res, k)
+      let y = ln_apply(h, mean_acc, std, gamma, beta, k)
+      store_sub(out, [0, j], y.to(out_dt))
+    }
+  }
+}
+
+pub fn layernorm_record[D: LayerNormElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: LayerNormShape, plan: Option[LayerNormPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> ln_plan(dt, arch, shape.dim) }
+  ln_domain(arch, selected, shape, at)
+  let block = selected.block
+  let out_tile = ln_out_tile(shape.dim, block)
+  let (p, _e) = trace5(name,
+    In(dt, ln_in_cells(shape.rows, shape.dim, block)),
+    In(F32, ln_param_cells(shape.dim, block)),
+    In(F32, ln_param_cells(shape.dim, block)),
+    Scalar(F32),
+    Out(out, ln_out_cells(shape.rows, shape.dim, out_tile)),
+    (x, gamma, beta, eps, o) => ln_body(dt, out, shape, block, out_tile, x, None, gamma, Some(beta), eps, o),
+    hints = selected.hints)
+  p
+}
+
+pub fn layernorm_nobias_record[D: LayerNormElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: LayerNormShape, plan: Option[LayerNormPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> ln_plan(dt, arch, shape.dim) }
+  ln_domain(arch, selected, shape, at)
+  let block = selected.block
+  let out_tile = ln_out_tile(shape.dim, block)
+  let (p, _e) = trace4(name,
+    In(dt, ln_in_cells(shape.rows, shape.dim, block)),
+    In(F32, ln_param_cells(shape.dim, block)),
+    Scalar(F32),
+    Out(out, ln_out_cells(shape.rows, shape.dim, out_tile)),
+    (x, gamma, eps, o) => ln_body(dt, out, shape, block, out_tile, x, None, gamma, None, eps, o),
+    hints = selected.hints)
+  p
+}
+
+pub fn residual_layernorm_record[D: LayerNormElem, O](name: String, dt: Dtype[D], out: Dtype[O], arch: Arch,
+  shape: LayerNormShape, plan: Option[LayerNormPlan] = None, at: Loc = caller()) -> TileProg = {
+  let selected = match plan { Some(p) -> p
+    None -> ln_plan(dt, arch, shape.dim) }
+  ln_domain(arch, selected, shape, at)
+  let block = selected.block
+  let out_tile = ln_out_tile(shape.dim, block)
+  let (p, _e) = trace6(name,
+    In(dt, ln_in_cells(shape.rows, shape.dim, block)),
+    In(dt, ln_in_cells(shape.rows, shape.dim, block)),
+    In(F32, ln_param_cells(shape.dim, block)),
+    In(F32, ln_param_cells(shape.dim, block)),
+    Scalar(F32),
+    Out(out, ln_out_cells(shape.rows, shape.dim, out_tile)),
+    (x, res, gamma, beta, eps, o) => ln_body(dt, out, shape, block, out_tile, x, Some(res), gamma, Some(beta), eps, o),
+    hints = selected.hints)
+  p
+}
+
+pub fn ln_shapes() -> List[LayerNormShape] = [
+  LayerNormShape { rows = 1, dim = 1 },
+  LayerNormShape { rows = 3, dim = 255 },
+  LayerNormShape { rows = 65, dim = 256 },
+  LayerNormShape { rows = 17, dim = 257 },
+  LayerNormShape { rows = 16, dim = 768 },
+  LayerNormShape { rows = 8, dim = 1024 },
+  LayerNormShape { rows = 4, dim = 1539 },
+  LayerNormShape { rows = 4, dim = 3072 },
+  LayerNormShape { rows = 4, dim = 4096 },
+  LayerNormShape { rows = 4, dim = 5120 },
+  LayerNormShape { rows = 2, dim = 8192 },
+  LayerNormShape { rows = 2, dim = 12288 },
+]
+
+fn trace(name: String) -> TileProg = match name {
+  "layernorm_bf16_d768" -> layernorm_record("layernorm_bf16_d768", BF16, F32, Generic, LayerNormShape { rows = 16, dim = 768 })
+  "layernorm_bf16_tail" -> layernorm_record("layernorm_bf16_tail", BF16, BF16, Generic, LayerNormShape { rows = 17, dim = 257 })
+  "layernorm_f16_d1539" -> layernorm_record("layernorm_f16_d1539", F16, F16, Generic, LayerNormShape { rows = 8, dim = 1539 })
+  "layernorm_f32_large" -> layernorm_record("layernorm_f32_large", F32, F32, Generic, LayerNormShape { rows = 4, dim = 5120 })
+  "layernorm_nobias_bf16" -> layernorm_nobias_record("layernorm_nobias_bf16", BF16, BF16, Generic, LayerNormShape { rows = 16, dim = 1024 })
+  "res_layernorm_bf16_tail" -> residual_layernorm_record("res_layernorm_bf16_tail", BF16, F32, Generic, LayerNormShape { rows = 17, dim = 257 })
+  "res_layernorm_bf16_large" -> residual_layernorm_record("res_layernorm_bf16_large", BF16, BF16, Generic, LayerNormShape { rows = 4, dim = 4096 })
+  "res_layernorm_f16_d3072" -> residual_layernorm_record("res_layernorm_f16_d3072", F16, F16, Generic, LayerNormShape { rows = 8, dim = 3072 })
+  _ -> panic("layernorm: unknown kernel `${name}`")
+}
+
+fn trace_twice(name: String) -> TileProg = {
+  let first = trace(name)
+  let second = trace(name)
+  if first != second { panic("layernorm: `${name}` traced twice gave two different programs") } else { () }
+  first
+}
+
+fn ln_write_prog(dir: String, name: String, p: TileProg) -> Unit !io =
+  match with_fs_real(() => write_bytes("${dir}/${name}.tilebc", encode(p))) {
+    Ok(_) -> ()
+    Err(_e) -> panic("layernorm: cannot write ${dir}/${name}.tilebc")
+  }
+
+fn ln_emit[D: LayerNormElem, O](dir: String, name: String, kind: String, dt: Dtype[D], out: Dtype[O],
+  arch: Arch, sh: LayerNormShape) -> Unit !io = {
+  let sel = ln_plan(dt, arch, sh.dim)
+  let out_tile = ln_out_tile(sh.dim, sel.block)
+  let p = if kind == "nobias" {
+    layernorm_nobias_record(name, dt, out, arch, sh, plan = Some(sel))
+  } else if kind == "res" {
+    residual_layernorm_record(name, dt, out, arch, sh, plan = Some(sel))
+  } else {
+    layernorm_record(name, dt, out, arch, sh, plan = Some(sel))
+  }
+  ln_write_prog(dir, name, p)
+  println("plan ${name} ${kind} ${sh.rows} ${sh.dim} ${sel.block} ${out_tile} ${dtype_name(dt)} ${dtype_name(out)}")
+}
+
+fn ln_records(arch: Arch, dir: String) -> Unit !io = {
+  let ss = ln_shapes()
+  ln_emit(dir, "ln_bf16_f32_s0", "ln", BF16, F32, arch, ss[0])
+  ln_emit(dir, "ln_bf16_f32_s1", "ln", BF16, F32, arch, ss[1])
+  ln_emit(dir, "ln_bf16_f32_s2", "ln", BF16, F32, arch, ss[2])
+  ln_emit(dir, "ln_bf16_f32_s3", "ln", BF16, F32, arch, ss[3])
+  ln_emit(dir, "ln_bf16_f32_s4", "ln", BF16, F32, arch, ss[4])
+  ln_emit(dir, "ln_bf16_f32_s6", "ln", BF16, F32, arch, ss[6])
+  ln_emit(dir, "ln_bf16_f32_s7", "ln", BF16, F32, arch, ss[7])
+  ln_emit(dir, "ln_bf16_f32_s8", "ln", BF16, F32, arch, ss[8])
+  ln_emit(dir, "ln_bf16_f32_s9", "ln", BF16, F32, arch, ss[9])
+  ln_emit(dir, "ln_bf16_bf16_s4", "ln", BF16, BF16, arch, ss[4])
+  ln_emit(dir, "ln_bf16_bf16_s10", "ln", BF16, BF16, arch, ss[10])
+  ln_emit(dir, "ln_bf16_bf16_s11", "ln", BF16, BF16, arch, ss[11])
+  ln_emit(dir, "ln_f16_f32_s3", "ln", F16, F32, arch, ss[3])
+  ln_emit(dir, "ln_f16_f16_s6", "ln", F16, F16, arch, ss[6])
+  ln_emit(dir, "ln_f32_f32_s2", "ln", F32, F32, arch, ss[2])
+  ln_emit(dir, "ln_f32_f32_s8", "ln", F32, F32, arch, ss[8])
+  ln_emit(dir, "ln_nobias_bf16_bf16_s5", "nobias", BF16, BF16, arch, ss[5])
+  ln_emit(dir, "ln_nobias_bf16_f32_s4", "nobias", BF16, F32, arch, ss[4])
+  ln_emit(dir, "ln_res_bf16_f32_s1", "res", BF16, F32, arch, ss[1])
+  ln_emit(dir, "ln_res_bf16_f32_s4", "res", BF16, F32, arch, ss[4])
+  ln_emit(dir, "ln_res_bf16_bf16_s8", "res", BF16, BF16, arch, ss[8])
+  ln_emit(dir, "ln_res_f16_f16_s7", "res", F16, F16, arch, ss[7])
+  ln_emit(dir, "ln_res_f32_f32_s8", "res", F32, F32, arch, ss[8])
+  println("kernels 23")
+}
+
+fn ln_bench_emit(arch: Arch, dir: String, id: String, kind: String, sh: LayerNormShape,
+  in_dt: String, out_dt: String) -> Unit !io =
+  match (in_dt, out_dt) {
+    ("bf16", "bf16") -> ln_emit(dir, id, kind, BF16, BF16, arch, sh)
+    ("bf16", "f32") -> ln_emit(dir, id, kind, BF16, F32, arch, sh)
+    ("f16", "f16") -> ln_emit(dir, id, kind, F16, F16, arch, sh)
+    ("f16", "f32") -> ln_emit(dir, id, kind, F16, F32, arch, sh)
+    ("f32", "f32") -> ln_emit(dir, id, kind, F32, F32, arch, sh)
+    _ -> panic("layernorm bench: unsupported dtype pair ${in_dt} -> ${out_dt}")
+  }
+
+fn ln_domain_probe(which: String) -> Unit = match which {
+  "zero_rows" -> { let _p = layernorm_record("p", BF16, F32, Generic, LayerNormShape { rows = 0, dim = 64 }) }
+  "zero_dim" -> { let _p = layernorm_record("p", BF16, F32, Generic, LayerNormShape { rows = 4, dim = 0 }) }
+  "dim_over_limit" -> { let _p = layernorm_record("p", BF16, F32, Generic, LayerNormShape { rows = 4, dim = 16385 }) }
+  "block_non_pow2" -> {
+    let _p = layernorm_record("p", BF16, F32, Generic, LayerNormShape { rows = 4, dim = 256 },
+      plan = Some(LayerNormPlan { block = 96, hints = [] }))
+  }
+  "block_too_small" -> {
+    let _p = layernorm_record("p", BF16, F32, Generic, LayerNormShape { rows = 4, dim = 256 },
+      plan = Some(LayerNormPlan { block = 32, hints = [] }))
+  }
+  "block_too_large" -> {
+    let _p = layernorm_record("p", BF16, F32, Generic, LayerNormShape { rows = 4, dim = 4096 },
+      plan = Some(LayerNormPlan { block = 4096, hints = [] }))
+  }
+  "ok_all" -> {
+    let _a = layernorm_record("a", BF16, F32, Generic, ln_shapes()[4])
+    let _b = layernorm_nobias_record("b", F16, F16, Generic, ln_shapes()[5])
+    let _c = residual_layernorm_record("c", F32, F32, Generic, ln_shapes()[8])
+  }
+  _ -> panic("unknown layernorm domain probe: ${which}")
+}
+
+pub fn main() -> Unit !io = match args() {
+  ["--layernorm-record", arch, dir] -> ln_records(arch_from_name(arch), dir)
+  ["--layernorm-domain-probe", which] -> ln_domain_probe(which)
+  ["--layernorm-bench-record", arch, dir, id, kind, r_s, d_s, in_dt, out_dt] -> {
+    let sh = LayerNormShape {
+      rows = ln_parse_int(r_s, "rows"),
+      dim = ln_parse_int(d_s, "dim"),
+    }
+    ln_bench_emit(arch_from_name(arch), dir, id, kind, sh, in_dt, out_dt)
+  }
+  ["--bytecode-version"] -> println(bytecode_version())
+  [name] -> print(render(trace_twice(name)))
+  [name, "--bytecode-bare", path] -> {
+    let bytes = encode(TileProg { ..trace_twice(name), producer = None, debug = None })
+    match with_fs_real(() => write_bytes(path, bytes)) {
+      Ok(_) -> ()
+      Err(_e) -> panic("tile-golden: cannot write the bytecode to `${path}`")
+    }
+  }
+  [name, "--bytecode", path] -> {
+    let bytes = encode(trace_twice(name))
+    match with_fs_real(() => write_bytes(path, bytes)) {
+      Ok(_) -> ()
+      Err(_e) -> panic("tile-golden: cannot write the bytecode to `${path}`")
+    }
+  }
+  _ -> panic("usage: layernorm <name> [--bytecode <path>] | --layernorm-record <arch> <dir> | --layernorm-domain-probe <which>")
+}
