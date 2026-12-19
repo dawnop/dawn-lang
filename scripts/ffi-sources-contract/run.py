@@ -147,7 +147,10 @@ def task_env(base_env, work, name, extra=None):
     tdir = work / ("t-" + name)
     stage = tdir / "stage"
     stage.mkdir(parents=True, exist_ok=True)
-    env = dict(base_env, F2_CC_LOG=str(tdir / "cc.jsonl"), TMPDIR=str(stage))
+    # Isolate dawnc's .o cache per task: cc-wrapper reads F2_SAN outside dawnc's
+    # cache key, and concurrent tasks share the read-only ro/ fixture tree.
+    env = dict(base_env, F2_CC_LOG=str(tdir / "cc.jsonl"), TMPDIR=str(stage),
+               DAWN_CC_CACHE_DIR=str(tdir / "cc-cache"))
     if not env.get("DAWN_STD"):
         env["DAWN_STD"] = str(ROOT / "std")
     if extra:
@@ -472,6 +475,9 @@ def main():
             ok(jvm_f.result())
             for msg in url_f.result():
                 ok(msg)
+        assert not list((work / "ro").rglob(".dawn")), (
+            "shared read-only fixture tree received unexpected .dawn artifacts"
+        )
     print(f"ffi sources contract: OK ({time.monotonic() - start:.1f}s)", flush=True)
 
 
