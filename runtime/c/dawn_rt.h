@@ -187,8 +187,62 @@ typedef struct {
 dawn_adt *dawn_adt_new(int32_t tag, int32_t nfields, uint64_t mask);
 dawn_adt *dawn_adt_new_wide(int32_t tag, int32_t nfields, const uint64_t *mask);
 
+/* ---- small-object slab constants & share-nothing domain head ------------
+ *
+ * The slab shape constants live here because the bound is a claim about the
+ * program rather than about the allocator's insides: after two quiet decay
+ * intervals at most DAWN_SLAB_KEEP empty slabs are held per size class, over
+ * DAWN_SLAB_CLASSES classes, at 64KiB each, so no more than 32MiB sits idle
+ * per domain whatever the program did before. Requests over DAWN_SLAB_MAX
+ * go to malloc. scripts/rc-contract reads these. */
+#define DAWN_SLAB_GRAIN 16u /* size-class step, and the block alignment */
+#define DAWN_SLAB_MAX 2048u /* a bigger request goes to malloc */
+#define DAWN_SLAB_CLASSES (DAWN_SLAB_MAX / DAWN_SLAB_GRAIN + 1u)
+#define DAWN_SLAB_KEEP 4u
+
+/* Every mutable per-domain runtime table lives inside a `dawn_domain` owned
+ * by one OS thread, with this prefix at offset 0 so hot inline helpers
+ * (`dawn_adt0`) and slab allocation (`sl_head[cls]`) pay a single TLS
+ * pointer load (`initial-exec` on Linux non-shared ELF) and zero atomics.
+ * Single-threaded programs automatically use the static root domain; worker
+ * threads call `dawn_domain_init` and `dawn_domain_destroy`. */
+typedef struct dawn_domain_head {
+  void *sl_head[DAWN_SLAB_CLASSES]; /* offset 0: hot free-list heads */
+  uintptr_t sl_lo;                  /* slab reserve base (0 before first alloc) */
+  size_t sl_span;                   /* slab reserve byte span */
+  uint32_t domain_id;               /* 0 = root domain, >= 1 = worker domains */
+  int sl_refused;                   /* mmap refused flag */
+  uint64_t adt0_hits;
+  uint64_t adt0_missed;
+  uint64_t adt_reuse_taken;
+  uint64_t adt_reuse_missed;
+  uint64_t adt_steal_unique;
+  uint64_t adt_steal_shared;
+  uint64_t array_with_inplace;
+  uint64_t array_with_copied;
+  uint64_t array_steal_taken;
+  uint64_t array_steal_dup;
+#ifdef DAWN_RC_CONTRACT
+  uint64_t adt_allocs;
+#endif
+} dawn_domain_head;
+
+#ifdef __wasi__
+extern dawn_domain_head *dawn_dom;
+#elif defined(__linux__) && !defined(DAWN_RT_SHARED)
+extern _Thread_local dawn_domain_head *dawn_dom
+    __attribute__((tls_model("initial-exec")));
+#else
+extern _Thread_local dawn_domain_head *dawn_dom;
+#endif
+
+typedef struct dawn_domain dawn_domain;
+dawn_domain *dawn_domain_init(void);
+void dawn_domain_destroy(dawn_domain *d);
+uint32_t dawn_domain_id(void);
+
 /* Reset and reuse of a node about to be rebuilt at the same field count (see
- * dawn_rt.c above `dawn_adt_reuse_taken`). `reset` CONSUMES `a`: unique and
+ * dawn_rt.c above `dawn_adt_reset_masked`). `reset` CONSUMES `a`: unique and
  * narrow, its children are released, its mask cleared and the shell comes
  * back as a token; otherwise it is dropped and NULL comes back. `reuse`
  * CONSUMES the token (NULL allowed) and answers a node with rc 1 whose fields
@@ -200,12 +254,12 @@ dawn_adt *dawn_adt_reuse(dawn_adt *tok, int32_t tag, int32_t nfields, uint64_t m
  * out of `a` uncounted (docs/perceus-reuse-design.md 10): a unique node skips
  * releasing them, a shared one counts them before it is dropped. */
 dawn_adt *dawn_adt_reset_steal(dawn_adt *a, uint64_t stolen);
-extern uint64_t dawn_adt_steal_unique;
-extern uint64_t dawn_adt_steal_shared;
-extern uint64_t dawn_adt_reuse_taken;
-extern uint64_t dawn_adt_reuse_missed;
+#define dawn_adt_steal_unique (dawn_dom->adt_steal_unique)
+#define dawn_adt_steal_shared (dawn_dom->adt_steal_shared)
+#define dawn_adt_reuse_taken (dawn_dom->adt_reuse_taken)
+#define dawn_adt_reuse_missed (dawn_dom->adt_reuse_missed)
 #ifdef DAWN_RC_CONTRACT
-extern uint64_t dawn_adt_allocs; /* test builds: every dawn_adt_new */
+#define dawn_adt_allocs (dawn_dom->adt_allocs) /* test builds: every dawn_adt_new */
 #endif
 
 /* ---- the field-less constructors, shared ----
@@ -252,9 +306,9 @@ extern dawn_adt0_cell dawn_adt0_table[DAWN_ADT0_TAGS];
 
 /* Counted for the same reason `array_with` counts its two paths: the win is
  * an absence, and an absence needs a number. Printed on the DAWN_RC_STATS
- * line. */
-extern uint64_t dawn_adt0_hits;
-extern uint64_t dawn_adt0_missed;
+ * line. Stored per domain on `dawn_dom` so multi-domain threads never contend. */
+#define dawn_adt0_hits (dawn_dom->adt0_hits)
+#define dawn_adt0_missed (dawn_dom->adt0_missed)
 
 /* Every field-less construction the emitter writes. Inline and with the tag
  * a literal at every call site, so the bound test folds away and what is
@@ -370,12 +424,12 @@ dawn_array *dawn_array_with(dawn_array *a, int64_t i, void *x) DAWN_CONSUMES(0, 
  * child for the whole recursion and foreclose in-place reuse below it. */
 void *dawn_array_steal(dawn_array *a, int64_t i);
 /* In-place stores against copies (and transfers against dups), for the
- * reuse analysis's gate. Counted unconditionally (two increments against an
- * allocation and a loop); DAWN_RC_STATS=1 prints all four on exit. */
-extern uint64_t dawn_array_with_inplace;
-extern uint64_t dawn_array_with_copied;
-extern uint64_t dawn_array_steal_taken;
-extern uint64_t dawn_array_steal_dup;
+ * reuse analysis's gate. Counted unconditionally per domain on `dawn_dom`;
+ * DAWN_RC_STATS=1 prints all four on exit. */
+#define dawn_array_with_inplace (dawn_dom->array_with_inplace)
+#define dawn_array_with_copied (dawn_dom->array_with_copied)
+#define dawn_array_steal_taken (dawn_dom->array_steal_taken)
+#define dawn_array_steal_dup (dawn_dom->array_steal_dup)
 
 /* The one bit-twiddle std/hamt needs that C does not portably spell. */
 int64_t dawn_popcount(int64_t n);
@@ -671,17 +725,9 @@ void dawn_free(void *p);
 #define DAWN_SLAB_ACTIVE 1
 #endif
 
-/* The shape, out here because the bound is a claim about the program rather
- * than about the allocator's insides: after two quiet decay intervals at most
- * DAWN_SLAB_KEEP empty slabs are held per size class, over DAWN_SLAB_CLASSES
- * classes, at 64KiB each, so no more than 32MiB sits idle whatever the
- * program did before. Between sweeps the cache is as large as the program's
- * own peak made it. Requests over DAWN_SLAB_MAX are malloc's.
- * scripts/rc-contract reads these. */
-#define DAWN_SLAB_GRAIN 16u /* size-class step, and the block alignment */
-#define DAWN_SLAB_MAX 2048u /* a bigger request goes to malloc */
-#define DAWN_SLAB_CLASSES (DAWN_SLAB_MAX / DAWN_SLAB_GRAIN + 1u)
-#define DAWN_SLAB_KEEP 4u
+/* DAWN_SLAB_GRAIN, DAWN_SLAB_MAX, DAWN_SLAB_CLASSES and DAWN_SLAB_KEEP are
+ * declared above `dawn_domain_head` so `sl_head[DAWN_SLAB_CLASSES]` sits at
+ * offset 0 of the per-domain state. */
 
 /* Read-only observation ports, for the contract test. Both answer as if the
  * allocator were absent when it is: `dawn_slab_owns` is false of everything

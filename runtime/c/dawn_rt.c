@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +81,322 @@ static int dawn_wasi_chmod(const char *path, mode_t mode) {
 #define mkdtemp dawn_wasi_mkdtemp
 #define mkstemp dawn_wasi_mkstemp
 #define chmod dawn_wasi_chmod
+#endif
+
+/* Raw libc allocator wrappers, defined before the slab macros below redirect
+ * `malloc`/`realloc`/`free` for runtime heap objects. Used for domain structs,
+ * the cold domain registry, and per-domain network handle tables. */
+static inline void *dawn_sys_calloc(size_t count, size_t n) { return calloc(count, n); }
+#ifndef __wasi__
+static inline void *dawn_sys_realloc(void *p, size_t n) { return realloc(p, n); }
+#endif
+static inline void dawn_sys_free(void *p) { free(p); }
+
+#ifdef __wasi__
+#define DAWN_ATOMIC_LOAD_RELAXED(p) (*(p))
+#define DAWN_ATOMIC_ADD_RELAXED(p, v) (*(p) += (v))
+#else
+#define DAWN_ATOMIC_LOAD_RELAXED(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+#define DAWN_ATOMIC_ADD_RELAXED(p, v) __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
+#endif
+
+/* Sanitizer & fiber-engine feature flags, placed ahead of `struct dawn_domain`
+ * so per-domain stack/fiber storage matches the active backend. Under TSan,
+ * fall back to portable pthread carriers unless DAWN_CTL_FIBER is explicitly
+ * forced, so TSan tracks every carrier stack cleanly. */
+#if defined(__SANITIZE_THREAD__)
+#define DAWN_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define DAWN_TSAN 1
+#endif
+#endif
+#ifndef DAWN_TSAN
+#define DAWN_TSAN 0
+#endif
+
+#ifdef __wasi__
+#define DAWN_STACK_LOCAL
+#undef DAWN_CTL_FIBER
+#define DAWN_CTL_FIBER 0
+#elif defined(__x86_64__) && (defined(__linux__) || defined(__unix__)) && !DAWN_TSAN
+#ifndef DAWN_CTL_FIBER
+#define DAWN_CTL_FIBER 1
+#endif
+#if DAWN_CTL_FIBER
+#define DAWN_STACK_LOCAL
+#else
+#define DAWN_STACK_LOCAL _Thread_local
+#endif
+#else
+#define DAWN_STACK_LOCAL _Thread_local
+#ifndef DAWN_CTL_FIBER
+#define DAWN_CTL_FIBER 0
+#endif
+#endif
+
+#if defined(__SANITIZE_ADDRESS__)
+#define DAWN_FIBER_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define DAWN_FIBER_ASAN 1
+#endif
+#endif
+#ifndef DAWN_FIBER_ASAN
+#define DAWN_FIBER_ASAN 0
+#endif
+
+/* Forward declarations for types referenced by `struct dawn_domain`. */
+typedef struct dawn_dict_entry dawn_dict_entry;
+typedef struct dawn_handler dawn_handler;
+typedef struct dawn_ctl dawn_ctl;
+typedef struct dawn_carrier dawn_carrier;
+typedef struct dawn_net_slot dawn_net_slot;
+
+typedef struct dawn_failure {
+  dawn_str *msg;
+  const char *kind;
+  bool is_panic;
+} dawn_failure;
+
+#if DAWN_CTL_FIBER
+/* Saved SysV AMD64 ABI callee-saved context for user-space fiber switches. */
+typedef struct dawn_fiber_ctx {
+  uint64_t rbx;   /* 0 */
+  uint64_t rbp;   /* 8 */
+  uint64_t r12;   /* 16 */
+  uint64_t r13;   /* 24 */
+  uint64_t r14;   /* 32 */
+  uint64_t r15;   /* 40 */
+  uint64_t rsp;   /* 48 */
+  uint64_t rip;   /* 56 */
+  uint32_t mxcsr; /* 64 */
+  uint16_t fcw;   /* 68 */
+  uint16_t _pad;  /* 70 */
+} dawn_fiber_ctx;
+
+/* Per-stack failure and discard state for user-space fibers. Switching
+ * `dawn_stack_cur` on every fiber switch gives each suspended stack the exact
+ * same isolation `_Thread_local` previously gave each carrier thread, with
+ * zero OS thread creation and zero impact on Perceus RC hot paths. */
+typedef struct dawn_stack_state {
+  dawn_handler *handlers;
+  dawn_failure inflight;
+  struct _Unwind_Exception uexc;
+  dawn_handler *unwind_target;
+  bool ctl_discard_walking;
+  bool ctl_discarding;
+  dawn_failure ctl_discard_owed;
+  dawn_handler *ctl_discard_target;
+} dawn_stack_state;
+
+struct dawn_carrier {
+  dawn_fiber_ctx ctx;
+  dawn_carrier *caller;
+  dawn_carrier *live_prev;
+  dawn_carrier *live_next;
+  void *stack_map;
+  size_t stack_map_size;
+  const void *stack_bottom;
+  size_t stack_size;
+  void *asan_fake_stack;
+  dawn_stack_state st;
+  bool finished;
+  bool die;
+  /* `die` says the stack is going away; this says whether the brackets on it
+   * get to release what they hold. False for a bare drop, true for `discard`. */
+  bool run_releases;
+  dawn_ctl *act;
+};
+
+#if !DAWN_FIBER_ASAN
+#define DAWN_FIBER_POOL_MAX 64
+typedef struct {
+  void *map;
+  size_t map_size;
+} dawn_fiber_pool_slot;
+#endif
+#endif /* DAWN_CTL_FIBER */
+
+typedef struct dawn_sl_slab dawn_sl_slab;
+
+/* ---- share-nothing domain state (docs/domain-tls-design.md) -------------
+ *
+ * Every mutable per-domain runtime table sits in one `dawn_domain` owned by a
+ * single OS thread, with `dawn_domain_head` at offset 0. Single-threaded
+ * programs bind to `dawn_root_domain` automatically at thread startup without
+ * any runtime call; worker threads call `dawn_domain_init` and release all
+ * owned mappings and tables in `dawn_domain_destroy`. */
+struct dawn_domain {
+  dawn_domain_head head;
+  /* Hot per-domain scalar pointers packed tightly right after `head` so slab,
+   * ctl fiber switching, and epoll handle lookup share the same L1 cache lines
+   * and 4 KiB page rather than straddling the 4 KiB slab-class arrays below. */
+#if DAWN_SLAB_ACTIVE
+  dawn_sl_slab *sl_grid;
+#endif
+#ifndef __wasi__
+  dawn_ctl *ctl_top;
+  dawn_ctl *ctl_pending;
+  dawn_carrier *ctl_cur;
+#if DAWN_CTL_FIBER
+  dawn_stack_state *stack_cur;
+#endif
+  int64_t ctl_live;
+  int64_t ctl_discard_depth;
+#endif
+  bool ctl_dying;
+#if defined(__linux__) && !defined(__wasi__)
+  dawn_net_slot *net_table;
+  int32_t *net_free_stack;
+  uint32_t net_cap;
+  uint32_t net_next_gen;
+  uint32_t net_free_top;
+  uint32_t net_high;
+#endif
+  dawn_dict_entry *dict_tab;
+  size_t dict_cap;
+  size_t dict_used;
+  uint64_t scope_serial;
+  void *reactor_state;
+#ifdef __wasi__
+  int64_t wasi_live_objs;
+  void ***wasi_owns;
+  size_t wasi_own_len;
+  size_t wasi_own_cap;
+#endif
+  /* Slab-class arrays and cold fiber pool follow the hot scalar block. */
+#if DAWN_SLAB_ACTIVE
+  dawn_sl_slab *sl_cur[DAWN_SLAB_CLASSES];
+  dawn_sl_slab *sl_partial[DAWN_SLAB_CLASSES];
+  dawn_sl_slab *sl_empty[DAWN_SLAB_CLASSES];
+  uint32_t sl_empty_n[DAWN_SLAB_CLASSES];
+  uint32_t sl_empty_low[DAWN_SLAB_CLASSES];
+  dawn_sl_slab *sl_spare;
+  uint32_t sl_next;
+  uint32_t sl_pulse;
+  int64_t sl_sweep_ms;
+  uint64_t sl_live;
+  uint64_t sl_retired;
+#endif
+#if !defined(__wasi__) && DAWN_CTL_FIBER
+  dawn_stack_state root_stack_state;
+  dawn_carrier root_carrier;
+  dawn_carrier *ctl_live_head;
+#if !DAWN_FIBER_ASAN
+  dawn_fiber_pool_slot fiber_pool[DAWN_FIBER_POOL_MAX];
+  size_t fiber_pool_len;
+#endif
+#endif
+};
+
+_Static_assert(offsetof(dawn_domain, head) == 0,
+               "dawn_domain_head must sit at offset 0 of dawn_domain");
+_Static_assert(offsetof(dawn_domain, head.sl_head) == 0,
+               "sl_head must sit at offset 0 for zero-displacement slab fast path");
+
+static dawn_domain dawn_root_domain = {
+  .head = { .domain_id = 0 },
+#if !defined(__wasi__) && DAWN_CTL_FIBER
+  .stack_cur = &dawn_root_domain.root_stack_state,
+#endif
+#if defined(__linux__) && !defined(__wasi__)
+  .net_next_gen = 1,
+#endif
+};
+
+#ifdef __wasi__
+dawn_domain_head *dawn_dom = &dawn_root_domain.head;
+#elif defined(__linux__) && !defined(DAWN_RT_SHARED)
+_Thread_local dawn_domain_head *dawn_dom
+    __attribute__((tls_model("initial-exec"))) = &dawn_root_domain.head;
+#else
+_Thread_local dawn_domain_head *dawn_dom = &dawn_root_domain.head;
+#endif
+
+#define DAWN_DOM() ((dawn_domain *)dawn_dom)
+
+static uint32_t dawn_domain_id_next = 1;
+#if DAWN_SLAB_ACTIVE
+static uint32_t dawn_active_domains = 1;
+#endif
+
+typedef struct {
+  uint64_t adt0_hits;
+  uint64_t adt0_missed;
+  uint64_t adt_reuse_taken;
+  uint64_t adt_reuse_missed;
+  uint64_t adt_steal_unique;
+  uint64_t adt_steal_shared;
+  uint64_t array_with_inplace;
+  uint64_t array_with_copied;
+  uint64_t array_steal_taken;
+  uint64_t array_steal_dup;
+#ifdef DAWN_RC_CONTRACT
+  uint64_t adt_allocs;
+#endif
+} dawn_rc_stats_totals;
+
+static dawn_rc_stats_totals dawn_rc_stats_retired;
+
+/* Per-domain state redirection macros. Preserving existing symbol names keeps
+ * call sites concise and keeps contract mutation anchors intact. */
+#if DAWN_SLAB_ACTIVE
+#define dawn_sl_grid      (DAWN_DOM()->sl_grid)
+#define dawn_sl_spare     (DAWN_DOM()->sl_spare)
+#define dawn_sl_next      (DAWN_DOM()->sl_next)
+#define dawn_sl_lo        (dawn_dom->sl_lo)
+#define dawn_sl_span      (dawn_dom->sl_span)
+#define dawn_sl_refused   (dawn_dom->sl_refused)
+#define dawn_sl_head      (dawn_dom->sl_head)
+#define dawn_sl_cur       (DAWN_DOM()->sl_cur)
+#define dawn_sl_partial   (DAWN_DOM()->sl_partial)
+#define dawn_sl_empty     (DAWN_DOM()->sl_empty)
+#define dawn_sl_empty_n   (DAWN_DOM()->sl_empty_n)
+#define dawn_sl_empty_low (DAWN_DOM()->sl_empty_low)
+#define dawn_sl_pulse     (DAWN_DOM()->sl_pulse)
+#define dawn_sl_sweep_ms  (DAWN_DOM()->sl_sweep_ms)
+#define dawn_sl_live      (DAWN_DOM()->sl_live)
+#define dawn_sl_retired   (DAWN_DOM()->sl_retired)
+#endif
+
+#define dawn_reactor_state (DAWN_DOM()->reactor_state)
+#define dawn_dict_tab      (DAWN_DOM()->dict_tab)
+#define dawn_dict_cap      (DAWN_DOM()->dict_cap)
+#define dawn_dict_used     (DAWN_DOM()->dict_used)
+#define dawn_scope_serial  (DAWN_DOM()->scope_serial)
+#define dawn_ctl_dying     (DAWN_DOM()->ctl_dying)
+
+#ifdef __wasi__
+#define dawn_wasi_live_objs (DAWN_DOM()->wasi_live_objs)
+#define dawn_wasi_owns      (DAWN_DOM()->wasi_owns)
+#define dawn_wasi_own_len   (DAWN_DOM()->wasi_own_len)
+#define dawn_wasi_own_cap   (DAWN_DOM()->wasi_own_cap)
+#else
+#define dawn_ctl_top           (DAWN_DOM()->ctl_top)
+#define dawn_ctl_pending       (DAWN_DOM()->ctl_pending)
+#define dawn_ctl_cur           (DAWN_DOM()->ctl_cur)
+#define dawn_ctl_live          (DAWN_DOM()->ctl_live)
+#define dawn_ctl_discard_depth (DAWN_DOM()->ctl_discard_depth)
+#if DAWN_CTL_FIBER
+#define dawn_root_stack_state  (DAWN_DOM()->root_stack_state)
+#define dawn_stack_cur         (DAWN_DOM()->stack_cur)
+#define dawn_root_carrier      (DAWN_DOM()->root_carrier)
+#define dawn_ctl_live_head     (DAWN_DOM()->ctl_live_head)
+#if !DAWN_FIBER_ASAN
+#define dawn_fiber_pool        (DAWN_DOM()->fiber_pool)
+#define dawn_fiber_pool_len    (DAWN_DOM()->fiber_pool_len)
+#endif
+#endif
+#endif
+
+#if defined(__linux__) && !defined(__wasi__)
+#define dawn_net_table      (DAWN_DOM()->net_table)
+#define dawn_net_free_stack (DAWN_DOM()->net_free_stack)
+#define dawn_net_cap        (DAWN_DOM()->net_cap)
+#define dawn_net_next_gen   (DAWN_DOM()->net_next_gen)
+#define dawn_net_free_top   (DAWN_DOM()->net_free_top)
+#define dawn_net_high       (DAWN_DOM()->net_high)
 #endif
 
 /* ---- the small-object allocator -----------------------------------------
@@ -279,33 +596,82 @@ typedef struct dawn_sl_slab {
 _Static_assert(sizeof(dawn_sl_slab) == 32,
                "incremental layout must not grow a slab metadata row");
 
-static dawn_sl_slab dawn_sl_grid[DAWN_SL_SLOTS];
-static dawn_sl_slab *dawn_sl_spare; /* retired slots, address range reusable */
-static uint32_t dawn_sl_next;       /* slots carved out of the reserve so far */
+/* Cold process-wide registry of active domain slab reserves, used only on the
+ * slow path of `dawn_free` / `dawn_sl_realloc` when more than one domain is
+ * active so freeing a foreign domain's slab pointer aborts loudly instead of
+ * handing a slab address to libc `free`. Single-domain programs bypass this
+ * with one relaxed atomic load (predicted not taken). */
+typedef struct {
+  uintptr_t lo;
+  size_t span;
+  uint32_t domain_id;
+} dawn_domain_reg_entry;
+
+static pthread_mutex_t dawn_domain_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static dawn_domain_reg_entry *dawn_domain_reg;
+static size_t dawn_domain_reg_len;
+static size_t dawn_domain_reg_cap;
+
+static void dawn_domain_reg_add(uintptr_t lo, size_t span, uint32_t domain_id) {
+  pthread_mutex_lock(&dawn_domain_reg_mu);
+  if (dawn_domain_reg_len == dawn_domain_reg_cap) {
+    size_t next_cap = dawn_domain_reg_cap == 0 ? 8 : dawn_domain_reg_cap * 2;
+    dawn_domain_reg_entry *grown = (dawn_domain_reg_entry *)dawn_sys_realloc(
+        dawn_domain_reg, next_cap * sizeof *grown);
+    if (grown != NULL) {
+      dawn_domain_reg = grown;
+      dawn_domain_reg_cap = next_cap;
+    }
+  }
+  if (dawn_domain_reg_len < dawn_domain_reg_cap) {
+    dawn_domain_reg[dawn_domain_reg_len].lo = lo;
+    dawn_domain_reg[dawn_domain_reg_len].span = span;
+    dawn_domain_reg[dawn_domain_reg_len].domain_id = domain_id;
+    dawn_domain_reg_len++;
+  }
+  pthread_mutex_unlock(&dawn_domain_reg_mu);
+}
+
+static void dawn_domain_reg_remove(uintptr_t lo) {
+  pthread_mutex_lock(&dawn_domain_reg_mu);
+  for (size_t i = 0; i < dawn_domain_reg_len; i++) {
+    if (dawn_domain_reg[i].lo == lo) {
+      dawn_domain_reg[i] = dawn_domain_reg[dawn_domain_reg_len - 1];
+      dawn_domain_reg_len--;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&dawn_domain_reg_mu);
+}
+
+__attribute__((noinline, cold))
+static void dawn_domain_check_foreign_free(const void *p) {
+  uintptr_t addr = (uintptr_t)p;
+  uint32_t self_id = dawn_dom->domain_id;
+  uint32_t owner_id = UINT32_MAX;
+  pthread_mutex_lock(&dawn_domain_reg_mu);
+  for (size_t i = 0; i < dawn_domain_reg_len; i++) {
+    if (addr - dawn_domain_reg[i].lo < dawn_domain_reg[i].span) {
+      owner_id = dawn_domain_reg[i].domain_id;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&dawn_domain_reg_mu);
+  if (owner_id != UINT32_MAX) {
+    fflush(stdout);
+    fprintf(stderr,
+            "dawn: cross-domain free of slab pointer %p owned by domain %u "
+            "from domain %u\n",
+            p, (unsigned)owner_id, (unsigned)self_id);
+    abort();
+  }
+}
 
 /* The reserve, as one subtraction and one unsigned compare. Zero span before
  * the first allocation and after a failed reservation, so the test is false
- * of every pointer and the allocator is simply absent. */
-static uintptr_t dawn_sl_lo;
-static size_t dawn_sl_span;
-static int dawn_sl_refused; /* mmap said no; do not ask again */
-
+ * of every pointer and the allocator is simply absent. All slab metadata
+ * lives in `struct dawn_domain` via the `dawn_sl_*` macros above. */
 #define DAWN_SL_MINE(p) (((uintptr_t)(p) - dawn_sl_lo) < dawn_sl_span)
-
-/* The current slab of each class, with its free list hoisted out so the fast
- * path is one load and one branch. */
-static void *dawn_sl_head[DAWN_SL_CLASSES];
-static dawn_sl_slab *dawn_sl_cur[DAWN_SL_CLASSES];
-static dawn_sl_slab *dawn_sl_partial[DAWN_SL_CLASSES];
-static dawn_sl_slab *dawn_sl_empty[DAWN_SL_CLASSES];
-static uint32_t dawn_sl_empty_n[DAWN_SL_CLASSES];
-/* The fewest empty slabs the class held since the last decay sweep. Whatever
- * stayed above it for a whole interval was never needed. */
-static uint32_t dawn_sl_empty_low[DAWN_SL_CLASSES];
-static uint32_t dawn_sl_pulse;   /* counts current slabs reaching zero */
-static int64_t dawn_sl_sweep_ms; /* when the last sweep ran; 0 before the first */
-static uint64_t dawn_sl_live;    /* slabs holding pages */
-static uint64_t dawn_sl_retired; /* slabs whose pages went back to the kernel */
 
 static char *dawn_sl_addr(const dawn_sl_slab *s) {
   return (char *)dawn_sl_lo + (size_t)(s - dawn_sl_grid) * DAWN_SL_SIZE;
@@ -446,10 +812,19 @@ static dawn_sl_slab *dawn_sl_carve(size_t cls) {
 }
 
 static void dawn_sl_reserve(void) {
+  size_t grid_bytes = (size_t)DAWN_SL_SLOTS * sizeof(dawn_sl_slab);
+  dawn_sl_slab *grid = (dawn_sl_slab *)mmap(
+      NULL, grid_bytes, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (grid == MAP_FAILED) {
+    dawn_sl_refused = 1;
+    return;
+  }
   size_t span = (size_t)DAWN_SL_SLOTS * DAWN_SL_SIZE;
   void *p = mmap(NULL, span, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (p == MAP_FAILED) {
+    munmap(grid, grid_bytes);
     dawn_sl_refused = 1;
     return;
   }
@@ -459,8 +834,10 @@ static void dawn_sl_reserve(void) {
    * and make both the policy and its mincore contract host-mode dependent. */
   (void)madvise(p, span, MADV_NOHUGEPAGE);
 #endif
+  dawn_sl_grid = grid;
   dawn_sl_lo = (uintptr_t)p;
   dawn_sl_span = span;
+  dawn_domain_reg_add((uintptr_t)p, span, dawn_dom->domain_id);
 }
 
 __attribute__((noinline)) static void dawn_sl_tick(void);
@@ -657,6 +1034,12 @@ static void *dawn_sl_realloc(void *p, size_t n) {
     return dawn_sl_get(n);
   }
   if (!DAWN_SL_MINE(p)) {
+    if (__builtin_expect(
+            __atomic_load_n(&dawn_active_domains, __ATOMIC_RELAXED) > 1u ||
+                dawn_dom->domain_id != 0u,
+            0)) {
+      dawn_domain_check_foreign_free(p);
+    }
     /* A block malloc made stays with malloc, in both directions: its size is
      * not written down anywhere this code can read. */
     return realloc(p, n);
@@ -680,6 +1063,13 @@ void dawn_free(void *p) {
   if (DAWN_SL_MINE(p)) {
     dawn_sl_put(p);
     return;
+  }
+  if (p != NULL &&
+      __builtin_expect(
+          __atomic_load_n(&dawn_active_domains, __ATOMIC_RELAXED) > 1u ||
+              dawn_dom->domain_id != 0u,
+          0)) {
+    dawn_domain_check_foreign_free(p);
   }
   free(p);
 }
@@ -765,12 +1155,14 @@ static int dawn_argc;
 static char **dawn_argv;
 /* A process is one native/JVM session; a wasm module instance is one browser
  * session. Unlike a Dawn local this root therefore survives the reactor shim
- * calling main again for the next `dawn_turn`. */
-static void *dawn_reactor_state;
+ * calling main again for the next `dawn_turn`. `dawn_reactor_state` itself
+ * lives in `struct dawn_domain`. */
+#ifdef __wasi__
 static int dawn_reactor_cleanup_registered;
 static int dawn_rc_stats_registered;
-#ifdef __wasi__
 static int dawn_wasi_balance_registered;
+#else
+static pthread_once_t dawn_rt_atexit_once = PTHREAD_ONCE_INIT;
 #endif
 
 static void dawn_reactor_state_clear(void) {
@@ -784,8 +1176,7 @@ static void dawn_reactor_state_clear(void) {
  * the program made was released -- the same claim lsan's "0 leaks" makes for
  * the native corpus. Printed at exit under DAWN_RC_BALANCE (stderr, so a
  * stdout-byte differential stays clean); meaningless under DAWN_RC_LEAK,
- * which turns the deaths off. */
-static int64_t dawn_wasi_live_objs;
+ * which turns the deaths off. `dawn_wasi_live_objs` lives in `dawn_domain`. */
 
 static void dawn_wasi_balance_dump(void) {
   fprintf(stderr, "rc-balance: %lld\n", (long long)dawn_wasi_live_objs);
@@ -798,28 +1189,61 @@ static void dawn_wasi_balance_dump(void) {
 #endif
 
 /* Stderr, so a differential run comparing stdout byte for byte stays clean
- * even with the stats on. */
+ * even with the stats on. Sums the root domain with retired worker domains. */
 static void dawn_rc_stats_dump(void) {
+  uint64_t awi = dawn_root_domain.head.array_with_inplace +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.array_with_inplace);
+  uint64_t awc = dawn_root_domain.head.array_with_copied +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.array_with_copied);
+  uint64_t ast = dawn_root_domain.head.array_steal_taken +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.array_steal_taken);
+  uint64_t asd = dawn_root_domain.head.array_steal_dup +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.array_steal_dup);
+  uint64_t a0h = dawn_root_domain.head.adt0_hits +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt0_hits);
+  uint64_t a0m = dawn_root_domain.head.adt0_missed +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt0_missed);
+  uint64_t art = dawn_root_domain.head.adt_reuse_taken +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_reuse_taken);
+  uint64_t arm = dawn_root_domain.head.adt_reuse_missed +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_reuse_missed);
+  uint64_t asu = dawn_root_domain.head.adt_steal_unique +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_steal_unique);
+  uint64_t ass = dawn_root_domain.head.adt_steal_shared +
+                 DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_steal_shared);
   fprintf(stderr,
           "rc-stats: array_with in-place %llu, copied %llu, "
           "array_steal taken %llu, dup %llu, "
           "adt0 singleton hits %llu, missed %llu, "
           "adt reuse taken %llu, missed %llu\n",
-          (unsigned long long)dawn_array_with_inplace,
-          (unsigned long long)dawn_array_with_copied,
-          (unsigned long long)dawn_array_steal_taken,
-          (unsigned long long)dawn_array_steal_dup,
-          (unsigned long long)dawn_adt0_hits,
-          (unsigned long long)dawn_adt0_missed,
-          (unsigned long long)dawn_adt_reuse_taken,
-          (unsigned long long)dawn_adt_reuse_missed);
+          (unsigned long long)awi,
+          (unsigned long long)awc,
+          (unsigned long long)ast,
+          (unsigned long long)asd,
+          (unsigned long long)a0h,
+          (unsigned long long)a0m,
+          (unsigned long long)art,
+          (unsigned long long)arm);
   fprintf(stderr, "rc-stats: adt steal unique %llu, shared %llu\n",
-          (unsigned long long)dawn_adt_steal_unique,
-          (unsigned long long)dawn_adt_steal_shared);
+          (unsigned long long)asu,
+          (unsigned long long)ass);
 #ifdef DAWN_RC_CONTRACT
-  fprintf(stderr, "rc-contract: adt allocs %llu\n", (unsigned long long)dawn_adt_allocs);
+  uint64_t aa = dawn_root_domain.head.adt_allocs +
+                DAWN_ATOMIC_LOAD_RELAXED(&dawn_rc_stats_retired.adt_allocs);
+  fprintf(stderr, "rc-contract: adt allocs %llu\n", (unsigned long long)aa);
 #endif
 }
+
+#ifndef __wasi__
+static void dawn_rt_register_atexit_once(void) {
+  if (getenv("DAWN_RC_STATS") != NULL) {
+    atexit(dawn_rc_stats_dump);
+  }
+  /* Register after the stats reporter so LIFO exit order releases the
+   * intentional process-lifetime root before the reporter runs. */
+  atexit(dawn_reactor_state_clear);
+}
+#endif
 
 #ifndef __wasi__
 /* See the SIGPIPE note in dawn_rt_init. */
@@ -869,23 +1293,22 @@ void dawn_rt_init(int argc, char **argv) {
   /* A reactor enters this function once per turn. Register each process-exit
    * observer once, both to bound the atexit table and to keep the retained
    * root's cleanup later (therefore earlier in LIFO order) than every report. */
+#ifdef __wasi__
   if (getenv("DAWN_RC_STATS") != NULL && !dawn_rc_stats_registered) {
     atexit(dawn_rc_stats_dump);
     dawn_rc_stats_registered = 1;
   }
-#ifdef __wasi__
   if (getenv("DAWN_RC_BALANCE") != NULL && !dawn_wasi_balance_registered) {
     atexit(dawn_wasi_balance_dump);
     dawn_wasi_balance_registered = 1;
   }
-#endif
-  /* Register after the balance reporter so LIFO exit order releases the
-   * intentional process-lifetime root before the reporter counts live
-   * objects. `dawn_rt_init` runs once per wasm turn, hence the guard. */
   if (!dawn_reactor_cleanup_registered) {
     atexit(dawn_reactor_state_clear);
     dawn_reactor_cleanup_registered = 1;
   }
+#else
+  pthread_once(&dawn_rt_atexit_once, dawn_rt_register_atexit_once);
+#endif
 }
 
 #ifdef __wasi__
@@ -986,13 +1409,7 @@ static dawn_str *dawn_str_shrink(dawn_str *s, int64_t len) {
   return r;
 }
 
-#ifdef DAWN_RC_CONTRACT
-/* Test builds only: every node a program allocates, so a contract can say
- * that a steady state allocates none (scripts/adt-reuse-contract). Reuse is
- * the thing that makes the number small, and the rate alone cannot tell a
- * reuse that happened from an allocation that was never asked for. */
-uint64_t dawn_adt_allocs = 0;
-#endif
+/* `dawn_adt_allocs` lives in `dawn_domain_head` under DAWN_RC_CONTRACT. */
 
 dawn_adt *dawn_adt_new(int32_t tag, int32_t nfields, uint64_t mask) {
 #ifdef DAWN_RC_CONTRACT
@@ -1032,8 +1449,7 @@ _Static_assert(offsetof(dawn_adt0_cell, ptrmask) == offsetof(dawn_adt, ptrmask),
 
 _Static_assert(DAWN_ADT0_TAGS == 256, "the doubling initialiser below writes 256 rows");
 dawn_adt0_cell dawn_adt0_table[DAWN_ADT0_TAGS] = {DAWN_ADT0_256(0)};
-uint64_t dawn_adt0_hits = 0;
-uint64_t dawn_adt0_missed = 0;
+/* `dawn_adt0_hits` and `dawn_adt0_missed` live in `dawn_domain_head`. */
 
 dawn_adt *dawn_adt_new_wide(int32_t tag, int32_t nfields, const uint64_t *mask) {
 #ifdef DAWN_RC_CONTRACT
@@ -1074,10 +1490,7 @@ dawn_adt *dawn_adt_new_wide(int32_t tag, int32_t nfields, const uint64_t *mask) 
  * did not happen and an absence needs a number. A reset that finds no
  * constructor to give its token to is not counted: only `reuse` knows, and it
  * counts a token of the wrong field count as a miss. */
-uint64_t dawn_adt_reuse_taken = 0;
-uint64_t dawn_adt_reuse_missed = 0;
-uint64_t dawn_adt_steal_unique = 0;
-uint64_t dawn_adt_steal_shared = 0;
+/* `dawn_adt_reuse_*` and `dawn_adt_steal_*` live in `dawn_domain_head`. */
 
 #ifdef DAWN_REUSE_POISON
 /* Test builds only. Every slot of a reset node is overwritten with a word no
@@ -1222,14 +1635,11 @@ dawn_clo *dawn_clo_new_wide(void *fn, int32_t ncap, const uint64_t *mask) {
  * what it holds plateaus where the old behaviour rose forever. Single
  * threaded for the reason the slab allocator is: only the thread
  * dawn_rt_main starts runs Dawn code. */
-typedef struct {
+struct dawn_dict_entry {
   const dawn_dict *tmpl;
   dawn_dict *d;
-} dawn_dict_entry;
-
-static dawn_dict_entry *dawn_dict_tab;
-static size_t dawn_dict_cap; /* a power of two, or zero before the first use */
-static size_t dawn_dict_used;
+};
+/* `dawn_dict_tab`, `dawn_dict_cap`, and `dawn_dict_used` live in `dawn_domain`. */
 
 static size_t dawn_dict_mix(size_t h, size_t x) {
   h ^= x + (size_t)0x9e3779b9u + (h << 6) + (h >> 2);
@@ -1259,7 +1669,9 @@ static void dawn_dict_grow(void) {
   size_t cap = dawn_dict_cap == 0 ? 64 : dawn_dict_cap * 2;
   dawn_dict_entry *tab = (dawn_dict_entry *)dawn_alloc(cap * sizeof *tab);
   memset(tab, 0, cap * sizeof *tab);
-  DAWN_LSAN_OWN(tab);
+  if (dawn_dom->domain_id == 0) {
+    DAWN_LSAN_OWN(tab);
+  }
   for (size_t i = 0; i < dawn_dict_cap; i++) {
     dawn_dict_entry e = dawn_dict_tab[i];
     if (e.d == NULL) continue;
@@ -1292,7 +1704,9 @@ dawn_dict *dawn_dict_new(const dawn_dict *tmpl, int32_t nargs, ...) {
   }
 
   dawn_dict *d = (dawn_dict *)dawn_alloc(sizeof(dawn_dict));
-  DAWN_LSAN_OWN(d);
+  if (dawn_dom->domain_id == 0) {
+    DAWN_LSAN_OWN(d);
+  }
   *d = *tmpl;
   d->nargs = nargs;
   for (int32_t i = 0; i < nargs; i++) {
@@ -1701,7 +2115,7 @@ dawn_unit dawn_io_flush_stdout(void) {
  * asked for a status, must not have that overridden by a second line about
  * what it was holding on the way out. Defined here rather than beside the
  * report because `dawn_io_exit` is the earliest of the three writers. */
-static bool dawn_ctl_dying;
+/* `dawn_ctl_dying` lives in `struct dawn_domain`. */
 
 dawn_unit dawn_io_exit(int64_t code) {
   /* the arm that calls this may be a `ctl` handler arm holding a suspended
@@ -1937,8 +2351,8 @@ static bool dawn_ev_is_node(const void *p) {
 }
 
 /* A region's evidence key must survive generic forwarding and recursive
- * reentry. It is a routing token, never an identity stored on a buffer. */
-static uint64_t dawn_scope_serial = 0;
+ * reentry. It is a routing token, never an identity stored on a buffer.
+ * Stored per domain in `dawn_domain.scope_serial` (no cross-domain sharing). */
 int64_t dawn_scope_new_key(void) {
 #ifdef __wasi__
   uint64_t old = dawn_scope_serial;
@@ -1946,13 +2360,10 @@ int64_t dawn_scope_new_key(void) {
   dawn_scope_serial = old + 1;
   return (int64_t)(old + 1);
 #else
-  uint64_t old = __atomic_load_n(&dawn_scope_serial, __ATOMIC_RELAXED);
-  for (;;) {
-    if (old == INT64_MAX) dawn_panic(DAWN_LIT("scope evidence key space exhausted"));
-    if (__atomic_compare_exchange_n(&dawn_scope_serial, &old, old + 1, false,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-      return (int64_t)(old + 1);
-  }
+  uint64_t old = dawn_scope_serial;
+  if (old == INT64_MAX) dawn_panic(DAWN_LIT("scope evidence key space exhausted"));
+  dawn_scope_serial = old + 1;
+  return (int64_t)(old + 1);
 #endif
 }
 
@@ -2103,7 +2514,7 @@ void *dawn_cell_take(void *c) {
  * A handler is a frame on this stack. A raise walks to the innermost handler
  * that will take its kind -- skipping io barriers when a panic passes through
  * them -- or reports and exits when there is none. */
-typedef struct dawn_handler {
+struct dawn_handler {
 #ifndef __wasi__
   jmp_buf jb;
 #endif
@@ -2121,94 +2532,12 @@ typedef struct dawn_handler {
    * the raise walk stops here (see "landing at a handler on wasm32-wasi") */
   size_t own_depth;
 #endif
-} dawn_handler;
+};
 
-/* The failure machinery is per *stack*, and since one-shot resumption a Dawn
- * program has more than one: a suspended continuation is a carrier thread
- * holding its frames (see "one-shot resumption" below), and the chain, the
- * in-flight payload and the unwinder's target all describe a walk over one
- * particular stack. Only one of those stacks runs at a time -- the handoff is
- * a mutex, so this is a change of stack and not concurrency -- but they
- * interleave: reclaiming a dropped continuation forces an unwind on its
- * carrier while the driver is itself mid-unwind, and a shared
- * `dawn_unwind_target` would have the inner walk clear the outer walk's
- * target and the outer walk would then run off the end of its stack.
- *
- * Nothing hot reads these: a bracket, a barrier, and a raise. On wasm32-wasi
- * there are no threads at all, so the qualifier is empty there. */
-#ifdef __wasi__
-#define DAWN_STACK_LOCAL
-#undef DAWN_CTL_FIBER
-#define DAWN_CTL_FIBER 0
-#elif defined(__x86_64__) && (defined(__linux__) || defined(__unix__))
-#ifndef DAWN_CTL_FIBER
-#define DAWN_CTL_FIBER 1
-#endif
+/* DAWN_STACK_LOCAL, DAWN_CTL_FIBER, DAWN_FIBER_ASAN, `dawn_failure`,
+ * `dawn_stack_state`, `dawn_root_stack_state`, and `dawn_stack_cur` are
+ * defined at the top of this file inside `struct dawn_domain`. */
 #if DAWN_CTL_FIBER
-#define DAWN_STACK_LOCAL
-#else
-#define DAWN_STACK_LOCAL _Thread_local
-#endif
-#else
-#define DAWN_STACK_LOCAL _Thread_local
-#undef DAWN_CTL_FIBER
-#define DAWN_CTL_FIBER 0
-#endif
-
-#if defined(__SANITIZE_ADDRESS__)
-#define DAWN_FIBER_ASAN 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define DAWN_FIBER_ASAN 1
-#endif
-#endif
-#ifndef DAWN_FIBER_ASAN
-#define DAWN_FIBER_ASAN 0
-#endif
-
-/* One failure, as a value: what a raise hands to the handler that takes it.
- *
- * `msg` is a counted heap string the payload owns -- copied at the raise,
- * because the raiser's frame (and with it a `dawn_str_lit` compound literal,
- * or a heap message whose owner unwound) is gone by the time the catcher
- * reads it. A real string rather than a fixed buffer is the whole of the
- * ARC-03 fix: no length limit (the spec has no truncation clause), and no
- * cut mid-character breaking the String well-formedness invariant (#113).
- *
- * `kind` stays a static literal, not a copy: the two spellings are
- * compile-time constants, not something a raiser computes.
- *
- * `is_panic` is the kind as a bit, for the one reader that has to *route* by
- * it rather than report it: `dawn_reraise`. A re-raise that lost this would
- * offer a panic to the next `catch_fault` down the chain, which is precisely
- * the failure `catch_fault` is defined not to take (spec 9.8). Comparing the
- * kind string would work and would also make the routing depend on a name
- * the design says is the backend's own to change. */
-typedef struct dawn_failure {
-  dawn_str *msg;
-  const char *kind;
-  bool is_panic;
-} dawn_failure;
-
-#if DAWN_CTL_FIBER
-/* Per-stack failure and discard state for user-space fibers. Switching
- * `dawn_stack_cur` on every fiber switch gives each suspended stack the exact
- * same isolation `_Thread_local` previously gave each carrier thread, with
- * zero OS thread creation and zero impact on Perceus RC hot paths. */
-typedef struct dawn_stack_state {
-  dawn_handler *handlers;
-  dawn_failure inflight;
-  struct _Unwind_Exception uexc;
-  dawn_handler *unwind_target;
-  bool ctl_discard_walking;
-  bool ctl_discarding;
-  dawn_failure ctl_discard_owed;
-  dawn_handler *ctl_discard_target;
-} dawn_stack_state;
-
-static dawn_stack_state dawn_root_stack_state;
-static dawn_stack_state *dawn_stack_cur = &dawn_root_stack_state;
-
 #define dawn_handlers            (dawn_stack_cur->handlers)
 #define dawn_inflight            (dawn_stack_cur->inflight)
 #define dawn_uexc                (dawn_stack_cur->uexc)
@@ -2422,13 +2751,9 @@ int dawn_wasi_try(void *(*body)(void *), void *ctx, void **out);
 void *__cxa_begin_catch(void *exc) { return exc; }
 void __cxa_end_catch(void) {}
 
-/* The shadow own-frame stack. Entries are the `dawn_own` arrays of live
- * emitted frames (slot 0 the count, slots 1..n the owned locals), plus the
- * one hand-written frame in dawn_bracket. Growable and never shrunk: the
- * high-water mark of the call stack, a few thousand entries at worst. */
-static void ***dawn_wasi_owns;
-static size_t dawn_wasi_own_len;
-static size_t dawn_wasi_own_cap;
+/* The shadow own-frame stack lives in `struct dawn_domain`. Entries are the
+ * `dawn_own` arrays of live emitted frames (slot 0 the count, slots 1..n the
+ * owned locals), plus the one hand-written frame in dawn_bracket. */
 
 void dawn_wasi_own_push(void *frame) {
   if (dawn_wasi_own_len == dawn_wasi_own_cap) {
@@ -2906,9 +3231,7 @@ void *dawn_bracket(void *resource, dawn_clo *release, dawn_clo *use, void *ev) {
  * parameters, the continuation and the evidence slot. */
 #define DAWN_CTL_MAX_ARGS 7
 
-typedef struct dawn_carrier dawn_carrier;
-
-typedef struct dawn_ctl {
+struct dawn_ctl {
   dawn_hdr h;
   int64_t hid;   /* the installation's identity; the prompt */
   /* The one-shot token. A continuation is valid exactly while it equals this,
@@ -2937,7 +3260,7 @@ typedef struct dawn_ctl {
    * driver's frame and unwinds through it on the way out. */
   bool bubbling;
   dawn_failure fail;
-} dawn_ctl;
+};
 
 #if DAWN_CTL_FIBER
 
@@ -2949,20 +3272,7 @@ extern void __sanitizer_finish_switch_fiber(void *fake_stack_save,
                                             size_t *size_old);
 #endif
 
-/* Saved SysV AMD64 ABI callee-saved context for user-space fiber switches. */
-typedef struct dawn_fiber_ctx {
-  uint64_t rbx;   /* 0 */
-  uint64_t rbp;   /* 8 */
-  uint64_t r12;   /* 16 */
-  uint64_t r13;   /* 24 */
-  uint64_t r14;   /* 32 */
-  uint64_t r15;   /* 40 */
-  uint64_t rsp;   /* 48 */
-  uint64_t rip;   /* 56 */
-  uint32_t mxcsr; /* 64 */
-  uint16_t fcw;   /* 68 */
-  uint16_t pad;   /* 70 */
-} dawn_fiber_ctx;
+/* `dawn_fiber_ctx` and `struct dawn_carrier` are defined near `struct dawn_domain`. */
 
 extern void dawn_fiber_swap(dawn_fiber_ctx *from, const dawn_fiber_ctx *to)
     __attribute__((visibility("hidden")));
@@ -3016,38 +3326,7 @@ __extension__ __asm__(
   ".popsection\n"
 );
 
-struct dawn_carrier {
-  dawn_fiber_ctx ctx;
-  dawn_carrier *caller;
-  dawn_carrier *live_prev;
-  dawn_carrier *live_next;
-  void *stack_map;
-  size_t stack_map_size;
-  const void *stack_bottom;
-  size_t stack_size;
-  void *asan_fake_stack;
-  dawn_stack_state st;
-  bool finished;
-  bool die;
-  /* `die` says the stack is going away; this says whether the brackets on it
-   * get to release what they hold. False for a bare drop, true for `discard`. */
-  bool run_releases;
-  dawn_ctl *act;
-};
-
-static dawn_carrier dawn_root_carrier;
-static dawn_carrier *dawn_ctl_live_head;
-
 #if !DAWN_FIBER_ASAN
-#define DAWN_FIBER_POOL_MAX 64
-typedef struct {
-  void *map;
-  size_t map_size;
-} dawn_fiber_pool_slot;
-
-static dawn_fiber_pool_slot dawn_fiber_pool[DAWN_FIBER_POOL_MAX];
-static size_t dawn_fiber_pool_len;
-
 static void dawn_fiber_pool_drain(void) {
   while (dawn_fiber_pool_len > 0) {
     dawn_fiber_pool_len--;
@@ -3063,6 +3342,7 @@ struct dawn_carrier {
   pthread_t th;
   pthread_mutex_t m;
   pthread_cond_t cv;
+  dawn_domain_head *dom;
   /* the baton: 1 = the carrier runs, 0 = whoever drove it runs */
   int turn;
   bool spawned;
@@ -3077,40 +3357,8 @@ struct dawn_carrier {
 
 #endif
 
-/* The prompt chain. A plain global and not `DAWN_STACK_LOCAL`, and that is
- * the difference from the handler chain next door: the failure chain
- * describes one stack, while the prompt chain is the *logical* Dawn stack,
- * which now spans carriers. A raise deep inside an inner remainder has to see
- * the outer installation, and the frame that pushed it is parked on another
- * thread. The JVM keeps this in a ThreadLocal for the same reason it can:
- * there, one thread holds every frozen frame. */
-static dawn_ctl *dawn_ctl_top;
-
-/* The activation a suspension in flight is aimed at. Read by every drive the
- * yield bubbles through, and one is in flight at a time by the same argument
- * `dawn_inflight` makes: no user code runs while it is occupied. */
-static dawn_ctl *dawn_ctl_pending;
-
-/* The carrier whose stack is running Dawn code, or NULL for the big-stack
- * thread. Saved and restored around every handoff. */
-static dawn_carrier *dawn_ctl_cur;
-
-/* Carriers alive: spawned and not yet reclaimed. THE MEMORY ORACLE FOR
- * DROPPED CONTINUATIONS. LeakSanitizer answers nothing here and it was
- * measured answering nothing (see the heading), because a parked thread's
- * stack is a root and everything the suspended frames hold is reachable from
- * it. A count that has to come back to zero is the check that can fail. */
-static int64_t dawn_ctl_live;
-
-/* How many discards are in progress program-wide. A global and not per-stack,
- * unlike the three flags next to `dawn_unwind_target`, because it answers a
- * different question: those describe *a walk*, this one is the ban -- no `ctl`
- * operation may suspend anywhere while a discard is running, the strictness
- * Python spells "generator ignored GeneratorExit". A release runs on the
- * carrier being discarded, but a release may also resume some other
- * continuation, which runs on a third stack, and the ban covers that too. One
- * baton means one Dawn stack at a time, so a plain counter is enough. */
-static int64_t dawn_ctl_discard_depth;
+/* `dawn_ctl_top`, `dawn_ctl_pending`, `dawn_ctl_cur`, `dawn_ctl_live`, and
+ * `dawn_ctl_discard_depth` live in `struct dawn_domain`. */
 
 static void dawn_ctl_report(void) {
   if (dawn_ctl_dying || dawn_ctl_live == 0) {
@@ -3143,7 +3391,10 @@ static void dawn_ctl_report(void) {
   _exit(70);
 }
 
-static bool dawn_ctl_report_registered;
+static void dawn_ctl_register_report_once(void) {
+  atexit(dawn_ctl_report);
+}
+static pthread_once_t dawn_ctl_report_once = PTHREAD_ONCE_INIT;
 
 /* Abandon this carrier's stack: force an unwind of every frame down to the
  * base handler this carrier planted. `run_releases` is the difference between
@@ -3285,11 +3536,13 @@ static void dawn_ctl_fiber_entry(dawn_carrier *c) {
 
 static size_t dawn_fiber_page_size(void) {
   static size_t cached;
-  if (cached == 0) {
+  size_t ps_cached = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (ps_cached == 0) {
     long ps = sysconf(_SC_PAGESIZE);
-    cached = ps > 0 ? (size_t)ps : 4096u;
+    ps_cached = ps > 0 ? (size_t)ps : 4096u;
+    __atomic_store_n(&cached, ps_cached, __ATOMIC_RELAXED);
   }
-  return cached;
+  return ps_cached;
 }
 
 static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
@@ -3300,10 +3553,7 @@ static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
   dawn_carrier *c = (dawn_carrier *)dawn_alloc(sizeof *c);
   memset(c, 0, sizeof *c);
   c->act = f;
-  if (!dawn_ctl_report_registered) {
-    atexit(dawn_ctl_report);
-    dawn_ctl_report_registered = true;
-  }
+  pthread_once(&dawn_ctl_report_once, dawn_ctl_register_report_once);
 #if !DAWN_FIBER_ASAN
   if (dawn_fiber_pool_len > 0 &&
       dawn_fiber_pool[dawn_fiber_pool_len - 1].map_size == total) {
@@ -3417,6 +3667,7 @@ static void dawn_ctl_hand_back_final(dawn_carrier *c) {
 
 static void *dawn_ctl_carrier_main(void *arg) {
   dawn_carrier *c = (dawn_carrier *)arg;
+  dawn_dom = c->dom;
   dawn_ctl *f = c->act;
   pthread_mutex_lock(&c->m);
   while (c->turn == 0) pthread_cond_wait(&c->cv, &c->m);
@@ -3454,13 +3705,11 @@ static dawn_carrier *dawn_ctl_carrier_new(dawn_ctl *f) {
   dawn_carrier *c = (dawn_carrier *)dawn_alloc(sizeof *c);
   memset(c, 0, sizeof *c);
   c->act = f;
+  c->dom = dawn_dom;
   if (pthread_mutex_init(&c->m, NULL) != 0 || pthread_cond_init(&c->cv, NULL) != 0) {
     dawn_ctl_carrier_refused("");
   }
-  if (!dawn_ctl_report_registered) {
-    atexit(dawn_ctl_report);
-    dawn_ctl_report_registered = true;
-  }
+  pthread_once(&dawn_ctl_report_once, dawn_ctl_register_report_once);
   if (pthread_attr_init(&at) != 0) {
     dawn_ctl_carrier_refused("");
   }
@@ -4073,8 +4322,7 @@ dawn_array *dawn_array_slice(const dawn_array *a, int64_t from, int64_t to) {
   return dawn_array_of(nb, n);
 }
 
-uint64_t dawn_array_with_inplace = 0;
-uint64_t dawn_array_with_copied = 0;
+/* `dawn_array_with_inplace` and `dawn_array_with_copied` live in `dawn_domain_head`. */
 
 /* Consumes `a` and `x` -- see the header: no watermark can say who still
  * reads slot `i`, but the counts can. Both the array and its buffer have to
@@ -4110,8 +4358,7 @@ dawn_array *dawn_array_with(dawn_array *a, int64_t i, void *x) {
   return r;
 }
 
-uint64_t dawn_array_steal_taken = 0;
-uint64_t dawn_array_steal_dup = 0;
+/* `dawn_array_steal_taken` and `dawn_array_steal_dup` live in `dawn_domain_head`. */
 
 /* Borrows `a` and answers an owned reference to slot `i`. Alone -- the array
  * and its buffer both unique, the same test `dawn_array_with` runs and for
@@ -5184,6 +5431,9 @@ dawn_unit dawn_reactor_state_set(void *state) {
  * reason `io_stdin_ready` may answer `true` for a lone pending `\n` that the
  * next read_line will swallow. */
 static bool dawn_stdin_skip_lf = false;
+#ifndef __wasi__
+static pthread_mutex_t dawn_stdio_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 /* Called before a read of standard input that may wait. If nothing can be
  * read right now the process is about to block for an unknown time, and the
@@ -5206,6 +5456,9 @@ dawn_adt *dawn_io_read_line(void) {
   char *buf = (char *)dawn_alloc(cap);
   bool any = false;
   dawn_stdin_may_block();
+#ifndef __wasi__
+  pthread_mutex_lock(&dawn_stdio_mu);
+#endif
   for (;;) {
     char c;
     ssize_t k = read(0, &c, 1);
@@ -5234,6 +5487,9 @@ dawn_adt *dawn_io_read_line(void) {
     }
     buf[n++] = c;
   }
+#ifndef __wasi__
+  pthread_mutex_unlock(&dawn_stdio_mu);
+#endif
   /* end of input before a single byte is None; a last line without a
    * terminator is still a line, as BufferedReader.readLine has it. Neither
    * terminator is kept. */
@@ -6334,9 +6590,18 @@ typedef struct {
   int64_t exit_encoded;
 } dawn_spawn_slot;
 
+static pthread_mutex_t dawn_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
 static dawn_spawn_slot dawn_spawn_table[DAWN_SPAWN_MAX];
 static uint32_t dawn_spawn_next_gen = 1;
 static bool dawn_spawn_sig_installed = false;
+
+static void dawn_spawn_release_slot(int slot) {
+  pthread_mutex_lock(&dawn_spawn_mu);
+  dawn_spawn_table[slot].active = false;
+  dawn_spawn_table[slot].exited = false;
+  dawn_spawn_table[slot].pid = 0;
+  pthread_mutex_unlock(&dawn_spawn_mu);
+}
 
 static void dawn_spawn_install_signals(void) {
   if (dawn_spawn_sig_installed) return;
@@ -6523,12 +6788,17 @@ dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
                                "io.spawn: argument, path, or environment entry contains NUL");
   }
   int slot = -1;
+  pthread_mutex_lock(&dawn_spawn_mu);
   for (int i = 0; i < DAWN_SPAWN_MAX; i++) {
     if (!dawn_spawn_table[i].active) {
       slot = i;
+      dawn_spawn_table[i].active = true;
+      dawn_spawn_table[i].exited = false;
+      dawn_spawn_table[i].pid = 0;
       break;
     }
   }
+  pthread_mutex_unlock(&dawn_spawn_mu);
   if (slot < 0) {
     dawn_drop(argv);
     dawn_drop(env);
@@ -6544,6 +6814,7 @@ dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
       char msg[256];
       snprintf(msg, sizeof msg, "io.spawn: working directory is not a directory: %s", cwd_c);
       free(cwd_c);
+      dawn_spawn_release_slot(slot);
       dawn_drop(argv);
       dawn_drop(env);
       return dawn_io_foreign_err("proc.invalid_cwd", msg);
@@ -6574,6 +6845,7 @@ dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
         free(args);
         for (int64_t j = 0; j < env_n; j++) free(ov[j]);
         free(ov);
+        dawn_spawn_release_slot(slot);
         return dawn_io_foreign_err("proc.invalid_env",
                                    "io.spawn: environment entry must have a non-empty key");
       }
@@ -6614,7 +6886,9 @@ dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
   }
 
   fflush(stdout);
+  pthread_mutex_lock(&dawn_spawn_mu);
   dawn_spawn_install_signals();
+  pthread_mutex_unlock(&dawn_spawn_mu);
 
   char *ip = (in_m == 2) ? dawn_cpath(in_path) : NULL;
   char *op = (out_m == 2) ? dawn_cpath(out_path) : NULL;
@@ -6672,11 +6946,13 @@ dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
   }
 
   if (rc != 0) {
+    dawn_spawn_release_slot(slot);
     char msg[256];
     snprintf(msg, sizeof msg, "io.spawn: cannot start program: %s", strerror(rc));
     return dawn_io_foreign_err("proc.spawn_failed", msg);
   }
 
+  pthread_mutex_lock(&dawn_spawn_mu);
   uint32_t gen = dawn_spawn_next_gen++;
   if (gen == 0) gen = dawn_spawn_next_gen++;
   dawn_spawn_table[slot].pid = pid;
@@ -6685,14 +6961,19 @@ dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
   dawn_spawn_table[slot].exited = false;
   dawn_spawn_table[slot].exit_encoded = 0;
   __atomic_store_n(&dawn_spawn_pids[slot], (int)pid, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&dawn_spawn_mu);
   int64_t handle = (int64_t)(((uint64_t)(uint32_t)slot << 32) | (uint64_t)gen);
   return dawn_ok(dawn_box_int(handle));
 }
 
 dawn_adt *dawn_io_spawn_wait(int64_t handle) {
   int slot = -1;
+  pthread_mutex_lock(&dawn_spawn_mu);
   int rc = dawn_spawn_lookup(handle, &slot);
-  if (rc != 0) return dawn_spawn_handle_err("io.wait_child", rc);
+  if (rc != 0) {
+    pthread_mutex_unlock(&dawn_spawn_mu);
+    return dawn_spawn_handle_err("io.wait_child", rc);
+  }
   dawn_spawn_slot *s = &dawn_spawn_table[slot];
   if (s->exited) {
     int64_t enc = s->exit_encoded;
@@ -6700,9 +6981,11 @@ dawn_adt *dawn_io_spawn_wait(int64_t handle) {
     s->exited = false;
     s->pid = 0;
     __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&dawn_spawn_mu);
     return dawn_ok(dawn_box_int(enc));
   }
   pid_t pid = s->pid;
+  pthread_mutex_unlock(&dawn_spawn_mu);
   int status = 0;
   dawn_slab_before_block();
   pid_t w;
@@ -6711,10 +6994,12 @@ dawn_adt *dawn_io_spawn_wait(int64_t handle) {
     if (w < 0 && errno == EINTR) continue;
     break;
   }
+  pthread_mutex_lock(&dawn_spawn_mu);
   s->active = false;
   s->exited = false;
   s->pid = 0;
   __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&dawn_spawn_mu);
   if (w < 0) {
     char msg[256];
     snprintf(msg, sizeof msg, "io.wait_child: waitpid failed: %s", strerror(errno));
@@ -6731,11 +7016,13 @@ dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles) {
                                "io.wait_any: child handle list is empty");
   }
   int *slots = (int *)dawn_alloc(sizeof(int) * (size_t)n);
+  pthread_mutex_lock(&dawn_spawn_mu);
   for (int64_t i = 0; i < n; i++) {
     int64_t h = dawn_peek_int(dawn_array_get(handles, i));
     int slot = -1;
     int rc = dawn_spawn_lookup(h, &slot);
     if (rc != 0) {
+      pthread_mutex_unlock(&dawn_spawn_mu);
       free(slots);
       dawn_drop(handles);
       return dawn_spawn_handle_err("io.wait_any", rc);
@@ -6754,6 +7041,7 @@ dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles) {
       s->exited = false;
       s->pid = 0;
       __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+      pthread_mutex_unlock(&dawn_spawn_mu);
       free(slots);
       return dawn_ok(dawn_box_int(dawn_spawn_pack_any(i, enc)));
     }
@@ -6765,10 +7053,12 @@ dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles) {
       s->exited = false;
       s->pid = 0;
       __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+      pthread_mutex_unlock(&dawn_spawn_mu);
       free(slots);
       return dawn_ok(dawn_box_int(dawn_spawn_pack_any(i, enc)));
     }
   }
+  pthread_mutex_unlock(&dawn_spawn_mu);
 
   /* Block on any child exit; buffer exit status if an unrequested table entry
    * finishes first so its later wait_child / wait_any never sees ECHILD. */
@@ -6784,6 +7074,7 @@ dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles) {
       return dawn_io_foreign_err("proc.wait_failed", msg);
     }
     int64_t enc = dawn_spawn_encode_status(status);
+    pthread_mutex_lock(&dawn_spawn_mu);
     for (int64_t i = 0; i < n; i++) {
       int slot = slots[i];
       dawn_spawn_slot *s = &dawn_spawn_table[slot];
@@ -6792,6 +7083,7 @@ dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles) {
         s->exited = false;
         s->pid = 0;
         __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&dawn_spawn_mu);
         free(slots);
         return dawn_ok(dawn_box_int(dawn_spawn_pack_any(i, enc)));
       }
@@ -6805,21 +7097,43 @@ dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles) {
         break;
       }
     }
+    for (int64_t i = 0; i < n; i++) {
+      int slot = slots[i];
+      dawn_spawn_slot *s = &dawn_spawn_table[slot];
+      if (s->active && s->exited) {
+        int64_t b_enc = s->exit_encoded;
+        s->active = false;
+        s->exited = false;
+        s->pid = 0;
+        __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&dawn_spawn_mu);
+        free(slots);
+        return dawn_ok(dawn_box_int(dawn_spawn_pack_any(i, b_enc)));
+      }
+    }
+    pthread_mutex_unlock(&dawn_spawn_mu);
   }
 }
 
 dawn_adt *dawn_io_spawn_kill(int64_t handle) {
   int slot = -1;
+  pthread_mutex_lock(&dawn_spawn_mu);
   int rc = dawn_spawn_lookup(handle, &slot);
-  if (rc != 0) return dawn_spawn_handle_err("io.kill_child", rc);
+  if (rc != 0) {
+    pthread_mutex_unlock(&dawn_spawn_mu);
+    return dawn_spawn_handle_err("io.kill_child", rc);
+  }
   dawn_spawn_slot *s = &dawn_spawn_table[slot];
-  if (s->exited) {
+  bool exited = s->exited;
+  pid_t pid = s->pid;
+  pthread_mutex_unlock(&dawn_spawn_mu);
+  if (exited) {
     return dawn_ok(dawn_box_unit(DAWN_UNIT));
   }
-  if (kill(-s->pid, SIGTERM) != 0 && errno != ESRCH) {
+  if (kill(-pid, SIGTERM) != 0 && errno != ESRCH) {
     char msg[256];
     snprintf(msg, sizeof msg, "io.kill_child: kill(-%ld, SIGTERM) failed: %s",
-             (long)s->pid, strerror(errno));
+             (long)pid, strerror(errno));
     return dawn_io_foreign_err("proc.kill_failed", msg);
   }
   return dawn_ok(dawn_box_unit(DAWN_UNIT));
@@ -6861,28 +7175,24 @@ enum {
   DAWN_NET_KIND_UNIX_STREAM = 5
 };
 
-typedef struct dawn_net_slot {
+struct dawn_net_slot {
   int fd;
   uint32_t gen;
   uint8_t kind;
   bool active;
-} dawn_net_slot;
+};
 
-static dawn_net_slot *dawn_net_table = NULL;
-static uint32_t dawn_net_cap = 0;
-static uint32_t dawn_net_next_gen = 1;
-static int32_t *dawn_net_free_stack = NULL;
-static uint32_t dawn_net_free_top = 0;
-static uint32_t dawn_net_high = 0;
+/* `dawn_net_table`, `dawn_net_cap`, `dawn_net_next_gen`, `dawn_net_free_stack`,
+ * `dawn_net_free_top`, and `dawn_net_high` live in `struct dawn_domain`. */
 
 static bool dawn_net_grow(void) {
   uint32_t next_cap = dawn_net_cap == 0 ? DAWN_NET_INITIAL_CAP : dawn_net_cap * 2;
   if (next_cap > DAWN_NET_MAX_CAP) return false;
-  dawn_net_slot *nt = (dawn_net_slot *)realloc(
+  dawn_net_slot *nt = (dawn_net_slot *)dawn_sys_realloc(
       dawn_net_table, (size_t)next_cap * sizeof(dawn_net_slot));
   if (nt == NULL) return false;
   dawn_net_table = nt;
-  int32_t *nf = (int32_t *)realloc(
+  int32_t *nf = (int32_t *)dawn_sys_realloc(
       dawn_net_free_stack, (size_t)next_cap * sizeof(int32_t));
   if (nf == NULL) return false;
   dawn_net_free_stack = nf;
@@ -8205,3 +8515,129 @@ void dawn_own_leftover(void *frame) {
   }
 }
 #endif
+
+/* ---- share-nothing domain lifecycle (docs/domain-tls-design.md) ---------
+ *
+ * A worker thread creates an isolated domain with `dawn_domain_init()` and
+ * tears down every mapping, handle table, dictionary entry, and pooled fiber
+ * stack with `dawn_domain_destroy(d)`. Single-threaded programs never need to
+ * call either: `dawn_dom` starts bound to `dawn_root_domain.head`. */
+dawn_domain *dawn_domain_init(void) {
+  dawn_domain *d = (dawn_domain *)dawn_sys_calloc(1, sizeof(dawn_domain));
+  if (d == NULL) {
+    fputs("dawn: out of memory allocating domain\n", stderr);
+    exit(1);
+  }
+  d->head.domain_id = DAWN_ATOMIC_ADD_RELAXED(&dawn_domain_id_next, 1u);
+#if !defined(__wasi__) && DAWN_CTL_FIBER
+  d->stack_cur = &d->root_stack_state;
+#endif
+#if defined(__linux__) && !defined(__wasi__)
+  d->net_next_gen = 1;
+#endif
+#if DAWN_SLAB_ACTIVE
+  __atomic_fetch_add(&dawn_active_domains, 1u, __ATOMIC_RELEASE);
+#endif
+  dawn_dom = &d->head;
+  return d;
+}
+
+void dawn_domain_destroy(dawn_domain *d) {
+  if (d == NULL || d == &dawn_root_domain) {
+    return;
+  }
+  dawn_domain_head *prev = dawn_dom;
+  dawn_dom = &d->head;
+
+  if (d->reactor_state != NULL) {
+    void *rs = d->reactor_state;
+    d->reactor_state = NULL;
+    dawn_drop(rs);
+  }
+
+  if (d->dict_tab != NULL) {
+    for (size_t i = 0; i < d->dict_cap; i++) {
+      if (d->dict_tab[i].d != NULL) {
+        dawn_free(d->dict_tab[i].d);
+      }
+    }
+    dawn_free(d->dict_tab);
+    d->dict_tab = NULL;
+    d->dict_cap = 0;
+    d->dict_used = 0;
+  }
+
+#ifndef __wasi__
+#if DAWN_CTL_FIBER && !DAWN_FIBER_ASAN
+  dawn_fiber_pool_drain();
+#endif
+  if (!d->ctl_dying && d->ctl_live != 0) {
+    fflush(stdout);
+    fprintf(stderr,
+            "dawn: domain %u destroyed with %lld suspended continuation(s) still live\n",
+            (unsigned)d->head.domain_id, (long long)d->ctl_live);
+    abort();
+  }
+#endif
+
+#if defined(__linux__) && !defined(__wasi__)
+  if (d->net_table != NULL) {
+    for (uint32_t i = 0; i < d->net_high; i++) {
+      if (d->net_table[i].active && d->net_table[i].fd >= 0) {
+        close(d->net_table[i].fd);
+      }
+    }
+    dawn_sys_free(d->net_table);
+    d->net_table = NULL;
+  }
+  if (d->net_free_stack != NULL) {
+    dawn_sys_free(d->net_free_stack);
+    d->net_free_stack = NULL;
+  }
+  d->net_cap = 0;
+  d->net_high = 0;
+  d->net_free_top = 0;
+#endif
+
+#ifdef __wasi__
+  dawn_sys_free(d->wasi_owns);
+  d->wasi_owns = NULL;
+  d->wasi_own_len = 0;
+  d->wasi_own_cap = 0;
+#endif
+
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.adt0_hits, d->head.adt0_hits);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.adt0_missed, d->head.adt0_missed);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.adt_reuse_taken, d->head.adt_reuse_taken);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.adt_reuse_missed, d->head.adt_reuse_missed);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.adt_steal_unique, d->head.adt_steal_unique);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.adt_steal_shared, d->head.adt_steal_shared);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.array_with_inplace, d->head.array_with_inplace);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.array_with_copied, d->head.array_with_copied);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.array_steal_taken, d->head.array_steal_taken);
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.array_steal_dup, d->head.array_steal_dup);
+#ifdef DAWN_RC_CONTRACT
+  DAWN_ATOMIC_ADD_RELAXED(&dawn_rc_stats_retired.adt_allocs, d->head.adt_allocs);
+#endif
+
+#if DAWN_SLAB_ACTIVE
+  if (d->head.sl_span > 0) {
+    dawn_domain_reg_remove(d->head.sl_lo);
+    munmap((void *)d->head.sl_lo, d->head.sl_span);
+    d->head.sl_lo = 0;
+    d->head.sl_span = 0;
+  }
+  if (d->sl_grid != NULL) {
+    munmap(d->sl_grid, (size_t)DAWN_SL_SLOTS * sizeof(dawn_sl_slab));
+    d->sl_grid = NULL;
+  }
+#endif
+
+  dawn_dom = (prev == &d->head) ? &dawn_root_domain.head : prev;
+#if DAWN_SLAB_ACTIVE
+  __atomic_fetch_sub(&dawn_active_domains, 1u, __ATOMIC_RELEASE);
+#endif
+  dawn_sys_free(d);
+}
+
+uint32_t dawn_domain_id(void) { return dawn_dom->domain_id; }

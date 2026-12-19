@@ -67,6 +67,8 @@ Playground 补全生成入口：[play-ui-builtins-design.md](play-ui-builtins-de
 
 原生非阻塞 `epoll` 反应堆与 `std/net` 设计：[reactor-net-design.md](reactor-net-design.md)。
 
+原生运行时 Share-Nothing 域与 TLS 封装设计：[domain-tls-design.md](domain-tls-design.md)。
+
 | 文档 | 生命周期 | 说明 |
 |---|---|---|
 | [codebase-audit-v2.md](codebase-audit-v2.md) | current | v0.60 冻结严重度与证据、机器权威的当前四状态分区、冻结 P1 映射和执行顺序。 |
