@@ -7,16 +7,31 @@ The mutants are the identity group of mutate.py, where the preflight proves
 their anchors before any build; each section below takes the ones that edit
 its files, in registry order.
 """
+import argparse
+import os
 import re
 import runpy
+import sys
 import tempfile
 import time
 from pathlib import Path
 
-from cold import HERE, ROOT, apply, owned, run, run_in_slots
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cold import HERE, ROOT, apply, configure_native_dawnc, owned, run, run_in_slots
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dawnc", default=None,
+                        help="native ELF dawnc binary for zero-Java execution")
+    args = parser.parse_args()
+    dawnc = args.dawnc if args.dawnc is not None else (os.environ.get("DAWNC_BIN", "") or None)
+    if dawnc is not None:
+        try:
+            configure_native_dawnc(dawnc)
+        except ValueError as exc:
+            print("identity: " + str(exc), file=sys.stderr)
+            raise SystemExit(2)
     started = time.monotonic()
     id_path = "selfhost/src/check/identity.dawn"
     lower_path = "selfhost/src/ir/lower.dawn"
@@ -93,7 +108,7 @@ def main():
             target = slot_root / edit_path
             try:
                 target.write_text(source)
-                status, output = run("test", slot_root / test_path)
+                status, output = run("test", slot_root / test_path, timeout=600)
                 if name == "positive":
                     if status:
                         raise RuntimeError(pos_err + output)

@@ -27,14 +27,32 @@ from pathlib import Path
 import platform
 import re
 import statistics
+import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lsp_stats import FIELDS, decode
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lsp-workspace-contract"))
 from workspace import LspClient, did_open, did_change, position
+
+
+def verify_native_dawnc(candidate):
+    if not candidate:
+        raise ValueError("native dawnc path is empty")
+    probe = subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/native_driver_contract.py"), candidate],
+        capture_output=True, text=True, timeout=30,
+    )
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout).strip()
+        raise ValueError(detail or f"invalid native dawnc: {candidate}")
+    lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"unexpected native_driver_contract output: {probe.stdout!r}")
+    return lines[0]
 
 
 QUERIES = ("hover", "definition", "completion", "inlay", "inlay_view", "resolve")
@@ -169,19 +187,39 @@ def selftest():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--entry", required=True, type=Path)
-    parser.add_argument("--edit", action="append", required=True, type=Path)
-    parser.add_argument("--needle", required=True, help="hover/definition target in entry source")
-    parser.add_argument("--output", required=True, type=Path, help="new directory")
+    parser.add_argument("--entry", type=Path)
+    parser.add_argument("--edit", action="append", type=Path)
+    parser.add_argument("--needle", help="hover/definition target in entry source")
+    parser.add_argument("--output", type=Path, help="new directory")
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--uri", help="non-file URI for a single standalone buffer")
     parser.add_argument("--error-round", type=int,
                         help="append a type error in this round, then restore clean input")
     parser.add_argument("--item-defaults", action="store_true",
                         help="advertise completionList.itemDefaults [\"data\"] at initialize")
+    parser.add_argument("--dawnc", default=None,
+                        help="native ELF dawnc binary for zero-Java execution")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if args.dawnc is not None and command:
+        parser.error("cannot combine --dawnc with a positional server command")
+    dawnc_arg = args.dawnc
+    if dawnc_arg is None and not command:
+        dawnc_arg = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc_arg is not None:
+        try:
+            resolved = verify_native_dawnc(dawnc_arg)
+        except ValueError as exc:
+            print("lsp-bench: " + str(exc), file=sys.stderr)
+            raise SystemExit(2)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        if not os.environ.get("DAWN_STD") and (ROOT / "std").is_dir():
+            os.environ["DAWN_STD"] = str(ROOT / "std")
+        command = [resolved, "lsp"]
+    if not args.entry or not args.edit or not args.needle or not args.output:
+        parser.error("--entry, --edit, --needle, and --output are required")
     if not command or args.rounds < 4:
         parser.error("provide a server command after -- and at least four rounds")
     files = list(dict.fromkeys(path.resolve() for path in [args.entry, *args.edit]))

@@ -6,6 +6,7 @@ constructed substitute. Mutation owners live in lsp-semantic-tokens/mutate.py;
 each compiler must build before its owning assertion is required to fail.
 """
 import argparse
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -17,6 +18,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_driver_contract import verify_native_dawnc
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -302,10 +306,28 @@ def identity_contract(cmd, work, check):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--server', nargs=argparse.REMAINDER)
+    parser.add_argument('--dawnc', default=None,
+                        help='native ELF dawnc binary for zero-Java execution')
     parser.add_argument('--out', type=Path)
     parser.add_argument('--mutants', action='store_true')
     args = parser.parse_args()
-    cmd = args.server or [str(ROOT / 'bin/dawn'), 'lsp']
+    if args.dawnc is not None and args.server:
+        parser.error('cannot combine --dawnc with --server')
+    dawnc = args.dawnc
+    if dawnc is None and not args.server:
+        dawnc = os.environ.get('DAWNC_BIN', '') or None
+    if dawnc is not None:
+        try:
+            resolved, _banner = verify_native_dawnc(dawnc)
+        except ValueError as exc:
+            print('lsp-std-documents: ' + str(exc), file=sys.stderr)
+            return 2
+        os.environ.pop('DAWN_SEED_CHAIN', None)
+        os.environ.pop('DAWN_SEED', None)
+        cmd = [resolved, 'lsp']
+    else:
+        resolved = None
+        cmd = args.server or [str(ROOT / 'bin/dawn'), 'lsp']
     failures = []
     assertions = [0]
     def check(owner, condition, detail):
@@ -335,7 +357,7 @@ def main():
         return 1
     print('PASS std source document matrix:', assertions[0], 'assertions', flush=True)
     if args.mutants:
-        return mutants()
+        return mutants(dawnc=resolved)
     return 0
 
 
@@ -352,9 +374,65 @@ MUTANTS = [
 ]
 
 
-def mutants():
+def _build_native_mutant(dawnc, work, name, cc_jobs):
+    tree = work / name
+    tree.mkdir(parents=True, exist_ok=True)
+    src_root = tree / 'src'
+    cap = subprocess.run(
+        [sys.executable, '-B', str(ROOT / 'scripts/native-source-tree.py'), str(src_root)],
+        capture_output=True, text=True,
+    )
+    if cap.returncode:
+        print(cap.stdout + cap.stderr)
+        raise RuntimeError(name + ': native-source-tree failed')
+    entry = cap.stdout.strip()
+    subprocess.run(
+        [sys.executable, str(ROOT / 'scripts/lsp-semantic-tokens/mutate.py'), name, str(src_root)],
+        check=True,
+    )
+    cdir = tree / 'c'
+    out_bin = tree / 'dawnc'
+    env = dict(os.environ)
+    env.pop('DAWN_SEED_CHAIN', None)
+    env.pop('DAWN_SEED', None)
+    env.setdefault('DAWN_STD', str(ROOT / 'std'))
+    env['CC_JOBS'] = str(cc_jobs)
+    emit = subprocess.run([dawnc, 'emitc', entry, '--split', str(cdir)],
+                          env=env, capture_output=True, text=True)
+    if emit.returncode:
+        print(emit.stdout + emit.stderr)
+        raise RuntimeError(name + ': native emitc failed')
+    cc = subprocess.run([str(ROOT / 'scripts/cc-units.sh'), '-o', str(out_bin), str(cdir)],
+                        env=env, capture_output=True, text=True)
+    if cc.returncode:
+        print(cc.stdout + cc.stderr)
+        raise RuntimeError(name + ': native C build failed')
+    shutil.rmtree(src_root, ignore_errors=True)
+    shutil.rmtree(cdir, ignore_errors=True)
+    return tree, out_bin
+
+
+def mutants(dawnc=None):
     with tempfile.TemporaryDirectory(prefix='lsp-std-document-mutants.') as tmp:
         work = Path(tmp)
+        if dawnc is not None:
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+            workers = max(1, min(cpus, 4, len(MUTANTS)))
+            cc_jobs = max(1, min(8, cpus // workers))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [(name, owner, pool.submit(_build_native_mutant, dawnc, work, name, cc_jobs))
+                        for name, owner in MUTANTS]
+                for name, owner, fut in futs:
+                    tree, out_bin = fut.result()
+                    run = subprocess.run([sys.executable, '-B', __file__, '--dawnc', str(out_bin)],
+                                         capture_output=True, text=True)
+                    shutil.rmtree(tree, ignore_errors=True)
+                    print(run.stdout, end='')
+                    if run.returncode != 1 or 'FAIL ' + owner + ' ' not in run.stdout:
+                        print(run.stderr)
+                        raise RuntimeError(name + ': owning assertion stayed green or session crashed')
+                    print('PASS compiling native mutant', name, 'turns', owner, 'red', flush=True)
+            return 0
         for name, owner in MUTANTS:
             tree = work / name
             shutil.copytree(ROOT / 'selfhost', tree / 'selfhost')

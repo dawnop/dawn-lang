@@ -8,14 +8,33 @@ from semantic output.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lsp_stats import decode
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/lsp-workspace-contract"))
 from workspace import LspClient, did_open, did_change, position
+
+
+def verify_native_dawnc(candidate):
+    if not candidate:
+        raise ValueError("native dawnc path is empty")
+    probe = subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/native_driver_contract.py"), candidate],
+        capture_output=True, text=True, timeout=30,
+    )
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout).strip()
+        raise ValueError(detail or f"invalid native dawnc: {candidate}")
+    lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"unexpected native_driver_contract output: {probe.stdout!r}")
+    return lines[0]
 
 
 def revisions(size):
@@ -55,12 +74,32 @@ def selftest():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--functions", type=int, default=1000)
     parser.add_argument("--compare", type=Path, help="prior matrix output directory")
+    parser.add_argument("--dawnc", default=None,
+                        help="native ELF dawnc binary for zero-Java execution")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if args.dawnc is not None and command:
+        parser.error("cannot combine --dawnc with a positional server command")
+    dawnc_arg = args.dawnc
+    if dawnc_arg is None and not command:
+        dawnc_arg = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc_arg is not None:
+        try:
+            resolved = verify_native_dawnc(dawnc_arg)
+        except ValueError as exc:
+            print("lsp-edit-matrix: " + str(exc), file=sys.stderr)
+            raise SystemExit(2)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        if not os.environ.get("DAWN_STD") and (ROOT / "std").is_dir():
+            os.environ["DAWN_STD"] = str(ROOT / "std")
+        command = [resolved, "lsp"]
+    if args.output is None:
+        parser.error("--output is required")
     if args.functions < 2 or not command:
         parser.error("require at least two functions and a server command")
     args.output.mkdir(parents=True, exist_ok=False)
