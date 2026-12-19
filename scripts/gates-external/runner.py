@@ -117,11 +117,85 @@ class MemoryWatch:
         self._thread.join()
 
 
+def schedule_order(jobs):
+    """Order jobs by ascending topological depth, preserving gates.yml order per depth.
+
+    Depth 0 jobs have no in-set dependencies; depth k jobs wait only on depths
+    < k. Submitting layers in ascending depth prevents a depth-2 fan-in from
+    holding a worker slot ahead of a depth-1 consumer when --jobs is small.
+    """
+    by_id = {job["id"]: job for job in jobs}
+    depths = {}
+    visiting = set()
+
+    def depth_of(job_id):
+        if job_id in depths:
+            return depths[job_id]
+        if job_id in visiting:
+            raise ValueError(f"dependency cycle involving {job_id!r}")
+        visiting.add(job_id)
+        deps = [n for n in by_id[job_id]["needs"] if n in by_id]
+        depth = 0 if not deps else 1 + max(depth_of(n) for n in deps)
+        visiting.remove(job_id)
+        depths[job_id] = depth
+        return depth
+
+    for job in jobs:
+        depth_of(job["id"])
+    return sorted(jobs, key=lambda job: depths[job["id"]])
+
+
+def selftest():
+    # 1. Three-layer DAG defined in reverse order: fan-in before consumers before producer.
+    dag = [
+        {"id": "fanin", "needs": ["c1", "c2"]},
+        {"id": "c1", "needs": ["prod"]},
+        {"id": "solo", "needs": []},
+        {"id": "c2", "needs": ["prod"]},
+        {"id": "prod", "needs": []},
+    ]
+    ordered = schedule_order(dag)
+    ids = [j["id"] for j in ordered]
+    assert ids == ["solo", "prod", "c1", "c2", "fanin"], f"unexpected topological order: {ids}"
+
+    # 2. Prove single-worker execution of the 3-layer DAG never deadlocks.
+    done = {j["id"]: threading.Event() for j in ordered}
+    ran = []
+
+    def run_stub(job):
+        for need in job["needs"]:
+            assert done[need].wait(timeout=5), f"deadlock waiting on {need} for {job['id']}"
+        ran.append(job["id"])
+        done[job["id"]].set()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        for fut in [pool.submit(run_stub, job) for job in ordered]:
+            fut.result()
+    assert ran == ids, f"execution order {ran} != scheduled order {ids}"
+
+    # 3. Cycle refusal negative control.
+    cyclic = [
+        {"id": "a", "needs": ["b"]},
+        {"id": "b", "needs": ["a"]},
+    ]
+    try:
+        schedule_order(cyclic)
+    except ValueError as err:
+        assert "cycle" in str(err), str(err)
+    else:
+        raise AssertionError("schedule_order accepted a dependency cycle")
+
+    print("OK: runner topological scheduling self-test (3-layer DAG, stability, cycle refusal)")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--sha", required=True)
-    parser.add_argument("--backend", required=True)
+    parser.add_argument("--selftest", action="store_true",
+                        help="verify topological job scheduling and exit")
+    parser.add_argument("--sha")
+    parser.add_argument("--backend")
     parser.add_argument("--out", help="default with --prefix: <prefix>/out/<full sha>")
     parser.add_argument("--prefix", help="run inside this prefix (prefix.py); passed to the "
                         "backend as --backend-opt prefix=DIR")
@@ -154,6 +228,10 @@ def main():
             return 2
         argv = saved["argv"] + extra + ["--resume", argv[index + 1]]
     args = parser.parse_args(argv)
+    if args.selftest:
+        return selftest()
+    if not args.sha or not args.backend:
+        parser.error("the following arguments are required: --sha, --backend")
 
     started = time.monotonic()
     if not args.out and not args.prefix:
@@ -281,9 +359,9 @@ def main():
                 log(f"collected {job_id} from the earlier controller: "
                     f"{'ok' if result['ok'] else 'FAILED'}")
         selected = [j for j in selected if j["id"] not in results]
-        # Jobs with needs are submitted last so a waiting job never holds a
-        # worker slot while the jobs it waits for are still queued.
-        ordered = [j for j in selected if not j["needs"]] + [j for j in selected if j["needs"]]
+        # Schedule by ascending topological depth so multi-layer DAGs
+        # (producer -> consumers -> fan-in) never hold worker slots out of order.
+        ordered = schedule_order(selected)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             for future in [pool.submit(run, job) for job in ordered]:
                 future.result()

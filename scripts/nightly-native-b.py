@@ -504,9 +504,26 @@ def run_zero_java(command, *, extra_env=None, quiet=False):
         return proc.returncode
 
 
+def cache_dir_for(live, explicit_dir=None):
+    if explicit_dir is None:
+        return 'build/nightly-native-b/' + live['cache_key']
+    value = str(explicit_dir).strip()
+    if not value:
+        raise ValueError('--dir must be non-empty')
+    return value
+
+
+def verify_into_env(cache_dir, live, *, github_env=None, probe_fn=None):
+    result = validate_cached_bundle(cache_dir, live, probe_fn=probe_fn)
+    if github_env is not None:
+        with Path(github_env).open('a', encoding='utf-8') as out:
+            out.write(f"DAWNC_BIN={result['dawnc']}\n")
+    return result
+
+
 def cmd_cache_key(args):
     live = live_state()
-    cache_dir = 'build/nightly-native-b/' + live['cache_key']
+    cache_dir = cache_dir_for(live, args.dir)
     payload = {
         'key': live['cache_key'],
         'cache_dir': cache_dir,
@@ -524,7 +541,7 @@ def cmd_cache_key(args):
 
 def cmd_verify(args):
     live = live_state()
-    result = validate_cached_bundle(args.dir, live)
+    result = verify_into_env(args.dir, live, github_env=args.github_env)
     print(c.canonical(result).decode('utf-8'), end='')
     return 0
 
@@ -852,6 +869,40 @@ def selftest():
         )
         assert bad_arg.returncode == 2 and '--emit-stage2' in bad_arg.stderr, bad_arg.stderr
 
+        # 7. cache_dir_for default vs explicit --dir and verify_into_env zero-trust export.
+        assert cache_dir_for(live, None) == 'build/nightly-native-b/' + live['cache_key']
+        assert cache_dir_for(live, 'build/native-stage-b') == 'build/native-stage-b'
+        try:
+            cache_dir_for(live, '   ')
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('accepted empty --dir in cache_dir_for')
+
+        gh_env = work / 'github.env'
+        verified = verify_into_env(bundle, live, github_env=gh_env, probe_fn=probe_ok)
+        assert gh_env.read_text(encoding='utf-8') == f"DAWNC_BIN={verified['dawnc']}\n"
+
+        bad_env = work / 'bad-github.env'
+        corrupt_dir = work / 'corrupt-env-test'
+        shutil.copytree(bundle, corrupt_dir)
+        (corrupt_dir / 'committed.json').unlink()
+        try:
+            verify_into_env(corrupt_dir, live, github_env=bad_env, probe_fn=probe_ok)
+        except CorruptCache:
+            pass
+        else:
+            raise AssertionError('verify_into_env accepted corrupt bundle')
+        assert not bad_env.exists(), 'verify_into_env wrote GITHUB_ENV on corrupt bundle'
+
+        try:
+            verify_into_env(work / 'absent-env-test', live, github_env=bad_env, probe_fn=probe_ok)
+        except StaleCache:
+            pass
+        else:
+            raise AssertionError('verify_into_env accepted absent bundle')
+        assert not bad_env.exists(), 'verify_into_env wrote GITHUB_ENV on stale bundle'
+
     print('OK: nightly native B cache verification, corruption refusal, stale classification, zero-Java sentinel')
     return 0
 
@@ -860,11 +911,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     p_key = sub.add_parser('cache-key')
+    p_key.add_argument('--dir', default=None)
     p_key.add_argument('--github-output', type=Path)
     p_key.set_defaults(func=cmd_cache_key)
 
     p_verify = sub.add_parser('verify')
     p_verify.add_argument('--dir', required=True, type=Path)
+    p_verify.add_argument('--github-env', type=Path)
     p_verify.set_defaults(func=cmd_verify)
 
     p_ensure = sub.add_parser('ensure')

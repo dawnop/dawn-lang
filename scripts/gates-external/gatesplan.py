@@ -114,6 +114,7 @@ ADJUSTMENT_WHEN = {
 
 PLAN_JOB = "plan"
 PLAN_REPLACEMENT = "external-all"
+PRODUCER_JOB = "native-stage-b"
 
 TOP_KEYS = {"name", True, "on", "jobs"}  # PyYAML reads the key `on` as True
 JOB_KEYS = {"runs-on", "timeout-minutes", "steps", "needs", "if"}
@@ -135,6 +136,7 @@ _PLAN_SELECT = ("needs.plan.outputs.all == 'true' || "
 JOB_CONDITIONS = {
     "legacy-always": "always()",
     "plan-selected": _PLAN_SELECT,
+    "plan-selected-with-producer": _PLAN_SELECT,
     "plan-selected-always": ("always() && needs.plan.result == 'success' && ("
                              + _PLAN_SELECT + ")"),
     "plan-selected-not-cancelled": ("!cancelled() && needs.plan.result == 'success' && ("
@@ -247,16 +249,23 @@ def _normalise(condition):
 def job_condition_kind(job_id, condition, needs):
     """Which admitted shape a job `if:` is, or PlanError."""
     text = _normalise(condition)
+    gate_needs = [n for n in needs if n != PLAN_JOB]
     for kind, shape in JOB_CONDITIONS.items():
         if text != shape.replace("{job}", job_id):
             continue
         uses_plan = kind != "legacy-always"
         if uses_plan and PLAN_JOB not in needs:
-            break
-        if kind != "plan-selected" and not [n for n in needs if n != PLAN_JOB]:
-            break  # a fan-in only means something with gate jobs to wait on
-        if kind == "plan-selected" and needs != [PLAN_JOB]:
-            break
+            continue
+        if kind == "plan-selected":
+            if needs == [PLAN_JOB]:
+                return kind
+            continue
+        if kind == "plan-selected-with-producer":
+            if job_id != PRODUCER_JOB and gate_needs == [PRODUCER_JOB]:
+                return kind
+            continue
+        if not gate_needs:
+            continue  # a fan-in only means something with gate jobs to wait on
         return kind
     raise PlanError(f"job {job_id}: unsupported job condition {condition!r}")
 
@@ -639,6 +648,24 @@ def self_test(repo):
     except PlanError as error:
         failures.append(f"refused the !cancelled() fan-in: {error}")
 
+    # Three-layer DAG: plan -> native-stage-b producer -> plan-selected consumer -> fan-in.
+    producer_dag = doc({
+        "plan": plan_job,
+        PRODUCER_JOB: job([{"run": "echo build-b"}], needs=["plan"], **{"if": selected(PRODUCER_JOB)}),
+        "consumer": job([{"run": "echo use-b"}], needs=["plan", PRODUCER_JOB],
+                        **{"if": selected("consumer")}),
+        "fanin": job([{"run": "echo check", "env": {"R": "${{ needs.consumer.result }}"}}],
+                     needs=["plan", "consumer"], **{"if": selected_not_cancelled("fanin")}),
+    })
+    try:
+        plan = parse(producer_dag, ok_action)
+        if [j["id"] for j in plan] != [PRODUCER_JOB, "consumer", "fanin"]:
+            failures.append(f"producer DAG jobs mismatch: {[j['id'] for j in plan]}")
+        if [j["needs"] for j in plan] != [[], [PRODUCER_JOB], ["consumer"]]:
+            failures.append(f"producer DAG needs mismatch: {[j['needs'] for j in plan]}")
+    except PlanError as error:
+        failures.append(f"refused the plan-selected-with-producer DAG: {error}")
+
     # Conditional adjustment rows: present exactly when gates.yml gives them
     # something to act on.
     def subjects(text):
@@ -678,6 +705,15 @@ def self_test(repo):
         "a gate job that does not need plan": tier_with(a=job([{"run": "echo a"}])),
         "a plan-selected job that needs another gate job": tier_with(
             c=job([{"run": "echo c"}], needs=["plan", "a"], **{"if": selected("c")})),
+        "a plan-selected job needing producer plus another gate job": tier_with(
+            **{PRODUCER_JOB: job([{"run": "echo b"}], needs=["plan"], **{"if": selected(PRODUCER_JOB)}),
+               "c": job([{"run": "echo c"}], needs=["plan", PRODUCER_JOB, "a"], **{"if": selected("c")})}),
+        "producer job needing itself": tier_with(
+            **{PRODUCER_JOB: job([{"run": "echo b"}], needs=["plan", PRODUCER_JOB],
+                                 **{"if": selected(PRODUCER_JOB)})}),
+        "producer consumer without plan in needs": tier_with(
+            **{PRODUCER_JOB: job([{"run": "echo b"}], needs=["plan"], **{"if": selected(PRODUCER_JOB)}),
+               "c": job([{"run": "echo c"}], needs=[PRODUCER_JOB], **{"if": selected("c")})}),
         "always() without plan.result success": tier_with(
             c=job([{"run": "echo c"}], needs=["plan", "a"],
                   **{"if": selected_always("c").replace(
