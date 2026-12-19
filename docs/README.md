@@ -423,3 +423,4 @@ GitHub URL——那套实现不在 main。
 - [GPU N8：FlashDecoding / Split-KV GQA Decode Attention 核与三卡契约](gpu-n8-split-kv-decode-design.md)
 - [GPU N9：融合在线交叉熵损失（Fused Online Cross-Entropy Loss）核与三卡契约](gpu-n9-cross-entropy-design.md)
 - [`packages/safetensors` 纯 Dawn 流式读写包设计](safetensors-design.md)
+- [GPU L0：两层内容寻址增量账本设计](gpu-incremental-ledger-design.md)
