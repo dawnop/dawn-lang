@@ -123,7 +123,20 @@ scripts/tile-gpu-diff/ledgers/<gpu_name>/<family>.txt
 7. 篡改账本最后一行 `verdict` 为 `fail` 或非法词，`--check-ledgers` 必红。
 8. 对未声明更高 `arch_floor` 的家族伪造 `skipped:arch_floor@sm_90`，`--check-ledgers` 必红。
 
-## 6. 不做的（理由）
+## 6. H200（`sm_90`）真机增量录账实测验证
+
+在 NVIDIA H200（`sm_90`，驱动 `580.95.05`，`tileiras 13.5.37`）上对增量分发链路进行了端到端实测，并与原单文件全量录账（N8 基线约 `3.50 h` / `12,600 s`）对比：
+
+| 验证场景 | 实际执行家族 | 实测墙钟 | 相对原 `3.50 h` 全量加速 | 验证结果 |
+|---|---|---:|---:|---|
+| `--family rmsnorm` | 仅 `rmsnorm`（11 项负控 + 60 项正例） | `376.04 s`（`6.27 min`） | `33.5x` | `pass`，原子写入 `ledgers/sm_90/rmsnorm.txt`（`exact=43 tolerance=17`） |
+| `--family splitkv` | 仅 `splitkv`（11 项负控 + 68 项正例） | `382.86 s`（`6.38 min`） | `32.9x` | `pass`，原子写入 `ledgers/sm_90/splitkv.txt`（`exact=30 tolerance=38`） |
+| `--changed --dry`（单改 `f16gemm_diff.dawn`） | 仅 `f16gemm`（`1/9`，8 项负控 + 正例） | `576.85 s`（`9.61 min`） | `21.8x` | 精准选中并仅重跑 `f16gemm`，`pass` |
+| `--changed`（无改动） | `0/9`（全部跳过，0 编译、0 装配） | `0.183 s` | `> 68,000x` | `PASS changed: all 9 registered families are up to date` |
+| `--changed`（改动 `std/gpu.dawn`） | 全部 `9/9` 家族失效 | 调度判定 `< 0.2 s` | 保守全量重跑 | 自动命中 `core..splitkv` 全部 9 个家族 |
+| `inputs.py --check-ledgers`（9 家族 + 覆盖审计） | 纯离线密码学核验（无 GPU） | `0.122 s` | 远低于 `0.5 s` 预算 | 9/9 家族摘要与覆盖审计全部通过 |
+
+## 7. 不做的（理由）
 
 - **不在 L0 改动 `.github/workflows/tile.yml` 或 `steps.lock.json`**：通过保留 `inputs.digest(rev)` 12 位 Merkle 根与 `./scripts/tile-gpu-diff/run.sh --check` 原有 CLI 入口，零风险兼容 20 个 `tile-golden` 分片与外部门禁步锁。
 - **不在 L0 拆分已有 `scripts/tile-golden/kernels.dawn`**：该文件承载 `core` 与 N1 至 N8 的 354 个已验 golden；先在 `inputs.py` 中将其归入 `shared_base` 保障绝对安全，并为未来 N9 及以上家族原生支持 `scripts/tile-golden/families/<k>/` 独立目录，避免大规模无收益搬迁。
