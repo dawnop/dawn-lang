@@ -64,6 +64,20 @@
 # refused: the hash covers regular files only and the sweep below would hand
 # a link to the compiler unhashed.
 #
+# ---- why non-selfhost targets use the frozen baseline archive ----
+#
+# Seed feature discipline applies only to the selfhost compiler closure: the
+# N-1 seed must compile HEAD selfhost (enforced by seed_build_job and the
+# selfhost emit leg below). Non-selfhost targets (site, playground, packages/*,
+# examples/*) measure N vs N-1 (or N vs base in EMITCHANGE_MODE=range) compiler
+# bytecode equivalence on identical inputs. Compiling those targets from HEAD
+# forces the N-1 seed and its older std to compile packages that adopt newly
+# landed stdlib APIs before the next release advances the seed. Extracting the
+# non-selfhost targets offline via `git archive` from the baseline tag/commit
+# keeps both emit legs on identical frozen inputs while letting packages/*
+# consume new stdlib APIs immediately; missing baseline refs or targets fail
+# closed rather than falling back to HEAD.
+#
 # The other inputs that reach outside are not changed. The declaration scan
 # reads `git log` since the seed tag, so this script needs a real repository
 # with that tag reachable; that is what the gate checks, and whoever runs it
@@ -256,6 +270,10 @@ TAG=${RANGE_TAG:-$TAG}
 # on bin/dawn's JDK, not PATH's java (seedjar.sh seed_java, issue #267)
 SEED_JAVA="$(seed_java)"
 SEED_JAR="$(seed_jar)"
+case "$SEED_JAR" in
+  /*) ;;
+  *) SEED_JAR="$(cd "$(dirname "$SEED_JAR")" && pwd -P)/$(basename "$SEED_JAR")" ;;
+esac
 PREV=("$SEED_JAVA" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$SEED_JAR")
 # the seed compiles against the std it released with, not today's std/ --
 # the repo std may use prelude machinery one generation ahead of the seed's
@@ -263,10 +281,38 @@ PREV=("$SEED_JAVA" -XX:-UsePerfData -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$SEED
 # the emit diffs below like any other emit change, and are declared the same
 # way.
 PREV_STD=(--std "$(seed_std_dir)")
+case "${PREV_STD[1]}" in
+  /*) ;;
+  *) PREV_STD[1]="$(cd "${PREV_STD[1]}" && pwd -P)" ;;
+esac
 
 OUT=${TMPDIR:-/tmp}/selfhost-prev-diff.$$
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd -P)"
 trap 'rm -rf "$OUT"' EXIT
+
+if [ "${EMITCHANGE_MODE:-}" = range ]; then
+  if ! git -C "$ROOT" rev-parse -q --verify "$TAG^{commit}" > /dev/null; then
+    echo "FAIL: range base commit $TAG is not available in this clone; cannot extract frozen corpus" >&2
+    exit 1
+  fi
+  CORPUS_REF="$TAG"
+else
+  if ! git -C "$ROOT" rev-parse -q --verify "refs/tags/$TAG^{commit}" > /dev/null; then
+    echo "FAIL: seed tag $TAG is not available in this clone; cannot extract frozen corpus" >&2
+    exit 1
+  fi
+  CORPUS_REF="refs/tags/$TAG"
+fi
+
+FROZEN_ROOT="$OUT/frozen-corpus"
+FROZEN_PATHS=(site playground packages examples compiler-plan)
+mkdir -p "$FROZEN_ROOT/bin"
+if ! git -C "$ROOT" archive --format=tar "$CORPUS_REF" -- "${FROZEN_PATHS[@]}" | tar -xf - -C "$FROZEN_ROOT"; then
+  echo "FAIL: cannot extract frozen corpus (${FROZEN_PATHS[*]}) from $CORPUS_REF" >&2
+  exit 1
+fi
+ln -s "$ROOT/bin/dawn" "$FROZEN_ROOT/bin/dawn"
 
 ECO="$OUT/eco"
 if [ "$CORPUS" = site ] && [ -n "${DAWN_ECO_CORPUS:-}" ]; then
@@ -366,6 +412,7 @@ emit_prev_job() { # <idx> <target>
   if (
     if [ "$t" != selfhost ]; then
       PREV=("$SEED_JAVA" -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC -jar "$SEED_JAR")
+      cd "$FROZEN_ROOT"
     fi
     "${PREV[@]}" __emit "${PREV_STD[@]}" "$t" -o "$OUT/prev/$t" > /dev/null
   ) 2>"$OUT/prev-$idx.err"; then
@@ -379,8 +426,11 @@ emit_head_job() { # <idx> <target>
   local idx="$1" t="$2"
   mkdir -p "$OUT/head/$t"
   if (
-    if [ "$t" != selfhost ] && [ -z "${DAWN_JVM_OPTS:-}" ]; then
-      export DAWN_JVM_OPTS="-XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC"
+    if [ "$t" != selfhost ]; then
+      if [ -z "${DAWN_JVM_OPTS:-}" ]; then
+        export DAWN_JVM_OPTS="-XX:-UsePerfData -XX:TieredStopAtLevel=1 -Xss512m -Xmx2g -XX:+UseSerialGC"
+      fi
+      cd "$FROZEN_ROOT"
     fi
     "${HEAD_BIN[@]}" __emit "$t" -o "$OUT/head/$t" > /dev/null
   ) 2>"$OUT/head-$idx.err"; then
@@ -403,6 +453,16 @@ TARGETS=(
   examples/text/chars.dawn
   examples/errors/barriers.dawn
 )
+
+for t in "${TARGETS[@]}"; do
+  if [ "$t" = selfhost ]; then
+    continue
+  fi
+  if [ ! -e "$FROZEN_ROOT/$t" ]; then
+    echo "FAIL: frozen corpus at $CORPUS_REF is missing target $t" >&2
+    exit 1
+  fi
+done
 
 # Overlap warming ./bin/dawn (which builds build/dawn-selfhost.jar on demand)
 # with the independent seed feature discipline build and prev-leg emits.
