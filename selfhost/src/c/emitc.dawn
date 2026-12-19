@@ -160,7 +160,13 @@ pub type CSt = {
   # into the current transcript, relocated as transcripts are spliced.
   mapping: Bool,
   pend: List[Pend],
-  rows: List[MapRow]
+  rows: List[MapRow],
+  # Per-function monotonic loop label counter and Core loop-id -> C label-id
+  # map. C11 labels have function scope, so giving every emitted CSLoop a
+  # fresh instance id mirrors jvm/emit.dawn's per-loop Label.new() and keeps
+  # duplicated loop subtrees from colliding on L<id>_step / L<id>_end.
+  loop_seq: Int,
+  loop_map: Map[Int, Int]
 }
 
 ## Where one sited call's C landed, for `--map`. `first..last` are chunk
@@ -462,6 +468,12 @@ fn emit_dictish(e: CExpr) -> Bool =
 fn loop_end(id: Int) -> String = "L" ++ to_string(id) ++ "_end"
 
 fn loop_step(id: Int) -> String = "L" ++ to_string(id) ++ "_step"
+
+fn loop_label_id(st: CSt, id: Int) -> Int =
+  match map.get(st.loop_map, id) {
+    Some(lid) -> lid
+    None -> id
+  }
 
 # ---- types ----
 
@@ -961,8 +973,8 @@ pub fn emit_expr(st: CSt, e: CExpr, k: Bool) -> (CSt, String) =
       }
     # Core names the loop, so leaving a non-innermost one is a plain goto.
     # C's own break/continue could only ever mean "innermost".
-    CBreak(id) -> (line(st, "goto " ++ loop_end(id) ++ ";"), "DAWN_UNIT")
-    CContinue(id) -> (line(st, "goto " ++ loop_step(id) ++ ";"), "DAWN_UNIT")
+    CBreak(id) -> (line(st, "goto " ++ loop_end(loop_label_id(st, id)) ++ ";"), "DAWN_UNIT")
+    CContinue(id) -> (line(st, "goto " ++ loop_step(loop_label_id(st, id)) ++ ";"), "DAWN_UNIT")
     CUnary(op, operand, _) -> {
       let (st1, v) = emit_expr(st, operand, false)
       match op {
@@ -1417,7 +1429,9 @@ fn bin_test_st() -> CSt =
     modes = map.empty(),
     mapping = false,
     pend = [],
-    rows = []
+    rows = [],
+    loop_seq = 0,
+    loop_map = map.empty()
   }
 
 ## A non-atomic Int operand: a call runs code, so the ordered row has to name
@@ -2374,10 +2388,55 @@ fn emit_intrinsic_values(st1: CSt, name: String, args: List[CExpr], ty: Ty, owne
 
 # ---- statements ----
 
+## Whether emitting `e` writes any CBlock statements into the enclosing C scope.
+## Statements inside `CIf` branches or `CAnd`/`COr` short-circuit arms already
+## sit inside their own `{ ... }` compound block, whereas statements in `e`
+## itself (or its strictly evaluated sub-expressions) land directly in the
+## caller's C block and can collide on non-owned `vN` declarations when a
+## subtree is emitted twice in one block.
+fn list_has_block_stmts(es: List[CExpr]) -> Bool = {
+  for e in es {
+    if expr_has_block_stmts(e) { return true }
+  }
+  false
+}
+
+fn expr_has_block_stmts(e: CExpr) -> Bool =
+  match e {
+    CBlock(stmts, tail, _) ->
+      len(stmts) > 0 || match tail {
+        Some(t) -> expr_has_block_stmts(t)
+        None -> false
+      },
+    CIf(c, _, _, _) -> expr_has_block_stmts(c)
+    CBinary(op, l, r, _) ->
+      if op == CAnd || op == COr {
+        expr_has_block_stmts(l)
+      } else {
+        expr_has_block_stmts(l) || expr_has_block_stmts(r)
+      },
+    CUnary(_, x, _) | CBox(x, _) | CUnbox(x, _) | CDup(x, _) | CSteal(x, _) |
+      CReset(x, _, _) | CField(x, _, _, _, _) | CTupleGet(x, _, _) | CIsCtor(x, _, _) |
+      CTagOf(x, _) | CDictArg(x, _, _, _, _) -> expr_has_block_stmts(x)
+    CCall(callee, args, _, _) -> {
+      let h = match callee {
+        CMethod(d, _, _, _, _) -> expr_has_block_stmts(d)
+        CDynamic(t) -> expr_has_block_stmts(t)
+        _ -> false
+      }
+      h || list_has_block_stmts(args)
+    }
+    CExtern(_, args, _, _, _) | CIntrinsic(_, args, _, _) | CCtor(_, _, args, _) |
+      CTuple(args, _) | CListLit(args, _) | CClosure(_, _, args, _) | CDictApply(_, args, _) ->
+      list_has_block_stmts(args)
+    CReuse(tok, ctor, _) -> expr_has_block_stmts(tok) || expr_has_block_stmts(ctor)
+    CReturn(Some(x)) -> expr_has_block_stmts(x)
+    _ -> false
+  }
+
 pub fn emit_stmt(st: CSt, s: CStmt) -> CSt =
   match s {
     CSLet(sym, ty, init) -> {
-      let (st1, v) = emit_expr(st, init, true)
       # An owned binding lives in the frame's `dawn_own` array (see
       # CSt.slots) so the unwinder releases what the frame still holds when
       # a raise discards it (#193 ARC-05); the binding site is a plain
@@ -2387,7 +2446,10 @@ pub fn emit_stmt(st: CSt, s: CStmt) -> CSt =
       # does not have. One slot per symbol: lowering may bind one symbol in
       # each arm of a branch, and both arms mean the same slot.
       let own = is_ref_ty(ty) && not emit_dictish(init) && not set.has(st.views, sym)
+      let wrap = expr_has_block_stmts(init)
       if own {
+        let st0 = if wrap { push(line(st, "{")) } else { st }
+        let (st1, v) = emit_expr(st0, init, true)
         let (st1b, idx) = match map.get(st1.slots, sym) {
           Some(i) -> (st1, i)
           None -> {
@@ -2395,15 +2457,23 @@ pub fn emit_stmt(st: CSt, s: CStmt) -> CSt =
             (CSt { ..st1, slots = map.insert(st1.slots, sym, n), nslots = n }, n)
           }
         }
-        if no_value(init) {
-          # `let x = panic(...)` binds nothing; the slot still has to be
-          # written because later statements name it, but it cannot hold a
-          # value that was never produced
-          line(discard(st1b, v), "${slot_lv(idx)} = NULL;")
-        } else {
-          line(st1b, slot_lv(idx) ++ " = " ++ v ++ ";")
-        }
+        let st2 =
+          if no_value(init) {
+            # `let x = panic(...)` binds nothing; the slot still has to be
+            # written because later statements name it, but it cannot hold a
+            # value that was never produced
+            line(discard(st1b, v), "${slot_lv(idx)} = NULL;")
+          } else {
+            line(st1b, slot_lv(idx) ++ " = " ++ v ++ ";")
+          }
+        if wrap { line(pop(st2), "}") } else { st2 }
+      } else if wrap {
+        let st0 = push(line(line(st, c_type(ty) ++ " " ++ local_name(sym) ++ " = " ++ c_zero(ty) ++ ";"), "{"))
+        let (st1, v) = emit_expr(st0, init, true)
+        let st2 = if no_value(init) { discard(st1, v) } else { line(st1, local_name(sym) ++ " = " ++ v ++ ";") }
+        line(pop(st2), "}")
       } else {
+        let (st1, v) = emit_expr(st, init, true)
         if no_value(init) {
           line(discard(st1, v), c_type(ty) ++ " " ++ local_name(sym) ++ " = " ++ c_zero(ty) ++ ";")
         } else {
@@ -2412,7 +2482,9 @@ pub fn emit_stmt(st: CSt, s: CStmt) -> CSt =
       }
     }
     CSAssign(sym, value) -> {
-      let (st1, v) = emit_expr(st, value, true)
+      let wrap = expr_has_block_stmts(value)
+      let st0 = if wrap { push(line(st, "{")) } else { st }
+      let (st1, v) = emit_expr(st0, value, true)
       let lhs = match map.get(st1.slots, sym) {
         Some(idx) -> slot_lv(idx)
         None -> local_name(sym)
@@ -2420,25 +2492,39 @@ pub fn emit_stmt(st: CSt, s: CStmt) -> CSt =
       # Same reason the `let` above tests it: a right-hand side that leaves
       # never reaches the store, and `emit_expr` hands back DAWN_UNIT for it,
       # which does not assign to the variable's type.
-      if no_value(value) { discard(st1, v) } else {
-        line(st1, lhs ++ " = " ++ v ++ ";")
-      }
+      let st2 = if no_value(value) { discard(st1, v) } else { line(st1, lhs ++ " = " ++ v ++ ";") }
+      if wrap { line(pop(st2), "}") } else { st2 }
     }
     CSDiscard(e) -> {
-      let (st1, v) = emit_expr(st, e, false)
-      discard(st1, v)
+      if expr_has_block_stmts(e) {
+        let st0 = push(line(st, "{"))
+        let (st1, v) = emit_expr(st0, e, false)
+        line(pop(discard(st1, v)), "}")
+      } else {
+        let (st1, v) = emit_expr(st, e, false)
+        discard(st1, v)
+      }
     }
     CSIf(cond, thn, els) -> {
-      let (st1, _) = emit_if(st, cond, thn, els, TyUnit, false)
-      st1
+      if expr_has_block_stmts(cond) {
+        let st0 = push(line(st, "{"))
+        let (st1, _) = emit_if(st0, cond, thn, els, TyUnit, false)
+        line(pop(st1), "}")
+      } else {
+        let (st1, _) = emit_if(st, cond, thn, els, TyUnit, false)
+        st1
+      }
     }
     CSLoop(id, body, step) -> {
-      let st1 = push(line(st, "for (;;) {"))
+      let lid = st.loop_seq
+      let saved_map = st.loop_map
+      let st0 = CSt { ..st, loop_seq = lid + 1, loop_map = map.insert(saved_map, id, lid) }
+      let st1 = push(line(st0, "for (;;) {"))
       let (st2, bv) = emit_expr(st1, body, false)
       let st3 = discard(st2, bv)
       # the step label is where CContinue lands, so `continue` runs the
       # increment -- the whole reason CSLoop carries a step
-      let st4 = line(st3, "${loop_step(id)}: ;")
+      let st4 = line(st3, "${loop_step(lid)}: ;")
       let st5 =
         match step {
           Some(sv) -> {
@@ -2448,7 +2534,8 @@ pub fn emit_stmt(st: CSt, s: CStmt) -> CSt =
           None -> st4
         }
       let st6 = line(pop(st5), "}")
-      line(st6, "${loop_end(id)}: ;")
+      let st7 = line(st6, "${loop_end(lid)}: ;")
+      CSt { ..st7, loop_map = saved_map }
     }
     # `rc.dawn` only names a binding here when it tracks it, and everything
     # it tracks has a slot; a drop of a symbol without one is this pass and
@@ -2653,7 +2740,7 @@ fn emit_fn(st: CSt, f: CFun) -> CSt = {
   let st1 = CSt {
     ..st,
     tmp = 0, slots = slots, nslots = n, views = views.view_syms(st.dict_syms, f),
-    out = [], ind = 1, pend = [], rows = []
+    out = [], ind = 1, pend = [], rows = [], loop_seq = 0, loop_map = map.empty()
   }
   let (st2, v) = emit_expr(st1, f.body, true)
   let st3 =
@@ -2697,7 +2784,9 @@ fn emit_fn(st: CSt, f: CFun) -> CSt = {
     nslots = 0,
     views = set.empty(),
     pend = [],
-    rows = if st3.mapping { st.rows ++ placed_rows(st3, f, len(st.out) + len(head)) } else { st.rows }
+    rows = if st3.mapping { st.rows ++ placed_rows(st3, f, len(st.out) + len(head)) } else { st.rows },
+    loop_seq = 0,
+    loop_map = map.empty()
   }
 }
 
@@ -2902,7 +2991,9 @@ fn emit_units(
     modes = modes,
     mapping = mapping,
     pend = [],
-    rows = []
+    rows = [],
+    loop_seq = 0,
+    loop_map = map.empty()
   }
   st = line(st, "/* generated by dawn __emitc -- Core IR -> C */")
   st = line(st, "#include \"dawn_rt.h\"")
@@ -3640,4 +3731,77 @@ test "C prototypes omit SSA parameter names so header bytes stay stable" {
   # Zero-parameter prototypes keep C's explicit `(void)`.
   let empty_f = CFun { ..f1, captures = [], params = [], dicts = [], evs = [] }
   assert fn_signature(empty_f) == "int64_t dawn_t__lambda_30(void)"
+}
+
+test "discarded CBlock and CSAssign isolate scalar locals in independent C compound scopes" {
+  let arm = CBlock([CSLet(30, TyInt, CInt(7))], Some(CLocal(30, TyInt)), TyInt)
+  let body = CBlock(
+    [CSLet(1, TyInt, CInt(0)), CSDiscard(arm), CSAssign(1, arm)],
+    Some(CLocal(1, TyInt)),
+    TyInt
+  )
+  let (st1, v) = emit_expr(bin_test_st(), body, true)
+  let text = join(st1.out, "")
+  assert v == "v1"
+  assert text ==
+    "int64_t v1 = INT64_C(0);\n" ++
+    "{\n" ++
+    "  int64_t v30 = INT64_C(7);\n" ++
+    "  (void)(v30);\n" ++
+    "}\n" ++
+    "{\n" ++
+    "  int64_t v30 = INT64_C(7);\n" ++
+    "  v1 = v30;\n" ++
+    "}\n"
+  # Verify CSLet with a block initializer isolates inner locals across sibling lets.
+  let s_arm = CBlock([CSLet(30, TyInt, CInt(7))], Some(CStr("ok")), TyString)
+  let s_body = CBlock(
+    [CSLet(10, TyString, s_arm), CSLet(11, TyString, s_arm)],
+    Some(CLocal(11, TyString)),
+    TyString
+  )
+  let (st2, _) = emit_expr(bin_test_st(), s_body, false)
+  let s_text = join(st2.out, "")
+  assert bin_test_count(s_text, "{\n  int64_t v30 = INT64_C(7);") == 2
+}
+
+test "sibling CSIf statements with block conditions isolate their C locals" {
+  let cond = CBlock([CSLet(7, TyBool, CBool(false))], Some(CLocal(7, TyBool)), TyBool)
+  let stmt = CSIf(cond, CUnit, None)
+  let body = CBlock([stmt, stmt], None, TyUnit)
+  let (st1, _) = emit_expr(bin_test_st(), body, false)
+  let text = join(st1.out, "")
+  assert text ==
+    "{\n" ++
+    "  bool v7 = false;\n" ++
+    "  if (v7) {\n" ++
+    "  }\n" ++
+    "}\n" ++
+    "{\n" ++
+    "  bool v7 = false;\n" ++
+    "  if (v7) {\n" ++
+    "  }\n" ++
+    "}\n"
+}
+
+test "duplicated and nested CSLoop emit distinct C labels and bind jumps accurately" {
+  let inner = CSLoop(9, CBlock([CSDiscard(CContinue(9)), CSDiscard(CBreak(4))], None, TyUnit), None)
+  let outer = CSLoop(4, CBlock([inner, CSDiscard(CBreak(4))], None, TyUnit), None)
+  let dup = CBlock([CSDiscard(CBlock([outer], None, TyUnit)), outer], None, TyUnit)
+  let (st1, _) = emit_expr(bin_test_st(), dup, false)
+  let text = join(st1.out, "")
+  # Four distinct loop instances: (0, 1) in the discarded block and (2, 3) after it.
+  assert bin_test_count(text, "L0_step: ;") == 1
+  assert bin_test_count(text, "L0_end: ;") == 1
+  assert bin_test_count(text, "L1_step: ;") == 1
+  assert bin_test_count(text, "L1_end: ;") == 1
+  assert bin_test_count(text, "L2_step: ;") == 1
+  assert bin_test_count(text, "L2_end: ;") == 1
+  assert bin_test_count(text, "L3_step: ;") == 1
+  assert bin_test_count(text, "L3_end: ;") == 1
+  # Inner CContinue targets its own loop (L1 / L3) while CBreak(4) targets the enclosing outer loop (L0 / L2).
+  assert bin_test_count(text, "goto L1_step;") == 1
+  assert bin_test_count(text, "goto L0_end;") == 2
+  assert bin_test_count(text, "goto L3_step;") == 1
+  assert bin_test_count(text, "goto L2_end;") == 2
 }

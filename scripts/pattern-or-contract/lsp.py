@@ -100,7 +100,15 @@ def fail(message):
 
 
 def main():
-    java, jar, cwd = sys.argv[1:]
+    if len(sys.argv) == 4 and sys.argv[1] in ("--native", "--dawnc"):
+        _, compiler, cwd = sys.argv[1:]
+        lsp_cmd = [compiler, "lsp"]
+    else:
+        java, jar, cwd = sys.argv[1:]
+        lsp_cmd = [
+            java, "-XX:-UsePerfData", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
+            "-Xss512m", "-Xmx2g", "-jar", jar, "lsp",
+        ]
     shared_occurrences = []
     rest_occurrences = []
     for needle, found_at in (("shared", shared_occurrences), ("rest", rest_occurrences)):
@@ -190,8 +198,7 @@ def main():
     ])
 
     done = subprocess.run(
-        [java, "-XX:-UsePerfData", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1",
-         "-Xss512m", "-Xmx2g", "-jar", jar, "lsp"],
+        lsp_cmd,
         input=b"".join(frame(message) for message in messages),
         capture_output=True,
         cwd=cwd,
