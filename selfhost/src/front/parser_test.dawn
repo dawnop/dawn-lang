@@ -90,6 +90,19 @@ test "qualified effects parse in rows, arguments, ground bindings and handlers" 
   }
 }
 
+test "conditional impl effect bindings accept projections and stacked unions" {
+  for source in [
+    "impl[T: Add] Add[Pair[T]] { effect Add = !T.Add }",
+    "impl[T: Add] Add[IoBox[T]] { effect Add = !io !T.Add }",
+    "impl[A: Add, B: Add] Add[Both[A, B]] { effect Add = !A.Add !B.Add }"
+  ] {
+    let (_, errors) = parse_module(source)
+    assert errors == []
+  }
+  let (_, bad) = parse_module("impl[T: Add] Add[Pair[T]] { effect Add = !() !T.Add }")
+  assert len(bad) > 0
+}
+
 test "an effect argument joins its own list, and the type arguments keep theirs" {
   let (m, ds) = parse_module("fn f(x: Mapper[Int, !io, String]) -> Int = 1")
   assert len(ds) == 0

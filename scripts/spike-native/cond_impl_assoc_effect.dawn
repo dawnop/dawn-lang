@@ -1,0 +1,153 @@
+# Conditional impl associated-effect forwarding: pure types, nested wrappers,
+# algebraic effects, multi-parameter unions, ground+projection unions, generic
+# forwarding, and higher-order callback rows across both JVM and native C.
+
+effect Bias {
+  fn bias() -> Int
+}
+
+effect Trace {
+  fn mark(tag: String) -> Unit
+}
+
+type Pair[T] = { x: T, y: T }
+
+impl[T: Add] Add[Pair[T]] {
+  effect Add = !T.Add
+  fn add(a: Pair[T], b: Pair[T]) -> Pair[T] !T.Add = Pair { x = a.x + b.x, y = a.y + b.y }
+}
+
+type Both[A, B] = { left: A, right: B }
+
+impl[A: Add, B: Add] Add[Both[A, B]] {
+  effect Add = !A.Add !B.Add
+  fn add(a: Both[A, B], b: Both[A, B]) -> Both[A, B] !A.Add !B.Add =
+    Both { left = a.left + b.left, right = a.right + b.right }
+}
+
+type Logged[T] = { v: T }
+
+impl[T: Add] Add[Logged[T]] {
+  effect Add = !Trace !T.Add
+  fn add(a: Logged[T], b: Logged[T]) -> Logged[T] !Trace !T.Add = {
+    mark("logged")
+    Logged { v = a.v + b.v }
+  }
+}
+
+type IoWrap[T] = { v: T }
+
+impl[T: Add] Add[IoWrap[T]] {
+  effect Add = !io !T.Add
+  fn add(a: IoWrap[T], b: IoWrap[T]) -> IoWrap[T] !io !T.Add = {
+    println("iowrap")
+    IoWrap { v = a.v + b.v }
+  }
+}
+
+type Biased = { n: Int }
+
+impl Add[Biased] {
+  effect Add = !Bias
+  fn add(a: Biased, b: Biased) -> Biased !Bias = Biased { n = a.n + b.n + bias() }
+}
+
+type Traced = { n: Int }
+
+impl Add[Traced] {
+  effect Add = !Trace
+  fn add(a: Traced, b: Traced) -> Traced !Trace = {
+    mark("traced")
+    Traced { n = a.n + b.n }
+  }
+}
+
+# Generic consumer that forwards `!T.Add` through a dictionary boundary.
+fn sum3[T: Add](a: T, b: T, c: T) -> T !T.Add = (a + b) + c
+
+# Generic consumer that constructs `Pair[T]` and invokes `Add[Pair[T]]`.
+fn add_pairs[T: Add](p: Pair[T], q: Pair[T]) -> Pair[T] !T.Add = p + q
+
+# Higher-order callback row forwarding through a conditional impl.
+trait Apply[C] {
+  effect E
+  fn apply(c: C, f: fn(Int) -> Int !C.E) -> Int !C.E
+}
+
+type BasePure = { v: Int }
+
+impl Apply[BasePure] {
+  effect E = !()
+  fn apply(c: BasePure, f: fn(Int) -> Int) -> Int = f(c.v)
+}
+
+type BaseBiased = { v: Int }
+
+impl Apply[BaseBiased] {
+  effect E = !Bias
+  fn apply(c: BaseBiased, f: fn(Int) -> Int !Bias) -> Int !Bias = f(c.v) + bias()
+}
+
+type Boxed[T] = { inner: T }
+
+impl[T: Apply] Apply[Boxed[T]] {
+  effect E = !T.E
+  fn apply(c: Boxed[T], f: fn(Int) -> Int !T.E) -> Int !T.E = apply(c.inner, f)
+}
+
+pub fn main() -> Unit !io = {
+  # 1. Pure concrete Pair[Int] and nested Pair[Pair[Int]] (zero effect).
+  let p1 = Pair { x = 1, y = 2 } + Pair { x = 10, y = 20 }
+  println("pair_int=${p1.x},${p1.y}")
+
+  let pp = Pair { x = Pair { x = 1, y = 2 }, y = Pair { x = 3, y = 4 } } +
+    Pair { x = Pair { x = 10, y = 20 }, y = Pair { x = 30, y = 40 } }
+  println("nested_int=${pp.x.x},${pp.x.y},${pp.y.x},${pp.y.y}")
+
+  # 2. Algebraic effect through Pair[Biased], Pair[Pair[Biased]], and generic sum3/add_pairs.
+  let r_eff = {
+    with handle Bias { bias() => 100 }
+    let pb = Pair { x = Biased { n = 1 }, y = Biased { n = 2 } } +
+      Pair { x = Biased { n = 3 }, y = Biased { n = 4 } }
+    let ppb = sum3(
+      Pair { x = Pair { x = Biased { n = 1 }, y = Biased { n = 2 } }, y = Pair { x = Biased { n = 3 }, y = Biased { n = 4 } } },
+      Pair { x = Pair { x = Biased { n = 1 }, y = Biased { n = 1 } }, y = Pair { x = Biased { n = 1 }, y = Biased { n = 1 } } },
+      Pair { x = Pair { x = Biased { n = 0 }, y = Biased { n = 0 } }, y = Pair { x = Biased { n = 0 }, y = Biased { n = 0 } } }
+    )
+    let gp = add_pairs(Pair { x = Biased { n = 5 }, y = Biased { n = 6 } }, Pair { x = Biased { n = 7 }, y = Biased { n = 8 } })
+    "pair_eff=${pb.x.n},${pb.y.n} nested_eff=${ppb.x.x.n},${ppb.y.y.n} generic=${gp.x.n},${gp.y.n}"
+  }
+  println(r_eff)
+
+  # 3. Multi-parameter union Both[Biased, Traced] and ground+projection union Logged[Biased].
+  let r_union = {
+    with handle Bias { bias() => 10 }
+    with handle Trace {
+      mark(tag) => println("trace:${tag}")
+    }
+    let b = sum3(
+      Both { left = Biased { n = 1 }, right = Traced { n = 2 } },
+      Both { left = Biased { n = 3 }, right = Traced { n = 4 } },
+      Both { left = Biased { n = 5 }, right = Traced { n = 6 } }
+    )
+    let lg = Logged { v = Biased { n = 7 } } + Logged { v = Biased { n = 8 } }
+    "both=${b.left.n},${b.right.n} logged=${lg.v.n}"
+  }
+  println(r_union)
+
+  # 4. !io + projection union IoWrap[Biased].
+  let r_io = {
+    with handle Bias { bias() => 5 }
+    let w = IoWrap { v = Biased { n = 2 } } + IoWrap { v = Biased { n = 3 } }
+    w.v.n
+  }
+  println("iowrap_eff=${r_io}")
+
+  # 5. Higher-order callback row forwarding through Boxed[BasePure] and Boxed[Boxed[BaseBiased]].
+  let hp = apply(Boxed { inner = BasePure { v = 7 } }, x => x * 3)
+  let hb = {
+    with handle Bias { bias() => 4 }
+    apply(Boxed { inner = Boxed { inner = BaseBiased { v = 10 } } }, x => x + bias())
+  }
+  println("hof_pure=${hp} hof_eff=${hb}")
+}

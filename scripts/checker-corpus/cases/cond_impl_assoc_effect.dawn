@@ -1,0 +1,102 @@
+# Conditional impl associated-effect forwarding positive and negative controls.
+
+effect Dev {
+  fn bump() -> Int
+}
+
+effect Log {
+  fn note(s: String) -> Unit
+}
+
+type Pair[T] = { x: T, y: T }
+
+impl[T: Add] Add[Pair[T]] {
+  effect Add = !T.Add
+  fn add(a: Pair[T], b: Pair[T]) -> Pair[T] !T.Add = Pair { x = a.x + b.x, y = a.y + b.y }
+}
+
+type DevNum = { n: Int }
+
+impl Add[DevNum] {
+  effect Add = !Dev
+  fn add(a: DevNum, b: DevNum) -> DevNum !Dev = DevNum { n = a.n + b.n + bump() }
+}
+
+type Both[A, B] = { a: A, b: B }
+
+impl[A: Add, B: Add] Add[Both[A, B]] {
+  effect Add = !A.Add !B.Add
+  fn add(x: Both[A, B], y: Both[A, B]) -> Both[A, B] !A.Add !B.Add =
+    Both { a = x.a + y.a, b = x.b + y.b }
+}
+
+type IoBox[T] = { v: T }
+
+impl[T: Add] Add[IoBox[T]] {
+  effect Add = !io !T.Add
+  fn add(x: IoBox[T], y: IoBox[T]) -> IoBox[T] !io !T.Add = {
+    println("add")
+    IoBox { v = x.v + y.v }
+  }
+}
+
+# Positive: nested Pair[Pair[Int]] reduces eagerly to pure.
+fn pure_nested(p: Pair[Pair[Int]], q: Pair[Pair[Int]]) -> Pair[Pair[Int]] = p + q
+
+# Positive: Pair[DevNum] reduces eagerly to !Dev.
+fn dev_pair(p: Pair[DevNum], q: Pair[DevNum]) -> Pair[DevNum] !Dev = p + q
+
+# Positive: IoBox[Int] reduces eagerly to !io.
+fn io_int(x: IoBox[Int], y: IoBox[Int]) -> IoBox[Int] !io = x + y
+
+# Positive: generic forwarding preserves !T.Add.
+fn fwd[T: Add](p: Pair[T], q: Pair[T]) -> Pair[T] !T.Add = p + q
+
+# Negative 1: Pair[DevNum] requires !Dev, so a pure caller is rejected.
+fn bad_unhandled_pair(p: Pair[DevNum], q: Pair[DevNum]) -> Pair[DevNum] = p + q
+
+# Negative 2: IoBox[DevNum] requires !io !Dev, so !io alone is rejected.
+fn bad_missing_dev_on_iobox(x: IoBox[DevNum], y: IoBox[DevNum]) -> IoBox[DevNum] !io = x + y
+
+# Negative 3: Both[Int, DevNum] reduces to !Dev, so pure caller is rejected.
+fn bad_both_pure(x: Both[Int, DevNum], y: Both[Int, DevNum]) -> Both[Int, DevNum] = x + y
+
+# Negative 4: unbounded type parameter in conditional impl effect binding.
+type BadUnbounded[T] = { v: T }
+
+impl[T] Add[BadUnbounded[T]] {
+  effect Add = !T.Add
+  fn add(x: BadUnbounded[T], _y: BadUnbounded[T]) -> BadUnbounded[T] = x
+}
+
+# Negative 5: unknown associated effect name on bounded type parameter.
+type BadMember[T] = { v: T }
+
+impl[T: Add] Add[BadMember[T]] {
+  effect Add = !T.Missing
+  fn add(x: BadMember[T], _y: BadMember[T]) -> BadMember[T] = x
+}
+
+# Negative 6: effect variable in conditional impl effect binding is still refused.
+type BadVar[T] = { v: T }
+
+impl[T: Add] Add[BadVar[T]] {
+  effect Add = !e
+  fn add(x: BadVar[T], _y: BadVar[T]) -> BadVar[T] = x
+}
+
+# Negative 7: impl method dropping a forwarded projection violates ABI.
+type BadDropProj[T] = { v: T }
+
+impl[T: Add] Add[BadDropProj[T]] {
+  effect Add = !T.Add
+  fn add(x: BadDropProj[T], _y: BadDropProj[T]) -> BadDropProj[T] = x
+}
+
+# Negative 8: conditional impl projecting an out-of-scope type name.
+type BadOutOfScope[T] = { v: T }
+
+impl[T: Add] Add[BadOutOfScope[T]] {
+  effect Add = !Z.Add
+  fn add(x: BadOutOfScope[T], _y: BadOutOfScope[T]) -> BadOutOfScope[T] = x
+}

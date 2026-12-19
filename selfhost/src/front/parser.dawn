@@ -1916,7 +1916,7 @@ fn trait_eff_assoc(p: P, st: St) -> PR[EffAssocDecl] = {
   var hi = name_tok.hi
   if at_kind(p, st3, EQ) {
     let st4 = adv1(p, st3)
-    let (st5, tail) = eff_bind_row(p, st4)?
+    let (st5, tail) = eff_bind_row(p, st4, false)?
     let (atoms, thi) = tail
     default = Some(atoms)
     st3 = st5
@@ -2176,7 +2176,7 @@ fn impl_decl(p: P, st: St) -> PR[Decl] = {
       assoc = assoc ++ [a]
       st8 = want_sep(p, st9)?
     } else if at_kind(p, st8, EFFECT) {
-      let (st9, a) = impl_eff_bind(p, st8)?
+      let (st9, a) = impl_eff_bind(p, st8, len(tparams) > 0)?
       eff_binds = eff_binds ++ [a]
       st8 = want_sep(p, st9)?
     } else {
@@ -2209,15 +2209,17 @@ fn impl_assoc(p: P, st: St) -> PR[AssocBind] = {
 }
 
 ## `effect E = !X` -- the row an impl binds for each associated effect its
-## trait declares. The RHS is one atom (`!io` or one declared effect) or the
-## empty row `!()`; at most one, because a member stands for exactly one
-## evidence slot (docs/effect-params-design.md 刀 5, 决策 5 问题三).
-fn impl_eff_bind(p: P, st: St) -> PR[EffAssocBind] = {
+## trait declares. Non-conditional impls bind one ground atom (`!io`, one
+## declared effect, or `!()`). Conditional impls may forward bounded type
+## parameter projections (`!T.E`) and stack ground/projection atoms (`!io !T.E`,
+## `!A.E !B.E`), which the checker validates and packs into the member's
+## erased evidence slot.
+fn impl_eff_bind(p: P, st: St, allow_forward: Bool) -> PR[EffAssocBind] = {
   let (st1, kw) = want(p, st, EFFECT, "`effect`")?
   let (st2, name_tok) = want(p, st1, TYPEIDENT, "an associated effect name (uppercase)")?
   let (st3, _) = want(p, st2, EQ,
     "`=` (an impl binds each associated effect: effect " ++ name_tok.text ++ " = !SomeEffect)")?
-  let (st4, tail) = eff_bind_row(p, st3)?
+  let (st4, tail) = eff_bind_row(p, st3, allow_forward)?
   let (atoms, hi) = tail
   Ok((st4, EffAssocBind {
     name = name_tok.text,
@@ -2229,17 +2231,32 @@ fn impl_eff_bind(p: P, st: St) -> PR[EffAssocBind] = {
   }))
 }
 
-## The ground-row tail after a binding's (or a trait default's) `=`: one atom
-## (`!SomeEffect`, `!io`) or the empty row `!()`; at most one, because a
-## member stands for exactly one evidence slot (docs/effect-params-design.md
-## 刀 5, 决策 5 问题三). Returns the written atoms (empty for `!()`) and the
-## end offset.
-fn eff_bind_row(p: P, st: St) -> PR[(List[String], Int)] = {
+fn eff_bind_atom(p: P, st: St, allow_proj: Bool) -> PR[(String, Int)] = {
+  let (st1, n) = effect_name_token(p, st, allow_proj)?
+  var text = n.text
+  var st2 = st1
+  var hi = n.hi
+  if at_kind(p, st2, LBRACKET) {
+    let (scope_end, scope_name) = want(p, adv1(p, st2), IDENT, "a bound Scope name")?
+    let (close_end, close) = want(p, scope_end, RBRACKET, "`]`")?
+    text = text ++ "[" ++ scope_name.text ++ "]"
+    st2 = close_end
+    hi = close.hi
+  }
+  Ok((st2, (text, hi)))
+}
+
+## The row tail after a binding's (or a trait default's) `=`: either the empty
+## row `!()` or one atom (`!SomeEffect`, `!io`, or `!T.E` in conditional impls);
+## conditional impl bindings (`allow_forward`) may also stack additional `!atom`
+## groups. Trait defaults and non-conditional impls keep the single ground atom rule.
+fn eff_bind_row(p: P, st: St, allow_forward: Bool) -> PR[(List[String], Int)] = {
   let (st1, bang) = want(p, st, BANG,
     "`!` (the binding is a row: !SomeEffect, !io, or the empty row !())")?
   var atoms: List[String] = []
   var st2 = st1
   var hi = bang.hi
+  var empty_lit = false
   if at_kind(p, st2, LPAREN) {
     let st3 = adv1(p, st2)
     let (st4, close) = want(p, st3, RPAREN,
@@ -2248,21 +2265,24 @@ fn eff_bind_row(p: P, st: St) -> PR[(List[String], Int)] = {
         "declare a second `effect` member instead)")?
     st2 = st4
     hi = close.hi
+    empty_lit = true
   } else {
-    let (st3, n) = effect_name_token(p, st2, false)?
-    var text = n.text
+    let (st3, atom_res) = eff_bind_atom(p, st2, allow_forward)?
+    let (text, ahi) = atom_res
     st2 = st3
-    hi = n.hi
-    if at_kind(p, st2, LBRACKET) {
-      let (scope_end, scope_name) = want(p, adv1(p, st2), IDENT, "a bound Scope name")?
-      let (close_end, close) = want(p, scope_end, RBRACKET, "`]`")?
-      text = text ++ "[" ++ scope_name.text ++ "]"
-      st2 = close_end
-      hi = close.hi
-    }
+    hi = ahi
     atoms = [text]
   }
-  if at_kind(p, st2, BANG) {
+  if allow_forward && not empty_lit {
+    while at_kind(p, st2, BANG) {
+      let st3 = adv1(p, st2)
+      let (st4, atom_res) = eff_bind_atom(p, st3, allow_forward)?
+      let (text, ahi) = atom_res
+      atoms = atoms ++ [text]
+      st2 = st4
+      hi = ahi
+    }
+  } else if at_kind(p, st2, BANG) {
     return Err((st2, perr_h(p, st2, "an associated effect binds at most one atom",
       "a second effect wants its own `effect` member in the trait")))
   }

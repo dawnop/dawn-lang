@@ -49,8 +49,9 @@ use check/tast.{
 }
 use check/types.{Ty, Eff, TyVar, TyAssoc, TyAdt, TyOpaque, TyList, TyMap, TySet, TyTuple, TyFn,
   TyUnit, TyNever, EPure, EffVar, EUnion, eff_labels, eff_base, eff_vars,
-  impl_at, trait_of, reduce_eff_via_bindings
+  impl_at, trait_of
 }
+use check/trait_contract
 use check/cx.{is_const_serializable}
 use front/lexer.{slice_cps}
 use ir/interp.{CtOpts, ConstScope, ICx, eval_closed, closed_icx, eval_closed_in}
@@ -308,11 +309,11 @@ fn trait_call_row(qc: QCx, row: Eff, trait_id: Option[Int], wits: List[WitRef]) 
   }
   match impl_at(qc.entry.cx.impl_table, tid, subject) {
     None -> row
-    Some(im) -> {
+    Some(_) -> {
       let tr = trait_of(qc.entry.cx.traits, tid)
       let vid = match tr.tvar { TyVar(_, id) -> id
         _ -> -1 }
-      reduce_eff_via_bindings(row, vid, tid, im.eff_bindings)
+      trait_contract.reduce_eff_impls(qc.entry.cx.impl_table, row, map.from([(vid, subject)]), t => t)
     }
   }
 }

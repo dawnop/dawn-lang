@@ -14,7 +14,7 @@ use check/types.{ty_adt, ty_fn, signature_scope_inert, ty_scope_refs, eff_scopes
   TyMap, TySet, TyArray, TyTuple, TyFn, TyOpaque, Eff, EPure, EIo, EffVar, ELabeled,
   Audience, AWorld, AStdOnly, APackage, audience_covers, decl_audience, declared_audience,
   trait_audience, builtin_type_audience, internal_std_modules,
-  eff_subsumes, eff_suffix, eff_show, eff_labels, eff_assocs, eff_params_of, subst_eff,
+  eff_subsumes, eff_suffix, eff_show, eff_labels, eff_assocs, eff_params_of, eff_union, subst_eff,
   reduce_eff_via_bindings, reduce_ty_effs_via_bindings,
   EffectI, EffectCalls, CallPlan, ev_record_name, erased_ev_ty,
   Adts, AdtI, CtorI, FieldI,
@@ -1498,6 +1498,67 @@ fn resolve_ground_row(cx: Cx, atoms: List[String], nlo: Int, nhi: Int) -> (Cx, O
   if bad { (cx1, None) } else { (cx1, Some(row)) }
 }
 
+## Resolve a conditional impl's associated-effect binding (`effect E = !...`).
+## Accepts `!()`, `!io`, declared effects, scoped effects (`!Mem[s]`), and
+## projections (`!T.E`) of bounded impl type parameters, including stacked
+## unions such as `!io !T.E`, `!Log !T.E`, or `!A.E !B.E`. Effect variables and
+## out-of-scope or un-bounded projections are rejected fail-closed.
+fn resolve_impl_eff_row(
+  cx: Cx,
+  atoms: List[String],
+  impl_tvids: List[Int],
+  nlo: Int,
+  nhi: Int
+) -> (Cx, Option[Eff]) = {
+  var cx1 = cx
+  var parts: List[Eff] = []
+  var bad = false
+  for a in atoms {
+    if effect_name.ambient(a) {
+      parts = parts ++ [EIo]
+    } else if str.contains(a, "[") {
+      let (checked, scoped) = resolve_eff_at(cx1, [a], nlo, nhi)
+      cx1 = checked
+      if len(eff_scopes(scoped)) != 1 || len(eff_vars(scoped)) > 0 || len(eff_assocs(scoped)) > 0 {
+        cx1 = cerr(cx1, "an associated effect requires one known effect and a bound Scope", nlo, nhi)
+        bad = true
+      } else {
+        parts = parts ++ [scoped]
+      }
+    } else if effect_name.projection(a) {
+      let before = len(cx1.diags)
+      let (checked, proj) = resolve_eff_at(cx1, [a], nlo, nhi)
+      cx1 = checked
+      if len(cx1.diags) > before {
+        bad = true
+      } else {
+        for pa in eff_assocs(proj) {
+          let (_, vid, _, _) = pa
+          if not list.contains(impl_tvids, vid) {
+            panic("resolve_impl_eff_row: associated effect projection escaped impl type parameter scope")
+          }
+        }
+        parts = parts ++ [proj]
+      }
+    } else {
+      let (next, id) = resolve_named_effect(cx1, a, nlo, nhi)
+      cx1 = next
+      match id {
+        Some(eid) -> { parts = parts ++ [label_eff(cx1, eid)] }
+        None -> {
+          bad = true
+          if not effect_name.qualified(a) {
+            cx1 = cerr_h(cx1, "an associated effect cannot bind an effect variable `!" ++ a ++ "`",
+              nlo, nhi,
+              "bind a declared effect, `!io`, `!()`, or a projection `!T.E` of a bounded impl type parameter")
+          }
+        }
+      }
+    }
+  }
+  if bad { (cx1, None) } else { (cx1, Some(eff_union(parts))) }
+}
+
 ## Pass 2.3: register trait headers and method signatures; methods enter the
 ## fn namespace (the Kotlin registerTraits).
 pub(pkg) fn pass_register_traits(cx: Cx, m: Module) -> Cx !io = {
@@ -2292,7 +2353,12 @@ fn impl_member_bindings(
       continue
     }
     eff_bound_ns = eff_bound_ns ++ [eb.name]
-    let (cxr, ro) = resolve_ground_row(cx1, eb.atoms, eb.nlo, eb.nhi)
+    let use_forward = len(itvars) > 0 || list.any(eb.atoms, a => effect_name.projection(a))
+    let (cxr, ro) = if use_forward {
+      resolve_impl_eff_row(cx1, eb.atoms, impl_tvids, eb.nlo, eb.nhi)
+    } else {
+      resolve_ground_row(cx1, eb.atoms, eb.nlo, eb.nhi)
+    }
     cx1 = cxr
     match ro {
       Some(row) -> { eff_bindings = eff_bindings ++ [(eb.name, row)] }
@@ -2533,6 +2599,36 @@ fn impl_method_sigs(
           "carries them", me.nlo, me.nhi,
         "each written effect is a hidden evidence parameter, so the labels are part of " ++
           "the method's shape; declare the method !" ++ eff_show(want_eff))
+    } else {
+      # Same ABI rule for forwarded associated-effect projections: each reduced
+      # projection over an impl type parameter (`av != tvid2`) is one hidden
+      # erased evidence slot, so omitting it would change the method's arity.
+      # Unreduced trait-subject projections (`av == tvid2`, left behind when a
+      # binding errored or was omitted) are ignored to avoid cascading errors.
+      var want_impl_assocs: List[(String, Int, capture.TraitApplication, String)] = []
+      for a in eff_assocs(want_eff) {
+        let (_, av, _, _) = a
+        if av != tvid2 { want_impl_assocs = want_impl_assocs ++ [a] }
+      }
+      if want_impl_assocs != eff_assocs(eff) {
+        var missing_a: List[String] = []
+        let got_a = eff_assocs(eff)
+        for wa in want_impl_assocs {
+          let (ws, wv, wt, wn) = wa
+          let present = list.any(got_a, ga => {
+            let (_, gv, gt, gn) = ga
+            gv == wv && gt == wt && gn == wn
+          })
+          if not present { missing_a = missing_a ++ [ws ++ "." ++ wn] }
+        }
+        if len(missing_a) > 0 {
+          cx1 = cerr_h(cx1, "`" ++ me.name ++ "` must write the effect(s) `" ++
+              join(missing_a, "`, `") ++ "`: the trait's row (after this impl's bindings) " ++
+              "carries them", me.nlo, me.nhi,
+            "each forwarded associated effect is a hidden evidence parameter, so projections are part of " ++
+              "the method's shape; declare the method !" ++ eff_show(want_eff))
+        }
+      }
     }
     provided = provided ++ [me.name]
     impl_sigs = path_table_add(impl_sigs, method_path(head, me.name), Some(msig))

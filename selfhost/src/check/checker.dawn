@@ -1192,44 +1192,75 @@ fn assoc_impl_of(cx: Cx, tid: Int, s: Ty) -> Option[ImplI] =
   impl_at(cx.impl_table, tid, s)
 
 ## `reduce_assoc`'s twin on the effect axis: rewrite a row's projections
-## through the call-site type bindings. An atom whose subject was just bound
-## to a concrete type reads the binding off the same impl a witness would use
-## (D5, one door one answer); one whose subject was bound to another rigid
-## variable is re-keyed onto it (the forwarding case -- the caller's own
-## hidden parameter answers for it); one whose subject the bindings do not
-## mention stays put. Binding rows are ground by construction, so unlike the
-## type twin there is nothing to instantiate behind the substitution.
+## through the call-site type bindings. Concrete subjects recursively reduce
+## through conditional impl `eff_bindings` (the same impl door a witness uses),
+## while rigid variables are re-keyed onto the caller's own forwarded projection
+## slot. Cycle and depth guards ensure fail-closed termination.
 fn reduce_eff(cx: Cx, e: Eff, m: Map[Int, Ty]) -> Eff =
+  reduce_eff_in(cx, e, m, [], 0)
+
+fn reduce_eff_in(
+  cx: Cx,
+  e: Eff,
+  m: Map[Int, Ty],
+  active: List[(Int, Ty, String)],
+  depth: Int
+) -> Eff =
   eff_map_assocs(e, a => {
     let (s0, v0, t0, n0) = a
     let keep = EffAssoc(s0, v0, t0, n0)
     match map.get(m, v0) {
       None -> keep
-      Some(t) ->
+      Some(raw_t) -> {
+        let t = match raw_t {
+          TyVar(_, _) -> raw_t
+          _ -> reduce_assoc(cx, raw_t)
+        }
         match t {
           TyVar(n2, v2) -> EffAssoc(n2, v2, t0, n0)
           _ ->
             match head_of(t) {
               None -> keep
-              Some(_) ->
-                match assoc_impl_of(cx, t0.id, t) {
-                  # a missing impl already errored at the witness; stay put
-                  None -> keep
-                  Some(ii) -> {
-                    var bound: Option[Eff] = None
-                    for pr in trait_contract.instantiate(ii, t0, t).eff_bindings {
-                      let (bn, be) = pr
-                      if bn == n0 { bound = Some(be) }
-                    }
-                    match bound {
-                      # a missing binding already errored at the impl
-                      None -> keep
-                      Some(be) -> be
+              Some(_) -> {
+                if depth >= 64 || list.any(active, item => {
+                  let (atid, aty, anm) = item
+                  atid == t0.id && anm == n0 && ty_equal(aty, t)
+                }) {
+                  keep
+                } else {
+                  match assoc_impl_of(cx, t0.id, t) {
+                    # a missing impl already errored at the witness; stay put
+                    None -> keep
+                    Some(ii) -> {
+                      var bound: Option[Eff] = None
+                      for pr in trait_contract.instantiate(ii, t0, t).eff_bindings {
+                        let (bn, be) = pr
+                        if bn == n0 { bound = Some(be) }
+                      }
+                      match bound {
+                        # a missing binding already errored at the impl
+                        None -> keep
+                        Some(be) -> {
+                          var sub_m: Map[Int, Ty] = map.empty()
+                          let targs = type_args_of(t)
+                          for i in 0..len(ii.tparams) {
+                            if i < len(targs) {
+                              match ii.tparams[i] {
+                                TyVar(_, pvid) -> { sub_m = map.insert(sub_m, pvid, targs[i]) }
+                                _ -> ()
+                              }
+                            }
+                          }
+                          reduce_eff_in(cx, be, sub_m, active ++ [(t0.id, t, n0)], depth + 1)
+                        }
+                      }
                     }
                   }
                 }
+              }
             }
         }
+      }
     }
   })
 

@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 0f357c5c3941f85a -->
+<!-- doc-check: translation-of docs/spec.md @ 71ea006ca3fdc93e -->
 
 # Dawn Language Specification
 
@@ -1147,10 +1147,11 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # bound: [T: Trait (+ Trait)*]
   names do **not** enter the function namespace. Each trait carries one associated effect named
   like the trait, pure by default; an impl may bind it to a named effect (`effect Add = !Dev`),
   and that binding is the operator's effect, recorded in the enclosing signature (§6), while
-  generic code projects it as `!T.Add`. An impl's effect binding can only be a ground row, so a
-  conditional impl that forwards arithmetic to its type parameter (`impl[T: Add] Add[Pair[T]]`
-  with `p.a + q.a` in its body) cannot be written; a conditional impl that does not forward is
-  unaffected. The six names are taken in trait and effect position from now on: a user can no
+  generic code projects it as `!T.Add`. A conditional impl may also forward a bounded type
+  parameter's associated effect (for example `impl[T: Add] Add[Pair[T]]` with
+  `effect Add = !T.Add` and `a.x + b.x` in its body) or stack ground effects with bounded
+  projections (such as `!io !T.Add` or `!A.Add !B.Add`); see
+  [cond-impl-assoc-effect-design.md](cond-impl-assoc-effect-design.md). The six names are taken in trait and effect position from now on: a user can no
   longer declare a `trait` or an `effect` by one of them (a `type` still can). There is no
   `Num`/`Zero`/`One`.
 - **`FromInt`/`FromFloat`** (behind numeric literals, §1.5):
@@ -1201,7 +1202,8 @@ checks remain independent of ordinary closure value captures.
   `trait Shl[T] { type ShlAmount  effect Shl = !()  fn shl(a: T, n: T.ShlAmount) -> T !T.Shl }`.
   The methods `bit_and`, `bit_or`, `bit_xor`, `shl`, `shr`, `ushr`, `bit_not` are not injected.
   Each trait has an associated effect with the same name, pure by default; generic forwarding
-  writes `!T.Shl`, for example. Conditional impl effect bindings still must be ground.
+  writes `!T.Shl`, for example. Conditional impls may likewise forward bounded projections such as
+  `effect Shl = !T.Shl`.
   The language provides the seven impls only for Int, binding each Amount to Int. Opaque types
   inherit none of them and need explicit impls in their declaring module. Amounts from different
   bounds are distinct; no associated-type equality constraint is provided. All seven trait
@@ -1225,8 +1227,8 @@ checks remain independent of ordinary closure value captures.
   specific"). A trait method's effect row is a full row: pure, `!io`, effect variables, named
   labels and associated-effect projections are all admitted (§6.5 Boundaries); an impl's effect ⊑
   the trait declaration's (after reduction through that impl's bindings), the two sides' effect
-  variables are paired by position, and **the labels must match exactly on both sides** — each
-  label is one hidden evidence parameter, part of the method's shape.
+  variables are paired by position, and **the labels and forwarded associated-effect projections must match exactly on both sides**: each
+  label and each forwarded projection is one hidden evidence parameter, part of the method's shape.
 - **Associated types** (design and verdicts in
   [assoc-types-design.md](assoc-types-design.md)): a trait body may declare a bare `type Item`
   member, or declare its public capture upper bound as `type Item: ^{c}`. A bare member has an
@@ -1271,35 +1273,42 @@ fn head_or[C: Head[c] + ^{c}, ^c](c: C, d: C.Item) -> C.Item =   # the projectio
   match first(c) { Some(x) -> x, None -> d }        # head_or([1], 9) is Int
 ```
 - **Associated effects** (design and verdicts in
-  [effect-params-design.md](effect-params-design.md), knife 5; defaults ruled 2026-08-26): a
+  [effect-params-design.md](effect-params-design.md), knife 5; defaults ruled 2026-08-26; conditional impl forwarding in [cond-impl-assoc-effect-design.md](cond-impl-assoc-effect-design.md)): a
   trait body may declare an `effect E` member (no bound) and may give it a **default row**
-  `effect E = !X`; an impl **binds each declaration at most once** with `effect E = !X`, whose
-  right side is a **concrete row**: one named effect, `!io`, or the empty row `!()`; effect
-  variables and projections cannot be bound. A binding may also name the known Mem declaration
-  with a Scope bound by, and determined from, the complete impl application: `!Mem[s]`.
-  Arbitrary row variables, projection right sides and general parameterized user effects remain
-  unsupported. A default without a nameable Scope cannot construct Mem[s]. An impl that omits a defaulted member takes the default; one that writes a
+  `effect E = !X`; an impl **binds each declaration at most once** with `effect E = !X`. For trait
+  defaults and non-conditional impls, the right side must be a single **concrete row**: one named
+  effect, `!io`, the empty row `!()`, or the known `Mem` declaration with a Scope bound by, and
+  determined from, the complete impl application (`!Mem[s]`). Conditional impls additionally allow
+  projections `!T.E` of bounded impl type parameters and stacked `!atom` unions of ground effects
+  and bounded projections (such as `!io !T.E`, `!Log !T.E`, or multi-parameter `!A.E !B.E`).
+  Effect variables (`!e`), parenthesized unions `!(...)`, and general parameterized user effects
+  remain unsupported. A default without a nameable Scope cannot construct `Mem[s]`. An impl that omits a defaulted member takes the default; one that writes a
   binding overrides it. Omitting a member **without** a default, multiple bindings, and binding
   a name the trait does not have are each a compile error. Registration materializes the
   default into that impl's binding, after which reduction, evidence and the backends cannot
   tell a defaulted binding from a written one (the five pure tea impls compile to byte-identical
   Core with their bindings deleted, which is that sentence's executable verdict). A method's
   row **projects** it as
-  `!T.E` — the subject must be a type parameter carrying that trait bound (exactly one bound
+  `!T.E`: the subject must be a type parameter carrying that trait bound (exactly one bound
   declares the name; zero and ambiguity are both errors), and the licensed positions are the
   type projection's: inside a method signature, including function-type rows in parameter and
   return positions.
-  - **Reduction is eager**, through the same door as the type projection: when instantiation at
+  - **Reduction is eager and recursive**, through the same door as the type projection: when instantiation at
     the call site lands the subject on a concrete head, the projection is immediately replaced
-    by the bound row via that subject's impl (the same answer as dictionary selection) — an
-    unreduced projection **does not exist** in a concrete row.
+    by the bound row via that subject's impl (the same answer as dictionary selection); when a
+    conditional impl binds `!T.E` or a union containing projections, reduction recurses with the
+    subject's type arguments until every concrete subject resolves completely (an unreduced
+    projection **does not exist** in a concrete row), while rigid type variables remain as `!U.E`
+    projections in the caller's scope. Because impl heads strictly decrease structurally and
+    reduction enforces cycle and depth guards, eager reduction always terminates.
   - **Evidence settles per parameter, exactly one slot**: each projection written in a row adds
-    one **erased** hidden evidence parameter, after the evidence the written labels synthesise.
-    A call site whose reduction yields a label hands over that label's evidence; one that lands
-    on its own still-rigid projection forwards its own slot; one that reduces to pure or `!io`
-    hands over a placeholder. The dictionary itself carries no evidence; a slot's shape depends
-    on the trait declaration alone. **v1 boundary**: one associated effect member binds at most
-    one label — two effects want two members.
+    one **erased** hidden evidence parameter (carrying an evidence pack), after the evidence the
+    written labels synthesise. A call site whose reduction yields a label or union packs the
+    corresponding evidence; one that lands on rigid projections forwards its own slot (joining
+    multiple projections with `ev_append`); one that reduces to pure or `!io` hands over an empty
+    pack placeholder. The dictionary itself carries no evidence; a slot's shape depends on the
+    trait declaration alone. Non-conditional impls and trait defaults keep the single-ground-atom
+    binding rule.
   - **A bound is a check, not a definition**: a projection always reads the impl's actual
     binding (unique per subject); a row written on a consumer's bound is only an upper bound
     (the impl's side ⊑ it), and the two coexist.

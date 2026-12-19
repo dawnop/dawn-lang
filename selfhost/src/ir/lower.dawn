@@ -22,7 +22,7 @@ use check/types.{ty_adt, ty_list, ty_tuple, ty_fn, signature_scope_inert, ev_rec
   Ty, TyInt, TyFloat, TyBool, TyString, TyUnit, TyNever, TyError, TyVar, TyAssoc,
   TyAdt, TyList, TyTuple, TyFn, TyBytes, TyMap, TyJava,
   DICT_ADT_ID,
-  Sym, Sig, Eff, EPure, EffAssoc, scoped_eff, Traits, TraitI, ImplI, MethodSig,
+  Sym, Sig, Eff, EPure, ELabeled, EffAssoc, scoped_eff, eff_union, Traits, TraitI, ImplI, MethodSig,
   eff_vars, eff_assocs, nev, atom_keys, sig_abi_eff,
   reduce_eff_via_bindings, reduce_ty_effs_via_bindings, erased_ev_ty, erased_cell_ty, erased_ctl_ty,
   EV_PACK_ID, key_is_label, key_effect_id, label_key, var_key, assoc_key,
@@ -1774,6 +1774,34 @@ fn impl_ev_sources(sg: Sig, imp: ImplI, psig: Sig) -> List[(Int, Ty, Ty, Int, Op
     let none_scope: Option[capture.Scope] = None
     out = out ++ [(len(lts) + vi, erased_ev_ty(), erased_ev_ty(), 0 - 1, none_scope)]
     vi = vi + 1
+  }
+  for pa in eff_assocs(pabi) {
+    let (_, pv, pt, pn) = pa
+    var src = 0 - 1
+    var j = 0
+    for a in ats {
+      let (_, av, at, an) = a
+      if av == pv && at == pt && an == pn && src < 0 {
+        src = len(lts) + len(vts) + j
+      }
+      if src < 0 {
+        for pr in imp.eff_bindings {
+          let (bn, be) = pr
+          if bn == an && src < 0 {
+            for ba in eff_assocs(be) {
+              let (_, bv, bt, bmn) = ba
+              if bv == pv && bt == pt && bmn == pn && src < 0 {
+                src = len(lts) + len(vts) + j
+              }
+            }
+          }
+        }
+      }
+      j = j + 1
+    }
+    if src < 0 { panic("lower: no evidence source for a forwarded associated effect") }
+    let none_scope: Option[capture.Scope] = None
+    out = out ++ [(src, erased_ev_ty(), erased_ev_ty(), 0 - 1, none_scope)]
   }
   out
 }
@@ -6729,3 +6757,29 @@ test "associated Mem bridge selects its scoped evidence from the projection pack
 
 fn check_scoped_row(s: capture.Scope) -> Eff =
   scoped_eff(EPure, [ScopedEffect { id = 999, name = "Mem", scope = s }])
+
+test "conditional impl bridges forward associated effect projections and mixed label packs" {
+  let app = capture.closed_trait(ADD_ID)
+  let base = trait_method_sig(trait_of(prelude_traits(), ADD_ID), "add")
+  let a_proj = EffAssoc("A", 901, app, "Add")
+  let b_proj = EffAssoc("B", 902, app, "Add")
+  let log_eff = ELabeled(EPure, [(888, "Log")])
+  let both_row = eff_union([a_proj, b_proj])
+  let mixed_row = eff_union([log_eff, a_proj])
+  let both_sig = Sig { ..base, eff = both_row }
+  let mixed_sig = Sig { ..base, eff = mixed_row }
+  let both_imp = ImplI { ..prelude_impls()[0], eff_bindings = [("Add", both_row)] }
+  let mixed_imp = ImplI { ..prelude_impls()[0], eff_bindings = [("Add", mixed_row)] }
+  let both_sources = impl_ev_sources(base, both_imp, both_sig)
+  assert len(both_sources) == 2
+  let (i0, f0, t0, v0, d0) = both_sources[0]
+  let (i1, f1, t1, v1, d1) = both_sources[1]
+  assert i0 == 0 && f0 == erased_ev_ty() && t0 == erased_ev_ty() && v0 == -1 && d0 == None
+  assert i1 == 0 && f1 == erased_ev_ty() && t1 == erased_ev_ty() && v1 == -1 && d1 == None
+  let mixed_sources = impl_ev_sources(base, mixed_imp, mixed_sig)
+  assert len(mixed_sources) == 2
+  let (mi0, mf0, _, mv0, md0) = mixed_sources[0]
+  let (mi1, mf1, mt1, mv1, md1) = mixed_sources[1]
+  assert mi0 == 0 && mf0 == erased_ev_ty() && mv0 == label_key(888) && md0 == None
+  assert mi1 == 0 && mf1 == erased_ev_ty() && mt1 == erased_ev_ty() && mv1 == -1 && md1 == None
+}

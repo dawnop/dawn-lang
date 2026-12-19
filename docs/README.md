@@ -80,6 +80,8 @@ comptime 字节常量设计：[comptime-bytes-design.md](comptime-bytes-design.m
 
 纯 Dawn 字节级 BPE 分词包设计：[bpe-design.md](bpe-design.md)。
 
+条件 `impl` 关联效果转发设计：[cond-impl-assoc-effect-design.md](cond-impl-assoc-effect-design.md)。
+
 ## 当前架构与流程
 
 [v0.107.0 英文发行正文](v0.107.0-release-notes.en.md)与

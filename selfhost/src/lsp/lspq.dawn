@@ -1877,7 +1877,17 @@ fn offer_effect_atom(qc: QCx, q0: Q, atom: String, lo: Int, hi: Int) -> Q = {
   let (q, nlo) = match str.split_once(atom, ".") {
     Some(pr) -> {
       let (m, _) = pr
-      (offer_module_alias(qc, q0, m, lo, lo + len(m)), lo + len(m) + 1)
+      var tp_hit: Option[Q] = None
+      for b in q0.tps {
+        if b.name == m {
+          tp_hit = Some(offer(q0, lo, lo + len(m), "type parameter " ++ m, Some((b.lo, b.hi)), None))
+        }
+      }
+      let q_head = match tp_hit {
+        Some(q1) -> q1
+        None -> offer_module_alias(qc, q0, m, lo, lo + len(m))
+      }
+      (q_head, lo + len(m) + 1)
     }
     None -> (q0, lo)
   }

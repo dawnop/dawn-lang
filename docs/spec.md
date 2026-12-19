@@ -915,8 +915,10 @@ fn sort2[T: Ord2](xs: List[T]) -> List[T] = ...   # 约束：[T: Trait (+ Trait)
   （`Neg` 一元：`fn neg(a: T) -> T !T.Neg`）。语言为 `Int`/`Float` 提供 impl；方法名
   **不**进入函数命名空间。每个 trait 带一个与 trait 同名的关联效果，默认纯；impl 可绑定一个
   具名效果（`effect Add = !Dev`），运算符的效果就是该绑定，记在外层签名里（§6），泛型代码以
-  `!T.Add` 投影它。impl 的效果绑定只能是 ground 行，所以「把算术转发给类型参数」的条件 impl
-  （`impl[T: Add] Add[Pair[T]]` 体内写 `p.a + q.a`）写不出；不转发的条件 impl 不受影响。
+  `!T.Add` 投影它。条件 impl 也可直接转发受约束类型参数的关联效果（例如
+  `impl[T: Add] Add[Pair[T]]` 写 `effect Add = !T.Add`，体内直接写 `a.x + b.x`），
+  或将 ground 效果与受约束类型参数投影堆叠组合（如 `!io !T.Add`、`!A.Add !B.Add`），
+  设计见 [cond-impl-assoc-effect-design.md](cond-impl-assoc-effect-design.md)。
   六个名字从此在 trait 与效果位置被占用：用户不能再声明同名的 `trait` 或 `effect`
   （同名 `type` 仍可）。不提供 `Num`/`Zero`/`One`。
 - **`FromInt`/`FromFloat`**（背后是数字字面量，§1.5）：
@@ -955,7 +957,7 @@ checks remain independent of ordinary closure value captures.
   移位各有独立关联类型 `ShlAmount`、`ShrAmount`、`UshrAmount`：
   `trait Shl[T] { type ShlAmount  effect Shl = !()  fn shl(a: T, n: T.ShlAmount) -> T !T.Shl }`。
   七个方法 `bit_and`、`bit_or`、`bit_xor`、`shl`、`shr`、`ushr`、`bit_not` 不注入函数命名空间。
-  各带同名关联效果，默认纯，泛型转发写 `!T.Shl` 等；条件 impl 的效果绑定仍须 ground。
+  各带同名关联效果，默认纯，泛型转发写 `!T.Shl` 等；条件 impl 同样可写 `effect Shl = !T.Shl` 等受约束投影转发。
   语言仅为 Int 提供七份 impl，三个 Amount 都绑定 Int；opaque 不继承它们，主体模块须显式实现。
   多个 bound 的 Amount 不自动相等，不提供关联类型相等约束。七个名字占用 trait 与 effect 声明位置。
 - **一致性**：全程序每个「trait × 类型」至多一个 impl；**孤儿规则**：impl 只能
@@ -972,7 +974,7 @@ checks remain independent of ordinary closure value captures.
   重开条件见 [trait.md](trait.md) §10）、无 supertrait、无特化（不问「哪个更特化」）。
   trait 方法的效果行是完整的行：纯、`!io`、效果变量、具名标签、关联效果投影都可以
   （§6.5 边界）；impl 的效果 ⊑ trait 声明（经该 impl 的关联效果绑定归约后），效果变量
-  按位置配对，**标签两边必须恰相等**——每个标签是一格隐藏证据参数，是方法形状的一部分。
+  按位置配对，**标签与转发的关联效果投影两边必须恰相等**：每个标签与每个转发投影都是一格隐藏证据参数，是方法形状的一部分。
 - **关联类型**（设计与裁决见
   [assoc-types-design.md](assoc-types-design.md)）：trait 体可声明裸 `type Item`
   成员，或写 `type Item: ^{c}` 声明公开捕获上界；裸 Item 的上界为空，不允许类型默认或任意 trait bound。impl 对每个声明**恰绑定一次** `type Item = X`
@@ -1007,24 +1009,21 @@ fn head_or[C: Head[c] + ^{c}, ^c](c: C, d: C.Item) -> C.Item =   # The projectio
   match first(c) { Some(x) -> x, None -> d }        # head_or([1], 9) 是 Int
 ```
 - **关联效果**（设计与裁决见
-  [effect-params-design.md](effect-params-design.md) 刀 5；默认值为 2026-08-26 裁决）：
+  [effect-params-design.md](effect-params-design.md) 刀 5，默认值见 2026-08-26 裁决，条件 impl 转发见 [cond-impl-assoc-effect-design.md](cond-impl-assoc-effect-design.md)）：
   trait 体可声明 `effect E` 成员（无 bound），并可给它**默认行** `effect E = !X`；impl 对
-  每个声明**至多绑定一次** `effect E = !X`，右侧是**具体行**——一个具名效果、`!io` 或空行
-  `!()`，也可为已知的 Mem 声明加 impl 已绑定且由完整应用决定的 Scope 实参，如 `!Mem[s]`。
-  不开放任意行变量、投影 RHS 或一般参数化用户效果；默认行没有可命名的 Scope 就不能写 Mem[s]。impl 省略有默认的成员即取默认，
+  每个声明**至多绑定一次** `effect E = !X`。trait 默认行与非条件 impl 的右侧必须是单个**具体行**（一个具名效果、`!io`、空行 `!()` 或已知的 `!Mem[s]`，其中 `s` 为 impl 已绑定且由完整应用决定的 Scope 实参）；条件 impl 的右侧除上述具体行外，还允许引用受约束类型参数的关联效果投影 `!T.E`，以及多个堆叠的 `!atom` 组合（如 `!io !T.E`、`!Log !T.E` 或多类型参数 `!A.E !B.E`）。
+  效果变量（`!e`）、括号并集 `!(...)` 与一般参数化用户效果仍不支持；默认行没有可命名的 Scope 就不能写 `Mem[s]`。impl 省略有默认的成员即取默认，
   写了绑定即覆盖；省略**无默认**的成员、多绑、绑 trait 没有的名字，各是编译错误。注册期把
   默认物化成该 impl 的绑定，此后归约、证据与后端对「默认来的」与「写出来的」绑定不可分辨
   （tea 的五个纯 impl 删绑定前后 Core 逐字节相同，是这句话的可执行判词）。方法的行以
-  `!T.E` **投影**它
-  ——主体必须是带该 trait bound 的类型参数（恰一个 bound 声明该名字；零个与歧义都是
+  `!T.E` **投影**它：主体必须是带该 trait bound 的类型参数（恰一个 bound 声明该名字；零个与歧义都是
   错误），许可位置与类型投影相同：方法签名内，含参数位与返回位的函数类型行。
-  - **归约是急切的**，与类型投影同一扇门：调用点实例化让主体落到具体头时，投影立即经该
-    主体的 impl（与字典选择同一个答案）换成绑定的行——具体行里**不存在**未归约投影。
-  - **证据按参数结算，恰一格**：行里每个写出的投影给函数追加一格**擦除**的隐藏证据参数，
-    排在写出的标签所合成的证据之后。调用点归约出标签，就交该标签的证据；归约到调用方
-    自己的刚性投影，就转发自己那一格；归约成纯或 `!io`，交占位值。字典本身不携带任何
-    证据，槽位形状只取决于 trait 声明。**v1 边界**：一个关联效果成员至多绑一个标签，
-    要两个效果就写两个成员。
+  - **归约是急切且递归的**，与类型投影同一扇门：调用点实例化让主体落到具体头时，投影立即经该
+    主体的 impl（与字典选择同一个答案）换成绑定的行；若条件 impl 绑定了 `!T.E` 或其并集，则按主体类型实参递归展开，直到所有具体主体完全归约（具体行里**不存在**未归约投影），而刚性类型参数保留为调用方作用域内的 `!U.E` 投影。因 impl 主体头严格结构递减且归约带环路与深度守卫，急切归约必然终止。
+  - **证据按参数结算，恰一格**：行里每个写出的投影给函数追加一格**擦除**的隐藏证据参数（承载证据包），
+    排在写出的标签所合成的证据之后。调用点归约出标签或其并集，就打包对应证据；归约到调用方
+    自己的刚性投影，就转发自己那一格（多投影并集以 `ev_append` 合并）；归约成纯或 `!io`，交空包占位。字典本身不携带任何
+    证据，槽位形状只取决于 trait 声明。非条件 impl 与 trait 默认行仍保持至多绑定单个 ground 原子。
   - **bound 是检查，不是定义**：投影读出的永远是 impl 的实际绑定（每个主体唯一）；
     消费者在 bound 上写下的行只是上界（impl 侧 ⊑ 它），两者并存。
 - 预置 `trait Ord[T] { fn cmp(a: T, b: T) -> Int }` 及 `Int`/`Bool`/`String`/`Bytes`/`Unit`

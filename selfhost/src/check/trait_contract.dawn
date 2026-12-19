@@ -7,8 +7,8 @@ use check/capture
 use check/data_capture
 use check/scope_infer
 use check/capture.{TraitApplication}
-use check/types.{MethodSig, ImplI, Ty, TyVar, TyAdt, TyOpaque, Adts, TraitI, Eff,
-  subst, subst_scopes, subst_capture_eff, type_args_of, ty_equal }
+use check/types.{MethodSig, ImplI, Impls, impl_at, Ty, TyVar, TyAdt, TyOpaque, Adts, TraitI,
+  Eff, EffAssoc, eff_map_assocs, head_of, subst, subst_scopes, subst_capture_eff, type_args_of, ty_equal }
 
 pub fn support(adts: Adts, params: capture.Params, value: Ty) -> Option[capture.Capture] =
   data_capture.support_bound(adts, params, value)
@@ -261,3 +261,82 @@ pub fn instantiate_scopes(imp: ImplI, app: TraitApplication, subject: Ty) -> Imp
       (name, subst_capture_eff(row, sm, cm)) }),
     constraints = map(imp.constraints, bs => map(bs, b => capture.trait_subst(b, sm, cm))) }
 }
+
+## Eager recursive associated-effect projection reduction against an impl table.
+## When a conditional impl binds `effect E = !T.E` (or a union such as
+## `!io !T.E` or `!A.E !B.E`), reducing `Pair[Pair[Int]].E` maps `T` to
+## `Pair[Int]` and recurses until every concrete subject resolves to ground
+## atoms and every rigid variable stays as a forwarded projection. Cycle and
+## depth guards ensure fail-closed termination even on malformed impl tables.
+pub fn reduce_eff_impls(
+  impls: Impls,
+  e: Eff,
+  m: Map[Int, Ty],
+  norm_ty: fn(Ty) -> Ty
+) -> Eff = reduce_eff_impls_in(impls, e, m, norm_ty, [], 0)
+
+fn reduce_eff_impls_in(
+  impls: Impls,
+  e: Eff,
+  m: Map[Int, Ty],
+  norm_ty: fn(Ty) -> Ty,
+  active: List[(Int, Ty, String)],
+  depth: Int
+) -> Eff =
+  eff_map_assocs(e, a => {
+    let (s0, v0, t0, n0) = a
+    let keep = EffAssoc(s0, v0, t0, n0)
+    match map.get(m, v0) {
+      None -> keep
+      Some(raw_t) -> {
+        let t = match raw_t {
+          TyVar(_, _) -> raw_t
+          _ -> norm_ty(raw_t)
+        }
+        match t {
+          TyVar(n2, v2) -> EffAssoc(n2, v2, t0, n0)
+          _ ->
+            match head_of(t) {
+              None -> keep
+              Some(_) -> {
+                if depth >= 64 || list.any(active, item => {
+                  let (atid, aty, anm) = item
+                  atid == t0.id && anm == n0 && ty_equal(aty, t)
+                }) {
+                  keep
+                } else {
+                  match impl_at(impls, t0.id, t) {
+                    None -> keep
+                    Some(ii) -> {
+                      let inst_ii = instantiate_scopes(ii, t0, t)
+                      var bound: Option[Eff] = None
+                      for pr in inst_ii.eff_bindings {
+                        let (bn, be) = pr
+                        if bn == n0 { bound = Some(be) }
+                      }
+                      match bound {
+                        None -> keep
+                        Some(be) -> {
+                          var sub_m: Map[Int, Ty] = map.empty()
+                          let targs = type_args_of(t)
+                          for i in 0..len(ii.tparams) {
+                            if i < len(targs) {
+                              match ii.tparams[i] {
+                                TyVar(_, pvid) -> { sub_m = map.insert(sub_m, pvid, targs[i]) }
+                                _ -> ()
+                              }
+                            }
+                          }
+                          reduce_eff_impls_in(impls, be, sub_m, norm_ty,
+                            active ++ [(t0.id, t, n0)], depth + 1)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        }
+      }
+    }
+  })
