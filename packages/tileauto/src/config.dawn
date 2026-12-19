@@ -1,0 +1,550 @@
+# Declarative GPU tile configuration space, device capabilities, and the four
+# empirical N20 hardware guardrails.
+#
+# Why these guardrails live here rather than inside packages/tileir or std/gpu:
+# packages/tileir encodes the Tile IR dialect legality rules (e.g. sm_8x forbids
+# cga > 1), whereas throughput regressions such as ViewHints(latency) on GEMM,
+# cga=2 on B200 MXFP8, persistent loops around MoE gather/scatter, and occ=2
+# register spills on Hopper without TMEM are tuning-space constraints learned
+# from hardware sweeps. Keeping them in tileauto lets users override any policy
+# flag without touching the compiler or invalidating GPU correctness ledgers.
+
+use std/bytes
+use std/list
+use std/str
+use sha2/sha256
+use tileir/dev.{EntryHints, ViewHints, entry_hints, view_hints}
+
+## Operator family used to select architecture floors and empirical N20
+## tuning guardrails.
+pub type OpKind =
+  | Bf16Gemm
+  | Fp8BlkGemm
+  | Mxfp8Gemm
+  | MoeGroupedGemm
+  | FlashAttn
+  | Elementwise
+derive Show
+
+## Target GPU capabilities supplied by a host adapter (such as CUDA driver
+## device attributes) or a deterministic test fixture.
+pub type DeviceCaps = {
+  arch: String,
+  name: String,
+  sm_count: Int,
+  l2_bytes: Int,
+  max_smem_bytes: Int,
+} derive Show
+
+## One candidate tile and launch schedule for a Tile IR kernel.
+##
+## `stages` maps to `ViewHints.latency` when set; leaving it `None` lets
+## `tileiras` auto-schedule TMA pipeline depth.
+pub type TileConfig = {
+  id: String,
+  bm: Int,
+  bn: Int,
+  bk: Int,
+  occ: Option[Int],
+  cga: Option[Int],
+  warps: Option[Int],
+  group_m: Int,
+  persistent: Bool,
+  stages: Option[Int],
+} derive Show
+
+## Configurable switches for the four empirical N20 hardware guardrails.
+## Every switch defaults to `false` (enforced) so default tuning spaces avoid
+## known throughput collapses and local-memory spills.
+pub type GuardrailPolicy = {
+  allow_view_latency: Bool,
+  allow_cga_on_mxfp8: Bool,
+  allow_cga_on_sm90_gemm: Bool,
+  allow_persistent_on_moe_or_sm90_fp8blk: Bool,
+  allow_sm90_high_occ: Bool,
+} derive Show
+
+## A candidate rejected before compilation together with every guardrail reason.
+pub type RejectedConfig = {
+  config: TileConfig,
+  reasons: List[String],
+} derive Show
+
+## Partition of a candidate space into kept and guardrail-rejected configs.
+pub type FilteredSpace = {
+  kept: List[TileConfig],
+  rejected: List[RejectedConfig],
+} derive Show
+
+## Default guardrail policy enforcing all four empirical N20 hardware rules.
+pub fn default_guardrails() -> GuardrailPolicy = GuardrailPolicy {
+  allow_view_latency = false,
+  allow_cga_on_mxfp8 = false,
+  allow_cga_on_sm90_gemm = false,
+  allow_persistent_on_moe_or_sm90_fp8blk = false,
+  allow_sm90_high_occ = false,
+}
+
+## Construct a `TileConfig` with sensible defaults for optional launch hints.
+pub fn tile_config(
+  id: String,
+  bm: Int,
+  bn: Int,
+  bk: Int,
+  occ: Option[Int] = None,
+  cga: Option[Int] = None,
+  warps: Option[Int] = None,
+  group_m: Int = 1,
+  persistent: Bool = false,
+  stages: Option[Int] = None
+) -> TileConfig = TileConfig {
+  id = id,
+  bm = bm,
+  bn = bn,
+  bk = bk,
+  occ = occ,
+  cga = cga,
+  warps = warps,
+  group_m = group_m,
+  persistent = persistent,
+  stages = stages,
+}
+
+## Parse an architecture spelling like `"sm_90"` or `"sm_100"` into its numeric
+## SM version (90, 100), or `None` when malformed.
+pub fn sm_version(arch: String) -> Option[Int] =
+  match str.strip_prefix(arch, "sm_") {
+    None -> None
+    Some(digits) ->
+      if str.is_empty(digits) {
+        None
+      } else {
+        match parse_int(digits) {
+          Some(n) -> if n > 0 && to_string(n) == digits { Some(n) } else { None }
+          None -> None
+        }
+      }
+  }
+
+## Cold-L2 flush size in bytes: `max(min_mb * 1 MiB, 2 * dev.l2_bytes)`.
+pub fn l2_flush_bytes(dev: DeviceCaps, min_mb: Int = 256) -> Int = {
+  let floor = if min_mb > 0 { min_mb * 1024 * 1024 } else { 0 }
+  let twice = if dev.l2_bytes > 0 { dev.l2_bytes * 2 } else { 0 }
+  if twice > floor { twice } else { floor }
+}
+
+## Convert a `TileConfig` into Tile IR `EntryHints`.
+pub fn to_entry_hints(cfg: TileConfig) -> EntryHints =
+  entry_hints(
+    num_cta_in_cga = cfg.cga,
+    num_worker_warps_per_cta = cfg.warps,
+    occupancy = cfg.occ
+  )
+
+## Convert a `TileConfig` into Tile IR `ViewHints`.
+pub fn to_view_hints(cfg: TileConfig, allow_tma: Option[Bool] = None) -> ViewHints =
+  view_hints(allow_tma = allow_tma, latency = cfg.stages)
+
+## Compute the persistent CTA pool grid X dimension for `total_tiles`, keeping
+## it aligned to `cga` (e.g. even for `cga = Some(2)` so CUDA cluster launches
+## never fail with an illegal cluster grid).
+pub fn persistent_grid_x(dev: DeviceCaps, cfg: TileConfig, total_tiles: Int) -> Int = {
+  if total_tiles <= 0 { return 0 }
+  let occ = match cfg.occ {
+    Some(v) -> if v > 0 { v } else { 1 }
+    None -> 1
+  }
+  let pool = if dev.sm_count > 0 { dev.sm_count * occ } else { total_tiles }
+  let raw = if pool < total_tiles { pool } else { total_tiles }
+  let cluster = match cfg.cga {
+    Some(v) -> if v > 1 { v } else { 1 }
+    None -> 1
+  }
+  if cluster <= 1 {
+    raw
+  } else {
+    let aligned = raw - (raw % cluster)
+    if aligned > 0 { aligned } else { cluster }
+  }
+}
+
+fn is_pow2(n: Int) -> Bool = n > 0 && (n & (n - 1)) == 0
+
+fn is_gemm_like(op: OpKind) -> Bool =
+  match op {
+    Bf16Gemm | Fp8BlkGemm | Mxfp8Gemm | MoeGroupedGemm -> true
+    FlashAttn | Elementwise -> false
+  }
+
+fn opt_int_str(v: Option[Int]) -> String =
+  match v {
+    None -> "-"
+    Some(n) -> to_string(n)
+  }
+
+## Deterministic canonical key describing one `TileConfig`.
+pub fn canonical_config_key(cfg: TileConfig) -> String =
+  cfg.id ++ "|bm=" ++ to_string(cfg.bm) ++
+  "|bn=" ++ to_string(cfg.bn) ++
+  "|bk=" ++ to_string(cfg.bk) ++
+  "|occ=" ++ opt_int_str(cfg.occ) ++
+  "|cga=" ++ opt_int_str(cfg.cga) ++
+  "|warps=" ++ opt_int_str(cfg.warps) ++
+  "|gm=" ++ to_string(cfg.group_m) ++
+  "|pers=" ++ (if cfg.persistent { "1" } else { "0" }) ++
+  "|stages=" ++ opt_int_str(cfg.stages)
+
+## SHA-256 digest of an ordered candidate space, used in Layer-2 `tune_key` so
+## adding, removing, or editing any candidate invalidates stale tuning records.
+pub fn candidate_space_hash(configs: List[TileConfig]) -> String = {
+  var d = sha256.new()
+  d = sha256.update(d, bytes.utf8("dawn-tile-space-v1\n" ++ to_string(len(configs)) ++ "\n"))
+  for cfg in configs {
+    d = sha256.update(d, bytes.utf8(canonical_config_key(cfg) ++ "\n"))
+  }
+  sha256.finish(d)
+}
+
+## Evaluate structural legality, architecture floors, and the four empirical N20
+## hardware guardrails on one candidate. An empty list means the candidate is
+## accepted for Stage 1 compilation and resource screening.
+pub fn check_guardrails(
+  op: OpKind,
+  dev: DeviceCaps,
+  cfg: TileConfig,
+  policy: GuardrailPolicy = default_guardrails()
+) -> List[String] = {
+  var reasons: List[String] = []
+  if str.is_empty(cfg.id) {
+    reasons = reasons ++ ["structural: config id must be non-empty"]
+  }
+  if cfg.bm <= 0 || cfg.bn <= 0 || cfg.bk <= 0 {
+    reasons = reasons ++ ["structural: bm, bn, and bk must be positive"]
+  }
+  if cfg.group_m <= 0 {
+    reasons = reasons ++ ["structural: group_m must be positive"]
+  }
+  match cfg.occ {
+    Some(v) -> if v < 1 || v > 32 {
+      reasons = reasons ++ ["structural: occupancy must be in 1..32"]
+    }
+    None -> ()
+  }
+  match cfg.cga {
+    Some(v) -> if v < 1 || v > 16 || not is_pow2(v) {
+      reasons = reasons ++ ["structural: num_cta_in_cga must be a power of two in 1..16"]
+    }
+    None -> ()
+  }
+  match cfg.warps {
+    Some(v) -> if v != 4 && v != 8 {
+      reasons = reasons ++ ["structural: num_worker_warps_per_cta must be 4 or 8"]
+    }
+    None -> ()
+  }
+  match cfg.stages {
+    Some(v) -> if v < 1 || v > 10 {
+      reasons = reasons ++ ["structural: ViewHints latency/stages must be in 1..10"]
+    }
+    None -> ()
+  }
+  let sm = match sm_version(dev.arch) {
+    Some(n) -> n
+    None -> {
+      reasons = reasons ++ ["structural: unrecognized device arch `" ++ dev.arch ++ "`"]
+      0
+    }
+  }
+  if sm > 0 {
+    # Architecture floors and dialect limits
+    match op {
+      Mxfp8Gemm -> if sm < 100 {
+        reasons = reasons ++ ["arch-floor: Mxfp8Gemm requires sm_100 or newer (got " ++ dev.arch ++ ")"]
+      }
+      Fp8BlkGemm -> if sm < 90 {
+        reasons = reasons ++ ["arch-floor: Fp8BlkGemm requires sm_90 or newer (got " ++ dev.arch ++ ")"]
+      }
+      _ -> ()
+    }
+    let cga_val = match cfg.cga {
+      Some(v) -> v
+      None -> 1
+    }
+    let occ_val = match cfg.occ {
+      Some(v) -> v
+      None -> 1
+    }
+    if sm < 90 && cga_val > 1 {
+      reasons = reasons ++ ["arch-floor: num_cta_in_cga > 1 is unsupported below sm_90 (got " ++ dev.arch ++ ")"]
+    }
+
+    # N20 Rule 1: ViewHints(latency) regresses GEMM throughput on both sm_90
+    # (-18.7%) and sm_100 (-17.3%); leave stages = None for tileiras auto-scheduling.
+    if not policy.allow_view_latency && is_gemm_like(op) && cfg.stages != None {
+      reasons = reasons ++ [
+        "N20 rule 1: ViewHints(latency) regresses GEMM throughput on sm_90 (-18.7%) and sm_100 (-17.3%); leave stages = None"
+      ]
+    }
+
+    # N20 Rule 2: cga > 1 cannot be applied blindly:
+    # - On MXFP8 (mma_scaled), cga=2 causes a 2.55x throughput collapse on sm_100.
+    # - On sm_90 GEMM/MoE, cga=2 regresses 128x128x64 by -25%.
+    if cga_val > 1 {
+      match op {
+        Mxfp8Gemm -> if not policy.allow_cga_on_mxfp8 {
+          reasons = reasons ++ [
+            "N20 rule 2: num_cta_in_cga > 1 on MXFP8 (mma_scaled) collapses sm_100 throughput by 2.55x"
+          ]
+        }
+        Bf16Gemm | Fp8BlkGemm | MoeGroupedGemm ->
+          if sm >= 90 && sm < 100 && not policy.allow_cga_on_sm90_gemm {
+            reasons = reasons ++ [
+              "N20 rule 2: num_cta_in_cga > 1 on sm_90 GEMM regresses throughput (-25% on 128x128x64)"
+            ]
+          }
+        _ -> ()
+      }
+    }
+
+    # N20 Rule 3: persistent outer loops are harmful on MoE gather/scatter
+    # (sm_90 spills 536 B and drops to 0.58x; sm_100 triggers misaligned address 716)
+    # and on sm_90 FP8 block-scaled GEMM (spills 152 B and drops -10%).
+    if cfg.persistent && not policy.allow_persistent_on_moe_or_sm90_fp8blk {
+      match op {
+        MoeGroupedGemm -> {
+          reasons = reasons ++ [
+            "N20 rule 3: persistent outer loop on MoeGroupedGemm spills on sm_90 (536 B, 0.58x) and triggers misaligned address (716) on sm_100"
+          ]
+        }
+        Fp8BlkGemm -> if sm >= 90 && sm < 100 {
+          reasons = reasons ++ [
+            "N20 rule 3: persistent outer loop on sm_90 Fp8BlkGemm spills 152 B and regresses -10%"
+          ]
+        }
+        _ -> ()
+      }
+    }
+
+    # N20 Rule 4: sm_90 lacks Blackwell TMEM; occupancy >= 2 on large MMA tiles
+    # (bm * bn >= 16384) caps registers at 128, spilling 152 B and dropping to 0.34x.
+    if sm >= 90 && sm < 100 && not policy.allow_sm90_high_occ &&
+      is_gemm_like(op) && occ_val >= 2 && cfg.bm * cfg.bn >= 16384 {
+      reasons = reasons ++ [
+        "N20 rule 4: sm_90 lacks TMEM; occupancy >= 2 on large MMA tiles caps registers at 128 and causes 152 B local spill (0.34x)"
+      ]
+    }
+  }
+  reasons
+}
+
+## Partition `configs` into guardrail-accepted and guardrail-rejected entries,
+## preserving input order and diagnostic reasons.
+pub fn filter_configs(
+  op: OpKind,
+  dev: DeviceCaps,
+  configs: List[TileConfig],
+  policy: GuardrailPolicy = default_guardrails()
+) -> FilteredSpace = {
+  var kept: List[TileConfig] = []
+  var rejected: List[RejectedConfig] = []
+  for cfg in configs {
+    let rs = check_guardrails(op, dev, cfg, policy)
+    if len(rs) == 0 {
+      kept = kept ++ [cfg]
+    } else {
+      rejected = rejected ++ [RejectedConfig { config = cfg, reasons = rs }]
+    }
+  }
+  FilteredSpace { kept = kept, rejected = rejected }
+}
+
+## Curated baseline candidate spaces anchored on the N20 empirical winners for
+## sm_86, sm_90 (H200), and sm_100 (B200).
+pub fn preset_candidates(op: OpKind, dev: DeviceCaps) -> List[TileConfig] = {
+  let sm = match sm_version(dev.arch) {
+    Some(n) -> n
+    None -> 0
+  }
+  match op {
+    Bf16Gemm ->
+      if sm >= 100 {
+        [
+          tile_config("pers1_g8_256x256x64_c2", 256, 256, 64, occ = Some(1), cga = Some(2), group_m = 8, persistent = true),
+          tile_config("swiz_g8_256x256x64_c2", 256, 256, 64, cga = Some(2), group_m = 8, persistent = false),
+          tile_config("pers2_g8_256x128x128_c2", 256, 128, 128, occ = Some(2), cga = Some(2), group_m = 8, persistent = true),
+          tile_config("pers1_g8_256x128x128_c2", 256, 128, 128, occ = Some(1), cga = Some(2), group_m = 8, persistent = true),
+        ]
+      } else if sm >= 90 {
+        [
+          tile_config("pers1_g8_128x128x64_occ1", 128, 128, 64, occ = Some(1), group_m = 8, persistent = true),
+          tile_config("swiz_g8_128x128x64", 128, 128, 64, group_m = 8, persistent = false),
+          tile_config("swiz_g4_128x128x64", 128, 128, 64, group_m = 4, persistent = false),
+        ]
+      } else {
+        [
+          tile_config("pers_g4_64x64x32", 64, 64, 32, group_m = 4, persistent = true),
+          tile_config("swiz_g4_64x64x32", 64, 64, 32, group_m = 4, persistent = false),
+        ]
+      }
+    Fp8BlkGemm ->
+      if sm >= 100 {
+        [
+          tile_config("fp8blk_swiz_g4_256x128x128_c2", 256, 128, 128, cga = Some(2), group_m = 4, persistent = false),
+          tile_config("fp8blk_swiz_g8_256x128x128_c2", 256, 128, 128, cga = Some(2), group_m = 8, persistent = false),
+          tile_config("fp8blk_base_256x128x128_c2", 256, 128, 128, cga = Some(2), group_m = 1, persistent = false),
+        ]
+      } else if sm >= 90 {
+        [
+          tile_config("fp8blk_swiz_g8_128x64x128", 128, 64, 128, group_m = 8, persistent = false),
+          tile_config("fp8blk_swiz_g4_128x64x128", 128, 64, 128, group_m = 4, persistent = false),
+        ]
+      } else {
+        []
+      }
+    Mxfp8Gemm ->
+      if sm >= 100 {
+        [
+          tile_config("mxfp8_pers1_g8_128x256x128", 128, 256, 128, occ = Some(1), group_m = 8, persistent = true),
+          tile_config("mxfp8_swiz_g8_128x256x128", 128, 256, 128, group_m = 8, persistent = false),
+          tile_config("mxfp8_swiz_g4_256x128x128", 256, 128, 128, group_m = 4, persistent = false),
+        ]
+      } else {
+        []
+      }
+    MoeGroupedGemm ->
+      if sm >= 100 {
+        [
+          tile_config("moe_swiz_g8_128x256x64", 128, 256, 64, group_m = 8, persistent = false),
+          tile_config("moe_base_128x256x64", 128, 256, 64, group_m = 1, persistent = false),
+        ]
+      } else if sm >= 90 {
+        [
+          tile_config("moe_swiz_g8_128x128x32", 128, 128, 32, group_m = 8, persistent = false),
+          tile_config("moe_swiz_g4_128x128x32", 128, 128, 32, group_m = 4, persistent = false),
+        ]
+      } else {
+        [
+          tile_config("moe_swiz_g4_64x64x32", 64, 64, 32, group_m = 4, persistent = false),
+        ]
+      }
+    FlashAttn ->
+      if sm >= 90 {
+        [
+          tile_config("fa_128x64x64", 128, 64, 64, group_m = 1, persistent = false),
+          tile_config("fa_64x64x64", 64, 64, 64, group_m = 1, persistent = false),
+        ]
+      } else {
+        [
+          tile_config("fa_64x64x64", 64, 64, 64, group_m = 1, persistent = false),
+          tile_config("fa_64x32x64", 64, 32, 64, group_m = 1, persistent = false),
+        ]
+      }
+    Elementwise -> [
+      tile_config("ew_128", 128, 1, 1, group_m = 1, persistent = false),
+      tile_config("ew_256", 256, 1, 1, group_m = 1, persistent = false),
+    ]
+  }
+}
+
+# ---- tests ----
+
+fn dev_rtx3080() -> DeviceCaps = DeviceCaps {
+  arch = "sm_86", name = "NVIDIA GeForce RTX 3080", sm_count = 68,
+  l2_bytes = 5 * 1024 * 1024, max_smem_bytes = 101376,
+}
+
+fn dev_h200() -> DeviceCaps = DeviceCaps {
+  arch = "sm_90", name = "NVIDIA H200", sm_count = 132,
+  l2_bytes = 60 * 1024 * 1024, max_smem_bytes = 232448,
+}
+
+fn dev_b200() -> DeviceCaps = DeviceCaps {
+  arch = "sm_100", name = "NVIDIA B200", sm_count = 148,
+  l2_bytes = 132644864, max_smem_bytes = 232448,
+}
+
+test "sm_version, l2_flush_bytes, and persistent_grid_x handle arch and CGA alignment" {
+  assert sm_version("sm_86") == Some(86)
+  assert sm_version("sm_90") == Some(90)
+  assert sm_version("sm_100") == Some(100)
+  assert sm_version("sm_090") == None
+  assert sm_version("gfx942") == None
+  assert sm_version("sm_") == None
+
+  # H200 L2 is 60 MiB -> 2*L2 = 120 MiB < 256 MiB -> floor wins
+  assert l2_flush_bytes(dev_h200()) == 256 * 1024 * 1024
+  # B200 L2 is ~126.5 MiB -> 2*L2 = 253 MiB < 256 MiB -> floor wins; with 200 MiB L2, 2*L2 wins
+  let huge_l2 = DeviceCaps { ..dev_b200(), l2_bytes = 200 * 1024 * 1024 }
+  assert l2_flush_bytes(huge_l2) == 400 * 1024 * 1024
+
+  # Odd SM count with cga=2 rounds down to an even grid so cluster launch stays legal (N20 M6)
+  let odd_b200 = DeviceCaps { ..dev_b200(), sm_count = 147 }
+  let cga2 = tile_config("b", 256, 256, 64, occ = Some(1), cga = Some(2), group_m = 8, persistent = true)
+  assert persistent_grid_x(odd_b200, cga2, 1024) == 146
+  assert persistent_grid_x(dev_b200(), cga2, 1024) == 148
+  assert persistent_grid_x(dev_h200(), tile_config("h", 128, 128, 64, occ = Some(1), persistent = true), 64) == 64
+
+  let eh = to_entry_hints(cga2)
+  assert eh.num_cta_in_cga == Some(2) && eh.occupancy == Some(1) && eh.num_worker_warps_per_cta == None
+  let vh = to_view_hints(cga2, allow_tma = Some(true))
+  assert vh.allow_tma == Some(true) && vh.latency == None
+}
+
+test "N20 empirical guardrails reject all four anti-patterns and keep empirical winners" {
+  let h200 = dev_h200()
+  let b200 = dev_b200()
+  let rtx = dev_rtx3080()
+
+  # Rule 1: ViewHints(latency) rejected on GEMM for both H200 and B200
+  let bad_lat = tile_config("lat3", 128, 128, 64, group_m = 8, stages = Some(3))
+  assert list.any(check_guardrails(Bf16Gemm, h200, bad_lat), r => str.contains(r, "N20 rule 1"))
+  assert list.any(check_guardrails(Bf16Gemm, b200, bad_lat), r => str.contains(r, "N20 rule 1"))
+  # Opt-in override allows explicit exploration when requested
+  let allow_lat = GuardrailPolicy { ..default_guardrails(), allow_view_latency = true }
+  assert len(check_guardrails(Bf16Gemm, h200, bad_lat, allow_lat)) == 0
+
+  # Rule 2: cga=2 rejected on B200 MXFP8 and H200 GEMM, allowed on B200 BF16 & FP8-blk
+  let bad_mxfp8_cga = tile_config("mxfp8_c2", 256, 128, 128, cga = Some(2), group_m = 4)
+  assert list.any(check_guardrails(Mxfp8Gemm, b200, bad_mxfp8_cga), r => str.contains(r, "N20 rule 2"))
+  let good_mxfp8 = tile_config("mxfp8_pers1_g8_128x256x128", 128, 256, 128, occ = Some(1), group_m = 8, persistent = true)
+  assert len(check_guardrails(Mxfp8Gemm, b200, good_mxfp8)) == 0
+
+  let bad_h200_cga = tile_config("h200_c2", 128, 128, 64, cga = Some(2), group_m = 8)
+  assert list.any(check_guardrails(Bf16Gemm, h200, bad_h200_cga), r => str.contains(r, "N20 rule 2"))
+  let good_b200_bf16 = tile_config("pers1_g8_256x256x64_c2", 256, 256, 64, occ = Some(1), cga = Some(2), group_m = 8, persistent = true)
+  assert len(check_guardrails(Bf16Gemm, b200, good_b200_bf16)) == 0
+  # sm_86 unconditionally refuses cga > 1
+  assert list.any(check_guardrails(Bf16Gemm, rtx, bad_h200_cga), r => str.contains(r, "arch-floor"))
+
+  # Rule 3: persistent rejected on MoE (H200 & B200) and H200 FP8-blk
+  let bad_moe_pers = tile_config("moe_pers", 128, 128, 32, group_m = 8, persistent = true)
+  assert list.any(check_guardrails(MoeGroupedGemm, h200, bad_moe_pers), r => str.contains(r, "N20 rule 3"))
+  assert list.any(check_guardrails(MoeGroupedGemm, b200, bad_moe_pers), r => str.contains(r, "N20 rule 3"))
+  let bad_h200_fp8_pers = tile_config("fp8_pers", 128, 64, 128, group_m = 8, persistent = true)
+  assert list.any(check_guardrails(Fp8BlkGemm, h200, bad_h200_fp8_pers), r => str.contains(r, "N20 rule 3"))
+
+  # Rule 4: occ >= 2 on large MMA tiles rejected on H200 (no TMEM), allowed on B200 (TMEM)
+  let h200_occ2 = tile_config("pers2_g8_128x128x64", 128, 128, 64, occ = Some(2), group_m = 8, persistent = true)
+  assert list.any(check_guardrails(Bf16Gemm, h200, h200_occ2), r => str.contains(r, "N20 rule 4"))
+  let h200_winner = tile_config("pers1_g8_128x128x64_occ1", 128, 128, 64, occ = Some(1), group_m = 8, persistent = true)
+  assert len(check_guardrails(Bf16Gemm, h200, h200_winner)) == 0
+  let b200_occ2 = tile_config("pers2_g8_256x128x128_c2", 256, 128, 128, occ = Some(2), cga = Some(2), group_m = 8, persistent = true)
+  assert len(check_guardrails(Bf16Gemm, b200, b200_occ2)) == 0
+}
+
+test "preset_candidates satisfy default guardrails and candidate_space_hash is sensitive to edits" {
+  let devs = [dev_rtx3080(), dev_h200(), dev_b200()]
+  let ops = [Bf16Gemm, Fp8BlkGemm, Mxfp8Gemm, MoeGroupedGemm, FlashAttn, Elementwise]
+  for dev in devs {
+    for op in ops {
+      let cands = preset_candidates(op, dev)
+      let res = filter_configs(op, dev, cands)
+      assert len(res.rejected) == 0
+      assert len(res.kept) == len(cands)
+    }
+  }
+  let c1 = preset_candidates(Bf16Gemm, dev_h200())
+  let c2 = [tile_config("pers1_g8_128x128x64_occ1", 128, 128, 64, occ = Some(1), group_m = 4, persistent = true)] ++ list.drop(c1, 1)
+  assert candidate_space_hash(c1) != candidate_space_hash(c2)
+  assert candidate_space_hash(c1) == candidate_space_hash(c1)
+}
