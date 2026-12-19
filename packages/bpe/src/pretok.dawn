@@ -1,0 +1,392 @@
+# Deterministic Unicode pre-tokenization scanners for Qwen2.5, Llama-3, and GPT-2.
+#
+# Why this module implements direct character-class scanners instead of a
+# general backtracking regex engine:
+# 1. Production BPE vocabularies use a small, fixed family of pre-tokenization
+#    patterns (Qwen2/Qwen2.5, Llama-3, GPT-2). Direct scanners eliminate
+#    catastrophic backtracking, keep method sizes well below JVM limits, and
+#    guarantee identical behavior across JVM and native backends.
+# 2. Rust fancy-regex `\s` matches Unicode White_Space (25 code points including
+#    U+00A0 and U+3000, excluding U+001C..U+001F), whereas Java's
+#    Character.isWhitespace differs on those boundary code points. Defining
+#    `is_unicode_space` directly matches HuggingFace `tokenizers` exactly.
+
+use std/char
+use std/cursor
+use std/cursor.{Cursor}
+use std/str
+
+## Supported pre-tokenization rule families.
+##
+## - `PreTokQwen2`: Qwen2.5 with case-sensitive English contractions
+##   (`'s|'t|'re|'ve|'m|'ll|'d`) and single-digit splitting (`\p{N}`).
+## - `PreTokQwen2CI`: Qwen2.5 with case-insensitive English contractions
+##   (`(?i:'s|'t|'re|'ve|'m|'ll|'d)`) and single-digit splitting (`\p{N}`).
+## - `PreTokLlama3`: Llama-3 with case-insensitive English contractions
+##   and 1-to-3 digit chunking (`\p{N}{1,3}`).
+## - `PreTokGpt2`: GPT-2 ByteLevel regex (`use_regex = true`) with
+##   case-sensitive contractions and unlimited digit runs (` ?\p{N}+`).
+## - `PreTokByteLevelOnly`: no regex splitting (single piece, optional leading space).
+pub type PreTokenizerKind =
+  | PreTokQwen2
+  | PreTokQwen2CI
+  | PreTokLlama3
+  | PreTokGpt2
+  | PreTokByteLevelOnly
+derive Show
+
+## Exact Unicode `White_Space` property (matching Rust regex `\s`).
+pub fn is_unicode_space(cp: Int) -> Bool =
+  (cp >= 0x0009 && cp <= 0x000D) ||
+  cp == 0x0020 ||
+  cp == 0x0085 ||
+  cp == 0x00A0 ||
+  cp == 0x1680 ||
+  (cp >= 0x2000 && cp <= 0x200A) ||
+  cp == 0x2028 ||
+  cp == 0x2029 ||
+  cp == 0x202F ||
+  cp == 0x205F ||
+  cp == 0x3000
+
+## Unicode letter property (`\p{L}`), backed by the compiler's shared Unicode table.
+pub fn is_unicode_letter(c: Char) -> Bool = char.is_letter(c)
+
+## Unicode number property (`\p{N}` = `\p{Nd} | \p{Nl} | \p{No}`).
+## Combines `std/char.is_digit` (`\p{Nd}`) with common Unicode letter/other
+## number ranges so `\p{N}` aligns with Rust regex.
+pub fn is_unicode_number(c: Char) -> Bool =
+  if char.is_digit(c) {
+    true
+  } else {
+    let cp = char.code(c)
+    cp == 0x00B2 ||
+      cp == 0x00B3 ||
+      cp == 0x00B9 ||
+      (cp >= 0x00BC && cp <= 0x00BE) ||
+      (cp >= 0x2070 && cp <= 0x2070) ||
+      (cp >= 0x2074 && cp <= 0x2079) ||
+      (cp >= 0x2080 && cp <= 0x2089) ||
+      (cp >= 0x2150 && cp <= 0x2189) ||
+      (cp >= 0x2460 && cp <= 0x249B) ||
+      (cp >= 0x24EA && cp <= 0x24FF) ||
+      (cp >= 0x2776 && cp <= 0x2793) ||
+      cp == 0x3007 ||
+      (cp >= 0x3021 && cp <= 0x3029) ||
+      (cp >= 0x3038 && cp <= 0x303A)
+  }
+
+fn is_crlf(c: Char) -> Bool = {
+  let cp = char.code(c)
+  cp == 0x000D || cp == 0x000A
+}
+
+fn is_punct_or_sym(c: Char) -> Bool =
+  not is_unicode_space(char.code(c)) &&
+  not is_unicode_letter(c) &&
+  not is_unicode_number(c)
+
+fn ascii_eq(c: Char, lower: Int, case_insensitive: Bool) -> Bool = {
+  let cp = char.code(c)
+  cp == lower || (case_insensitive && cp == lower - 32)
+}
+
+fn char_at(cps: List[Char], idx: Int) -> Char =
+  get(cps, idx).expect("pretok index within bounds")
+
+fn cur_at(curs: List[Cursor], idx: Int) -> Cursor =
+  get(curs, idx).expect("pretok cursor within bounds")
+
+## Match `'s|'t|'re|'ve|'m|'ll|'d` at `pos`, returning consumed code point count (0, 2, or 3).
+fn match_contraction(cps: List[Char], pos: Int, n: Int, case_insensitive: Bool) -> Int = {
+  if pos + 1 >= n || char.code(char_at(cps, pos)) != 39 {
+    return 0
+  }
+  let c1 = char_at(cps, pos + 1)
+  if ascii_eq(c1, 115, case_insensitive) || ascii_eq(c1, 116, case_insensitive) {
+    return 2
+  }
+  if pos + 2 < n {
+    let c2 = char_at(cps, pos + 2)
+    if ascii_eq(c1, 114, case_insensitive) && ascii_eq(c2, 101, case_insensitive) {
+      return 3
+    }
+    if ascii_eq(c1, 118, case_insensitive) && ascii_eq(c2, 101, case_insensitive) {
+      return 3
+    }
+  }
+  if ascii_eq(c1, 109, case_insensitive) {
+    return 2
+  }
+  if pos + 2 < n {
+    let c2 = char_at(cps, pos + 2)
+    if ascii_eq(c1, 108, case_insensitive) && ascii_eq(c2, 108, case_insensitive) {
+      return 3
+    }
+  }
+  if ascii_eq(c1, 100, case_insensitive) {
+    return 2
+  }
+  0
+}
+
+fn scan_letters(cps: List[Char], start: Int, n: Int) -> Int = {
+  var j = start
+  while j < n && is_unicode_letter(char_at(cps, j)) {
+    j = j + 1
+  }
+  j
+}
+
+fn scan_numbers(cps: List[Char], start: Int, n: Int, max_len: Int) -> Int = {
+  var j = start
+  while j < n && is_unicode_number(char_at(cps, j)) && (max_len <= 0 || j - start < max_len) {
+    j = j + 1
+  }
+  j
+}
+
+fn scan_punct(cps: List[Char], start: Int, n: Int) -> Int = {
+  var j = start
+  while j < n && is_punct_or_sym(char_at(cps, j)) {
+    j = j + 1
+  }
+  j
+}
+
+fn scan_crlf(cps: List[Char], start: Int, n: Int) -> Int = {
+  var j = start
+  while j < n && is_crlf(char_at(cps, j)) {
+    j = j + 1
+  }
+  j
+}
+
+fn scan_spaces(cps: List[Char], start: Int, n: Int) -> Int = {
+  var j = start
+  while j < n && is_unicode_space(char.code(char_at(cps, j))) {
+    j = j + 1
+  }
+  j
+}
+
+## One step of the Qwen2.5 / Llama-3 ordered alternation regex:
+##   C | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,max_digits} |
+##   ` ?[^\s\p{L}\p{N}]+[\r\n]*` | `\s*[\r\n]+` | `\s+(?!\S)` | `\s+`
+fn scan_qwen_llama_step(
+  cps: List[Char],
+  pos: Int,
+  n: Int,
+  max_digits: Int,
+  case_insensitive: Bool,
+) -> Int = {
+  # 1. Contraction
+  let clen = match_contraction(cps, pos, n, case_insensitive)
+  if clen > 0 {
+    return pos + clen
+  }
+  let c0 = char_at(cps, pos)
+  # 2. [^\r\n\p{L}\p{N}]?\p{L}+
+  if is_unicode_letter(c0) {
+    return scan_letters(cps, pos + 1, n)
+  }
+  if not is_crlf(c0) && not is_unicode_number(c0) && pos + 1 < n && is_unicode_letter(char_at(cps, pos + 1)) {
+    return scan_letters(cps, pos + 2, n)
+  }
+  # 3. \p{N} (Qwen2.5) or \p{N}{1,3} (Llama-3)
+  if is_unicode_number(c0) {
+    return scan_numbers(cps, pos, n, max_digits)
+  }
+  # 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+  if char.code(c0) == 32 && pos + 1 < n && is_punct_or_sym(char_at(cps, pos + 1)) {
+    let p_end = scan_punct(cps, pos + 2, n)
+    return scan_crlf(cps, p_end, n)
+  }
+  if is_punct_or_sym(c0) {
+    let p_end = scan_punct(cps, pos + 1, n)
+    return scan_crlf(cps, p_end, n)
+  }
+  # 5. `\s*[\r\n]+` (greedy `\s*` backtracks to the last CR/LF in the space run)
+  let ws_end = scan_spaces(cps, pos, n)
+  if ws_end > pos {
+    var k = ws_end - 1
+    while k >= pos {
+      if is_crlf(char_at(cps, k)) {
+        return k + 1
+      }
+      k = k - 1
+    }
+    # 6. `\s+(?!\S)`
+    if ws_end == n {
+      return ws_end
+    }
+    if ws_end - 1 > pos {
+      return ws_end - 1
+    }
+    # 7. `\s+`
+    return ws_end
+  }
+  pos + 1
+}
+
+## One step of the GPT-2 ordered alternation regex:
+##   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+fn scan_gpt2_step(cps: List[Char], pos: Int, n: Int) -> Int = {
+  let clen = match_contraction(cps, pos, n, false)
+  if clen > 0 {
+    return pos + clen
+  }
+  let c0 = char_at(cps, pos)
+  # ` ?\p{L}+`
+  if is_unicode_letter(c0) {
+    return scan_letters(cps, pos + 1, n)
+  }
+  if char.code(c0) == 32 && pos + 1 < n && is_unicode_letter(char_at(cps, pos + 1)) {
+    return scan_letters(cps, pos + 2, n)
+  }
+  # ` ?\p{N}+`
+  if is_unicode_number(c0) {
+    return scan_numbers(cps, pos + 1, n, 0)
+  }
+  if char.code(c0) == 32 && pos + 1 < n && is_unicode_number(char_at(cps, pos + 1)) {
+    return scan_numbers(cps, pos + 2, n, 0)
+  }
+  # ` ?[^\s\p{L}\p{N}]+`
+  if is_punct_or_sym(c0) {
+    return scan_punct(cps, pos + 1, n)
+  }
+  if char.code(c0) == 32 && pos + 1 < n && is_punct_or_sym(char_at(cps, pos + 1)) {
+    return scan_punct(cps, pos + 2, n)
+  }
+  # `\s+(?!\S)|\s+`
+  let ws_end = scan_spaces(cps, pos, n)
+  if ws_end > pos {
+    if ws_end == n {
+      return ws_end
+    }
+    if ws_end - 1 > pos {
+      return ws_end - 1
+    }
+    return ws_end
+  }
+  pos + 1
+}
+
+## Split `text` into pre-tokenized pieces according to `kind`.
+## When `add_prefix_space` is true and `text` is non-empty and does not already
+## start with ASCII space, a single leading space is prepended first (matching
+## HuggingFace `ByteLevel(add_prefix_space = true)`).
+pub fn pre_tokenize(
+  kind: PreTokenizerKind,
+  text: String,
+  add_prefix_space: Bool = false,
+) -> List[String] = {
+  if str.is_empty(text) {
+    return []
+  }
+  let src =
+    if add_prefix_space && not str.starts_with(text, " ") {
+      " " ++ text
+    } else {
+      text
+    }
+  match kind {
+    PreTokByteLevelOnly -> [src]
+    _ -> {
+      var cps: List[Char] = []
+      var curs: List[Cursor] = []
+      var cur = cursor.start(src)
+      while not cursor.done(src, cur) {
+        let cp = cursor.char(src, cur)
+        cps = cps ++ [char.of(cp).expect("valid string code point")]
+        curs = curs ++ [cur]
+        cur = cursor.next(src, cur)
+      }
+      curs = curs ++ [cur]
+      let n = len(cps)
+      var pieces: List[String] = []
+      var pos = 0
+      while pos < n {
+        let next_pos =
+          match kind {
+            PreTokQwen2 -> scan_qwen_llama_step(cps, pos, n, 1, false)
+            PreTokQwen2CI -> scan_qwen_llama_step(cps, pos, n, 1, true)
+            PreTokLlama3 -> scan_qwen_llama_step(cps, pos, n, 3, true)
+            PreTokGpt2 -> scan_gpt2_step(cps, pos, n)
+            PreTokByteLevelOnly -> n
+          }
+        pieces = pieces ++ [cursor.slice(src, cur_at(curs, pos), cur_at(curs, next_pos))]
+        pos = next_pos
+      }
+      pieces
+    }
+  }
+}
+
+## Detect a known `PreTokenizerKind` from a HuggingFace `Split.pattern.Regex` string.
+## Rejects unrecognized regexes fail-closed rather than silently mis-splitting.
+pub fn detect_pre_tokenizer(pattern: String) -> Result[PreTokenizerKind, String] = {
+  let has_llama_qwen_word = str.contains(pattern, "[^\\r\\n\\p{L}\\p{N}]?\\p{L}+")
+  let has_ci = str.starts_with(pattern, "(?i:'s|'t|'re|'ve|'m|'ll|'d)")
+  let has_cs = str.starts_with(pattern, "'s|'t|'re|'ve|'m|'ll|'d")
+  if has_llama_qwen_word && str.contains(pattern, "\\p{N}{1,3}") && has_ci {
+    Ok(PreTokLlama3)
+  } else if has_llama_qwen_word && str.contains(pattern, "|\\p{N}|") && has_ci {
+    Ok(PreTokQwen2CI)
+  } else if has_llama_qwen_word && str.contains(pattern, "|\\p{N}|") && has_cs {
+    Ok(PreTokQwen2)
+  } else if has_cs && str.contains(pattern, " ?\\p{L}+") && str.contains(pattern, " ?\\p{N}+") {
+    Ok(PreTokGpt2)
+  } else {
+    Err("unsupported pre_tokenizer regex pattern: ${pattern}")
+  }
+}
+
+test "Qwen2.5 pre-tokenizer splits single digits, contractions, CJK, punctuation, and CRLF" {
+  # Case-sensitive Qwen2.5: lowercase `'s` splits, uppercase `'S` falls into word branch
+  assert pre_tokenize(PreTokQwen2, "don't IT'S 2026") == ["don", "'t", " IT", "'S", " ", "2", "0", "2", "6"]
+  # Case-insensitive Qwen2.5: both `'t` and `'S` match contraction branch
+  assert pre_tokenize(PreTokQwen2CI, "don't IT'S 2026") == ["don", "'t", " IT", "'S", " ", "2", "0", "2", "6"]
+  # Uppercase contraction after letter vs standalone
+  assert pre_tokenize(PreTokQwen2, "A'RE") == ["A", "'RE"]
+  assert pre_tokenize(PreTokQwen2CI, "A'RE") == ["A", "'RE"]
+  assert pre_tokenize(PreTokQwen2, "'Sfoo") == ["'Sfoo"]
+  assert pre_tokenize(PreTokQwen2CI, "'Sfoo") == ["'S", "foo"]
+  # CJK + punctuation + CRLF + trailing spaces + 4-byte emoji
+  assert pre_tokenize(PreTokQwen2, "你好，世界!\r\n  hi   ") == [
+    "你好", "，世界", "!\r\n", " ", " hi", "   ",
+  ]
+  assert pre_tokenize(PreTokQwen2, "a\r\n \n  b") == ["a", "\r\n \n", " ", " b"]
+  assert pre_tokenize(PreTokQwen2, "go 🚀!") == ["go", " 🚀!"]
+}
+
+test "Llama-3 pre-tokenizer groups 1-to-3 digits and matches case-insensitive contractions" {
+  assert pre_tokenize(PreTokLlama3, "12345 99") == ["123", "45", " ", "99"]
+  assert pre_tokenize(PreTokLlama3, "I'M YOU'LL 'Sfoo\n'Sfoo") == [
+    "I", "'M", " YOU", "'LL", " '", "Sfoo", "\n", "'S", "foo",
+  ]
+  assert pre_tokenize(PreTokLlama3, "fn(x) -> 1024;\n") == ["fn", "(x", ")", " ->", " ", "102", "4", ";\n"]
+  assert pre_tokenize(PreTokLlama3, "  123") == [" ", " ", "123"]
+}
+
+test "GPT-2 pre-tokenizer keeps space-prefixed digit runs and splits newlines separately" {
+  assert pre_tokenize(PreTokGpt2, "hello 12345!\nworld") == ["hello", " 12345", "!", "\n", "world"]
+  assert pre_tokenize(PreTokGpt2, "don't 'Sfoo") == ["don", "'t", " '", "Sfoo"]
+  assert pre_tokenize(PreTokGpt2, "hello", add_prefix_space = true) == [" hello"]
+  assert pre_tokenize(PreTokByteLevelOnly, "a b") == ["a b"]
+}
+
+test "detect_pre_tokenizer recognizes official patterns and rejects unknown regexes" {
+  let qwen_ci = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  let qwen_cs = "'s|'t|'re|'ve|'m|'ll|'d|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  let llama3 = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  let gpt2 = "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+  assert detect_pre_tokenizer(qwen_ci) == Ok(PreTokQwen2CI)
+  assert detect_pre_tokenizer(qwen_cs) == Ok(PreTokQwen2)
+  assert detect_pre_tokenizer(llama3) == Ok(PreTokLlama3)
+  assert detect_pre_tokenizer(gpt2) == Ok(PreTokGpt2)
+  match detect_pre_tokenizer("[a-z]+") {
+    Ok(_) -> { assert false }
+    Err(msg) -> { assert str.contains(msg, "unsupported") }
+  }
+}

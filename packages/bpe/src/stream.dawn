@@ -1,0 +1,225 @@
+# Streaming RFC 3629 UTF-8 incremental decoder for token-by-token generation.
+#
+# Why a byte-level streaming state machine is required instead of calling
+# `bytes.decode_utf8_lossy` per token:
+# 1. Byte-level BPE tokenizers frequently split 2-, 3-, and 4-byte UTF-8
+#    characters (CJK ideographs, accented Latin letters, Emoji) across multiple
+#    consecutive tokens.
+# 2. Decoding each token independently turns split leading and continuation
+#    bytes into U+FFFD replacement characters. Buffering only valid incomplete
+#    UTF-8 prefixes at the tail (at most 3 bytes) emits complete valid code
+#    points immediately while never corrupting split characters, and still
+#    flushes genuinely invalid or EOF-truncated sequences safely as U+FFFD.
+
+use std/bytes
+
+## Incremental UTF-8 stream decoder holding at most 3 pending tail bytes.
+pub type StreamDecoder = {
+  pending: Bytes,
+  skip_special: Bool,
+} derive Show
+
+## Create an empty `StreamDecoder`.
+pub fn stream_decoder(skip_special: Bool = false) -> StreamDecoder =
+  StreamDecoder { pending = bytes.freeze(bytes.buf()), skip_special = skip_special }
+
+## Whether the decoder currently holds buffered incomplete UTF-8 prefix bytes.
+pub fn has_pending(dec: StreamDecoder) -> Bool = not bytes.is_empty(dec.pending)
+
+fn concat_bytes(a: Bytes, b: Bytes) -> Bytes =
+  if bytes.is_empty(a) {
+    b
+  } else if bytes.is_empty(b) {
+    a
+  } else {
+    var out = bytes.buf()
+    out = bytes.put_bytes(out, a)
+    out = bytes.put_bytes(out, b)
+    bytes.freeze(out)
+  }
+
+fn is_cont(b: Int) -> Bool = b >= 0x80 && b <= 0xBF
+
+fn valid_second_byte(b0: Int, b1: Int) -> Bool =
+  if b0 == 0xE0 {
+    b1 >= 0xA0 && b1 <= 0xBF
+  } else if b0 == 0xED {
+    b1 >= 0x80 && b1 <= 0x9F
+  } else if b0 == 0xF0 {
+    b1 >= 0x90 && b1 <= 0xBF
+  } else if b0 == 0xF4 {
+    b1 >= 0x80 && b1 <= 0x8F
+  } else {
+    is_cont(b1)
+  }
+
+fn emit_fffd(out: bytes.Buf) -> bytes.Buf = {
+  var b = bytes.put(out, 0xEF)
+  b = bytes.put(b, 0xBF)
+  bytes.put(b, 0xBD)
+}
+
+## Feed raw decoded bytes into the streaming UTF-8 decoder.
+## Returns the updated decoder and any newly completed UTF-8 text.
+## Valid incomplete multi-byte prefixes at the end of `chunk` are retained in
+## `pending` instead of emitting U+FFFD.
+pub fn push_bytes(dec: StreamDecoder, chunk: Bytes) -> (StreamDecoder, String) = {
+  let all = concat_bytes(dec.pending, chunk)
+  let n = len(all)
+  var out = bytes.buf()
+  var i = 0
+  var tail_start = n
+  while i < n {
+    let b0 = bytes.at(all, i)
+    if b0 < 0x80 {
+      out = bytes.put(out, b0)
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= n {
+        tail_start = i
+        i = n
+      } else {
+        let b1 = bytes.at(all, i + 1)
+        if is_cont(b1) {
+          out = bytes.put(out, b0)
+          out = bytes.put(out, b1)
+          i = i + 2
+        } else {
+          out = emit_fffd(out)
+          i = i + 1
+        }
+      }
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 1 >= n {
+        tail_start = i
+        i = n
+      } else {
+        let b1 = bytes.at(all, i + 1)
+        if not valid_second_byte(b0, b1) {
+          out = emit_fffd(out)
+          i = i + 1
+        } else if i + 2 >= n {
+          tail_start = i
+          i = n
+        } else {
+          let b2 = bytes.at(all, i + 2)
+          if is_cont(b2) {
+            out = bytes.put(out, b0)
+            out = bytes.put(out, b1)
+            out = bytes.put(out, b2)
+            i = i + 3
+          } else {
+            out = emit_fffd(out)
+            i = i + 2
+          }
+        }
+      }
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 1 >= n {
+        tail_start = i
+        i = n
+      } else {
+        let b1 = bytes.at(all, i + 1)
+        if not valid_second_byte(b0, b1) {
+          out = emit_fffd(out)
+          i = i + 1
+        } else if i + 2 >= n {
+          tail_start = i
+          i = n
+        } else {
+          let b2 = bytes.at(all, i + 2)
+          if not is_cont(b2) {
+            out = emit_fffd(out)
+            i = i + 2
+          } else if i + 3 >= n {
+            tail_start = i
+            i = n
+          } else {
+            let b3 = bytes.at(all, i + 3)
+            if is_cont(b3) {
+              out = bytes.put(out, b0)
+              out = bytes.put(out, b1)
+              out = bytes.put(out, b2)
+              out = bytes.put(out, b3)
+              i = i + 4
+            } else {
+              out = emit_fffd(out)
+              i = i + 3
+            }
+          }
+        }
+      }
+    } else {
+      out = emit_fffd(out)
+      i = i + 1
+    }
+  }
+  let next_pending =
+    if tail_start < n {
+      bytes.slice(all, tail_start, n)
+    } else {
+      bytes.freeze(bytes.buf())
+    }
+  let text = bytes.decode_utf8_lossy(bytes.freeze(out))
+  (StreamDecoder { pending = next_pending, skip_special = dec.skip_special }, text)
+}
+
+## Flush any remaining incomplete UTF-8 prefix bytes at end-of-stream.
+## Returns empty string if no bytes are pending, or lossy U+FFFD output for
+## truncated trailing bytes without panicking.
+pub fn flush(dec: StreamDecoder) -> String =
+  if bytes.is_empty(dec.pending) {
+    ""
+  } else {
+    bytes.decode_utf8_lossy(dec.pending)
+  }
+
+test "StreamDecoder reassembles 2-, 3-, and 4-byte UTF-8 split byte-by-byte with zero U+FFFD" {
+  let sample = "café 中华 🚀!"
+  let raw = bytes.utf8(sample)
+  var dec = stream_decoder()
+  var acc = ""
+  var i = 0
+  while i < len(raw) {
+    let chunk = bytes.slice(raw, i, i + 1)
+    let (next_dec, piece) = push_bytes(dec, chunk)
+    dec = next_dec
+    acc = acc ++ piece
+    i = i + 1
+  }
+  assert not has_pending(dec)
+  assert flush(dec) == ""
+  assert acc == sample
+}
+
+test "StreamDecoder handles split 3-byte CJK across 2+1 and 1+2 boundaries and flushes truncated tails" {
+  let raw = bytes.utf8("中文🚀")
+  # raw length = 3 + 3 + 4 = 10 bytes; split into [0..2], [2..5], [5..8], [8..10]
+  let d0 = stream_decoder()
+  let (d1, s1) = push_bytes(d0, bytes.slice(raw, 0, 2))
+  assert s1 == ""
+  assert has_pending(d1)
+  let (d2, s2) = push_bytes(d1, bytes.slice(raw, 2, 5))
+  assert s2 == "中"
+  assert has_pending(d2)
+  let (d3, s3) = push_bytes(d2, bytes.slice(raw, 5, 8))
+  assert s3 == "文"
+  assert has_pending(d3)
+  let (d4, s4) = push_bytes(d3, bytes.slice(raw, 8, 10))
+  assert s4 == "🚀"
+  assert not has_pending(d4)
+  assert flush(d4) == ""
+
+  # Truncated tail flushed cleanly as replacement char, and invalid lone byte handled immediately
+  let (dt, st) = push_bytes(stream_decoder(), bytes.slice(raw, 0, 2))
+  assert st == ""
+  assert has_pending(dt)
+  assert flush(dt) == "\u{FFFD}"
+
+  var bad = bytes.buf()
+  bad = bytes.put(bad, 0xFF)
+  bad = bytes.put(bad, 0x41)
+  let (db, sb) = push_bytes(stream_decoder(), bytes.freeze(bad))
+  assert sb == "\u{FFFD}A"
+  assert not has_pending(db)
+}

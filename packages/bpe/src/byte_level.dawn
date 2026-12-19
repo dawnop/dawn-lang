@@ -1,0 +1,182 @@
+# GPT-2 and HuggingFace ByteLevel 256-byte to Unicode bijection.
+#
+# Why this module uses closed-form arithmetic instead of building a 256-entry
+# hash map on every call:
+# 1. The GPT-2 ByteLevel table leaves 188 printable Latin-1 bytes at their own
+#    code points (33..126, 161..172, 174..255) and packs the remaining 68 bytes
+#    contiguously into U+0100..U+0143 in ascending order:
+#      - 0..32   -> 256..288 (0x0100..0x0120, so '\n' -> U+010A, ' ' -> U+0120)
+#      - 127..160 -> 289..322 (0x0121..0x0142)
+#      - 173      -> 323      (0x0143)
+# 2. Closed-form O(1) conversion avoids per-call map allocation during BPE
+#    encoding and decoding while still exposing `bytes_to_unicode` and
+#    `unicode_to_bytes` tables for callers that inspect the full bijection.
+
+use std/bytes
+use std/char
+use std/cursor
+use std/map
+use std/str
+
+## Map a single raw byte (0..255) to its ByteLevel Unicode scalar value.
+## Returns `None` if `b` is outside `0..255`.
+pub fn byte_to_char(b: Int) -> Option[Char] =
+  if b < 0 || b > 255 {
+    None
+  } else if (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) {
+    char.of(b)
+  } else if b <= 32 {
+    char.of(256 + b)
+  } else if b >= 127 && b <= 160 {
+    char.of(289 + (b - 127))
+  } else {
+    char.of(323)
+  }
+
+## Map a ByteLevel Unicode character back to its original byte (0..255).
+## Returns `None` for any code point outside the 256-character bijection image.
+pub fn char_to_byte(c: Char) -> Option[Int] = {
+  let cp = char.code(c)
+  if (cp >= 33 && cp <= 126) || (cp >= 161 && cp <= 172) || (cp >= 174 && cp <= 255) {
+    Some(cp)
+  } else if cp >= 256 && cp <= 288 {
+    Some(cp - 256)
+  } else if cp >= 289 && cp <= 322 {
+    Some(127 + (cp - 289))
+  } else if cp == 323 {
+    Some(173)
+  } else {
+    None
+  }
+}
+
+## Build the full 256-entry byte-to-Unicode bijection map.
+pub fn bytes_to_unicode() -> Map[Int, Char] = {
+  var m: Map[Int, Char] = map.empty()
+  var b = 0
+  while b < 256 {
+    let ch = byte_to_char(b).expect("byte in 0..255")
+    m = map.insert(m, b, ch)
+    b = b + 1
+  }
+  m
+}
+
+## Build the full 256-entry Unicode-to-byte inverse bijection map.
+pub fn unicode_to_bytes() -> Map[Char, Int] = {
+  var m: Map[Char, Int] = map.empty()
+  var b = 0
+  while b < 256 {
+    let ch = byte_to_char(b).expect("byte in 0..255")
+    m = map.insert(m, ch, b)
+    b = b + 1
+  }
+  m
+}
+
+## Encode raw bytes into a ByteLevel Unicode string (1 code point per byte).
+pub fn encode_bytes(raw: Bytes) -> String = {
+  let n = len(raw)
+  var cps: List[Char] = []
+  var i = 0
+  while i < n {
+    let b = bytes.at(raw, i)
+    let ch = byte_to_char(b).expect("byte in 0..255")
+    cps = cps ++ [ch]
+    i = i + 1
+  }
+  from_code_points(cps)
+}
+
+## Encode raw bytes into a list of single-character ByteLevel symbol strings,
+## ready for iterative BPE pair merging.
+pub fn encode_symbols(raw: Bytes) -> List[String] = {
+  let n = len(raw)
+  var syms: List[String] = []
+  var i = 0
+  while i < n {
+    let b = bytes.at(raw, i)
+    let ch = byte_to_char(b).expect("byte in 0..255")
+    syms = syms ++ [str.from_char(ch)]
+    i = i + 1
+  }
+  syms
+}
+
+## Decode a ByteLevel Unicode string back into raw bytes.
+## Fails closed with an error message if any character is outside the 256-entry
+## ByteLevel alphabet.
+pub fn decode_to_bytes(text: String) -> Result[Bytes, String] = {
+  var out = bytes.buf()
+  var cur = cursor.start(text)
+  var idx = 0
+  while not cursor.done(text, cur) {
+    let cp = cursor.char(text, cur)
+    match char.of(cp) {
+      None -> { return Err("invalid code point at index ${idx}") }
+      Some(ch) ->
+        match char_to_byte(ch) {
+          None -> { return Err("non-ByteLevel code point U+${cp} at index ${idx}") }
+          Some(b) -> { out = bytes.put(out, b) }
+        }
+    }
+    cur = cursor.next(text, cur)
+    idx = idx + 1
+  }
+  Ok(bytes.freeze(out))
+}
+
+test "all 256 bytes round-trip bijectively and hit exact GPT-2 boundaries" {
+  let b2u = bytes_to_unicode()
+  let u2b = unicode_to_bytes()
+  assert len(b2u) == 256
+  assert len(u2b) == 256
+  var b = 0
+  var all_buf = bytes.buf()
+  while b < 256 {
+    let ch = byte_to_char(b).expect("valid byte")
+    assert map.get(b2u, b) == Some(ch)
+    assert map.get(u2b, ch) == Some(b)
+    assert char_to_byte(ch) == Some(b)
+    all_buf = bytes.put(all_buf, b)
+    b = b + 1
+  }
+  # Exact GPT-2 / HuggingFace boundary code points
+  assert char.code(byte_to_char(0).expect("0")) == 0x0100
+  assert char.code(byte_to_char(10).expect("lf")) == 0x010A
+  assert char.code(byte_to_char(32).expect("sp")) == 0x0120
+  assert char.code(byte_to_char(33).expect("bang")) == 33
+  assert char.code(byte_to_char(126).expect("tilde")) == 126
+  assert char.code(byte_to_char(127).expect("del")) == 0x0121
+  assert char.code(byte_to_char(160).expect("nbsp")) == 0x0142
+  assert char.code(byte_to_char(161).expect("inv_bang")) == 161
+  assert char.code(byte_to_char(172).expect("not")) == 172
+  assert char.code(byte_to_char(173).expect("shy")) == 0x0143
+  assert char.code(byte_to_char(174).expect("reg")) == 174
+  assert char.code(byte_to_char(255).expect("ff")) == 255
+  assert byte_to_char(-1) == None
+  assert byte_to_char(256) == None
+
+  let all_raw = bytes.freeze(all_buf)
+  let encoded = encode_bytes(all_raw)
+  assert len(code_points(encoded)) == 256
+  match decode_to_bytes(encoded) {
+    Ok(decoded) -> { assert decoded == all_raw }
+    Err(e) -> panic(e)
+  }
+}
+
+test "non-ByteLevel code points are refused fail-closed" {
+  assert char_to_byte(' ') == None
+  assert char_to_byte('\n') == None
+  assert char_to_byte('中') == None
+  assert char_to_byte(char.of(0x0144).expect("0x0144")) == None
+  match decode_to_bytes("hello world") {
+    Ok(_) -> { assert false }
+    Err(msg) -> { assert str.contains(msg, "non-ByteLevel") }
+  }
+  match decode_to_bytes("中文") {
+    Ok(_) -> { assert false }
+    Err(msg) -> { assert str.contains(msg, "non-ByteLevel") }
+  }
+}
