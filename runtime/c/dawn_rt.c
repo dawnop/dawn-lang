@@ -5745,6 +5745,42 @@ int64_t dawn_io_run(dawn_array *argv, dawn_str *out_path, dawn_str *err_path) {
   dawn_fault(DAWN_LIT("io_run: no processes on wasi"));
   return -1;
 }
+
+dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
+                              int64_t stdio_modes, dawn_str *in_path,
+                              dawn_str *out_path, dawn_str *err_path) {
+  (void)cwd;
+  (void)stdio_modes;
+  (void)in_path;
+  (void)out_path;
+  (void)err_path;
+  dawn_drop(argv);
+  dawn_drop(env);
+  return dawn_io_foreign_err(
+      "io.unsupported_backend",
+      "io.spawn: child processes are not supported on wasm32-wasi");
+}
+
+dawn_adt *dawn_io_spawn_wait(int64_t handle) {
+  (void)handle;
+  return dawn_io_foreign_err(
+      "io.unsupported_backend",
+      "io.wait_child: child processes are not supported on wasm32-wasi");
+}
+
+dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles) {
+  dawn_drop(handles);
+  return dawn_io_foreign_err(
+      "io.unsupported_backend",
+      "io.wait_any: child processes are not supported on wasm32-wasi");
+}
+
+dawn_adt *dawn_io_spawn_kill(int64_t handle) {
+  (void)handle;
+  return dawn_io_foreign_err(
+      "io.unsupported_backend",
+      "io.kill_child: child processes are not supported on wasm32-wasi");
+}
 #else
 /* Spawn and wait. `posix_spawnp` rather than fork+exec: fork duplicates the
  * whole address space only to throw it away, and this runs inside a compiler.
@@ -5761,11 +5797,28 @@ static int dawn_run_child = -1;
 _Static_assert(__atomic_always_lock_free(sizeof(int), 0),
                "process signal handoff requires lock-free int atomics");
 
+#define DAWN_SPAWN_MAX 256
+
+/* Active process-group IDs for concurrent Spawn children, maintained with
+ * lock-free atomics so SIGTERM/SIGINT/SIGHUP handlers can forward to every
+ * live child group safely. */
+static int dawn_spawn_pids[DAWN_SPAWN_MAX];
+
+static void dawn_spawn_forward_all(int sig) {
+  for (int i = 0; i < DAWN_SPAWN_MAX; i++) {
+    int sp = __atomic_load_n(&dawn_spawn_pids[i], __ATOMIC_SEQ_CST);
+    if (sp > 0) {
+      kill(-(pid_t)sp, sig);
+    }
+  }
+}
+
 /* Send the caller's signal to the whole child group, including compiler
  * subprocesses holding inherited output descriptors. All handler operations
  * are lock-free or async-signal-safe. */
 static void dawn_run_forward(int sig) {
   int saved = errno;
+  dawn_spawn_forward_all(sig);
   int p = __atomic_load_n(&dawn_run_child, __ATOMIC_SEQ_CST);
   if (p == 0 && __atomic_compare_exchange_n(&dawn_run_child, &p, -sig - 1,
                                            false, __ATOMIC_SEQ_CST,
@@ -5912,6 +5965,505 @@ int64_t dawn_io_run(dawn_array *argv, dawn_str *out_path, dawn_str *err_path) {
   if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
   if (WIFSIGNALED(status)) return (int64_t)(128 + WTERMSIG(status));
   return -1;
+}
+
+typedef struct {
+  pid_t pid;
+  uint32_t gen;
+  bool active;
+  bool exited;
+  int64_t exit_encoded;
+} dawn_spawn_slot;
+
+static dawn_spawn_slot dawn_spawn_table[DAWN_SPAWN_MAX];
+static uint32_t dawn_spawn_next_gen = 1;
+static bool dawn_spawn_sig_installed = false;
+
+static void dawn_spawn_install_signals(void) {
+  if (dawn_spawn_sig_installed) return;
+  dawn_spawn_sig_installed = true;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = dawn_run_forward;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  for (int i = 0; i < 3; i++) {
+    struct sigaction prev;
+    if (sigaction(DAWN_RUN_SIGNALS[i], NULL, &prev) == 0 && prev.sa_handler == SIG_DFL) {
+      sigaction(DAWN_RUN_SIGNALS[i], &sa, NULL);
+    }
+  }
+}
+
+/* Return 0 on live match (setting *out_slot), -2 on already-reaped, -1 on invalid. */
+static int dawn_spawn_lookup(int64_t handle, int *out_slot) {
+  if (handle <= 0) return -1;
+  uint64_t u = (uint64_t)handle;
+  uint64_t slot = u >> 32;
+  uint32_t gen = (uint32_t)(u & 0xFFFFFFFFu);
+  if (slot >= DAWN_SPAWN_MAX || gen == 0) return -1;
+  dawn_spawn_slot *s = &dawn_spawn_table[slot];
+  if (s->active && s->gen == gen) {
+    *out_slot = (int)slot;
+    return 0;
+  }
+  if (gen < dawn_spawn_next_gen && s->gen >= gen) {
+    return -2;
+  }
+  return -1;
+}
+
+static dawn_adt *dawn_spawn_handle_err(const char *op, int code) {
+  char msg[160];
+  if (code == -2) {
+    snprintf(msg, sizeof msg, "%s: child process has already been reaped", op);
+    return dawn_io_foreign_err("proc.already_reaped", msg);
+  }
+  snprintf(msg, sizeof msg, "%s: invalid child process handle", op);
+  return dawn_io_foreign_err("proc.invalid_handle", msg);
+}
+
+static int64_t dawn_spawn_encode_status(int status) {
+  if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
+  if (WIFSIGNALED(status)) return -(int64_t)WTERMSIG(status);
+  return -1;
+}
+
+static int64_t dawn_spawn_pack_any(int64_t idx, int64_t encoded) {
+  return (idx << 16) | ((encoded + 1024) & 0xFFFF);
+}
+
+static int dawn_spawn_child_redirect(int target_fd, int mode, const char *path, int flags) {
+  if (mode == 0) return 0;
+  const char *p = (mode == 1) ? "/dev/null" : path;
+  int fd = open(p, flags, 0644);
+  if (fd < 0) return errno;
+  if (fd != target_fd) {
+    if (dup2(fd, target_fd) < 0) {
+      int e = errno;
+      close(fd);
+      return e;
+    }
+    close(fd);
+  }
+  return 0;
+}
+
+/* Portable POSIX fallback when cwd is specified: avoids non-standard
+ * posix_spawn_file_actions_addchdir_np (which requires _GNU_SOURCE / glibc >= 2.29).
+ * Opens redirections before chdir so relative File(path) resolves against the
+ * caller's cwd, matching posix_spawnp and JVM ProcessBuilder semantics. */
+static int dawn_spawn_with_cwd(pid_t *out_pid, char **args, char **spawn_envp,
+                               const char *cwd_c, int in_m, const char *ip,
+                               int out_m, const char *op, int err_m, const char *ep) {
+  int ep_fds[2];
+  if (pipe(ep_fds) != 0) return errno;
+  if (fcntl(ep_fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(ep_fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    int e = errno;
+    close(ep_fds[0]);
+    close(ep_fds[1]);
+    return e;
+  }
+  pid_t cpid = fork();
+  if (cpid < 0) {
+    int e = errno;
+    close(ep_fds[0]);
+    close(ep_fds[1]);
+    return e;
+  }
+  if (cpid == 0) {
+    close(ep_fds[0]);
+    int err_fd = ep_fds[1];
+    if (err_fd <= 2) {
+      int moved = fcntl(err_fd, F_DUPFD_CLOEXEC, 3);
+      if (moved >= 0) {
+        close(err_fd);
+        err_fd = moved;
+      }
+    }
+    (void)setpgid(0, 0);
+    int e = dawn_spawn_child_redirect(0, in_m, ip, O_RDONLY);
+    if (e == 0) e = dawn_spawn_child_redirect(1, out_m, op, O_WRONLY | O_CREAT | O_TRUNC);
+    if (e == 0) e = dawn_spawn_child_redirect(2, err_m, ep, O_WRONLY | O_CREAT | O_TRUNC);
+    if (e == 0 && chdir(cwd_c) != 0) e = errno;
+    if (e == 0) {
+      environ = spawn_envp;
+      execvp(args[0], args);
+      e = errno;
+    }
+    ssize_t wr = write(err_fd, &e, sizeof e);
+    (void)wr;
+    _exit(127);
+  }
+  close(ep_fds[1]);
+  (void)setpgid(cpid, cpid);
+  int child_err = 0;
+  size_t got = 0;
+  char *buf = (char *)&child_err;
+  while (got < sizeof child_err) {
+    ssize_t r = read(ep_fds[0], buf + got, sizeof child_err - got);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      child_err = errno;
+      got = sizeof child_err;
+      break;
+    }
+    if (r == 0) break;
+    got += (size_t)r;
+  }
+  close(ep_fds[0]);
+  if (got == sizeof child_err) {
+    int st = 0;
+    while (waitpid(cpid, &st, 0) < 0 && errno == EINTR) {}
+    return child_err != 0 ? child_err : EIO;
+  }
+  *out_pid = cpid;
+  return 0;
+}
+
+static bool dawn_env_key_matches(const char *entry, const char *key, size_t key_len) {
+  return strncmp(entry, key, key_len) == 0 && entry[key_len] == '=';
+}
+
+dawn_adt *dawn_io_spawn_start(dawn_array *argv, dawn_array *env, dawn_str *cwd,
+                              int64_t stdio_modes, dawn_str *in_path,
+                              dawn_str *out_path, dawn_str *err_path) {
+  int64_t n = dawn_array_len(argv);
+  int64_t env_n = dawn_array_len(env);
+  if (n <= 0) {
+    dawn_drop(argv);
+    dawn_drop(env);
+    return dawn_io_foreign_err("io.no_program",
+                               "io.spawn: argv is empty, so there is no program to run");
+  }
+  int in_m = (int)(stdio_modes & 3);
+  int out_m = (int)((stdio_modes >> 2) & 3);
+  int err_m = (int)((stdio_modes >> 4) & 3);
+  if (in_m > 2 || out_m > 2 || err_m > 2 ||
+      (in_m == 2 && in_path->len == 0) ||
+      (out_m == 2 && out_path->len == 0) ||
+      (err_m == 2 && err_path->len == 0)) {
+    dawn_drop(argv);
+    dawn_drop(env);
+    return dawn_io_foreign_err("proc.invalid_stdio_path",
+                               "io.spawn: invalid stdio redirection mode or empty file path");
+  }
+  bool nul = dawn_has_nul(cwd) || dawn_has_nul(in_path) ||
+             dawn_has_nul(out_path) || dawn_has_nul(err_path);
+  for (int64_t i = 0; i < n && !nul; i++) {
+    nul = dawn_has_nul((dawn_str *)dawn_array_get(argv, i));
+  }
+  for (int64_t i = 0; i < env_n && !nul; i++) {
+    nul = dawn_has_nul((dawn_str *)dawn_array_get(env, i));
+  }
+  if (nul) {
+    dawn_drop(argv);
+    dawn_drop(env);
+    return dawn_io_foreign_err("proc.invalid_argument",
+                               "io.spawn: argument, path, or environment entry contains NUL");
+  }
+  int slot = -1;
+  for (int i = 0; i < DAWN_SPAWN_MAX; i++) {
+    if (!dawn_spawn_table[i].active) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    dawn_drop(argv);
+    dawn_drop(env);
+    return dawn_io_foreign_err("proc.table_full",
+                               "io.spawn: concurrent child process table is full (max 256)");
+  }
+
+  char *cwd_c = NULL;
+  if (cwd->len > 0) {
+    cwd_c = dawn_cpath(cwd);
+    struct stat st;
+    if (stat(cwd_c, &st) != 0 || !S_ISDIR(st.st_mode)) {
+      char msg[256];
+      snprintf(msg, sizeof msg, "io.spawn: working directory is not a directory: %s", cwd_c);
+      free(cwd_c);
+      dawn_drop(argv);
+      dawn_drop(env);
+      return dawn_io_foreign_err("proc.invalid_cwd", msg);
+    }
+  }
+
+  char **args = (char **)dawn_alloc(sizeof(char *) * (size_t)(n + 1));
+  for (int64_t i = 0; i < n; i++) {
+    args[i] = dawn_cpath((dawn_str *)dawn_array_get(argv, i));
+  }
+  args[n] = NULL;
+  dawn_drop(argv);
+
+  char **ov = NULL;
+  char **envp_alloc = NULL;
+  char **spawn_envp = environ;
+  if (env_n > 0) {
+    ov = (char **)dawn_alloc(sizeof(char *) * (size_t)env_n);
+    for (int64_t i = 0; i < env_n; i++) {
+      ov[i] = dawn_cpath((dawn_str *)dawn_array_get(env, i));
+    }
+    dawn_drop(env);
+    for (int64_t i = 0; i < env_n; i++) {
+      char *eq = strchr(ov[i], '=');
+      if (eq == NULL || eq == ov[i]) {
+        free(cwd_c);
+        for (int64_t j = 0; j < n; j++) free(args[j]);
+        free(args);
+        for (int64_t j = 0; j < env_n; j++) free(ov[j]);
+        free(ov);
+        return dawn_io_foreign_err("proc.invalid_env",
+                                   "io.spawn: environment entry must have a non-empty key");
+      }
+    }
+    size_t base_n = 0;
+    if (environ != NULL) {
+      while (environ[base_n] != NULL) base_n++;
+    }
+    envp_alloc = (char **)dawn_alloc(sizeof(char *) * (base_n + (size_t)env_n + 1));
+    size_t out_k = 0;
+    for (size_t j = 0; j < base_n; j++) {
+      bool replaced = false;
+      for (int64_t k = 0; k < env_n; k++) {
+        size_t kl = (size_t)(strchr(ov[k], '=') - ov[k]);
+        if (dawn_env_key_matches(environ[j], ov[k], kl)) {
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) envp_alloc[out_k++] = environ[j];
+    }
+    for (int64_t k = 0; k < env_n; k++) {
+      size_t kl = (size_t)(strchr(ov[k], '=') - ov[k]);
+      bool superseded = false;
+      for (int64_t k2 = k + 1; k2 < env_n; k2++) {
+        size_t kl2 = (size_t)(strchr(ov[k2], '=') - ov[k2]);
+        if (kl == kl2 && memcmp(ov[k], ov[k2], kl) == 0) {
+          superseded = true;
+          break;
+        }
+      }
+      if (!superseded) envp_alloc[out_k++] = ov[k];
+    }
+    envp_alloc[out_k] = NULL;
+    spawn_envp = envp_alloc;
+  } else {
+    dawn_drop(env);
+  }
+
+  fflush(stdout);
+  dawn_spawn_install_signals();
+
+  char *ip = (in_m == 2) ? dawn_cpath(in_path) : NULL;
+  char *op = (out_m == 2) ? dawn_cpath(out_path) : NULL;
+  char *ep = (err_m == 2) ? dawn_cpath(err_path) : NULL;
+
+  pid_t pid = 0;
+  int rc = 0;
+  if (cwd_c != NULL) {
+    rc = dawn_spawn_with_cwd(&pid, args, spawn_envp, cwd_c, in_m, ip, out_m, op, err_m, ep);
+  } else {
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (in_m == 1) {
+      rc = posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    } else if (in_m == 2) {
+      rc = posix_spawn_file_actions_addopen(&fa, 0, ip, O_RDONLY, 0);
+    }
+    if (rc == 0) {
+      if (out_m == 1) {
+        rc = posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+      } else if (out_m == 2) {
+        rc = posix_spawn_file_actions_addopen(&fa, 1, op, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      }
+    }
+    if (rc == 0) {
+      if (err_m == 1) {
+        rc = posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+      } else if (err_m == 2) {
+        rc = posix_spawn_file_actions_addopen(&fa, 2, ep, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      }
+    }
+    if (rc == 0) {
+      posix_spawnattr_t attr;
+      rc = posix_spawnattr_init(&attr);
+      if (rc == 0) {
+        rc = posix_spawnattr_setpgroup(&attr, 0);
+        if (rc == 0) rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+        if (rc == 0) rc = posix_spawnp(&pid, args[0], &fa, &attr, args, spawn_envp);
+        posix_spawnattr_destroy(&attr);
+      }
+    }
+    posix_spawn_file_actions_destroy(&fa);
+  }
+
+  free(ip);
+  free(op);
+  free(ep);
+  free(cwd_c);
+  for (int64_t i = 0; i < n; i++) free(args[i]);
+  free(args);
+  free(envp_alloc);
+  if (ov != NULL) {
+    for (int64_t i = 0; i < env_n; i++) free(ov[i]);
+    free(ov);
+  }
+
+  if (rc != 0) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "io.spawn: cannot start program: %s", strerror(rc));
+    return dawn_io_foreign_err("proc.spawn_failed", msg);
+  }
+
+  uint32_t gen = dawn_spawn_next_gen++;
+  if (gen == 0) gen = dawn_spawn_next_gen++;
+  dawn_spawn_table[slot].pid = pid;
+  dawn_spawn_table[slot].gen = gen;
+  dawn_spawn_table[slot].active = true;
+  dawn_spawn_table[slot].exited = false;
+  dawn_spawn_table[slot].exit_encoded = 0;
+  __atomic_store_n(&dawn_spawn_pids[slot], (int)pid, __ATOMIC_SEQ_CST);
+  int64_t handle = (int64_t)(((uint64_t)(uint32_t)slot << 32) | (uint64_t)gen);
+  return dawn_ok(dawn_box_int(handle));
+}
+
+dawn_adt *dawn_io_spawn_wait(int64_t handle) {
+  int slot = -1;
+  int rc = dawn_spawn_lookup(handle, &slot);
+  if (rc != 0) return dawn_spawn_handle_err("io.wait_child", rc);
+  dawn_spawn_slot *s = &dawn_spawn_table[slot];
+  if (s->exited) {
+    int64_t enc = s->exit_encoded;
+    s->active = false;
+    s->exited = false;
+    s->pid = 0;
+    __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+    return dawn_ok(dawn_box_int(enc));
+  }
+  pid_t pid = s->pid;
+  int status = 0;
+  dawn_slab_before_block();
+  pid_t w;
+  for (;;) {
+    w = waitpid(pid, &status, 0);
+    if (w < 0 && errno == EINTR) continue;
+    break;
+  }
+  s->active = false;
+  s->exited = false;
+  s->pid = 0;
+  __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+  if (w < 0) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "io.wait_child: waitpid failed: %s", strerror(errno));
+    return dawn_io_foreign_err("proc.wait_failed", msg);
+  }
+  return dawn_ok(dawn_box_int(dawn_spawn_encode_status(status)));
+}
+
+dawn_adt *dawn_io_spawn_wait_any(dawn_array *handles) {
+  int64_t n = dawn_array_len(handles);
+  if (n <= 0) {
+    dawn_drop(handles);
+    return dawn_io_foreign_err("proc.empty_wait_set",
+                               "io.wait_any: child handle list is empty");
+  }
+  int *slots = (int *)dawn_alloc(sizeof(int) * (size_t)n);
+  for (int64_t i = 0; i < n; i++) {
+    int64_t h = dawn_peek_int(dawn_array_get(handles, i));
+    int slot = -1;
+    int rc = dawn_spawn_lookup(h, &slot);
+    if (rc != 0) {
+      free(slots);
+      dawn_drop(handles);
+      return dawn_spawn_handle_err("io.wait_any", rc);
+    }
+    slots[i] = slot;
+  }
+  dawn_drop(handles);
+
+  /* Fast pass: return any already-exited child without blocking. */
+  for (int64_t i = 0; i < n; i++) {
+    int slot = slots[i];
+    dawn_spawn_slot *s = &dawn_spawn_table[slot];
+    if (s->exited) {
+      int64_t enc = s->exit_encoded;
+      s->active = false;
+      s->exited = false;
+      s->pid = 0;
+      __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+      free(slots);
+      return dawn_ok(dawn_box_int(dawn_spawn_pack_any(i, enc)));
+    }
+    int status = 0;
+    pid_t w = waitpid(s->pid, &status, WNOHANG);
+    if (w > 0) {
+      int64_t enc = dawn_spawn_encode_status(status);
+      s->active = false;
+      s->exited = false;
+      s->pid = 0;
+      __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+      free(slots);
+      return dawn_ok(dawn_box_int(dawn_spawn_pack_any(i, enc)));
+    }
+  }
+
+  /* Block on any child exit; buffer exit status if an unrequested table entry
+   * finishes first so its later wait_child / wait_any never sees ECHILD. */
+  dawn_slab_before_block();
+  for (;;) {
+    int status = 0;
+    pid_t w = waitpid(-1, &status, 0);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      char msg[256];
+      snprintf(msg, sizeof msg, "io.wait_any: waitpid(-1) failed: %s", strerror(errno));
+      free(slots);
+      return dawn_io_foreign_err("proc.wait_failed", msg);
+    }
+    int64_t enc = dawn_spawn_encode_status(status);
+    for (int64_t i = 0; i < n; i++) {
+      int slot = slots[i];
+      dawn_spawn_slot *s = &dawn_spawn_table[slot];
+      if (s->active && !s->exited && s->pid == w) {
+        s->active = false;
+        s->exited = false;
+        s->pid = 0;
+        __atomic_store_n(&dawn_spawn_pids[slot], 0, __ATOMIC_SEQ_CST);
+        free(slots);
+        return dawn_ok(dawn_box_int(dawn_spawn_pack_any(i, enc)));
+      }
+    }
+    for (int k = 0; k < DAWN_SPAWN_MAX; k++) {
+      dawn_spawn_slot *s = &dawn_spawn_table[k];
+      if (s->active && !s->exited && s->pid == w) {
+        s->exited = true;
+        s->exit_encoded = enc;
+        __atomic_store_n(&dawn_spawn_pids[k], 0, __ATOMIC_SEQ_CST);
+        break;
+      }
+    }
+  }
+}
+
+dawn_adt *dawn_io_spawn_kill(int64_t handle) {
+  int slot = -1;
+  int rc = dawn_spawn_lookup(handle, &slot);
+  if (rc != 0) return dawn_spawn_handle_err("io.kill_child", rc);
+  dawn_spawn_slot *s = &dawn_spawn_table[slot];
+  if (s->exited) {
+    return dawn_ok(dawn_box_unit(DAWN_UNIT));
+  }
+  if (kill(-s->pid, SIGTERM) != 0 && errno != ESRCH) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "io.kill_child: kill(-%ld, SIGTERM) failed: %s",
+             (long)s->pid, strerror(errno));
+    return dawn_io_foreign_err("proc.kill_failed", msg);
+  }
+  return dawn_ok(dawn_box_unit(DAWN_UNIT));
 }
 #endif
 

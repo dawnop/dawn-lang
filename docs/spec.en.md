@@ -1,4 +1,4 @@
-<!-- doc-check: translation-of docs/spec.md @ 31d41d4cb6b75396 -->
+<!-- doc-check: translation-of docs/spec.md @ 48a73cf4b4d63293 -->
 
 # Dawn Language Specification
 
@@ -5008,6 +5008,25 @@ behaviours are:
   by a later `open`; on a regular file or character device it returns `Ok(())` idempotently
   after flushing. On the JVM and `wasm32-wasi` backends it returns `Err` with `kind` equal to
   `"io.unsupported_backend"`
+- Concurrent child-process primitives live in a separate named effect `io.Spawn`
+  (`spawn_start`, `spawn_wait`, `spawn_wait_any`, `spawn_kill`) with production handler
+  `io.with_spawn_real`, orthogonal to the synchronous single-process `io.Proc` effect so
+  existing `Proc` handlers remain unchanged. The public surface comprises the opaque
+  generational handle `Child` (inheriting `Eq`/`Hash`/`Ord`, plus `io.child_from_id` for fake
+  handlers), `Stdio` (`Inherit` / `Null` / `File(path)`, intentionally omitting pipes in v1
+  to avoid single-threaded 64 KiB pipe deadlocks), `ExitStatus` (`Exited(code)` /
+  `Signaled(sig)`), `SpawnSpec` with default constructor `io.spawn_spec(argv)` (`argv`,
+  `stdin`/`stdout`/`stderr`, optional `cwd`, and `env` override pairs), and the wrappers
+  `io.spawn`, `io.wait_child`, `io.wait_any`, `io.kill_child`, and `bracket`-based
+  `io.with_child` (automatically terminating and reaping an un-waited child on normal exit,
+  early `panic`, or `discard`). Waiting twice or killing after reap returns
+  `kind = "proc.already_reaped"`, invalid handles return `kind = "proc.invalid_handle"`, and
+  an empty wait list returns `kind = "proc.empty_wait_set"`. On the native POSIX backend,
+  children start in their own process group (`POSIX_SPAWN_SETPGROUP`), `kill_child` sends
+  `SIGTERM` to that group, and `WIFEXITED`/`WIFSIGNALED` map to `Exited`/`Signaled`; on the
+  JVM backend, operations use `ProcessBuilder` and `Process.onExit()` (reporting POSIX signal
+  termination as `Exited(128 + sig)` per JDK `Process.waitFor()`); on `wasm32-wasi`, all four
+  primitives return `kind = "io.unsupported_backend"`
 - `io.append_bytes(path, content)` appends to the end of a file (a missing file and missing
   parent directories are created, as `write_bytes` does), atomically within one call;
   `io.read_range(path, off, n)` returns at most `n` bytes from byte `off`, shorter when the

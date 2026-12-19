@@ -632,6 +632,18 @@ fn io_exit(code: Int) -> Unit !io # comptime: rejected
 ## run argv[0] from PATH with argv as its arguments, redirecting the two output streams to two paths, and wait for its exit status
 fn io_run(argv: List[String], out_path: String, err_path: String) -> Int !io # comptime: rejected
 
+## start a child process without waiting, returning a generational process handle
+fn io_spawn_start(argv: List[String], env: List[String], cwd: String, stdio_modes: Int, in_path: String, out_path: String, err_path: String) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## wait for a spawned child handle to exit and return its encoded exit status
+fn io_spawn_wait(handle: Int) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## wait for any handle in a non-empty list to exit, returning a packed (index, encoded status)
+fn io_spawn_wait_any(handles: List[Int]) -> Result[Int, ForeignError] !io # comptime: rejected
+
+## request termination of an active spawned child without reaping its handle
+fn io_spawn_kill(handle: Int) -> Result[Unit, ForeignError] !io # comptime: rejected
+
 # ---- interop -- the one escape from the type system ----
 
 ## reclaim an erased Java Object as a concrete reference type T, taken from the expected type at the call site (interop escape; a runtime CHECKCAST guards it, and a miss is an Err rather than a throw)

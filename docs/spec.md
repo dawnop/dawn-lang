@@ -3919,6 +3919,7 @@ RFC 4648 section 4 的标准字母表，`Url*` 用 section 5 的 url/文件名�
   幂等回 `Ok(())`；对管道（`S_ISFIFO`）以 `dup2(open("/dev/null", O_WRONLY | O_CLOEXEC), 1)` 向读端发 EOF 并占位 fd 1
   防止后续 `open` 复用污染；普通文件或字符设备刷出后幂等回 `Ok(())`。在 JVM 与 `wasm32-wasi` 后端返回 `Err`，
   其 `kind` 为 `"io.unsupported_backend"`
+- 并发子进程原语以独立具名效果 `io.Spawn`（`spawn_start`、`spawn_wait`、`spawn_wait_any`、`spawn_kill`）与生产处理器 `io.with_spawn_real` 提供，与同步单进程效果 `io.Proc` 正交，不改变既有 `Proc` 处理器。公开表面包含不透明世代句柄 `Child`（继承 `Eq`/`Hash`/`Ord`，另提供测试替身构造器 `io.child_from_id`）、`Stdio`（`Inherit` / `Null` / `File(path)`，首版不提供管道以规避单线程 64 KiB 管道死锁）、`ExitStatus`（`Exited(code)` / `Signaled(sig)`）、`SpawnSpec` 及默认构造器 `io.spawn_spec(argv)`（含 `argv`、`stdin`/`stdout`/`stderr`、可选 `cwd` 与 `env` 覆盖列表），以及包装函数 `io.spawn`、`io.wait_child`、`io.wait_any`、`io.kill_child` 与基于 `bracket` 的结构化作用域 `io.with_child`（正常返回、提前 `panic` 或 `discard` 均自动终止并回收未回收的子进程）。重复等待或回收后终止返回 `kind = "proc.already_reaped"`，非法或伪造句柄返回 `kind = "proc.invalid_handle"`，空等待集返回 `kind = "proc.empty_wait_set"`。在 native POSIX 后端，子进程独立建进程组（`POSIX_SPAWN_SETPGROUP`），`kill_child` 向整个子进程组发 `SIGTERM`，并按 `WIFEXITED`/`WIFSIGNALED` 分别返回 `Exited`/`Signaled`；在 JVM 后端基于 `ProcessBuilder` 与 `Process.onExit()` 实现（信号终止按 JDK `Process.waitFor()` 惯例报告为 `Exited(128 + sig)`）；在 `wasm32-wasi` 后端返回 `kind = "io.unsupported_backend"`
 - `io.append_bytes(path, content)` 在文件末尾追加（缺文件与缺父目录就创建，同 `write_bytes`），一次调用内原子；
   `io.read_range(path, off, n)` 回从字节 `off` 起至多 `n` 字节，文件先到头就变短，`off` 在末尾或之后就回空
   （不是错误）；负的 `off` 或 `n` 是 panic。`io.file_size(path)` 只认常规文件，目录、设备与不存在都是 `Err`；
