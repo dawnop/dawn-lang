@@ -77,20 +77,20 @@ class Driver:
         )
 
 
-def build_recorder(work_dir, dawn_bin, dawnc_bin, cc_bin, std_dir):
-    proj = work_dir / "rec_proj"
+def build_recorder(work_dir, dawn_bin, dawnc_bin, cc_bin, std_dir, src_rel, name):
+    proj = work_dir / f"{name}_proj"
     (proj / "src").mkdir(parents=True, exist_ok=True)
-    shutil.copy(ROOT / "scripts/tile-golden/families/paged_attn/kernels.dawn", proj / "src/main.dawn")
+    shutil.copy(ROOT / src_rel, proj / "src/main.dawn")
     (proj / "dawn.toml").write_text(
         'schema = 1\n'
-        'name = "pa_rec"\n\n'
+        f'name = "{name}"\n\n'
         '[deps]\n'
         f'tileir = "{ROOT / "packages/tileir"}"\n'
         f'tileref = "{ROOT / "packages/tileref"}"\n'
     )
     if dawnc_bin:
-        c_out = work_dir / "pa_rec.c"
-        bin_out = work_dir / "pa_rec"
+        c_out = work_dir / f"{name}.c"
+        bin_out = work_dir / name
         subprocess.run(
             [str(dawnc_bin), "emitc", "--std", str(std_dir), str(proj), "-o", str(c_out)],
             check=True, capture_output=True, text=True,
@@ -222,7 +222,14 @@ def main():
     results = []
     with tempfile.TemporaryDirectory(prefix="pa-bench-") as td:
         work = Path(td)
-        rec_cmd = build_recorder(work, args.dawn_bin, args.dawnc, args.cc, args.std_dir)
+        rec_cmd = build_recorder(
+            work, args.dawn_bin, args.dawnc, args.cc, args.std_dir,
+            "scripts/tile-golden/families/paged_attn/kernels.dawn", "pa_rec",
+        )
+        base_rec_cmd = build_recorder(
+            work, args.dawn_bin, args.dawnc, args.cc, args.std_dir,
+            "scripts/tile-golden/kernels.dawn", "n8_rec",
+        )
         stream = torch.cuda.current_stream().cuda_stream
 
         print(f"GPU: {props.name} ({arch}), L2={l2_bytes / (1024 * 1024):.1f} MiB, "
@@ -342,7 +349,7 @@ def main():
             # Optional N8 contiguous baseline (uniform shapes or padded cap_kv for varlen)
             n8_id = f"n8b_{ci}"
             n8_p_cb, n8_c_cb, n8_bm = record_n8(
-                rec_cmd, args.tileiras, arch, work / "cubins", n8_id,
+                base_rec_cmd, args.tileiras, arch, work / "cubins", n8_id,
                 batch, hq, hkv, max_kv, d, splits,
             )
             mod_n8p = drv.load(n8_p_cb)

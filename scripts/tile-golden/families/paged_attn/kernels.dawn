@@ -161,6 +161,14 @@ fn paged_kv_default_plan(arch: Arch, page_size: Int) -> PagedSplitKvPlan = {
   PagedSplitKvPlan { bm = 16, bk = bk, part_hints = hints, combine_hints = [] }
 }
 
+fn pa_keep_mutant_imports(p: Param[I32], x: Tile[F32], y: Tile[I32], k: Idx) -> Tile[F32] !Dev = {
+  let _a = load_cell(p)
+  let _b = load_at(p, [k])
+  let _c = add_i(rem_i(y, i_const(1)), i_const(0))
+  let _d = broadcast(lt_i(_c, i_const(1)), tile_shape(x))
+  select(_d, x, x)
+}
+
 fn paged_kv_domain(arch: Arch, selected: PagedSplitKvPlan, s: PagedSplitKvShape, at: Loc) -> Unit = {
   recording_policy(arch, selected.bm, selected.part_hints, at = at)
   recording_policy(arch, selected.bm, selected.combine_hints, at = at)

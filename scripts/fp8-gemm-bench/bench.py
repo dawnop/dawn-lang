@@ -75,20 +75,20 @@ class Driver:
         )
 
 
-def build_recorder(work_dir, dawn_bin, dawnc_bin, cc_bin, std_dir):
-    proj = work_dir / "rec_proj"
+def build_recorder(work_dir, dawn_bin, dawnc_bin, cc_bin, std_dir, src_rel, name):
+    proj = work_dir / f"{name}_proj"
     (proj / "src").mkdir(parents=True, exist_ok=True)
-    shutil.copy(ROOT / "scripts/tile-golden/families/fp8_gemm/kernels.dawn", proj / "src/main.dawn")
+    shutil.copy(ROOT / src_rel, proj / "src/main.dawn")
     (proj / "dawn.toml").write_text(
         'schema = 1\n'
-        'name = "fp8_rec"\n\n'
+        f'name = "{name}"\n\n'
         '[deps]\n'
         f'tileir = "{ROOT / "packages/tileir"}"\n'
         f'tileref = "{ROOT / "packages/tileref"}"\n'
     )
     if dawnc_bin:
-        c_out = work_dir / "fp8_rec.c"
-        bin_out = work_dir / "fp8_rec"
+        c_out = work_dir / f"{name}.c"
+        bin_out = work_dir / name
         subprocess.run(
             [str(dawnc_bin), "emitc", "--std", str(std_dir), str(proj), "-o", str(c_out)],
             check=True, capture_output=True, text=True,
@@ -190,7 +190,14 @@ def main():
     results = []
     with tempfile.TemporaryDirectory(prefix="fp8-bench-") as td:
         work = Path(td)
-        rec_cmd = build_recorder(work, args.dawn_bin, args.dawnc, args.cc, args.std_dir)
+        rec_cmd = build_recorder(
+            work, args.dawn_bin, args.dawnc, args.cc, args.std_dir,
+            "scripts/tile-golden/families/fp8_gemm/kernels.dawn", "fp8_rec",
+        )
+        base_rec_cmd = build_recorder(
+            work, args.dawn_bin, args.dawnc, args.cc, args.std_dir,
+            "scripts/tile-golden/kernels.dawn", "n2_rec",
+        )
         stream = torch.cuda.current_stream().cuda_stream
 
         print(f"GPU: {props.name} ({arch}), L2={l2_bytes / (1024 * 1024):.1f} MiB, "
@@ -226,7 +233,7 @@ def main():
             # N2 BF16 GEMM baseline (same Tile IR toolchain)
             n2_tm, n2_tn, n2_tk = (128, 256, 64) if has_mxfp8 else (128, 128, 64)
             cid_n2 = f"n2b_{si}"
-            cb_n2 = record_bf16_n2(rec_cmd, args.tileiras, arch, work / "cb", cid_n2, m, n, k, n2_tm, n2_tn, n2_tk)
+            cb_n2 = record_bf16_n2(base_rec_cmd, args.tileiras, arch, work / "cb", cid_n2, m, n, k, n2_tm, n2_tn, n2_tk)
             mod_n2 = drv.load(cb_n2)
             fn_n2 = drv.function(mod_n2, cid_n2)
 

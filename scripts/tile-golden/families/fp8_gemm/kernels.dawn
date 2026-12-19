@@ -73,6 +73,14 @@ fn fp8_blk_default_plan(_arch: Arch) -> Fp8BlockGemmPlan =
 fn fp8_mxfp8_default_plan(_arch: Arch) -> Fp8BlockGemmPlan =
   Fp8BlockGemmPlan { tm = 128, tn = 128, tk = 128, hints = [] }
 
+fn fp8_keep_mutant_imports(ta: Tile[F8E4M3FN], x: Tile[F32]) -> Tile[F32] !Dev = {
+  let _t = ta.transpose()
+  let _b = idx_div(block_id(1), idx_const(2))
+  let _c = f_const(F32, f32(1.0))
+  let _d = fma(x, _c, x)
+  mul(_d, _c)
+}
+
 fn fp8_blk_domain(arch: Arch, selected: Fp8BlockGemmPlan, s: Fp8BlockGemmShape, at: Loc) -> Unit = {
   recording_policy(arch, selected.tm, selected.hints, at = at)
   if s.m <= 0 || s.n <= 0 || s.k <= 0 {

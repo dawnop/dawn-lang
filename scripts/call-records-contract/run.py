@@ -33,6 +33,7 @@ records (the programs the 256 goldens pin), and for a kernel that records more
 than one program it sees the one `trace` returns.
 """
 import argparse
+import json
 import os
 
 # JVM C emitter and independent native oracle; keep this consumer independent of the default chain.
@@ -140,11 +141,34 @@ def build_native(work):
     return str(exe)
 
 
-def kernels_main(tree, names):
-    k = (tree.golden / "kernels.dawn").read_text(encoding="utf-8")
+def kernels_main(tree, names, ksrc_rel="scripts/tile-golden/kernels.dawn"):
+    k = (tree.root / ksrc_rel).read_text(encoding="utf-8")
     k = sub_once(k, "pub fn main() -> Unit !io = match args() {", "fn main_orig() -> Unit !io = match args() {", "kernels main")
     lit = "[" + ", ".join('"%s"' % n for n in names) + "]"
     return k + MAIN_NEW.replace("%NAMES%", lit)
+
+
+def kernels_programs(tree, names):
+    """Group golden kernel names by their L0-b kernel_source in families.json
+    (falling back to scripts/tile-golden/kernels.dawn)."""
+    default_src = "scripts/tile-golden/kernels.dawn"
+    stem_to_src = {}
+    manifest_path = tree.root / "scripts" / "tile-gpu-diff" / "families.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for fam, entry in manifest.get("families", {}).items():
+            ksrc = entry.get("kernel_source", default_src)
+            if ksrc != default_src:
+                for stem in entry.get("tilebc_stems", []):
+                    stem_to_src[stem] = (fam, ksrc)
+    groups = {}
+    for n in names:
+        fam, ksrc = stem_to_src.get(n, ("kernels", default_src))
+        groups.setdefault((fam, ksrc), []).append(n)
+    out = []
+    for (fam, ksrc), group_names in sorted(groups.items(), key=lambda kv: (kv[0][0] != "kernels", kv[0][0])):
+        out.append((fam, kernels_main(tree, group_names, ksrc)))
+    return out
 
 
 def match_close(src, open_at):
@@ -435,9 +459,9 @@ def main():
     if args.samples:
         programs = [(p.stem, sample_main(p)) for p in tree.samples]
     else:
-        programs = [("kernels", kernels_main(tree, names))]
+        programs = kernels_programs(tree, names)
         if args.kernel_edit:
-            programs = [(programs[0][0], sub_once(programs[0][1], args.kernel_edit[0], args.kernel_edit[1], "--kernel-edit"))]
+            programs = [(programs[0][0], sub_once(programs[0][1], args.kernel_edit[0], args.kernel_edit[1], "--kernel-edit"))] + programs[1:]
     dev = Path(args.dev).read_text(encoding="utf-8") if args.dev else None
     got_out, native_problems = "", []
     for label, main_src in programs:

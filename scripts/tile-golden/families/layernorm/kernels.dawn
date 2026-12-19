@@ -2,7 +2,6 @@
 # Lives under scripts/tile-golden/families/layernorm/ per L0-b so adding or
 # modifying LayerNorm kernels never invalidates shared_base_hash or other families.
 use std/list
-use std/str
 use std/fmt
 use std/io.{with_fs_real, write_bytes}
 use std/gpu.{Axis, Free}
@@ -104,6 +103,16 @@ impl LayerNormElem[F16] {
 impl LayerNormElem[F32] {
   fn ln_dtype() -> Dtype[F32] = F32
   fn ln_plan(_dt: Dtype[F32], _arch: Arch, dim: Int) -> LayerNormPlan = ln_default_plan(dim)
+}
+
+fn ln_keep_mutant_imports(t: Tile[F32], p: Param[F32], k: Idx) -> Tile[F32] !Dev = {
+  let _a = sqrt(t)
+  let _b = rsqrt(t)
+  let _c = scalar(p)
+  let _d = coord(k, [1, 1], 0, 1)
+  let _e = select(lt_i(_d, i_const(1)), t, full([1, 1], f32(0.0)))
+  let _f = gt(t, f_const(F32, f32(0.0)))
+  select(_f, _e, t)
 }
 
 fn ln_domain(arch: Arch, selected: LayerNormPlan, shape: LayerNormShape, at: Loc) -> Unit = {
