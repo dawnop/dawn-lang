@@ -19,7 +19,8 @@ import subprocess
 import sys
 import time
 
-from cold import DAWN, HERE, ROOT, edit, owned
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cold import DAWN, HERE, ROOT, edit, owned, verify_native_dawnc_path
 from lsp_stats import FIELDS
 
 NATIVE_FLAGS = ("-std=c11", "-O2", "-fwrapv", "-fexceptions", "-fno-strict-aliasing", "-ffp-contract=off", "-pthread")
@@ -31,7 +32,21 @@ def hashes(directory):
             for path in sorted(directory.rglob("*")) if path.is_file()}
 
 
-def stage_source(source, output, text, backend="jvm"):
+def _strip_java_deps(manifest_path):
+    lines = []
+    skip = False
+    for raw in manifest_path.read_text().splitlines(keepends=True):
+        stripped = raw.split("#", 1)[0].strip()
+        if stripped.startswith("["):
+            skip = stripped == "[java-deps]"
+            if skip:
+                continue
+        if not skip:
+            lines.append(raw)
+    manifest_path.write_text("".join(lines))
+
+
+def stage_source(source, output, text, backend="jvm", strip_java_deps=False):
     output.mkdir(parents=True, exist_ok=False)
     fingerprints = {}
     for directory in ("selfhost", "compiler-plan"):
@@ -44,6 +59,8 @@ def stage_source(source, output, text, backend="jvm"):
         for directory in ("packages", "std", "runtime/c"):
             shutil.copytree(source / directory, output / directory,
                             ignore=shutil.ignore_patterns("build", ".dawn"))
+        if strip_java_deps:
+            _strip_java_deps(output / "selfhost/dawn.toml")
     else:
         (output / "packages").symlink_to(source / "packages", target_is_directory=True)
     (output / "selfhost/src/lsp/server.dawn").write_text(text)
@@ -196,25 +213,114 @@ def selftest():
     print("OK: native recipe preserves canonical C flags and fresh runtime/output paths")
 
 
+def build_native_with_dawnc(output, cc_name, dawnc):
+    cc_path = shutil.which(cc_name)
+    if cc_path is None:
+        raise RuntimeError("native C compiler executable was not found")
+    cc = Path(cc_path).resolve(strict=True)
+    dawnc_path = Path(dawnc).resolve(strict=True)
+    staged_inputs = {directory + "/" + path: value for directory in
+                     ("selfhost", "compiler-plan", "packages", "std", "runtime/c")
+                     for path, value in hashes(output / directory).items()}
+    env = os.environ.copy()
+    env.pop("DAWN_SEED_CHAIN", None)
+    env.pop("DAWN_SEED", None)
+    commands = []
+
+    def run_step(label, command):
+        started = time.monotonic()
+        timed_out = False
+        with (output / (label + ".log")).open("w") as log:
+            process = subprocess.Popen([str(x) for x in command], cwd=output, env=env,
+                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                process.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        commands.append({"label": label, "argv": [str(x) for x in command],
+                         "status": process.returncode, "timed_out": timed_out,
+                         "seconds": time.monotonic() - started})
+        (output / "native-commands.json").write_text(json.dumps(commands, indent=2) + "\n")
+        if process.returncode or timed_out:
+            raise RuntimeError(f"native {label} failed; see {output / (label + '.log')}")
+
+    run_step("bootstrap-version", [dawnc_path, "--version"])
+    run_step("cc-version", [cc, "--version"])
+    tools = [dawnc_path, cc]
+    for name in ("cc1", "as", "ld"):
+        value = subprocess.check_output([str(cc), "-print-prog-name=" + name], text=True,
+                                        timeout=10).strip()
+        path = Path(shutil.which(value) or value)
+        if path.is_file():
+            tools.append(path.resolve())
+    tool_hashes = {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in tools}
+    run_step("emitc", [dawnc_path, "emitc", "--std", str(output / "std"),
+                       "selfhost/src/nmain.dawn", "-o", str(output / "nmain.c")])
+    run_step("cc", native_command(str(cc), output))
+    executable = output / "dawnc"
+    with executable.open("rb") as stream:
+        if stream.read(4) != b"\x7fELF":
+            raise RuntimeError("native compiler output is not an ELF executable")
+    run_step("native-version", [executable, "--version"])
+    current_inputs = {directory + "/" + path: value for directory in
+                      ("selfhost", "compiler-plan", "packages", "std", "runtime/c")
+                      for path, value in hashes(output / directory).items()}
+    if current_inputs != staged_inputs:
+        raise RuntimeError("native staged inputs changed during compilation")
+    if tool_hashes != {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in tools}:
+        raise RuntimeError("native build tools changed during compilation")
+    return {"native_inputs": staged_inputs, "std_sources": hashes(output / "std"),
+            "native_outputs": {name: hashlib.sha256((output / name).read_bytes()).hexdigest()
+                               for name in ("nmain.c", "dawnc")},
+            "native_tools": tool_hashes,
+            "native_commands": commands,
+            "tool_scope": "native dawnc driver, C compiler and discoverable cc1/as/ld; system headers/libraries are host-provided",
+            "native_flags": NATIVE_FLAGS}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=ROOT)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--mode", choices=("Legacy", "Cold"), required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--mode", choices=("Legacy", "Cold"))
     parser.add_argument("--max-modules", type=int, default=128)
     parser.add_argument("--uninstrumented", action="store_true")
-    parser.add_argument("--backend", choices=("jvm", "native"), default="jvm")
+    parser.add_argument("--backend", choices=("jvm", "native"), default=None)
+    parser.add_argument("--dawnc", default=None,
+                        help="native ELF dawnc binary for zero-Java native build")
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"), help="native C compiler executable")
     args = parser.parse_args()
+    dawnc_arg = args.dawnc
+    if dawnc_arg is None and args.backend != "jvm":
+        dawnc_arg = os.environ.get("DAWNC_BIN", "") or None
+    if dawnc_arg is not None and args.backend == "jvm":
+        parser.error("cannot combine --dawnc with --backend jvm")
+    resolved_dawnc = None
+    if dawnc_arg is not None:
+        try:
+            resolved_dawnc = verify_native_dawnc_path(dawnc_arg)
+        except ValueError as exc:
+            print("lsp-configured: " + str(exc), file=sys.stderr)
+            raise SystemExit(2)
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+    if args.output is None or args.mode is None:
+        parser.error("--output and --mode are required")
+    backend = args.backend or ("native" if resolved_dawnc is not None else "jvm")
     source = args.source.resolve()
     original = (source / "selfhost/src/lsp/server.dawn").read_text()
     # Validate configuration and exact anchors before creating any output.
     text = configure(original, args.mode, args.max_modules, not args.uninstrumented)
     output = args.output.resolve()
-    fingerprints = stage_source(source, output, text, args.backend)
+    fingerprints = stage_source(source, output, text, backend, strip_java_deps=resolved_dawnc is not None)
     native = {}
-    if args.backend == "native":
-        native = build_native(output, args.cc)
+    if backend == "native":
+        if resolved_dawnc is not None:
+            native = build_native_with_dawnc(output, args.cc, resolved_dawnc)
+        else:
+            native = build_native(output, args.cc)
         artifact = output / "dawnc"
     else:
         artifact = output / "compiler.jar"
@@ -230,7 +336,7 @@ def main():
         "note": "standalone buffers are analysed cold and report no counts; timing includes optional stderr observation",
         "configured_server_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "compiler_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
-        "backend": args.backend,
+        "backend": backend,
         **native,
     }, indent=2) + "\n")
 

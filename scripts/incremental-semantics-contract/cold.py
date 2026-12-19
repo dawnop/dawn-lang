@@ -22,6 +22,7 @@ import runpy
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,8 +34,51 @@ OWNER = "cold transition agrees with the frozen loop on full semantic products"
 
 _WARM_LOCK = threading.Lock()
 _WARM_STATE = None
+_NATIVE_DAWNC = None
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS = set()
+
+
+def verify_native_dawnc_path(candidate):
+    """Validate candidate via scripts/native_driver_contract.py, or raise ValueError."""
+    if not candidate:
+        raise ValueError("native dawnc path is empty")
+    probe = subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts/native_driver_contract.py"), candidate],
+        capture_output=True, text=True, timeout=30,
+    )
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout).strip()
+        raise ValueError(detail or f"invalid native dawnc: {candidate}")
+    lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ValueError(f"unexpected native_driver_contract output: {probe.stdout!r}")
+    return lines[0]
+
+
+def configure_native_dawnc(candidate):
+    """Switch shared cold.run/make_slot_tree helpers to a verified native dawnc ELF."""
+    global _NATIVE_DAWNC, _WARM_STATE
+    resolved = verify_native_dawnc_path(candidate)
+    os.environ.pop("DAWN_SEED_CHAIN", None)
+    os.environ.pop("DAWN_SEED", None)
+    std_dir = ROOT / "std"
+    if not os.environ.get("DAWN_STD") and std_dir.is_dir():
+        os.environ["DAWN_STD"] = str(std_dir)
+    with _WARM_LOCK:
+        _NATIVE_DAWNC = resolved
+        _WARM_STATE = None
+    return resolved
+
+
+def resolve_optional_dawnc(cli_dawnc, env_fallback=True):
+    """Resolve optional --dawnc / DAWNC_BIN; return verified path or None."""
+    candidate = cli_dawnc
+    if candidate is None and env_fallback:
+        candidate = os.environ.get("DAWNC_BIN", "") or None
+    if candidate is None:
+        return None
+    return verify_native_dawnc_path(candidate)
 
 
 def _available_cpus():
@@ -90,6 +134,14 @@ def _ensure_warm():
     with _WARM_LOCK:
         if _WARM_STATE is not None:
             return _WARM_STATE
+        if _NATIVE_DAWNC is not None:
+            native_env = os.environ.copy()
+            native_env.pop("DAWN_SEED_CHAIN", None)
+            native_env.pop("DAWN_SEED", None)
+            if not native_env.get("DAWN_STD") and (ROOT / "std").is_dir():
+                native_env["DAWN_STD"] = str(ROOT / "std")
+            _WARM_STATE = ([_NATIVE_DAWNC], native_env, None)
+            return _WARM_STATE
         env = os.environ.copy()
         env["DAWN_SEED_CHAIN"] = "jar"
         if "DAWN_BIN" in os.environ:
@@ -131,6 +183,15 @@ def java_bin():
 
 def make_slot_tree(slot_root):
     if (slot_root / "selfhost").is_dir():
+        return slot_root
+    if _NATIVE_DAWNC is not None:
+        slot_root.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/native-source-tree.py"), str(slot_root)],
+            capture_output=True, text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"native-source-tree failed\n{res.stdout}{res.stderr}")
         return slot_root
     slot_root.mkdir(parents=True, exist_ok=True)
     for directory in ("selfhost", "compiler-plan"):

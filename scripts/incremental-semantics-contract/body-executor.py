@@ -5,16 +5,31 @@ Private compiling mutations bypass each role or discard its threaded state.
 Assertions must fail in the ordered scheduler fixture, not during compilation
 or through an unrelated exception. The frozen-loop gate owns cold equivalence.
 """
+import argparse
+import os
 import re
 import runpy
+import sys
 import tempfile
 import time
 from pathlib import Path
 
-from cold import HERE, ROOT, apply, owned, run, run_in_slots
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cold import HERE, ROOT, apply, configure_native_dawnc, owned, run, run_in_slots
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dawnc', default=None,
+                        help='native ELF dawnc binary for zero-Java execution')
+    args = parser.parse_args()
+    dawnc = args.dawnc if args.dawnc is not None else (os.environ.get('DAWNC_BIN', '') or None)
+    if dawnc is not None:
+        try:
+            configure_native_dawnc(dawnc)
+        except ValueError as exc:
+            print('body-executor: ' + str(exc), file=sys.stderr)
+            raise SystemExit(2)
     started = time.monotonic()
     original = (ROOT / 'selfhost/src/check/checker.dawn').read_text()
     owner = 'body executor threads current state through every scheduled role'

@@ -35,7 +35,8 @@ import sys
 import tempfile
 import time
 
-from cold import HERE, ROOT, apply, detect_heavy_jobs, owned, run, run_in_slots
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cold import HERE, ROOT, apply, configure_native_dawnc, detect_heavy_jobs, owned, run, run_in_slots
 from lsp_memo_coverage import PLAN, read_plan, record
 
 CACHE = ("lsp/server", "workspace commits its module memo with its Program and drops it on conflict")
@@ -89,7 +90,19 @@ def main():
     parser.add_argument('--check-shards', action='store_true',
                         help='validate mutation anchors and complete disjoint shard coverage without compiling')
     parser.add_argument('--self-test', action='store_true', help='check the shard flags without compiling')
+    parser.add_argument('--dawnc', default=None,
+                        help='native ELF dawnc binary for zero-Java execution')
     args = parser.parse_args()
+    dawnc_arg = args.dawnc
+    if dawnc_arg is None and not args.self_test and not args.check_shards:
+        dawnc_arg = os.environ.get('DAWNC_BIN', '') or None
+    native_dawnc = None
+    if dawnc_arg is not None:
+        try:
+            native_dawnc = configure_native_dawnc(dawnc_arg)
+        except ValueError as exc:
+            print('lsp-module-memo: ' + str(exc), file=sys.stderr)
+            raise SystemExit(2)
     if args.self_test:
         check_cli()
         return
@@ -144,13 +157,19 @@ def main():
         # worker pool, then run the multi-JVM `dawn test selfhost` legs with
         # the bounded heavy-job cap (reusing the same slot trees) so 4-vCPU
         # runners never run 8 concurrent JVMs into the 300s timeout.
-        check_tasks = [(idx, name, path, source) for idx, (name, _owner, path, source) in enumerate(subjects)]
+        check_tasks = [(idx, name, owner, path, source) for idx, (name, owner, path, source) in enumerate(subjects)]
 
         def run_check(slot_root, item):
-            idx, _name, path, source = item
-            target = slot_root / "selfhost"
+            idx, _name, _owner, path, source = item
             try:
                 (slot_root / path).write_text(source)
+                if native_dawnc is not None:
+                    for entry in ("selfhost/src/nmain.dawn", "selfhost/src/contract/source_snapshot.dawn"):
+                        status, output = run("check", slot_root / entry)
+                        if status:
+                            return idx, status, output
+                    return idx, 0, ""
+                target = slot_root / "selfhost"
                 status, output = run("check", target)
                 return idx, status, output
             finally:
@@ -166,18 +185,33 @@ def main():
                 raise RuntimeError(f"{name} did not compile\n{check_out}")
 
         def run_test(slot_root, item):
-            idx, _name, path, source = item
-            target = slot_root / "selfhost"
+            idx, name, owner, path, source = item
             try:
                 (slot_root / path).write_text(source)
+                if native_dawnc is not None:
+                    if name == "positive":
+                        mods = ("lsp/server", "driver/analyze", "contract/source_snapshot")
+                        parts = []
+                        rc = 0
+                        for mod in mods:
+                            st, out = run("test", slot_root / "selfhost/src" / (mod + ".dawn"), timeout=600)
+                            parts.append(out)
+                            if st:
+                                rc = st
+                        return idx, rc, "\n".join(parts)
+                    mod = owner[0]
+                    status, output = run("test", slot_root / "selfhost/src" / (mod + ".dawn"), timeout=600)
+                    return idx, status, output
+                target = slot_root / "selfhost"
                 status, output = run("test", target, tiered_c1=False)
                 return idx, status, output
             finally:
                 (slot_root / path).write_text(originals[path])
 
         test_by_idx = {}
+        test_jobs = None if native_dawnc is not None else detect_heavy_jobs(len(subjects))
         for idx, status, output in run_in_slots(
-                base, check_tasks, run_test, jobs=detect_heavy_jobs(len(subjects))):
+                base, check_tasks, run_test, jobs=test_jobs):
             test_by_idx[idx] = (status, output)
 
         for idx, (name, owner, _path, _source) in enumerate(subjects):
