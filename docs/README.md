@@ -270,6 +270,7 @@ comptime 字节常量设计：[comptime-bytes-design.md](comptime-bytes-design.m
 | [dtype-unify-design.md](dtype-unify-design.md) | **current** | GPU 元素格式与 std 值类型统一：规则（类型位置写值类型、值位置写格式名）、依赖方向、`pub(pkg)` 铸造、`HasDtype`、只存储格式；U1/U2 已随 tileir 0.11 落地，本篇复核 10-06 调研的盘点数字与六条语言事实（v0.85.0 种子重测），U3（类型化传输，i64 精确）已按 gpu-typed-transfer-design 落地；U4（常量带宿主值类型）先量再做：`f_const(BF16, 0.1)` 记录原始 f64、字节码写出处舍入所以字节不变、199 个 golden 文本零变化，随 tileir 0.13.0 落地。 |
 | [gpu-typed-transfer-design.md](gpu-typed-transfer-design.md) | **current** | GPU 宿主传输类型化（U3a）：`copy_from_host(DeviceBuffer[T], List[T])`/`copy_to_host -> List[T]` 取代 `List[Float]` 通道（设计时叫 `upload`/`download`，缓冲类型叫 `Tensor[T]`，最终命名见文档状态行与顶部改名说明）。编码放 `DeviceBits`（位型契约，与 `HasDtype` 并列于 `std/dtype`，不扩 `HasDtype`、不让 `Dtype` 带闭包）；`ScalarDtype` 不并入但共用位型来源；线格式 `Bytes`、小端、f64/i64 一视同仁；假设备存字节、参考通道不动；调用点计数、`dtype_diff` 越过 2^53 的判词、刀序与负控、5 个待裁问题。§10 追加 f32 缓冲（2026-10-20）：就近偶数、NaN 载荷不承诺、层 2 由 `vadd_f32` 给出。 |
 | [gpu-runtime-prims-design.md](gpu-runtime-prims-design.md) | **current** | GPU 运行时四项薄原语：`device_info`（设备拓扑查询）、`kernel_attrs`（不执行即查驱动资源属性并立即卸载模块）、`cuEvent` / `time_gpu_ms`（带 `bracket` 句柄安全保障的 GPU 硬件事件计时）与 `copy_bytes_from_host` / `copy_bytes_to_host`（零装箱裸字节带偏移 DMA 传输与双重越界 fail-closed 校验），零改动 `effect Gpu`。 |
+| [gpu-incremental-ledger-design.md](gpu-incremental-ledger-design.md) | **current** | GPU L0 两层内容寻址增量账本：`shared_base_hash` + `family_hash[k]`，将单家族三卡录账从全量重跑收窄至改动家族增量验证，并由 9 项 fail-closed 负控与 0 孤儿覆盖审计守护。 |
 | [gpu-g14-1-gemm-design.md](gpu-g14-1-gemm-design.md) | **current** | GPU G14-1：matmul 与 flash 的计划表由字符串/布尔分派改为 `Arch` 与 `MmElem`/`FaElem` 类型化（纯重构，黄金逐字节不变）；bf16 输入 f32 累加的 `GemmElem` 工厂（累加类型是关联类型 `D.Acc`）与三种融合 epilogue；类型负控、数值变异体、三卡验证；工厂迁出测试语料的评估。 |
 | [gpu-g14-2-mm-tail-design.md](gpu-g14-2-mm-tail-design.md) | **current** | GPU G14-2 第二刀：matmul 与 GEMM 工厂放宽 M/N/K 整除守卫（读侧 PadZero、写侧靠 view 越界屏蔽、K 循环宿主端上整除）；既有字节不变判据、尾块 golden、设备家族与三条负控。 |
 | [gpu-g14-2-epilogue-tail-design.md](gpu-g14-2-epilogue-tail-design.md) | **current** | GPU G14-2 第三刀：融合 epilogue（恒等、缩放、偏置加 relu 转 bf16）在 M/N/K 都不整除时的正确性；不改库；偏置读越界值进不了有效输出的论证与等价实验；缩放尾块 golden 与设备 kernel、三条 epilogue 尾块负控。 |
@@ -423,4 +424,3 @@ GitHub URL——那套实现不在 main。
 - [GPU N8：FlashDecoding / Split-KV GQA Decode Attention 核与三卡契约](gpu-n8-split-kv-decode-design.md)
 - [GPU N9：融合在线交叉熵损失（Fused Online Cross-Entropy Loss）核与三卡契约](gpu-n9-cross-entropy-design.md)
 - [`packages/safetensors` 纯 Dawn 流式读写包设计](safetensors-design.md)
-- [GPU L0：两层内容寻址增量账本设计](gpu-incremental-ledger-design.md)
