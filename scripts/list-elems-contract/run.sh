@@ -133,6 +133,7 @@ selfhost_dir="$root/selfhost"
 packages_dir="$root/packages"
 plan_dir="$root/compiler-plan"
 runtime_c_dir="$root/runtime/c"
+cc_mutant_units="$root/scripts/cc-mutant-units.py"
 observed="$work/observed.txt"
 
 python3 -B - \
@@ -140,7 +141,7 @@ python3 -B - \
   "$dawn" "$dawn_java" "$dawn_jar" "$custom_dawn" \
   "$matrix_script" "$matrix_record" "$mutate_script" \
   "$std_dir" "$selfhost_dir" "$packages_dir" "$plan_dir" \
-  "$dawnc" "$runtime_c_dir" <<'PY'
+  "$dawnc" "$runtime_c_dir" "$cc_mutant_units" <<'PY'
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
@@ -170,7 +171,8 @@ import sys
     plan_dir,
     dawnc_bin,
     runtime_c_dir,
-) = sys.argv[1:19]
+    cc_mutant_units,
+) = sys.argv[1:20]
 
 custom_dawn = custom_dawn_str == "1"
 native_mode = bool(dawnc_bin)
@@ -221,6 +223,7 @@ PROBE_JVM_FLAGS = [
 ]
 VERSION_RE = re.compile(r"^dawnc [^\s]" if native_mode else r"^dawn [^\s]", re.MULTILINE)
 RT_OBJ = str(Path(work) / "dawn_rt_o0.o")
+CACHE_DIR = Path(work) / "mutant-o0-cache"
 
 
 def strip_java_deps(manifest: Path) -> None:
@@ -236,14 +239,14 @@ def strip_java_deps(manifest: Path) -> None:
 
 
 def precompile_rt() -> None:
-    cc = os.environ.get("CC") or "cc"
-    flags = [
-        "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
-        "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
-        "-I", runtime_c_dir,
-    ]
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     res = subprocess.run(
-        [cc, *flags, "-c", os.path.join(runtime_c_dir, "dawn_rt.c"), "-o", RT_OBJ],
+        [
+            sys.executable, "-B", cc_mutant_units,
+            "--opt", "O0",
+            "--runtime", runtime_c_dir,
+            "--compile-rt-obj", RT_OBJ,
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -353,7 +356,7 @@ def assess_tasks(compiler: str) -> list[tuple]:
     return tasks
 
 
-def build_mutant(mutation: str) -> str:
+def build_mutant(mutation: str, cc_jobs: int = 1) -> str:
     mdir = Path(work) / mutation
     mdir.mkdir(parents=True, exist_ok=True)
     shutil.copytree(selfhost_dir, mdir / "selfhost")
@@ -386,45 +389,26 @@ def build_mutant(mutation: str) -> str:
             if tail:
                 sys.stderr.write(tail + "\n")
             fail(f"{mutation} mutant did not emit C")
-        cc = os.environ.get("CC") or "cc"
-        srcs = sorted(units_dir.glob("tu*.c"))
-        if not srcs:
-            srcs = [units_dir / "main.c"]
-        flags = [
-            "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
-            "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
-            "-I", str(units_dir), "-I", runtime_c_dir,
-        ]
         driver = str(mdir / "dawn")
-        objdir = mdir / "objs"
-        objdir.mkdir()
-        objs: list[str] = []
-        for idx, src in enumerate(srcs):
-            obj = str(objdir / f"{idx:03d}.o")
-            res = subprocess.run(
-                [cc, *flags, "-c", str(src), "-o", obj],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-            )
-            if res.returncode != 0:
-                sys.stderr.write(res.stdout)
-                fail(f"{mutation} mutant C compile failed")
-            objs.append(obj)
-        objs.append(RT_OBJ)
-        link = subprocess.run(
-            [cc, *flags, "-o", driver, *objs, "-lm"],
+        bld = subprocess.run(
+            [
+                sys.executable, "-B", cc_mutant_units,
+                "--opt", "O0",
+                "--cache-dir", str(CACHE_DIR),
+                "--rt-obj", RT_OBJ,
+                "--jobs", str(cc_jobs),
+                "--runtime", runtime_c_dir,
+                "-o", driver, str(units_dir),
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
         )
-        if link.returncode != 0:
-            sys.stderr.write(link.stdout)
-            fail(f"{mutation} mutant C link failed")
+        if bld.returncode != 0:
+            sys.stderr.write(bld.stdout)
+            fail(f"{mutation} mutant C build failed")
         shutil.rmtree(units_dir, ignore_errors=True)
-        shutil.rmtree(objdir, ignore_errors=True)
     else:
         jar_out = str(mdir / "compiler.jar")
         if not custom_dawn and dawn_jar:
@@ -510,11 +494,13 @@ def main() -> None:
         pending_builds = list(selected)
         pending_probes: list[tuple[str, object, tuple]] = []
 
+        cc_jobs_per_build = jobs if len(selected) == 1 else 1
+
         def submit_next() -> None:
             while len(in_flight) < jobs:
                 if pending_builds:
                     m = pending_builds.pop(0)
-                    in_flight[pool.submit(build_mutant, m)] = ("build", m)
+                    in_flight[pool.submit(build_mutant, m, cc_jobs_per_build)] = ("build", m)
                 elif pending_probes:
                     m, fn, args = pending_probes.pop(0)
                     in_flight[pool.submit(fn, *args)] = ("probe", m)

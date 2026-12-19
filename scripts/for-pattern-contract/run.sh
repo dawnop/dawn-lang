@@ -16,6 +16,7 @@ export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/scripts/for-pattern-contract"
+cc_bin="${CC:-cc}"
 # shellcheck source=scripts/native_driver_contract.sh
 source "$root/scripts/native_driver_contract.sh"
 
@@ -73,6 +74,15 @@ matrix="$here/matrix.tsv"
 work=$(mktemp -d "${TMPDIR:-/tmp}/for-pattern-contract.XXXXXX")
 cleanup() {
   local status=$?
+  local p
+  if [ -d "$work/active-pids" ]; then
+    for p in "$work/active-pids"/*; do
+      [ -f "$p" ] || continue
+      p=$(basename "$p")
+      pkill -KILL -P "$p" 2>/dev/null || true
+      kill -KILL "$p" 2>/dev/null || true
+    done
+  fi
   if [ "$status" -ne 0 ]; then
     echo "for-pattern failure artifacts: $work" >&2
   else
@@ -243,8 +253,22 @@ if [ -z "$dawnc" ] && [ -z "${DAWN_BIN:-}" ]; then
   fi
 fi
 
+detect_jobs() {
+  local raw="${DAWN_FOR_PATTERN_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*|0) fail "DAWN_FOR_PATTERN_JOBS must be a positive integer: $raw" ;;
+    esac
+    printf '%s\n' "$raw"
+    return
+  fi
+  python3 -c 'import os
+c = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+print(max(1, min(c, 4)))'
+}
+
 build_native_compiler() {
-  local source=$1 output=$2 label=$3
+  local source=$1 output=$2 label=$3 cc_jobs=${4:-1}
   local c_dir="$output.units"
   rm -rf "$c_dir"
   python3 - "$source/dawn.toml" <<'PY'
@@ -266,66 +290,23 @@ PY
     cat "$work/$label-build.out" >&2
     fail "$label compiler did not emit C"
   fi
-  if ! python3 - "$c_dir" "$root/runtime/c" "$output" >> "$work/$label-build.out" 2>&1 <<'PY'
-from concurrent.futures import ThreadPoolExecutor
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-
-units_dir = Path(sys.argv[1])
-rt_dir = Path(sys.argv[2])
-out_bin = sys.argv[3]
-cc = os.environ.get("CC") or "cc"
-raw_jobs = os.environ.get("CC_JOBS")
-if raw_jobs:
-    jobs = max(1, int(raw_jobs))
-else:
-    avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    jobs = max(1, min(avail, 4))
-
-srcs = sorted(units_dir.glob("tu*.c"))
-if not srcs:
-    srcs = [units_dir / "main.c"]
-srcs.append(rt_dir / "dawn_rt.c")
-
-flags = [
-    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
-    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
-    "-I", str(units_dir), "-I", str(rt_dir),
-]
-
-with tempfile.TemporaryDirectory(prefix="dawn-for-pattern-cc-") as objdir:
-    items = [(p.stat().st_size, idx, str(p), os.path.join(objdir, f"{idx:03d}.o"))
-             for idx, p in enumerate(srcs)]
-
-    def compile_one(item):
-        _, _, src, obj = item
-        return subprocess.run([cc] + flags + ["-c", src, "-o", obj]).returncode
-
-    with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as pool:
-        rcs = list(pool.map(compile_one, sorted(items, reverse=True)))
-    for rc in rcs:
-        if rc != 0:
-            sys.exit(rc)
-
-    objs = [obj for _, _, _, obj in sorted(items, key=lambda item: item[1])]
-    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
-    sys.exit(link.returncode)
-PY
-  then
+  if ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+      --opt O2 --cache-dir "$mutant_cc_cache" \
+      --rt-obj "$mutant_rt_obj" --jobs "$cc_jobs" \
+      --runtime "$root/runtime/c" -o "$output" "$c_dir" \
+      >> "$work/$label-build.out" 2>&1; then
     cat "$work/$label-build.out" >&2
     fail "$label compiler did not compile"
   fi
+  rm -rf "$c_dir"
   "$output" --version > /dev/null ||
     fail "$label compiler did not initialize"
 }
 
 build_compiler() {
-  local source=$1 output=$2 label=$3
+  local source=$1 output=$2 label=$3 cc_jobs=${4:-1}
   if [ -n "$dawnc" ]; then
-    build_native_compiler "$source" "$output" "$label"
+    build_native_compiler "$source" "$output" "$label" "$cc_jobs"
     return
   fi
   if [ "$use_direct_jar" = 1 ]; then
@@ -604,8 +585,19 @@ echo "PASS  observed compiler satisfies the complete for-pattern assertion set"
 fi
 if [ "$syntax_phase" = fixtures ]; then exit 0; fi
 
+if [ -n "$dawnc" ]; then
+  mutant_cc_cache="${DAWN_MUTANT_CC_CACHE:-$work/mutant-o2-cache}"
+  mutant_rt_obj="${DAWN_MUTANT_RT_OBJ:-$work/dawn_rt_o2.o}"
+  mkdir -p "$mutant_cc_cache"
+  if [ ! -f "$mutant_rt_obj" ]; then
+    CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+      --opt O2 --runtime "$root/runtime/c" \
+      --compile-rt-obj "$mutant_rt_obj"
+  fi
+fi
+
 expect_mutant_red() {
-  local name=$1 relative=$2 owner=$3
+  local name=$1 relative=$2 owner=$3 cc_jobs=${4:-1}
   local mutant="$work/$name"
   mkdir -p "$mutant"
   cp -R "$root/selfhost" "$mutant/selfhost"
@@ -621,7 +613,7 @@ expect_mutant_red() {
   if [ -n "$dawnc" ]; then
     artifact="$mutant/compiler"
   fi
-  build_compiler "$mutant/selfhost" "$artifact" "$name"
+  build_compiler "$mutant/selfhost" "$artifact" "$name" "$cc_jobs"
   probe_compiler "$artifact" "$mutant/probe"
   [ "$(cat "$mutant/probe/probe.complete" 2> /dev/null || true)" = complete ] ||
     fail "$name probe did not run the complete assertion set"
@@ -631,14 +623,17 @@ expect_mutant_red() {
     fail "$name mutant missed its unique owner"
   fi
   echo "PASS  $name changes production source and turns only '$owner' red"
+  rm -rf "$mutant/selfhost" "$mutant/compiler-plan" "$mutant/compiler" "$mutant/compiler.jar"
 }
 
 if [ "$syntax_phase" = case ]; then
+  case_jobs=1
+  if [ -n "$dawnc" ]; then case_jobs="$(detect_jobs)"; fi
   found=0
   while IFS=$'\t' read -r record name relative owner; do
     if [ "$record" = mutant ] && [ "$name" = "$syntax_case_name" ]; then
       syntax_phase_begin for-pattern-contract
-      expect_mutant_red "$name" "$relative" "$owner"
+      expect_mutant_red "$name" "$relative" "$owner" "$case_jobs"
       syntax_phase_end for-pattern-contract
       found=1
     fi
@@ -648,16 +643,101 @@ if [ "$syntax_phase" = case ]; then
 fi
 
 shard_begin for-pattern-contract
+sel_names=()
+sel_rels=()
+sel_owners=()
 mutant_position=0
 while IFS=$'\t' read -r record name relative owner; do
   if [ "$record" = mutant ]; then
     if ! shard_skips "$mutant_position"; then
-      shard_record "$name"
-      expect_mutant_red "$name" "$relative" "$owner"
+      sel_names+=("$name")
+      sel_rels+=("$relative")
+      sel_owners+=("$owner")
     fi
     mutant_position=$((mutant_position + 1))
   fi
 done < "$matrix"
+
+if [ -n "$dawnc" ] && [ "${#sel_names[@]}" -gt 1 ]; then
+  jobs="$(detect_jobs)"
+  if [ "$jobs" -gt 1 ]; then
+    out_dir="$work/workers"
+    mkdir -p "$out_dir" "$work/active-pids"
+    pids=()
+    pid_idx=()
+    next=0
+    running=0
+    total="${#sel_names[@]}"
+    while [ "$next" -lt "$total" ] || [ "$running" -gt 0 ]; do
+      while [ "$running" -lt "$jobs" ] && [ "$next" -lt "$total" ]; do
+        idx=$next
+        next=$((next + 1))
+        (
+          expect_mutant_red "${sel_names[$idx]}" "${sel_rels[$idx]}" "${sel_owners[$idx]}" 1
+        ) > "$out_dir/$idx.out" 2> "$out_dir/$idx.err" &
+        p=$!
+        : > "$work/active-pids/$p"
+        pids+=("$p")
+        pid_idx+=("$idx")
+        running=$((running + 1))
+      done
+      done_pid=""
+      rc=0
+      wait -n -p done_pid "${pids[@]}" || rc=$?
+      rm -f "$work/active-pids/$done_pid"
+      new_pids=()
+      new_idx=()
+      finished_i=-1
+      for ((k = 0; k < ${#pids[@]}; k++)); do
+        if [ "${pids[$k]}" = "$done_pid" ]; then
+          finished_i=${pid_idx[$k]}
+        else
+          new_pids+=("${pids[$k]}")
+          new_idx+=("${pid_idx[$k]}")
+        fi
+      done
+      if [ "${#new_pids[@]}" -gt 0 ]; then
+        pids=("${new_pids[@]}")
+        pid_idx=("${new_idx[@]}")
+      else
+        pids=()
+        pid_idx=()
+      fi
+      running=${#pids[@]}
+      if [ "$rc" -ne 0 ]; then
+        if [ "${#pids[@]}" -gt 0 ]; then
+          for p in "${pids[@]}"; do
+            pkill -KILL -P "$p" 2>/dev/null || true
+            kill -KILL "$p" 2>/dev/null || true
+            rm -f "$work/active-pids/$p"
+          done
+          wait "${pids[@]}" 2>/dev/null || true
+        fi
+        if [ "$finished_i" -ge 0 ]; then
+          [ -s "$out_dir/$finished_i.out" ] && cat "$out_dir/$finished_i.out" >&2
+          [ -s "$out_dir/$finished_i.err" ] && cat "$out_dir/$finished_i.err" >&2
+        fi
+        exit "$rc"
+      fi
+    done
+    for ((idx = 0; idx < total; idx++)); do
+      shard_record "${sel_names[$idx]}"
+      [ -s "$out_dir/$idx.out" ] && cat "$out_dir/$idx.out"
+    done
+  else
+    for ((idx = 0; idx < ${#sel_names[@]}; idx++)); do
+      shard_record "${sel_names[$idx]}"
+      expect_mutant_red "${sel_names[$idx]}" "${sel_rels[$idx]}" "${sel_owners[$idx]}" 1
+    done
+  fi
+else
+  single_jobs=1
+  if [ -n "$dawnc" ]; then single_jobs="$(detect_jobs)"; fi
+  for ((idx = 0; idx < ${#sel_names[@]}; idx++)); do
+    shard_record "${sel_names[$idx]}"
+    expect_mutant_red "${sel_names[$idx]}" "${sel_rels[$idx]}" "${sel_owners[$idx]}" "$single_jobs"
+  done
+fi
 shard_report "$mutant_position"
 
 echo "for-pattern-contract: OK"

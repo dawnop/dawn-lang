@@ -270,11 +270,29 @@ fi
 if [ "$syntax_phase" = fixtures ]; then exit 0; fi
 
 if [ -n "$dawnc" ]; then
-  rt_dir="$root/runtime/c"
-  "$cc_bin" -std=c11 -Wno-parentheses-equality -O0 -fwrapv -fexceptions \
-    -fno-strict-aliasing -ffp-contract=off -pthread -I "$rt_dir" \
-    -c -o "$work/dawn_rt_o0.o" "$rt_dir/dawn_rt.c"
+  mutant_cc_cache="${DAWN_MUTANT_CC_CACHE:-$work/mutant-o0-cache}"
+  mutant_rt_obj="${DAWN_MUTANT_RT_OBJ:-$work/dawn_rt_o0.o}"
+  mkdir -p "$mutant_cc_cache"
+  if [ ! -f "$mutant_rt_obj" ]; then
+    CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+      --opt O0 --runtime "$root/runtime/c" \
+      --compile-rt-obj "$mutant_rt_obj"
+  fi
 fi
+
+detect_jobs() {
+  local raw="${DAWN_SYNTAX_SMALL_JOBS:-}"
+  if [ -n "$raw" ]; then
+    case "$raw" in
+      ''|*[!0-9]*|0) fail "DAWN_SYNTAX_SMALL_JOBS must be a positive integer: $raw" ;;
+    esac
+    printf '%s\n' "$raw"
+    return
+  fi
+  python3 -c 'import os
+c = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+print(max(1, min(c, 4)))'
+}
 
 new_syntax_mutant() {
   mdir="$work/$1"
@@ -301,6 +319,7 @@ PY
 }
 
 build_syntax_mutant() {
+  local cc_jobs="${2:-1}"
   if [ -n "$dawnc" ]; then
     local c_dir="$mdir/units"
     local mself="$mdir/selfhost"
@@ -310,53 +329,11 @@ build_syntax_mutant() {
       cat "$mdir/build.out" >&2
       fail "$1 mutant did not emit C"
     fi
-    if ! python3 - "$c_dir" "$root/runtime/c" "$work/dawn_rt_o0.o" "$mdir/dawnc" \
-        >> "$mdir/build.out" 2>&1 <<'PY'
-from concurrent.futures import ThreadPoolExecutor
-import os
-from pathlib import Path
-import subprocess
-import sys
-import tempfile
-
-units_dir = Path(sys.argv[1])
-rt_dir = Path(sys.argv[2])
-rt_obj = sys.argv[3]
-out_bin = sys.argv[4]
-cc = os.environ.get("CC") or "cc"
-avail = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-jobs = max(1, min(avail, 4))
-
-srcs = sorted(units_dir.glob("tu*.c"))
-if not srcs:
-    srcs = [units_dir / "main.c"]
-
-flags = [
-    "-std=c11", "-Wno-parentheses-equality", "-O0", "-fwrapv", "-fexceptions",
-    "-fno-strict-aliasing", "-ffp-contract=off", "-pthread",
-    "-I", str(units_dir), "-I", str(rt_dir),
-]
-
-with tempfile.TemporaryDirectory(prefix="dawn-syntax-small-cc-") as objdir:
-    items = [(p.stat().st_size, idx, str(p), os.path.join(objdir, f"{idx:03d}.o"))
-             for idx, p in enumerate(srcs)]
-
-    def compile_one(item):
-        _, _, src, obj = item
-        return subprocess.run([cc] + flags + ["-c", src, "-o", obj]).returncode
-
-    with ThreadPoolExecutor(max_workers=min(jobs, len(items))) as pool:
-        rcs = list(pool.map(compile_one, sorted(items, reverse=True)))
-    for rc in rcs:
-        if rc != 0:
-            sys.exit(rc)
-
-    objs = [obj for _, _, _, obj in sorted(items, key=lambda item: item[1])]
-    objs.append(rt_obj)
-    link = subprocess.run([cc] + flags + ["-o", out_bin] + objs + ["-lm"])
-    sys.exit(link.returncode)
-PY
-    then
+    if ! CC="$cc_bin" python3 -B "$root/scripts/cc-mutant-units.py" \
+        --opt O0 --cache-dir "$mutant_cc_cache" \
+        --rt-obj "$mutant_rt_obj" --jobs "$cc_jobs" \
+        --runtime "$root/runtime/c" -o "$mdir/dawnc" "$c_dir" \
+        >> "$mdir/build.out" 2>&1; then
       cat "$mdir/build.out" >&2
       fail "$1 mutant did not compile"
     fi
@@ -387,6 +364,7 @@ expect_owning_test_red() {
 }
 
 run_syntax_mutant() {
+  local cc_jobs="${2:-1}"
   new_syntax_mutant "$1"
   # The anchors live in mutate.py, one registered mutation per mutant name, so
   # mutation-anchor-preflight.py proves each one matches exactly once before
@@ -394,21 +372,21 @@ run_syntax_mutant() {
   python3 "$root/scripts/syntax-small-contract/mutate.py" "$1" "$mdir"
   case "$1" in
     drop-opaque-anchor)
-      build_syntax_mutant "$1"
+      build_syntax_mutant "$1" "$cc_jobs"
       expect_owning_test_red "$1" \
         'FAIL  front/parser_test :: declaration recovery anchors at contextual opaque type'
       echo "PASS  drop-opaque-anchor compiles, then turns the owning recovery test red"
       ;;
 
     drop-rbracket-return-boundary)
-      build_syntax_mutant "$1"
+      build_syntax_mutant "$1" "$cc_jobs"
       expect_owning_test_red "$1" \
         'FAIL  front/parser_test :: bare return stops at every delimiter boundary'
       echo "PASS  drop-rbracket-return-boundary compiles, then turns its owning parser test red"
       ;;
 
     restore-parser-builtin-branch)
-      build_syntax_mutant "$1"
+      build_syntax_mutant "$1" "$cc_jobs"
       local mutant_bin="$mdir/compiler.jar"
       if [ -n "$dawnc" ]; then
         mutant_bin="$mdir/dawnc"
@@ -437,7 +415,7 @@ run_syntax_mutant() {
       ;;
 
     narrow-checker-builtin-hint)
-      build_syntax_mutant "$1"
+      build_syntax_mutant "$1" "$cc_jobs"
       local mutant_bin="$mdir/compiler.jar"
       if [ -n "$dawnc" ]; then mutant_bin="$mdir/dawnc"; fi
       capture_checker_jar "$mutant_bin" "$builtin_boundary_fixture" \
@@ -462,7 +440,7 @@ run_syntax_mutant() {
       ;;
 
     drop-builtin-alias-boundary)
-      build_syntax_mutant "$1"
+      build_syntax_mutant "$1" "$cc_jobs"
       local mutant_bin="$mdir/compiler.jar"
       if [ -n "$dawnc" ]; then mutant_bin="$mdir/dawnc"; fi
       capture_checker_jar "$mutant_bin" "$builtin_hint_fixture" \
@@ -488,14 +466,17 @@ run_syntax_mutant() {
 
     *) fail "no assertion for mutant $1" ;;
   esac
+  rm -rf "$mdir/selfhost" "$mdir/compiler-plan" "$mdir/dawnc" "$mdir/compiler.jar"
 }
 
 if [ -n "$only" ]; then
+  only_jobs=1
+  if [ -n "$dawnc" ]; then only_jobs="$(detect_jobs)"; fi
   found=0
   for name in "${mutants[@]}"; do
     if [ "$name" = "$only" ]; then
       syntax_phase_begin syntax-small-contract
-      run_syntax_mutant "$name"
+      run_syntax_mutant "$name" "$only_jobs"
       syntax_phase_end syntax-small-contract
       found=1
     fi
@@ -503,14 +484,60 @@ if [ -n "$only" ]; then
   [ "$found" -eq 1 ] || fail "no mutant named $only"
 else
   shard_begin syntax-small-contract
+  selected=()
   position=0
   for name in "${mutants[@]}"; do
     if ! shard_skips "$position"; then
-      shard_record "$name"
-      run_syntax_mutant "$name"
+      selected+=("$name")
     fi
     position=$((position + 1))
   done
+  if [ -n "$dawnc" ] && [ "${#selected[@]}" -gt 1 ]; then
+    jobs="$(detect_jobs)"
+    if [ "$jobs" -gt 1 ]; then
+      mkdir -p "$work/workers"
+      pool_pids=()
+      pool_running=0
+      for name in "${selected[@]}"; do
+        while [ "$pool_running" -ge "$jobs" ]; do
+          wait -n || true
+          pool_running=$((pool_running - 1))
+        done
+        (
+          rc=0
+          ( run_syntax_mutant "$name" 1 ) > "$work/workers/$name.out" 2> "$work/workers/$name.err" || rc=$?
+          printf '%s\n' "$rc" > "$work/workers/$name.rc"
+        ) &
+        pool_pids+=("$!")
+        pool_running=$((pool_running + 1))
+      done
+      for pid in "${pool_pids[@]}"; do
+        wait "$pid" || true
+      done
+      for name in "${selected[@]}"; do
+        rc="$(cat "$work/workers/$name.rc" 2>/dev/null || echo 1)"
+        if [ "$rc" != "0" ]; then
+          [ -s "$work/workers/$name.out" ] && cat "$work/workers/$name.out"
+          [ -s "$work/workers/$name.err" ] && cat "$work/workers/$name.err" >&2
+          exit "$rc"
+        fi
+        shard_record "$name"
+        cat "$work/workers/$name.out"
+      done
+    else
+      for name in "${selected[@]}"; do
+        shard_record "$name"
+        run_syntax_mutant "$name" 1
+      done
+    fi
+  else
+    single_jobs=1
+    if [ -n "$dawnc" ]; then single_jobs="$(detect_jobs)"; fi
+    for name in "${selected[@]}"; do
+      shard_record "$name"
+      run_syntax_mutant "$name" "$single_jobs"
+    done
+  fi
   shard_report "${#mutants[@]}"
 
   if [ -n "$dawnc" ]; then
