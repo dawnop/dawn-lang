@@ -417,3 +417,4 @@ GitHub URL——那套实现不在 main。
 - [GPU N7：生产级 GQA/MQA FlashAttention 核与三卡契约](gpu-n7-gqa-flash-attn-design.md)
 - [GPU N8：FlashDecoding / Split-KV GQA Decode Attention 核与三卡契约](gpu-n8-split-kv-decode-design.md)
 - [GPU N9：融合在线交叉熵损失（Fused Online Cross-Entropy Loss）核与三卡契约](gpu-n9-cross-entropy-design.md)
+- [`packages/safetensors` 纯 Dawn 流式读写包设计](safetensors-design.md)
