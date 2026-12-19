@@ -131,7 +131,7 @@ fold_verdict_selftest() {
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   if [ "${1:-}" = --selftest ]; then
-    fold_verdict_selftest && fold_script_selftest "$(dirname "$0")/run.sh" && echo "fold_verdict: selftest ok"
+    fold_verdict_selftest && fold_script_selftest "$(dirname "$0")/families/core.sh" && echo "fold_verdict: selftest ok"
   else
     echo "usage: fold_verdict.sh --selftest" >&2
     exit 2

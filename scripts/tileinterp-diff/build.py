@@ -86,7 +86,7 @@ NAMED = {"arch"}
 
 def run_sh_arrays():
     """The `name=(...)` arrays of run.sh, `"${x[@]}"` references expanded."""
-    text = (DIFF / "run.sh").read_text()
+    text = (DIFF / "families" / "core.sh").read_text()
     arrays = {}
     for m in re.finditer(r"^([a-z_]+)=\((.*?)\)\s*$", text, re.M | re.S):
         name, body = m.group(1), m.group(2)
