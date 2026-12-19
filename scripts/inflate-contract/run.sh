@@ -2,7 +2,8 @@
 # Differential test for packages/inflate against java.util.zip.
 #
 #   ./scripts/inflate-contract/run.sh
-#   ./scripts/inflate-contract/run.sh --dawnc <native dawnc>
+#   ./scripts/inflate-contract/run.sh --dawnc <native dawnc> [--skip-jvm]
+#   ./scripts/inflate-contract/run.sh --jvm-only
 #
 # Java compresses, Dawn decompresses. That direction is the point: a round
 # trip through one implementation proves only that it agrees with itself, and
@@ -18,34 +19,63 @@ source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/inflate-contract"
 
 dawnc="${DAWNC_BIN:-}"
+skip_jvm=0
+jvm_only=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dawnc)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2; exit 2; }
       dawnc="$2"
       shift 2
       ;;
     --dawnc=*)
       dawnc="${1#--dawnc=}"
-      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2; exit 2; }
+      shift
+      ;;
+    --skip-jvm)
+      skip_jvm=1
+      shift
+      ;;
+    --jvm-only)
+      jvm_only=1
       shift
       ;;
     *)
-      echo "usage: run.sh [--dawnc <native dawnc>]" >&2
+      echo "usage: run.sh [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2
       exit 2
       ;;
   esac
 done
 
+if [ "$skip_jvm" -eq 1 ] && [ "$jvm_only" -eq 1 ]; then
+  echo "error: --skip-jvm and --jvm-only are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$jvm_only" -eq 1 ] && [ -n "$dawnc" ]; then
+  echo "error: --jvm-only cannot be combined with --dawnc / DAWNC_BIN" >&2
+  exit 2
+fi
+
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
   unset DAWN_SEED_CHAIN DAWN_SEED
+  skip_jvm=1
+fi
+
+run_jvm=1
+run_native=1
+if [ "$skip_jvm" -eq 1 ]; then
+  run_jvm=0
+fi
+if [ "$jvm_only" -eq 1 ]; then
+  run_native=0
 fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-if [ -z "$dawnc" ]; then
+if [ "$run_jvm" -eq 1 ]; then
   mkdir -p "$work/src"
   cp "$here/probe.dawn" "$work/src/main.dawn"
   cp "$here/gzip_cases.dawn" "$work/src/gzip_cases.dawn"
@@ -85,47 +115,53 @@ inflate = "$root/packages/inflate"
 TOML
 
 pure_jvm="$work/pure.jvm"
-if [ -z "$dawnc" ]; then
+if [ "$run_jvm" -eq 1 ]; then
   "$root/bin/dawn" run "$work/pure" > "$pure_jvm"
   if [ "$(tail -n 1 "$pure_jvm")" != "mismatches 0" ]; then
     cat "$pure_jvm" >&2
     echo "FAIL: gzip member boundaries failed on the JVM backend" >&2
     exit 1
   fi
+  if [ "$run_native" -eq 0 ]; then
+    echo "PASS  gzip member boundaries pass on the JVM backend"
+  fi
 fi
 
-dawn_emitc "$root" "$dawnc" "$work/pure" -o "$work/pure.c" > /dev/null
-"${CC:-cc}" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-  -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-but-set-variable \
-  -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
-  -I "$root/runtime/c" -o "$work/pure.bin" "$work/pure.c" "$root/runtime/c/dawn_rt.c" -lm
-"$work/pure.bin" > "$work/pure.native"
-if [ -z "$dawnc" ]; then
-  if ! diff -u "$pure_jvm" "$work/pure.native"; then
-    echo "FAIL: gzip member boundaries differ between JVM and native" >&2
-    exit 1
+if [ "$run_native" -eq 1 ]; then
+  dawn_emitc "$root" "$dawnc" "$work/pure" -o "$work/pure.c" > /dev/null
+  "${CC:-cc}" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+    -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-but-set-variable \
+    -Wno-unused-parameter -Wno-unused-label -Wno-parentheses-equality \
+    -I "$root/runtime/c" -o "$work/pure.bin" "$work/pure.c" "$root/runtime/c/dawn_rt.c" -lm
+  "$work/pure.bin" > "$work/pure.native"
+  if [ "$run_jvm" -eq 1 ]; then
+    if ! diff -u "$pure_jvm" "$work/pure.native"; then
+      echo "FAIL: gzip member boundaries differ between JVM and native" >&2
+      exit 1
+    fi
+    echo "PASS  gzip member boundaries agree on JVM and native"
+  else
+    if [ "$(tail -n 1 "$work/pure.native")" != "mismatches 0" ]; then
+      cat "$work/pure.native" >&2
+      echo "FAIL: gzip member boundaries failed on the native backend" >&2
+      exit 1
+    fi
+    echo "PASS  gzip member boundaries pass natively (--dawnc/--skip-jvm: JVM leg skipped)"
   fi
-  echo "PASS  gzip member boundaries agree on JVM and native"
-else
-  if [ "$(tail -n 1 "$work/pure.native")" != "mismatches 0" ]; then
-    cat "$work/pure.native" >&2
-    echo "FAIL: gzip member boundaries failed on the native backend" >&2
-    exit 1
-  fi
-  echo "PASS  gzip member boundaries pass natively (--dawnc: JVM leg skipped)"
 fi
 
-# The fetcher's checksums at byte speed, natively (perf-native-zip).
-#
-# pkgfetch runs CRC-32 over every zip entry and SHA-256 over the whole
-# unpacked tree. Both read a `List` per input byte until sha2 2.0.1 and
-# inflate 3.1.1, and the native `dawn add` of a 234 MB zip took 94 s against
-# 12 s on the JVM. 64 MiB through both now takes about 2 s natively and took
-# 26 to 40 s before, so 10 s is far from the fixed code and still red on a
-# return of per-byte `List` reads. The digests must match Python's.
-mkdir -p "$work/sums/src"
-cp "$here/checksums.dawn" "$work/sums/src/main.dawn"
-cat > "$work/sums/dawn.toml" <<TOML
+if [ "$run_native" -eq 1 ]; then
+  # The fetcher's checksums at byte speed, natively (perf-native-zip).
+  #
+  # pkgfetch runs CRC-32 over every zip entry and SHA-256 over the whole
+  # unpacked tree. Both read a `List` per input byte until sha2 2.0.1 and
+  # inflate 3.1.1, and the native `dawn add` of a 234 MB zip took 94 s against
+  # 12 s on the JVM. 64 MiB through both now takes about 2 s natively and took
+  # 26 to 40 s before, so 10 s is far from the fixed code and still red on a
+  # return of per-byte `List` reads. The digests must match Python's.
+  mkdir -p "$work/sums/src"
+  cp "$here/checksums.dawn" "$work/sums/src/main.dawn"
+  cat > "$work/sums/dawn.toml" <<TOML
 schema = 1
 name = "inflate_checksum_speed"
 
@@ -133,10 +169,10 @@ name = "inflate_checksum_speed"
 inflate = "$root/packages/inflate"
 sha2 = "$root/packages/sha2"
 TOML
-dawn_emitc "$root" "$dawnc" "$work/sums" -o "$work/sums.c" > /dev/null
-"${CC:-cc}" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-  -I "$root/runtime/c" -o "$work/sums.bin" "$work/sums.c" "$root/runtime/c/dawn_rt.c" -lm
-sums_want="$(python3 -c '
+  dawn_emitc "$root" "$dawnc" "$work/sums" -o "$work/sums.c" > /dev/null
+  "${CC:-cc}" -std=c11 -O2 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+    -I "$root/runtime/c" -o "$work/sums.bin" "$work/sums.c" "$root/runtime/c/dawn_rt.c" -lm
+  sums_want="$(python3 -c '
 import hashlib, zlib
 mb = bytes((i * 7 + 3) & 0xFF for i in range(1 << 20))
 h = hashlib.sha256()
@@ -145,13 +181,14 @@ for _ in range(64):
 print("crc32", zlib.crc32(mb))
 print("sha256", h.hexdigest())
 ')"
-if sums_got="$( (ulimit -v 4000000 && timeout 10 "$work/sums.bin" 64) 2>&1)" &&
-    [ "$sums_got" = "$sums_want" ]; then
-  echo "PASS  CRC-32 and SHA-256 of 64 MiB match zlib and hashlib natively within 10 s"
-else
-  printf '%s\n' "$sums_got" | sed 's/^/  | /' >&2
-  echo "FAIL: native CRC-32 and SHA-256 of 64 MiB were wrong or took over 10 s" >&2
-  exit 1
+  if sums_got="$( (ulimit -v 4000000 && timeout 10 "$work/sums.bin" 64) 2>&1)" &&
+      [ "$sums_got" = "$sums_want" ]; then
+    echo "PASS  CRC-32 and SHA-256 of 64 MiB match zlib and hashlib natively within 10 s"
+  else
+    printf '%s\n' "$sums_got" | sed 's/^/  | /' >&2
+    echo "FAIL: native CRC-32 and SHA-256 of 64 MiB were wrong or took over 10 s" >&2
+    exit 1
+  fi
 fi
 
 # Every rule below has a live behavioral mutant. A mutant must compile and run;
@@ -199,12 +236,14 @@ TOML
   echo "PASS  $name mutant turns the gzip contract red"
 }
 
-expect_mutant_red member-loop 'concatenated members'
-expect_mutant_red final-trailer 'concatenated members'
-expect_mutant_red aggregate-cap 'aggregate cap is not reset'
-expect_mutant_red reserved-flags 'reserved flags in later member'
-expect_mutant_red fhcrc 'bad FHCRC in second member'
-expect_mutant_red fhcrc-origin 'valid FHCRC in second member'
+if [ "$run_native" -eq 1 ]; then
+  expect_mutant_red member-loop 'concatenated members'
+  expect_mutant_red final-trailer 'concatenated members'
+  expect_mutant_red aggregate-cap 'aggregate cap is not reset'
+  expect_mutant_red reserved-flags 'reserved flags in later member'
+  expect_mutant_red fhcrc 'bad FHCRC in second member'
+  expect_mutant_red fhcrc-origin 'valid FHCRC in second member'
+fi
 
 # The compression bomb, in a heap far smaller than the expansion.
 #
@@ -222,7 +261,7 @@ expect_mutant_red fhcrc-origin 'valid FHCRC in second member'
 # for the program and DAWN_JVM_OPTS reaches only the compiler's. Pointing the
 # heap flag at the wrong process is how this leg first "passed" against a
 # deliberately broken ceiling.
-if [ -z "$dawnc" ]; then
+if [ "$run_jvm" -eq 1 ]; then
   bomb_out="$work/bomb.txt"
   java=java
   if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
@@ -336,6 +375,8 @@ pkg_case() { # kind
 
 pkg_case targz
 pkg_case zip
-if [ -n "$dawnc" ]; then
-  echo "PASS  inflate contract native suite (--dawnc: gzip framing, 64 MiB checksums, 6 mutants, targz/zip bomb ceilings; java.util.zip differential and Deflater JVM heap legs skipped under --dawnc)"
+if [ "$jvm_only" -eq 1 ]; then
+  echo "PASS  inflate contract JVM-only suite (java.util.zip differential, pure JVM framing, Deflater JVM heap legs, JVM dawn add bomb ceilings)"
+elif [ "$skip_jvm" -eq 1 ]; then
+  echo "PASS  inflate contract native suite (--dawnc/--skip-jvm: gzip framing, 64 MiB checksums, 6 mutants, targz/zip bomb ceilings; java.util.zip differential and Deflater JVM heap legs skipped)"
 fi

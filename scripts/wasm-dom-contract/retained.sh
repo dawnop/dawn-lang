@@ -32,34 +32,97 @@ set -euo pipefail
 export DAWN_SEED_CHAIN=jar
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/native_driver_contract.sh
+source "$root/scripts/native_driver_contract.sh"
 here="$root/scripts/wasm-dom-contract"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 record=0
-case "${1:-}" in
-  "") ;;
-  --record) record=1 ;;
-  *) echo "usage: $0 [--record]" >&2; exit 2 ;;
-esac
-if [ "$#" -gt 1 ]; then
-  echo "usage: $0 [--record]" >&2
+skip_jvm=0
+jvm_only=0
+dawnc="${DAWNC_BIN:-}"
+explicit_dawnc=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --record)
+      record=1
+      shift
+      ;;
+    --skip-jvm)
+      skip_jvm=1
+      shift
+      ;;
+    --jvm-only)
+      jvm_only=1
+      shift
+      ;;
+    --dawnc)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: $0 [--record] [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2; exit 2; }
+      dawnc="$2"
+      explicit_dawnc=1
+      shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: $0 [--record] [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2; exit 2; }
+      explicit_dawnc=1
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--record] [--dawnc <native dawnc>] [--skip-jvm | --jvm-only]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$skip_jvm" -eq 1 ] && [ "$jvm_only" -eq 1 ]; then
+  echo "error: --skip-jvm and --jvm-only are mutually exclusive" >&2
+  exit 2
+fi
+if [ "$record" -eq 1 ] && { [ "$skip_jvm" -eq 1 ] || [ "$jvm_only" -eq 1 ]; }; then
+  echo "error: --record cannot be combined with --skip-jvm or --jvm-only" >&2
+  exit 2
+fi
+if [ "$jvm_only" -eq 1 ] && [ -n "$dawnc" ]; then
+  echo "error: --jvm-only cannot be combined with --dawnc / DAWNC_BIN" >&2
   exit 2
 fi
 
+run_jvm=1
+run_wasm=1
+if [ "$skip_jvm" -eq 1 ]; then
+  run_jvm=0
+fi
+if [ "$jvm_only" -eq 1 ]; then
+  run_wasm=0
+fi
+
 dawn="${DAWN_BIN:-$root/bin/dawn}"
-dawnc="${DAWNC_BIN:-}"
-if [ ! -x "$dawn" ]; then
-  echo "MISSING: $dawn is not executable (the JVM leg needs bin/dawn)." >&2
-  exit 1
+if [ "$run_jvm" -eq 1 ]; then
+  if [ ! -x "$dawn" ]; then
+    echo "MISSING: $dawn is not executable (the JVM leg needs bin/dawn)." >&2
+    exit 1
+  fi
 fi
-if [ -z "$dawnc" ] || [ ! -x "$dawnc" ]; then
-  echo "MISSING: DAWNC_BIN must name the executable native driver." >&2
-  exit 1
-fi
-if ! command -v node >/dev/null; then
-  echo "MISSING: node is not on PATH (it hosts the wasm reactor)." >&2
-  exit 1
+if [ "$run_wasm" -eq 1 ]; then
+  if [ "$skip_jvm" -eq 1 ] || [ "$explicit_dawnc" -eq 1 ]; then
+    if [ -z "$dawnc" ]; then
+      echo "error: --skip-jvm requires --dawnc or DAWNC_BIN" >&2
+      exit 2
+    fi
+    dawnc="$(dawn_resolve_native_driver "$root" "$dawnc")"
+    if [ "$skip_jvm" -eq 1 ]; then
+      unset DAWN_SEED_CHAIN DAWN_SEED
+    fi
+  elif [ -z "$dawnc" ] || [ ! -x "$dawnc" ]; then
+    echo "MISSING: DAWNC_BIN must name the executable native driver." >&2
+    exit 1
+  fi
+  if ! command -v node >/dev/null; then
+    echo "MISSING: node is not on PATH (it hosts the wasm reactor)." >&2
+    exit 1
+  fi
 fi
 if ! command -v python3 >/dev/null; then
   echo "MISSING: python3 is not on PATH (it applies exact production mutants)." >&2
@@ -67,9 +130,11 @@ if ! command -v python3 >/dev/null; then
 fi
 
 cc_bin="${CC:-cc}"
-if ! command -v "$cc_bin" >/dev/null; then
-  echo "MISSING: $cc_bin is not on PATH (the retained-root RC probe is C)." >&2
-  exit 1
+if [ "$run_wasm" -eq 1 ]; then
+  if ! command -v "$cc_bin" >/dev/null; then
+    echo "MISSING: $cc_bin is not on PATH (the retained-root RC probe is C)." >&2
+    exit 1
+  fi
 fi
 
 detect_jobs() {
@@ -96,7 +161,7 @@ detect_jobs() {
 jobs="$(detect_jobs)"
 
 dawn_cmd=("$dawn")
-if [ "$dawn" = "$root/bin/dawn" ]; then
+if [ "$run_jvm" -eq 1 ] && [ "$dawn" = "$root/bin/dawn" ]; then
   if [ -n "${DAWN_WASM_DOM_JAVA:-}" ] && [ -n "${DAWN_WASM_DOM_SJAR:-}" ] && [ -f "$DAWN_WASM_DOM_SJAR" ]; then
     java_bin="$DAWN_WASM_DOM_JAVA"
     sjar="$DAWN_WASM_DOM_SJAR"
@@ -169,13 +234,6 @@ check_seam() { # <tree-root>
   fi
 }
 
-if ! check_seam "$root" >"$work/seam-base.log" 2>&1; then
-  echo "FAIL: retained-root source seam moved:" >&2
-  cat "$work/seam-base.log" >&2
-  exit 1
-fi
-echo "OK   retained source seam: one guarded std/reactor read, one write"
-
 copy_seam_files() { # <destination-tree>
   local destination="$1"
   while IFS= read -r rel; do
@@ -185,64 +243,73 @@ copy_seam_files() { # <destination-tree>
   done < <(seam_expected)
 }
 
-# This mutant leaves seam_files byte-for-byte equal to seam_expected: it adds
-# one real intrinsic call to the already-allowed std/reactor source, so only
-# the exact count assertion can kill it. The mutation lives entirely in the
-# private copy and is discarded with $work.
-count_mutant="$work/seam-count-mutant"
-copy_seam_files "$count_mutant"
-cat >>"$count_mutant/std/reactor.dawn" <<'EOF'
+if [ "$run_wasm" -eq 1 ]; then
+  if ! check_seam "$root" >"$work/seam-base.log" 2>&1; then
+    echo "FAIL: retained-root source seam moved:" >&2
+    cat "$work/seam-base.log" >&2
+    exit 1
+  fi
+  echo "OK   retained source seam: one guarded std/reactor read, one write"
+
+  # This mutant leaves seam_files byte-for-byte equal to seam_expected: it adds
+  # one real intrinsic call to the already-allowed std/reactor source, so only
+  # the exact count assertion can kill it. The mutation lives entirely in the
+  # private copy and is discarded with $work.
+  count_mutant="$work/seam-count-mutant"
+  copy_seam_files "$count_mutant"
+  cat >>"$count_mutant/std/reactor.dawn" <<'EOF'
 
 fn retained_seam_count_mutant() -> Bool !io = reactor_state_has()
 EOF
-if check_seam "$count_mutant" >"$work/seam-count-mutant.log" 2>&1; then
-  echo "FAIL: retained-root seam-count mutant survived" >&2
-  exit 1
-fi
-count_mismatch="std/reactor counts are has=2 get=1 set=1 guard=1; expected 1 each"
-if ! grep -Fq "$count_mismatch" "$work/seam-count-mutant.log"; then
-  echo "FAIL: seam-count mutant failed for an unrelated reason:" >&2
-  cat "$work/seam-count-mutant.log" >&2
-  exit 1
-fi
-echo "OK   mutant seam-count goes red ($count_mismatch)"
+  if check_seam "$count_mutant" >"$work/seam-count-mutant.log" 2>&1; then
+    echo "FAIL: retained-root seam-count mutant survived" >&2
+    exit 1
+  fi
+  count_mismatch="std/reactor counts are has=2 get=1 set=1 guard=1; expected 1 each"
+  if ! grep -Fq "$count_mismatch" "$work/seam-count-mutant.log"; then
+    echo "FAIL: seam-count mutant failed for an unrelated reason:" >&2
+    cat "$work/seam-count-mutant.log" >&2
+    exit 1
+  fi
+  echo "OK   mutant seam-count goes red ($count_mismatch)"
 
-# This is a real source mutation, not a synthetic grep fixture: begin with the
-# exact allowed files, then add an intrinsic call to an unrelated std module.
-seam_mutant="$work/seam-mutant"
-copy_seam_files "$seam_mutant"
-cp "$root/std/str.dawn" "$seam_mutant/std/str.dawn"
-cat >>"$seam_mutant/std/str.dawn" <<'EOF'
+  # This is a real source mutation, not a synthetic grep fixture: begin with the
+  # exact allowed files, then add an intrinsic call to an unrelated std module.
+  seam_mutant="$work/seam-mutant"
+  copy_seam_files "$seam_mutant"
+  cp "$root/std/str.dawn" "$seam_mutant/std/str.dawn"
+  cat >>"$seam_mutant/std/str.dawn" <<'EOF'
 
 fn retained_seam_mutant[T]() -> T !io = reactor_state_get()
 EOF
-if check_seam "$seam_mutant" >"$work/seam-mutant.log" 2>&1; then
-  echo "FAIL: retained-root source-seam mutant survived" >&2
-  exit 1
-fi
-if ! grep -Fq './std/str.dawn' "$work/seam-mutant.log"; then
-  echo "FAIL: source-seam mutant failed for an unrelated reason:" >&2
-  cat "$work/seam-mutant.log" >&2
-  exit 1
-fi
-echo "OK   mutant source-seam-call goes red"
+  if check_seam "$seam_mutant" >"$work/seam-mutant.log" 2>&1; then
+    echo "FAIL: retained-root source-seam mutant survived" >&2
+    exit 1
+  fi
+  if ! grep -Fq './std/str.dawn' "$work/seam-mutant.log"; then
+    echo "FAIL: source-seam mutant failed for an unrelated reason:" >&2
+    cat "$work/seam-mutant.log" >&2
+    exit 1
+  fi
+  echo "OK   mutant source-seam-call goes red"
 
-# The root's native ownership is tested at the ABI itself: set takes its own
-# reference, get answers an owned reference, replace drops the old root once,
-# alias replacement is safe, and atexit clears the last root before observers.
-"$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
-  -Wall -Wextra -Werror -I "$root/runtime/c" \
-  -o "$work/retained-rc" "$here/retained-rc.c" "$root/runtime/c/dawn_rt.c" -lm
-if ! "$work/retained-rc" >"$work/retained-rc.txt"; then
-  echo "FAIL: retained-root C ownership probe failed" >&2
-  exit 1
+  # The root's native ownership is tested at the ABI itself: set takes its own
+  # reference, get answers an owned reference, replace drops the old root once,
+  # alias replacement is safe, and atexit clears the last root before observers.
+  "$cc_bin" -std=c11 -O1 -fwrapv -fexceptions -fno-strict-aliasing -ffp-contract=off -pthread \
+    -Wall -Wextra -Werror -I "$root/runtime/c" \
+    -o "$work/retained-rc" "$here/retained-rc.c" "$root/runtime/c/dawn_rt.c" -lm
+  if ! "$work/retained-rc" >"$work/retained-rc.txt"; then
+    echo "FAIL: retained-root C ownership probe failed" >&2
+    exit 1
+  fi
+  if [ "$(cat "$work/retained-rc.txt")" != $'retained_rc_replace PASS\nretained_rc_exit PASS' ]; then
+    echo "FAIL: retained-root C ownership probe changed:" >&2
+    cat "$work/retained-rc.txt" >&2
+    exit 1
+  fi
+  echo "OK   retained C root: get/set/replace/exit ownership"
 fi
-if [ "$(cat "$work/retained-rc.txt")" != $'retained_rc_replace PASS\nretained_rc_exit PASS' ]; then
-  echo "FAIL: retained-root C ownership probe changed:" >&2
-  cat "$work/retained-rc.txt" >&2
-  exit 1
-fi
-echo "OK   retained C root: get/set/replace/exit ownership"
 
 pool_pids=()
 pool_running=0
@@ -324,46 +391,56 @@ else
   prepare_mutant commit-before-success
   prepare_mutant stale-tree
 
-  # Schedule all 4 wasm reactor builds and 4 JVM runs across the worker pool.
-  pool_launch run_wasm_job base "$root" "$work/base.wasm" "$work/wasm.txt"
-  pool_launch run_wasm_job drop-retained-state "$work/mutant-drop-retained-state" "$work/drop-retained-state.wasm" "$work/drop-retained-state-wasm.txt"
-  pool_launch run_wasm_job commit-before-success "$work/mutant-commit-before-success" "$work/commit-before-success.wasm" "$work/commit-before-success-wasm.txt"
-  pool_launch run_wasm_job stale-tree "$work/mutant-stale-tree" "$work/stale-tree.wasm" "$work/stale-tree-wasm.txt"
-  pool_launch run_jvm_job base "$root" "$work/jvm.txt"
-  pool_launch run_jvm_job drop-retained-state "$work/mutant-drop-retained-state" "$work/drop-retained-state-jvm.txt"
-  pool_launch run_jvm_job commit-before-success "$work/mutant-commit-before-success" "$work/commit-before-success-jvm.txt"
-  pool_launch run_jvm_job stale-tree "$work/mutant-stale-tree" "$work/stale-tree-jvm.txt"
+  # Schedule active wasm reactor builds and JVM runs across the worker pool.
+  if [ "$run_wasm" -eq 1 ]; then
+    pool_launch run_wasm_job base "$root" "$work/base.wasm" "$work/wasm.txt"
+    pool_launch run_wasm_job drop-retained-state "$work/mutant-drop-retained-state" "$work/drop-retained-state.wasm" "$work/drop-retained-state-wasm.txt"
+    pool_launch run_wasm_job commit-before-success "$work/mutant-commit-before-success" "$work/commit-before-success.wasm" "$work/commit-before-success-wasm.txt"
+    pool_launch run_wasm_job stale-tree "$work/mutant-stale-tree" "$work/stale-tree.wasm" "$work/stale-tree-wasm.txt"
+  fi
+  if [ "$run_jvm" -eq 1 ]; then
+    pool_launch run_jvm_job base "$root" "$work/jvm.txt"
+    pool_launch run_jvm_job drop-retained-state "$work/mutant-drop-retained-state" "$work/drop-retained-state-jvm.txt"
+    pool_launch run_jvm_job commit-before-success "$work/mutant-commit-before-success" "$work/commit-before-success-jvm.txt"
+    pool_launch run_jvm_job stale-tree "$work/mutant-stale-tree" "$work/stale-tree-jvm.txt"
+  fi
   pool_drain
 fi
 
-if [ "$(cat "$work/base-jvm.status")" != 0 ]; then
-  echo "FAIL: retained JVM session did not run:" >&2
-  cat "$work/base-jvm.err" >&2
-  exit 1
-fi
-if [ "$record" -eq 0 ]; then
-  if ! cmp -s "$expected" "$work/jvm.txt"; then
-    echo "FAIL: retained JVM session changed:" >&2
-    diff -u "$expected" "$work/jvm.txt" | sed -n '1,40p' >&2
+if [ "$run_jvm" -eq 1 ]; then
+  if [ "$(cat "$work/base-jvm.status")" != 0 ]; then
+    echo "FAIL: retained JVM session did not run:" >&2
+    cat "$work/base-jvm.err" >&2
     exit 1
   fi
-  echo "OK   retained JVM: 13 lines in one process, byte for byte"
+  if [ "$record" -eq 0 ]; then
+    if ! cmp -s "$expected" "$work/jvm.txt"; then
+      echo "FAIL: retained JVM session changed:" >&2
+      diff -u "$expected" "$work/jvm.txt" | sed -n '1,40p' >&2
+      exit 1
+    fi
+    echo "OK   retained JVM: 13 lines in one process, byte for byte"
+  fi
 fi
 
-base_wasm_st="$(cat "$work/base-wasm.status")"
-if [ "$base_wasm_st" = build-fail ]; then
-  echo "FAIL: retained wasm fixture did not build:" >&2
-  cat "$work/base-wasm-build.err" >&2
-  exit 1
-elif [ "$base_wasm_st" != 0 ]; then
-  echo "FAIL: retained wasm session did not run:" >&2
-  cat "$work/base-wasm.err" >&2
-  exit 1
-fi
-if ! cmp -s "$work/jvm.txt" "$work/wasm.txt"; then
-  echo "FAIL: retained JVM and wasm sessions disagree:" >&2
-  diff -u "$work/jvm.txt" "$work/wasm.txt" | sed -n '1,40p' >&2
-  exit 1
+if [ "$run_wasm" -eq 1 ]; then
+  base_wasm_st="$(cat "$work/base-wasm.status")"
+  if [ "$base_wasm_st" = build-fail ]; then
+    echo "FAIL: retained wasm fixture did not build:" >&2
+    cat "$work/base-wasm-build.err" >&2
+    exit 1
+  elif [ "$base_wasm_st" != 0 ]; then
+    echo "FAIL: retained wasm session did not run:" >&2
+    cat "$work/base-wasm.err" >&2
+    exit 1
+  fi
+  if [ "$run_jvm" -eq 1 ]; then
+    if ! cmp -s "$work/jvm.txt" "$work/wasm.txt"; then
+      echo "FAIL: retained JVM and wasm sessions disagree:" >&2
+      diff -u "$work/jvm.txt" "$work/wasm.txt" | sed -n '1,40p' >&2
+      exit 1
+    fi
+  fi
 fi
 
 if [ "$record" -eq 1 ]; then
@@ -372,80 +449,103 @@ if [ "$record" -eq 1 ]; then
   exit 0
 fi
 
-if ! cmp -s "$expected" "$work/wasm.txt"; then
-  echo "FAIL: retained wasm session changed:" >&2
-  diff -u "$expected" "$work/wasm.txt" | sed -n '1,40p' >&2
-  exit 1
+if [ "$run_wasm" -eq 1 ]; then
+  if ! cmp -s "$expected" "$work/wasm.txt"; then
+    echo "FAIL: retained wasm session changed:" >&2
+    diff -u "$expected" "$work/wasm.txt" | sed -n '1,40p' >&2
+    exit 1
+  fi
+  echo "OK   retained wasm: 13 separate dawn_turn calls, byte for byte"
 fi
-echo "OK   retained wasm: 13 separate dawn_turn calls, byte for byte"
 
 verify_mutant() { # <name> <oracle: any|line-five|after-nine>
   local name="$1" oracle="$2"
   local jvm_out="$work/$name-jvm.txt"
   local wasm_out="$work/$name-wasm.txt"
-  local wasm_st
+  local active_out wasm_st
 
-  if [ "$(cat "$work/$name-jvm.status")" != 0 ]; then
-    echo "FAIL: $name mutant did not run on the JVM:" >&2
-    cat "$work/$name-jvm.err" >&2
-    exit 1
+  if [ "$run_jvm" -eq 1 ]; then
+    if [ "$(cat "$work/$name-jvm.status")" != 0 ]; then
+      echo "FAIL: $name mutant did not run on the JVM:" >&2
+      cat "$work/$name-jvm.err" >&2
+      exit 1
+    fi
+    active_out="$jvm_out"
   fi
-  wasm_st="$(cat "$work/$name-wasm.status")"
-  if [ "$wasm_st" = build-fail ]; then
-    echo "FAIL: $name mutant did not build for wasm:" >&2
-    cat "$work/$name-wasm-build.err" >&2
-    exit 1
-  elif [ "$wasm_st" != 0 ]; then
-    echo "FAIL: $name mutant did not run on wasm:" >&2
-    cat "$work/$name-wasm.err" >&2
-    exit 1
+  if [ "$run_wasm" -eq 1 ]; then
+    wasm_st="$(cat "$work/$name-wasm.status")"
+    if [ "$wasm_st" = build-fail ]; then
+      echo "FAIL: $name mutant did not build for wasm:" >&2
+      cat "$work/$name-wasm-build.err" >&2
+      exit 1
+    elif [ "$wasm_st" != 0 ]; then
+      echo "FAIL: $name mutant did not run on wasm:" >&2
+      cat "$work/$name-wasm.err" >&2
+      exit 1
+    fi
+    active_out="$wasm_out"
   fi
-  if ! cmp -s "$jvm_out" "$wasm_out"; then
-    echo "FAIL: $name mutant disagrees between JVM and wasm:" >&2
-    diff -u "$jvm_out" "$wasm_out" | sed -n '1,40p' >&2
-    exit 1
+  if [ "$run_jvm" -eq 1 ] && [ "$run_wasm" -eq 1 ]; then
+    if ! cmp -s "$jvm_out" "$wasm_out"; then
+      echo "FAIL: $name mutant disagrees between JVM and wasm:" >&2
+      diff -u "$jvm_out" "$wasm_out" | sed -n '1,40p' >&2
+      exit 1
+    fi
+    active_out="$jvm_out"
   fi
 
   case "$oracle" in
     any)
-      if cmp -s "$expected" "$jvm_out"; then
-        echo "FAIL: $name mutant survived both retained sessions" >&2
+      if cmp -s "$expected" "$active_out"; then
+        echo "FAIL: $name mutant survived retained session" >&2
         exit 1
       fi
       ;;
     line-five)
       awk 'NR != 5' "$expected" >"$work/$name-expected-rest.txt"
-      awk 'NR != 5' "$jvm_out" >"$work/$name-actual-rest.txt"
+      awk 'NR != 5' "$active_out" >"$work/$name-actual-rest.txt"
       if ! cmp -s "$work/$name-expected-rest.txt" "$work/$name-actual-rest.txt"; then
         echo "FAIL: $name mutant changed lines other than the post-panic event:" >&2
-        diff -u "$expected" "$jvm_out" | sed -n '1,40p' >&2
+        diff -u "$expected" "$active_out" | sed -n '1,40p' >&2
         exit 1
       fi
-      if [ "$(sed -n '5p' "$expected")" = "$(sed -n '5p' "$jvm_out")" ]; then
+      if [ "$(sed -n '5p' "$expected")" = "$(sed -n '5p' "$active_out")" ]; then
         echo "FAIL: $name mutant preserved the old root after a panicking init" >&2
         exit 1
       fi
       ;;
     after-nine)
       head -n 9 "$expected" >"$work/$name-expected-head.txt"
-      head -n 9 "$jvm_out" >"$work/$name-actual-head.txt"
+      head -n 9 "$active_out" >"$work/$name-actual-head.txt"
       if ! cmp -s "$work/$name-expected-head.txt" "$work/$name-actual-head.txt"; then
         echo "FAIL: $name mutant changed the init-state lines, not only the kept-tree ones:" >&2
-        diff -u "$expected" "$jvm_out" | sed -n '1,40p' >&2
+        diff -u "$expected" "$active_out" | sed -n '1,40p' >&2
         exit 1
       fi
-      if cmp -s "$expected" "$jvm_out"; then
+      if cmp -s "$expected" "$active_out"; then
         echo "FAIL: $name mutant survived: a kept tree answered for a model it was not rendered from" >&2
         exit 1
       fi
       ;;
     *) echo "FAIL: unknown mutant oracle: $oracle" >&2; exit 1 ;;
   esac
-  echo "OK   mutant $name goes red on JVM and wasm"
+  if [ "$run_jvm" -eq 1 ] && [ "$run_wasm" -eq 1 ]; then
+    echo "OK   mutant $name goes red on JVM and wasm"
+  elif [ "$run_wasm" -eq 1 ]; then
+    echo "OK   mutant $name goes red on wasm"
+  else
+    echo "OK   mutant $name goes red on JVM"
+  fi
 }
 
 verify_mutant drop-retained-state any
 verify_mutant commit-before-success line-five
 verify_mutant stale-tree after-nine
 
-echo "retained state ok (JVM process + wasm instance, 2 seam mutants + 3/3 production mutants killed)"
+if [ "$jvm_only" -eq 1 ]; then
+  echo "retained state ok (--jvm-only: JVM process + 3/3 production mutants killed)"
+elif [ "$skip_jvm" -eq 1 ]; then
+  echo "retained state ok (--skip-jvm: wasm instance, 2 seam mutants + 3/3 production mutants killed)"
+else
+  echo "retained state ok (JVM process + wasm instance, 2 seam mutants + 3/3 production mutants killed)"
+fi

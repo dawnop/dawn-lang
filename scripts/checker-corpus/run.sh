@@ -5,6 +5,7 @@
 #   ./scripts/checker-corpus/run.sh                  # compare against the goldens
 #   ./scripts/checker-corpus/run.sh --record         # regenerate them
 #   ./scripts/checker-corpus/run.sh --dawnc <path>   # pure-native zero-Java run
+#   ./scripts/checker-corpus/run.sh --only-java      # JVM-only `use java` subset
 #
 # Each cases/<name>.dawn (or cases/<name>.d/entry.dawn, for the few that need a
 # second module) is checked with `dawn __check`, whose `D` lines carry span,
@@ -28,13 +29,23 @@ source "$PWD/scripts/native_driver_contract.sh"
 here=scripts/checker-corpus
 
 dawnc="${DAWNC_BIN:-}"
+only_java=0
 rest_args=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dawnc)
-      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>]" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "usage: run.sh [--dawnc <native dawnc>] [--only-java]" >&2; exit 2; }
       dawnc="$2"
       shift 2
+      ;;
+    --dawnc=*)
+      dawnc="${1#--dawnc=}"
+      [ -n "$dawnc" ] || { echo "usage: run.sh [--dawnc <native dawnc>] [--only-java]" >&2; exit 2; }
+      shift
+      ;;
+    --only-java)
+      only_java=1
+      shift
       ;;
     *)
       rest_args+=("$1")
@@ -44,9 +55,20 @@ while [ "$#" -gt 0 ]; do
 done
 set -- "${rest_args[@]+"${rest_args[@]}"}"
 
+if [ "$only_java" -eq 1 ]; then
+  if [ -n "$dawnc" ]; then
+    echo "error: --only-java cannot be combined with --dawnc / DAWNC_BIN" >&2
+    exit 2
+  fi
+  if [ "$#" -gt 0 ]; then
+    echo "error: --only-java cannot be combined with $1" >&2
+    exit 2
+  fi
+fi
+
 if [ -n "$dawnc" ]; then
   dawnc="$(dawn_resolve_native_driver "$PWD" "$dawnc")"
-  if [ "$#" -gt 0 ]; then
+  if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--execute-selector" ]; }; then
     echo "error: --dawnc / DAWNC_BIN cannot be combined with $1" >&2
     exit 2
   fi
@@ -70,7 +92,7 @@ esac
 # Every Cx field says why it is not frame state (#204). The isolated_* cases
 # below hold the fields that are; this holds the rest to having an answer.
 # No build needed, so it runs first.
-if [ "$selector" != 1 ]; then
+if [ "$selector" != 1 ] && [ "$only_java" -eq 0 ]; then
   ./scripts/checker-corpus/frame-triage.py --selftest
   ./scripts/checker-corpus/frame-triage.py
 fi
@@ -109,6 +131,7 @@ CHECKER_CORPUS_CASES_DIR="$here/cases" \
 CHECKER_CORPUS_SELECTOR="$selector" \
 CHECKER_CORPUS_STATS="$TMP/stats" \
 CHECKER_CORPUS_DAWNC="$dawnc" \
+CHECKER_CORPUS_ONLY_JAVA="$only_java" \
 python3 -I -B - "$TMP/targets" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import difflib
@@ -235,6 +258,13 @@ def main() -> None:
     selector = os.environ.get("CHECKER_CORPUS_SELECTOR", "")
     completed_path = os.environ.get("CHECKER_CORPUS_COMPLETED", "")
     stats_path = Path(os.environ["CHECKER_CORPUS_STATS"])
+    only_java = os.environ.get("CHECKER_CORPUS_ONLY_JAVA", "0") == "1"
+
+    if only_java:
+        targets = [f for f in targets if is_use_java_case(f)]
+        if not targets:
+            stats_path.write_text("1 0 0 0\n", encoding="utf-8")
+            return
 
     jobs = detect_jobs(len(targets))
     chunks = [targets[i::jobs] for i in range(jobs)]
@@ -280,6 +310,8 @@ def main() -> None:
                 fail = 1
             else:
                 n_jvm_only += 1
+                if selector:
+                    completed.append(name)
                 print(f"SKIP checker case {name} (jvm-only use-java; native parse and refusal verified)")
             continue
 
@@ -335,7 +367,7 @@ read -r fail n n_diags n_jvm_only < "$TMP/stats"
 # reaches is invisible to every golden above, so the set of unreached sites is
 # a ratchet in both directions -- adding one fails the build, and so does
 # covering one without striking it off uncovered.txt.
-if [ -z "$selector" ]; then ./scripts/checker-corpus/coverage.py --selftest; fi
+if [ -z "$selector" ] && [ "$only_java" -eq 0 ]; then ./scripts/checker-corpus/coverage.py --selftest; fi
 if [ "$mode" = record ]; then
   echo "recorded $n cases, $n_diags diagnostics"
   ./scripts/checker-corpus/coverage.py --record
@@ -344,9 +376,22 @@ fi
 
 [ "$fail" = 0 ] || { echo "FAIL: checker corpus" >&2; exit 1; }
 
+if [ "$only_java" -eq 1 ]; then
+  if [ "$n" -le 0 ]; then
+    echo "FAIL: --only-java matched 0 use-java cases" >&2
+    exit 1
+  fi
+  echo "OK: checker corpus (--only-java) -- $n use-java cases, $n_diags diagnostics in the recorded order"
+  exit 0
+fi
+
 if [ -n "$dawnc" ]; then
-  ./scripts/checker-corpus/coverage.py
-  echo "OK: checker corpus (--dawnc) -- $n pure-Dawn cases, $n_diags diagnostics in the recorded order ($n_jvm_only jvm-only use-java cases parse/refusal-verified; bitwise JVM mutant closeout skipped under --dawnc)"
+  if [ -z "$selector" ]; then
+    ./scripts/checker-corpus/coverage.py
+    echo "OK: checker corpus (--dawnc) -- $n pure-Dawn cases, $n_diags diagnostics in the recorded order ($n_jvm_only jvm-only use-java cases parse/refusal-verified; bitwise JVM mutant closeout skipped under --dawnc)"
+  else
+    echo "OK: checker selector $selector (--dawnc) -- $n pure-Dawn cases, $n_diags diagnostics in the recorded order ($n_jvm_only jvm-only use-java cases parse/refusal-verified; global coverage awaits the complete union)"
+  fi
   exit 0
 fi
 

@@ -155,12 +155,21 @@ def main():
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--dawnc", default=None)
+    parser.add_argument("--skip-jvm", action="store_true")
+    parser.add_argument("--jvm-only", action="store_true")
     args = parser.parse_args()
+
+    if args.skip_jvm and args.jvm_only:
+        print("error: --skip-jvm and --jvm-only are mutually exclusive", file=sys.stderr)
+        raise SystemExit(2)
 
     dawnc = None
     raw_dawnc = args.dawnc if args.dawnc is not None else os.environ.get("DAWNC_BIN", "")
     if args.dawnc == "":
         print("error: --dawnc requires a non-empty path", file=sys.stderr)
+        raise SystemExit(2)
+    if args.jvm_only and raw_dawnc:
+        print("error: --jvm-only cannot be combined with --dawnc / DAWNC_BIN", file=sys.stderr)
         raise SystemExit(2)
     if raw_dawnc:
         candidate = Path(raw_dawnc)
@@ -180,6 +189,8 @@ def main():
     else:
         init_jvm_driver()
         compiler()
+    skip_jvm = bool(dawnc) or args.skip_jvm
+    jvm_only = args.jvm_only
 
     jobs = resolve_jobs()
     with tempfile.TemporaryDirectory(prefix="mem-scope-contract-") as temporary:
@@ -210,12 +221,12 @@ def main():
                     ("scope_wide.dawn", "36\n"),
                 )
             ]
-            f_esc = pool.submit(check_refusal, "scope_escape.dawn", "escape.log", "escapes its scoped callback")
-            f_rel = pool.submit(check_refusal, "scope_relabel.dawn", "relabel.log", "I64Buf@outer but the initializer is I64Buf@inner")
-            f_cbase = pool.submit(c_probe, cbase, ROOT)
+            f_esc = None if jvm_only else pool.submit(check_refusal, "scope_escape.dawn", "escape.log", "escapes its scoped callback")
+            f_rel = None if jvm_only else pool.submit(check_refusal, "scope_relabel.dawn", "relabel.log", "I64Buf@outer but the initializer is I64Buf@inner")
+            f_cbase = None if jvm_only else pool.submit(c_probe, cbase, ROOT)
 
             f_jbase = None
-            if not dawnc:
+            if not skip_jvm:
                 f_rt = pool.submit(run, [*PROBE_JVM, JAR, "build", HERE / "scope_ok.dawn", "-o", runtime_jar])
                 f_rt.result()
                 base = out / "jvm-base"
@@ -226,22 +237,30 @@ def main():
 
             for f in f_runs:
                 f.result()
-            f_esc.result()
-            f_rel.result()
+            if f_esc is not None:
+                f_esc.result()
+            if f_rel is not None:
+                f_rel.result()
 
             if f_jbase is not None:
                 jres = f_jbase.result()
                 if jres.returncode:
                     raise RuntimeError(f"JVM evidence baseline failed:\n{jres.stdout}")
                 print(jres.stdout.strip(), flush=True)
-            if f_cbase.result().returncode:
-                raise RuntimeError("C evidence baseline failed")
-            print("PASS  native evidence domains, append and fresh instances", flush=True)
+            if f_cbase is not None:
+                if f_cbase.result().returncode:
+                    raise RuntimeError("C evidence baseline failed")
+                print("PASS  native evidence domains, append and fresh instances", flush=True)
 
             if not args.selftest:
                 return
 
-            active_mutations = [m for m in MUTATIONS if not (dawnc and m.startswith("jvm-"))]
+            if jvm_only:
+                active_mutations = [m for m in MUTATIONS if m.startswith("jvm-")]
+            elif skip_jvm:
+                active_mutations = [m for m in MUTATIONS if not m.startswith("jvm-")]
+            else:
+                active_mutations = list(MUTATIONS)
 
             def run_mutant(name):
                 work = out / name
@@ -282,8 +301,10 @@ def main():
             futs = [pool.submit(run_mutant, name) for name in active_mutations]
             for fut in futs:
                 print(f"PASS  built negative control {fut.result()}", flush=True)
-            if dawnc:
-                print("PASS  scope selftest (--dawnc: native + checker controls; jvm-* emitter controls skipped under --dawnc)", flush=True)
+            if jvm_only:
+                print("PASS  scope selftest (--jvm-only: JVM emitter controls)", flush=True)
+            elif skip_jvm:
+                print("PASS  scope selftest (--dawnc/--skip-jvm: native + checker controls; jvm-* emitter controls skipped)", flush=True)
 
 
 if __name__ == "__main__":

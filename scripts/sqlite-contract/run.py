@@ -31,6 +31,7 @@ from fixtures import LOCK, digest, prepare, prepare_engine
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "scripts/sqlite-contract"
 PACKAGE = ROOT / "packages/sqlite"
+NATIVE_DRIVER_CONTRACT = ROOT / "scripts/native_driver_contract.py"
 DAWN = ROOT / "bin/dawn"
 CC = shutil.which(os.environ.get("CC", "clang-20")) or shutil.which("cc")
 SAN = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=undefined", "-g"]
@@ -379,15 +380,36 @@ pub fn main() -> Unit !io = {
     return tree, pkg, "sqlite unsupported: " + str(len(entries)) + " entries OK\n"
 
 
-def backends(driver, work, env, host_cmd=None):
+def verify_native_dawnc(candidate):
+    path = Path(candidate)
+    if not path.is_absolute():
+        path = path if path.exists() else (ROOT / path)
+    probe = subprocess.run(
+        [sys.executable, "-B", str(NATIVE_DRIVER_CONTRACT), str(path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        sys.stderr.write(probe.stderr or probe.stdout)
+        raise SystemExit(2)
+    return probe.stdout.strip()
+
+
+def backends(driver, work, env, host_cmd=None, java_bin="java", *, run_jvm=True, run_wasi=True):
     dawn_cmd = list(host_cmd) if host_cmd else [DAWN]
-    for mutant in ["jvm-success", "wasi-success"]:
+    mutants = []
+    if run_jvm:
+        mutants.append("jvm-success")
+    if run_wasi:
+        mutants.append("wasi-success")
+    for mutant in mutants:
         tree, pkg, expected = fallback_package(work, mutant)
         run([sys.executable, HERE / "mutate.py", mutant, tree])
         if mutant == "jvm-success":
             jar = tree / "fallback.jar"
             run([*dawn_cmd, "build", pkg / "src/sqlite.dawn", "-o", jar], env=env)
-            r = run(["java", "-XX:-UsePerfData", "-jar", jar], env=env, good=False)
+            r = run([java_bin, "-XX:-UsePerfData", "-jar", jar], env=env, good=False)
             cause = "sqlite_busy_timeout: unsupported entry returned Ok"
         else:
             wasm = tree / "fallback.wasm"
@@ -397,17 +419,19 @@ def backends(driver, work, env, host_cmd=None):
         assert r.returncode and cause in r.stdout + r.stderr, (mutant, r.stdout, r.stderr)
         ok("negative control " + mutant + ": " + cause)
     tree, pkg, expected = fallback_package(work, "unsupported")
-    Path(env["F3_CC_LOG"]).write_text("")
-    r = run([*dawn_cmd, "run", pkg / "src/sqlite.dawn"], env=env)
-    assert r.stdout == expected and r.stderr == "", (r.stdout, r.stderr)
-    assert Path(env["F3_CC_LOG"]).read_text() == "", "JVM must not invoke cc"
-    ok("JVM: every extern and public operation returns stable unsupported without cc")
-    wasm = tree / "program.wasm"
-    run([driver, "build", "--target", "wasm", pkg / "src/sqlite.dawn", "-o", wasm], env=env)
-    r = run(["node", "--no-warnings", ROOT / "scripts/wasm-contract/runwasi.mjs", wasm], env=env)
-    assert r.stdout == expected and r.stderr == "", (r.stdout, r.stderr)
-    ok("WASI: compile the real stub and execute every unsupported entry")
-    url_consumer(driver, work, env, host_cmd=dawn_cmd)
+    if run_jvm:
+        Path(env["F3_CC_LOG"]).write_text("")
+        r = run([*dawn_cmd, "run", pkg / "src/sqlite.dawn"], env=env)
+        assert r.stdout == expected and r.stderr == "", (r.stdout, r.stderr)
+        assert Path(env["F3_CC_LOG"]).read_text() == "", "JVM must not invoke cc"
+        ok("JVM: every extern and public operation returns stable unsupported without cc")
+    if run_wasi:
+        wasm = tree / "program.wasm"
+        run([driver, "build", "--target", "wasm", pkg / "src/sqlite.dawn", "-o", wasm], env=env)
+        r = run(["node", "--no-warnings", ROOT / "scripts/wasm-contract/runwasi.mjs", wasm], env=env)
+        assert r.stdout == expected and r.stderr == "", (r.stdout, r.stderr)
+        ok("WASI: compile the real stub and execute every unsupported entry")
+        url_consumer(driver, work, env, host_cmd=[driver] if not run_jvm else dawn_cmd)
 
 
 def url_consumer(driver, work, env, host_cmd=None):
@@ -450,18 +474,59 @@ def main():
     backend.add_argument("--native", action="store_true")
     backend.add_argument("--backends", action="store_true")
     parser.add_argument("--native-jobs", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--dawnc", default=None)
+    parser.add_argument("--skip-jvm", action="store_true")
+    parser.add_argument("--jvm-only", action="store_true")
     args = parser.parse_args()
+
+    if args.skip_jvm and args.jvm_only:
+        print("error: --skip-jvm and --jvm-only are mutually exclusive", file=sys.stderr)
+        raise SystemExit(2)
+    if args.dawnc == "":
+        print("error: --dawnc requires a non-empty path", file=sys.stderr)
+        raise SystemExit(2)
+    raw_dawnc = args.dawnc if args.dawnc is not None else os.environ.get("DAWNC_BIN", "")
+    if args.jvm_only and raw_dawnc:
+        print("error: --jvm-only cannot be combined with --dawnc / DAWNC_BIN", file=sys.stderr)
+        raise SystemExit(2)
+    if args.jvm_only and args.native:
+        print("error: --jvm-only cannot be combined with --native", file=sys.stderr)
+        raise SystemExit(2)
+    if args.skip_jvm and not raw_dawnc:
+        print("error: --skip-jvm requires --dawnc or DAWNC_BIN", file=sys.stderr)
+        raise SystemExit(2)
+
     start = time.monotonic()
-    run([DAWN, "--version"])
-    dawn_java = run([DAWN], env={**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"}).stdout.strip()
-    host_jar = ROOT / "build/dawn-selfhost.jar"
-    host_build_cmd = [dawn_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:TieredStopAtLevel=1", "-jar", host_jar]
-    host_probe_cmd = [dawn_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", host_jar]
+    verified_dawnc = None
+    if args.dawnc is not None or (args.skip_jvm and raw_dawnc):
+        verified_dawnc = verify_native_dawnc(raw_dawnc)
+    if args.skip_jvm:
+        os.environ.pop("DAWN_SEED_CHAIN", None)
+        os.environ.pop("DAWN_SEED", None)
+        dawn_java = None
+        host_build_cmd = None
+        host_probe_cmd = None
+    else:
+        run([DAWN, "--version"])
+        dawn_java = run([DAWN], env={**os.environ, "DAWN_LAUNCHER_PRINT_JAVA": "1"}).stdout.strip()
+        host_jar = ROOT / "build/dawn-selfhost.jar"
+        host_build_cmd = [dawn_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:TieredStopAtLevel=1", "-jar", host_jar]
+        host_probe_cmd = [dawn_java, "-XX:-UsePerfData", "-Xss512m", "-Xmx2g", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-jar", host_jar]
+
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "dawn/sqlite-contract"
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sqlite-contract.", dir=os.environ.get("TMPDIR")) as directory:
         work = Path(directory)
-        driver = os.environ.get("DAWNC_BIN")
+        env = dict(os.environ, CC=str(wrapper(work)), F3_REAL_CC=CC or "", F3_CC_LOG=str(work / "cc.jsonl"),
+                   F3_RT_OBJ_CACHE=str(work / "rt-obj-cache"),
+                   DAWN_PKG_CACHE=str(work / "pkg-cache"), ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
+                   UBSAN_OPTIONS="halt_on_error=1")
+        if args.jvm_only:
+            backends(None, work, env, host_cmd=host_probe_cmd, java_bin=dawn_java, run_jvm=True, run_wasi=False)
+            print(f"sqlite contract (--jvm-only): OK ({time.monotonic() - start:.2f}s)", flush=True)
+            return
+
+        driver = verified_dawnc or raw_dawnc
         if not driver:
             jar = work / "nmain.jar"
             run([*host_build_cmd, "build", ROOT / "selfhost/src/nmain.dawn", "-o", jar])
@@ -473,15 +538,13 @@ def main():
                 f'-Djava.io.tmpdir="$TMPDIR" -Xss512m -Xmx2g -jar {shlex.quote(str(jar))} "$@"\n',
             )
             driver.chmod(0o755)
-        env = dict(os.environ, CC=str(wrapper(work)), F3_REAL_CC=CC, F3_CC_LOG=str(work / "cc.jsonl"),
-                   F3_RT_OBJ_CACHE=str(work / "rt-obj-cache"),
-                   DAWN_PKG_CACHE=str(work / "pkg-cache"), ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
-                   UBSAN_OPTIONS="halt_on_error=1")
         if not args.backends:
             native(driver, work, cache, env, args.native_jobs)
         if not args.native:
-            backends(driver, work, env, host_cmd=host_probe_cmd)
-    print(f"sqlite contract: OK ({time.monotonic() - start:.2f}s)", flush=True)
+            backends(driver, work, env, host_cmd=host_probe_cmd, java_bin=dawn_java or "java",
+                     run_jvm=not args.skip_jvm, run_wasi=True)
+    suffix = " (--skip-jvm)" if args.skip_jvm else ""
+    print(f"sqlite contract{suffix}: OK ({time.monotonic() - start:.2f}s)", flush=True)
 
 
 if __name__ == "__main__":
