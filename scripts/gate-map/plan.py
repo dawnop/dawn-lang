@@ -251,18 +251,46 @@ def parse_jobs(text):
     return jobs
 
 
+def _is_fan_in_job(info):
+    """True for aggregator jobs (`always()` / `!cancelled()` or untyped synthetic fixtures)."""
+    cond = info.get("if")
+    if cond is None:
+        return True
+    return "always()" in cond or "!cancelled()" in cond
+
+
 def needs_closure(selected, jobs):
-    """Add every job whose needs (plan aside) name a selected job."""
+    """Close `selected` over gate dependencies (plan aside).
+
+    Forward: selecting any upstream adds fan-in aggregators (such as
+    mutant-shards-complete) whose `needs:` name it.
+    Reverse: selecting a non-fan-in consumer (whose `if:` relies on default
+    `success()` over a required producer such as native-stage-b) adds its
+    non-plan `needs:` so the consumer is never skipped for an unselected
+    producer, without pulling unrelated consumers or sibling shards.
+    """
     selected = set(selected)
+    by_id = {job: info for job, info in jobs}
     changed = True
     while changed:
         changed = False
         for job, info in jobs:
-            if job in selected or job == PLAN_JOB:
+            if job == PLAN_JOB:
                 continue
-            if any(n in selected for n in info["needs"] if n != PLAN_JOB):
-                selected.add(job)
-                changed = True
+            deps = [n for n in info["needs"] if n != PLAN_JOB]
+            if not deps:
+                continue
+            fan_in = _is_fan_in_job(info)
+            if fan_in:
+                if job not in selected and any(n in selected for n in deps):
+                    selected.add(job)
+                    changed = True
+            else:
+                if job in selected:
+                    for n in deps:
+                        if n in by_id and n not in selected:
+                            selected.add(n)
+                            changed = True
     return selected
 
 
@@ -802,6 +830,33 @@ def selftest():
               file=sys.stderr)
     else:
         print("  PASS  the needs closure selects the aggregator of a selected shard")
+
+    # Reverse producer closure: selecting one consumer pulls native-stage-b
+    # (plus its shard fan-in if applicable), without pulling unrelated consumers
+    # or unselected sibling shards.
+    sel_cond = "needs.plan.outputs.all == 'true' || contains(fromJSON(needs.plan.outputs.jobs), '{j}')"
+    fan_cond = "!cancelled() && needs.plan.result == 'success' && (" + sel_cond + ")"
+    prod_graph = [
+        ("plan", {"needs": [], "if": None, "outputs": ["all", "jobs"]}),
+        ("native-stage-b", {"needs": ["plan"], "if": sel_cond.format(j="native-stage-b"), "outputs": []}),
+        ("pipe", {"needs": ["plan", "native-stage-b"], "if": sel_cond.format(j="pipe"), "outputs": []}),
+        ("shard-1", {"needs": ["plan", "native-stage-b"], "if": sel_cond.format(j="shard-1"), "outputs": []}),
+        ("shard-2", {"needs": ["plan", "native-stage-b"], "if": sel_cond.format(j="shard-2"), "outputs": []}),
+        ("fanin", {"needs": ["plan", "shard-1", "shard-2"], "if": fan_cond.format(j="fanin"), "outputs": []}),
+    ]
+    prod_cases = [
+        ("single consumer pulls only producer", {"pipe"}, {"pipe", "native-stage-b"}),
+        ("shard consumer pulls producer and fanin only", {"shard-1"}, {"shard-1", "native-stage-b", "fanin"}),
+        ("producer alone does not pull all consumers", {"native-stage-b"}, {"native-stage-b"}),
+        ("empty selection stays empty with producer graph", set(), set()),
+    ]
+    for label, seed, want in prod_cases:
+        got = needs_closure(seed, prod_graph)
+        if got != want:
+            failures.append(f"producer-closure:{label}")
+            print(f"SELFTEST FAIL: {label}: got {sorted(got)}, want {sorted(want)}", file=sys.stderr)
+        else:
+            print(f"  PASS  needs closure ({label})")
 
     # Shard receipt families: every receipt-checked shard family in gates.yml
     # is derived completely and expands any single-shard companion hit to the
